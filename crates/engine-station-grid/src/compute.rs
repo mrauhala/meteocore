@@ -15,15 +15,21 @@
 //!   the background pre-compute takes only what leaves half the budget to
 //!   requests.
 //! - **Pool** (`MC_STATION_GRID_WORKERS`, default half the CPUs, 1 to 4):
-//!   its own multi-thread Tokio runtime, at most that many grids at once,
-//!   never the request-serving runtime or a per-request rayon fan-out. A
-//!   job runs inside `block_in_place`, so a source whose sync bridge needs a
+//!   its own multi-thread Tokio runtime, at most that many request grids at
+//!   once, never the request-serving runtime or a per-request rayon
+//!   fan-out. The poll has one slot of its own besides them, so its
+//!   pre-compute never queues behind request work ([`Queued::Poll`]). A
+//!   request's job still queued when its requester's deadline and a short
+//!   grace have passed is dropped unstarted ([`Queued::Request`]). A job
+//!   runs inside `block_in_place`, so a source whose sync bridge needs a
 //!   runtime handle (PostGIS) finds this one.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use ds_cache::{plan, ByteBoundedCache, CacheFillGuard, CacheMetrics, MIB};
 use ds_executor::budget::{ByteBudget, BytePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A grid's cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -186,7 +192,11 @@ pub(crate) fn reserve_background(bytes: u64) -> Option<BytePermit> {
 
 struct Pool {
     runtime: tokio::runtime::Runtime,
-    slots: Arc<tokio::sync::Semaphore>,
+    /// Slots every job may take.
+    slots: Arc<Semaphore>,
+    /// The slot only the poll takes, so its pre-compute starts while
+    /// request jobs hold or queue for every other one.
+    poll_slot: Arc<Semaphore>,
 }
 
 /// Grids computed at once.
@@ -213,21 +223,74 @@ static POOL: LazyLock<Pool> = LazyLock::new(|| {
             .enable_all()
             .build()
             .expect("station-grid pool runtime"),
-        slots: Arc::new(tokio::sync::Semaphore::new(workers)),
+        slots: Arc::new(Semaphore::new(workers)),
+        poll_slot: Arc::new(Semaphore::new(1)),
     }
 });
 
-/// Run `job` on the pool once a slot is free. It runs to completion even
-/// when whoever queued it stops waiting, so its grid still lands in the
-/// cache for the retry.
-pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) {
-    let slots = POOL.slots.clone();
+/// Who queued a job on the pool: which slots it may take, and how long it
+/// may wait for one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Queued {
+    /// A request's analysis. It takes one of the shared slots; one not
+    /// started by `not_after` (its requester's deadline and a short grace,
+    /// `None` for a caller without a deadline) is dropped unstarted, which
+    /// releases its fill guard and its reservation, so the next request
+    /// for its grid computes it.
+    Request { not_after: Option<Instant> },
+    /// The poll's pre-compute or re-check: never dropped. It takes the
+    /// poll's own slot or a shared one, whichever is free first, so it
+    /// never waits behind request jobs.
+    Poll,
+}
+
+/// What became of a queued job, as [`spawn`] hands it to the job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// It holds a pool slot: compute.
+    Run,
+    /// A request's job still queued at its `not_after`: answer whoever
+    /// still listens and release what it holds, computing nothing.
+    Dropped,
+}
+
+/// Run `job` on the pool once a slot is free (see [`Queued`]), inside
+/// `block_in_place`, with [`Start::Run`]; a request's job not started by
+/// its `not_after` is called with [`Start::Dropped`] instead, at once. A job
+/// that starts runs to completion even when whoever queued it stops
+/// waiting, so its grid still lands in the cache for the retry.
+pub(crate) fn spawn(queued: Queued, job: impl FnOnce(Start) + Send + 'static) {
     POOL.runtime.spawn(async move {
-        let Ok(_slot) = slots.acquire_owned().await else {
-            return;
-        };
-        tokio::task::block_in_place(job);
+        match slot(queued).await {
+            Some(_slot) => tokio::task::block_in_place(|| job(Start::Run)),
+            None => job(Start::Dropped),
+        }
     });
+}
+
+/// A pool slot for a job queued by `queued`, or `None` for a request job
+/// still queued at its `not_after`.
+async fn slot(queued: Queued) -> Option<OwnedSemaphorePermit> {
+    let shared = POOL.slots.clone().acquire_owned();
+    match queued {
+        Queued::Poll => tokio::select! {
+            biased;
+            Ok(slot) = POOL.poll_slot.clone().acquire_owned() => Some(slot),
+            Ok(slot) = shared => Some(slot),
+            else => None,
+        },
+        Queued::Request { not_after: None } => shared.await.ok(),
+        Queued::Request {
+            not_after: Some(not_after),
+        } => {
+            let slot = tokio::time::timeout_at(not_after.into(), shared)
+                .await
+                .ok()?
+                .ok()?;
+            // A slot free at once is taken even past `not_after`: check.
+            (Instant::now() < not_after).then_some(slot)
+        }
+    }
 }
 
 #[cfg(test)]

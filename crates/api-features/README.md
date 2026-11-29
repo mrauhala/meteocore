@@ -334,8 +334,9 @@ api-tiles vector-tile cache key.
   mask removes none. They are computed with each
   grid on the station-grid pool and cached with it. `/items` never waits
   for a computation: an analysis not computed yet is a 503 with
-  `Retry-After: 1` while it is computed, and the retry is served from the
-  cache. The latest `precompute` analysis times are kept ready. A
+  `Retry-After: 1`. A request queues at most 4 of its missing analyses;
+  each retry is served what is cached and queues the next ones. The latest
+  `precompute` analysis times are kept ready. A
   `parameter` or `time` filter narrows the analyses read and counted
   against the cap; `datetime` picks the analysis times. Ids are
   `<parameter>@<time>@<lon>,<lat>`. The collection's EDR `items` query is

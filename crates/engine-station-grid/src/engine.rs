@@ -59,7 +59,7 @@ use ds_core::resample::ProjectionGrid;
 use ds_poll::{FirstTick, Shutdown};
 use tracing::{debug, info, warn};
 
-use crate::compute::{self, AnalysisGrid, GridKey, CACHE};
+use crate::compute::{self, AnalysisGrid, GridKey, Queued, Start, CACHE};
 use crate::correction::{Auxiliary, Corrections};
 use crate::geometry::{wrap_lon, GridGeom};
 use crate::interpolate::{interpolate_grid, Method, Settings, Stations};
@@ -85,6 +85,16 @@ pub const MAX_RADIUS_KM: f64 = 10_000.0;
 /// How long a caller without a request deadline (the poll, a test) waits
 /// for a grid.
 const NO_DEADLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long past its requester's deadline an analysis queued for a request
+/// may still start: the `Retry-After: 1` the 503 sends and the retry's way
+/// back, so the retry finds it computed or computing. One still queued
+/// then is dropped unstarted, which frees its grid's key and its reserved
+/// bytes: the next request for it queues it again.
+pub const REQUEST_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Analyses a request that does not wait for them (a Features page, which
+/// answers at once) queues at most. Its other misses are answered 503 at
+/// once without being queued; each retry queues the next ones.
+pub const MAX_STARTS_WITHOUT_WAITING: usize = 4;
 /// How often the poll retries terrain and mask not sampled yet.
 const CORRECTIONS_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -124,6 +134,9 @@ struct Snapshot {
     times: Arc<[DateTime<Utc>]>,
     info: Arc<RasterInfo>,
 }
+
+/// The grids of a list of (parameter, time), in its order.
+type Grids = Result<Vec<Arc<AnalysisGrid>>, DataServerError>;
 
 /// A grid being fetched for a request.
 enum Pending {
@@ -738,6 +751,31 @@ impl StationGridEngine {
         params: &[usize],
         times: &[DateTime<Utc>],
     ) -> Result<Vec<Vec<Arc<AnalysisGrid>>>, DataServerError> {
+        self.grids_with(params, times, |wanted| self.inner.grids(wanted))
+    }
+
+    /// The grids of every (parameter, time) for a caller that does not
+    /// wait: served when every one is cached, else `ResourceExhausted` at
+    /// once with at most [`MAX_STARTS_WITHOUT_WAITING`] misses queued.
+    pub(crate) fn cached_grids_for(
+        &self,
+        params: &[usize],
+        times: &[DateTime<Utc>],
+    ) -> Result<Vec<Vec<Arc<AnalysisGrid>>>, DataServerError> {
+        self.grids_with(params, times, |wanted| {
+            self.inner
+                .grids_without_waiting(wanted, MAX_STARTS_WITHOUT_WAITING)
+        })
+    }
+
+    /// Every (parameter, time), within [`MAX_QUERY_GRIDS`], read by `read`
+    /// and grouped per parameter.
+    fn grids_with(
+        &self,
+        params: &[usize],
+        times: &[DateTime<Utc>],
+        read: impl FnOnce(&[(usize, DateTime<Utc>)]) -> Grids,
+    ) -> Result<Vec<Vec<Arc<AnalysisGrid>>>, DataServerError> {
         let count = params.len() * times.len();
         if count > MAX_QUERY_GRIDS {
             return Err(DataServerError::QueryTooLarge(format!(
@@ -751,7 +789,7 @@ impl StationGridEngine {
             .iter()
             .flat_map(|&p| times.iter().map(move |&t| (p, t)))
             .collect();
-        let mut grids = self.inner.grids(&wanted)?.into_iter();
+        let mut grids = read(&wanted)?.into_iter();
         Ok(params
             .iter()
             .map(|_| grids.by_ref().take(times.len()).collect())
@@ -1074,9 +1112,11 @@ impl Inner {
         })
     }
 
-    /// Queue a computation on the pool; its result also fills `guard`,
-    /// claimed under `key`, and is kept under the revision of the input it
-    /// was computed from.
+    /// Queue a computation on the pool for `queued`; its result also fills
+    /// `guard`, claimed under `key`, and is kept under the revision of the
+    /// input it was computed from. A request's job dropped unstarted
+    /// releases `guard` and `permit` unfilled.
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         self: &Arc<Self>,
         parameter: usize,
@@ -1085,10 +1125,22 @@ impl Inner {
         key: GridKey,
         guard: ds_cache::CacheFillGuard<'static, GridKey, Arc<AnalysisGrid>>,
         permit: ds_executor::budget::BytePermit,
+        queued: Queued,
     ) -> mpsc::Receiver<Result<Arc<AnalysisGrid>, DataServerError>> {
         let (tx, rx) = mpsc::sync_channel(1);
         let inner = self.clone();
-        compute::spawn(move || {
+        compute::spawn(queued, move |start| {
+            if start == Start::Dropped {
+                // Its requester stopped waiting: free the bytes and the key.
+                drop((permit, guard));
+                debug!(
+                    "[{}] analysis of {} at {time} dropped unstarted: its request's deadline \
+                     passed",
+                    inner.collection_id, inner.params[parameter].name
+                );
+                let _ = tx.send(Err(DataServerError::ResourceExhausted));
+                return;
+            }
             let _permit = permit;
             // The fill's time is the computation's, not its queue's (#1314).
             let mut guard = guard;
@@ -1113,7 +1165,8 @@ impl Inner {
     }
 
     /// Start fetching a grid for a request: a cache hit, a computation
-    /// queued now (its bytes reserved first), or one already under way.
+    /// queued now (its bytes reserved first) until the request deadline and
+    /// [`REQUEST_GRACE`], or one already under way.
     fn start(
         self: &Arc<Self>,
         parameter: usize,
@@ -1128,17 +1181,24 @@ impl Inner {
             CacheEntry::Vacant(guard) => {
                 CACHE.record_miss_for(&key);
                 let permit = compute::reserve(self.job_bytes)?;
-                Ok(Pending::Job(
-                    self.submit(parameter, time, None, key, guard, permit),
-                ))
+                Ok(Pending::Job(self.submit(
+                    parameter,
+                    time,
+                    None,
+                    key,
+                    guard,
+                    permit,
+                    request_queued(),
+                )))
             }
             CacheEntry::Timeout => Ok(Pending::Elsewhere(key)),
         }
     }
 
     /// Wait for a started grid until the request deadline. A grid not ready
-    /// by then is `ResourceExhausted` (HTTP 503); its computation goes on
-    /// and fills the cache for the retry. Never a partial grid.
+    /// by then is `ResourceExhausted` (HTTP 503); its computation, once
+    /// started, goes on and fills the cache for the retry, and one still
+    /// queued after [`REQUEST_GRACE`] is dropped. Never a partial grid.
     fn finish(
         self: &Arc<Self>,
         parameter: usize,
@@ -1159,7 +1219,15 @@ impl Inner {
                     CacheEntry::Vacant(guard) => {
                         CACHE.record_miss_for(&key);
                         let permit = compute::reserve(self.job_bytes)?;
-                        wait(self.submit(parameter, time, None, key, guard, permit))
+                        wait(self.submit(
+                            parameter,
+                            time,
+                            None,
+                            key,
+                            guard,
+                            permit,
+                            request_queued(),
+                        ))
                     }
                 }
             }
@@ -1167,10 +1235,7 @@ impl Inner {
     }
 
     /// The grids of `wanted`, every miss queued before the first wait.
-    fn grids(
-        self: &Arc<Self>,
-        wanted: &[(usize, DateTime<Utc>)],
-    ) -> Result<Vec<Arc<AnalysisGrid>>, DataServerError> {
+    fn grids(self: &Arc<Self>, wanted: &[(usize, DateTime<Utc>)]) -> Grids {
         let pending: Vec<Pending> = wanted
             .iter()
             .map(|&(p, t)| self.start(p, t))
@@ -1180,6 +1245,53 @@ impl Inner {
             .zip(pending)
             .map(|(&(p, t), pending)| self.finish(p, t, pending))
             .collect()
+    }
+
+    /// The grids of `wanted` for a caller that does not wait for them: all
+    /// cached, or `ResourceExhausted` at once. Misses are queued, until
+    /// [`REQUEST_GRACE`] from now, only up to `max_starts`; the rest stay
+    /// unclaimed for a retry to queue, so a request that never waits queues
+    /// no more than that.
+    fn grids_without_waiting(
+        self: &Arc<Self>,
+        wanted: &[(usize, DateTime<Utc>)],
+        max_starts: usize,
+    ) -> Grids {
+        let queued = Queued::Request {
+            not_after: Some(Instant::now() + REQUEST_GRACE),
+        };
+        let mut grids = Vec::with_capacity(wanted.len());
+        let mut started = 0;
+        let mut ready = true;
+        for &(parameter, time) in wanted {
+            if !ready && started >= max_starts {
+                break;
+            }
+            let key = self.key(parameter, time);
+            match CACHE.get_value_or_guard_untracked(&key, std::time::Duration::ZERO) {
+                CacheEntry::Value(grid) => {
+                    CACHE.record_hit();
+                    grids.push(grid);
+                }
+                CacheEntry::Vacant(guard) => {
+                    CACHE.record_miss_for(&key);
+                    ready = false;
+                    if started < max_starts {
+                        let permit = compute::reserve(self.job_bytes)?;
+                        // Nobody waits for it: its grid serves the retry.
+                        drop(self.submit(parameter, time, None, key, guard, permit, queued));
+                        started += 1;
+                    }
+                }
+                // Another caller is computing it.
+                CacheEntry::Timeout => ready = false,
+            }
+        }
+        if ready {
+            Ok(grids)
+        } else {
+            Err(DataServerError::ResourceExhausted)
+        }
     }
 
     fn grid(
@@ -1221,7 +1333,8 @@ impl Inner {
 
     /// Compute the grid of an observed `slice` unless the cache holds it,
     /// and wait for it. Background admission only: it never takes the half
-    /// of the budget requests keep.
+    /// of the budget requests keep. It is queued as the poll's
+    /// ([`Queued::Poll`]), so it never waits behind request jobs.
     fn compute_ahead(self: &Arc<Self>, parameter: usize, time: DateTime<Utc>, slice: Slice) {
         let key = self.key(parameter, time);
         let CacheEntry::Vacant(guard) =
@@ -1237,8 +1350,24 @@ impl Inner {
             return;
         };
         let _ = self
-            .submit(parameter, time, Some(slice), key, guard, permit)
+            .submit(
+                parameter,
+                time,
+                Some(slice),
+                key,
+                guard,
+                permit,
+                Queued::Poll,
+            )
             .recv();
+    }
+}
+
+/// How a request's job is queued: dropped unstarted once the request
+/// deadline and [`REQUEST_GRACE`] have passed, never without a deadline.
+fn request_queued() -> Queued {
+    Queued::Request {
+        not_after: ds_core::deadline::current().map(|deadline| deadline + REQUEST_GRACE),
     }
 }
 

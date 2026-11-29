@@ -156,16 +156,34 @@ the root `CLAUDE.md` first — Critical Rules 5–7 and 9–10 apply.
 - Request misses: claim the grid's fill guard (single-flight), reserve its
   bytes (`[memory.caches] station_grid_compute`, fail-fast `ResourceExhausted`), queue
   the job on the station-grid pool (its own multi-thread runtime,
-  `MC_STATION_GRID_WORKERS` permits, job inside `block_in_place` so a
-  PostGIS source's sync bridge finds a runtime), and wait until the request
-  deadline. Not ready ⇒ `ResourceExhausted` (503, `Retry-After`); the job
-  keeps running and fills the cache for the retry. Never a partial grid.
+  `MC_STATION_GRID_WORKERS` shared permits, job inside `block_in_place` so a
+  PostGIS source's sync bridge finds a runtime) as `Queued::Request`, and
+  wait until the request deadline. Not ready ⇒ `ResourceExhausted` (503,
+  `Retry-After`); a job that has started keeps running and fills the cache
+  for the retry. Never a partial grid.
+- A request job carries its requester's deadline plus `REQUEST_GRACE` (2 s:
+  the 503's `Retry-After: 1` and the retry's way back) as `not_after`. One
+  still queued then is dropped unstarted (`compute::spawn` hands the job
+  `Start::Dropped`): it reads and computes nothing and releases its
+  reservation and fill guard, so the next request for that grid queues it
+  again. Only a caller without a deadline (tests, a wrapping engine's poll)
+  queues with `not_after = None`. Never queue request work that outlives
+  its requester unbounded.
 - An EDR query queues every grid it needs before waiting for the first
   (`Inner::grids`), at most `MAX_QUERY_GRIDS` (96) analyses.
+- A request that does not wait (`cached_grids_for`, Features `/items`
+  without a deadline) queues at most `MAX_STARTS_WITHOUT_WAITING` (4)
+  misses, with `not_after` = now + `REQUEST_GRACE`, and is
+  `ResourceExhausted` at once; its other misses stay unclaimed for a retry
+  to queue. Never send it through `grids_for`, which queues every miss.
 - The poll (background runtime, `block_in_place`) reads the source itself
   and hands the slice to a pool job with BACKGROUND admission (half the
-  budget stays for requests). It waits for each job: pre-compute is
-  sequential per collection.
+  budget stays for requests), queued as `Queued::Poll`: it takes the pool's
+  one poll slot or a shared one, whichever frees first, so it never waits
+  behind request jobs (at most `MC_STATION_GRID_WORKERS` request grids
+  plus one more at once). Its admission still defers a pre-compute while
+  requests hold more than half the budget; the next cycle computes it. It
+  waits for each job: pre-compute is sequential per collection.
 - Interpolation is one pass per grid on one pool thread — never per output
   pixel, never a per-request rayon fan-out. Maps sample the grid
   nearest-cell: separable axes for CRS84/Web Mercator (one `project_node`
@@ -229,10 +247,12 @@ the root `CLAUDE.md` first — Critical Rules 5–7 and 9–10 apply.
   `time` pre-filter that only narrows what is read), else `QueryTooLarge`.
   Without `sortby`, only the page's features are built.
 - **Features `/items` runs on a request worker with no deadline, so it must
-  never block**: `residual_grids` enters a deadline of "now" when none is
-  set. A miss queues its computation (single-flight, bytes reserved) and is
-  `ResourceExhausted` at once (503 + `Retry-After: 1` in api-features); the
-  retry is served from the cache. With a deadline (tests, a future EDR
+  never block**: `residual_grids` reads through `cached_grids_for` when no
+  deadline is set. Hits are served; at most `MAX_STARTS_WITHOUT_WAITING`
+  (4) misses are queued (single-flight, bytes reserved, dropped unstarted
+  after `REQUEST_GRACE`), and the request is `ResourceExhausted` at once
+  (503 + `Retry-After: 1` in api-features). Each retry is served what is
+  cached and queues the next misses. With a deadline (tests, a future EDR
   `items`) it waits until it, as maps do. `feature_count` reads
   `Inner::latest` and never computes.
 - Ids are `<parameter>@<time>@<lon>,<lat>` (`~<n>` for the n-th further

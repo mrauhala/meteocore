@@ -49,12 +49,15 @@ late or corrected reports change the field when it is next computed.
   pool of its own, and kept in a process-wide cache; concurrent requests
   share one computation, which first reserves its grid's bytes plus 4 MiB
   from an admission budget. A request that does not fit, or whose grid is
-  not ready by the request deadline, gets a 503; the computation goes on and
-  serves the retry. A partial grid is never served.
+  not ready by the request deadline, gets a 503. A computation that has
+  started goes on and serves the retry; one still queued 2 s after its
+  request's deadline is dropped without reading the source, and the next
+  request for that grid queues it again. A partial grid is never served.
 - **Poll and revisions.** Every `poll_interval_secs`, on the background poll
   runtime, the engine rebuilds the time axis, re-reads the latest
   `precompute` times of every parameter and computes those not cached, one
-  at a time, leaving half the admission budget to requests. It then
+  at a time, leaving half the admission budget to requests, on a pool slot
+  of its own, so it never waits behind request work. It then
   re-reads at most 8 older times whose grid is still cached, newest first
   and round-robin across cycles. A changed slice fingerprint is a revision:
   that time's grid is computed again and the content version moves, which
@@ -117,9 +120,11 @@ local effect the network cannot resolve.
   `<parameter>@<time>@<lon>,<lat>`, with `~<n>` for further stations at
   one position.
 - A request never waits for a computation: an analysis not computed yet is
-  a 503 with `Retry-After: 1` while the pool computes it, and the retry is
-  served from the cache. The poll keeps the latest `precompute` analysis
-  times ready, so a request without `datetime` is served at once.
+  a 503 with `Retry-After: 1`. The request queues at most 4 of its missing
+  analyses on the pool; each retry is served what is cached and queues the
+  next ones, so a page over many uncomputed analyses takes several
+  retries. The poll keeps the latest `precompute` analysis times ready, so
+  a request without `datetime` is served at once.
 - No EDR `items`: the collection's EDR data is the grid.
 
 Every API's collection description ends with a note on the source, method
@@ -179,8 +184,9 @@ byte a cell), must fit the grid cache and one computation half the
 admission budget, or the collection fails to load.
 Every station grid shares the cache (`[memory.caches] station_grid`, default
 256 MiB), the budget (`[memory.caches] station_grid_compute`, default 512 MiB) and the
-pool (`MC_STATION_GRID_WORKERS` grids at once, at most 64; default half the
-CPUs, between 1 and 4).
+pool (`MC_STATION_GRID_WORKERS` request grids at once, at most 64; default
+half the CPUs, between 1 and 4; plus one slot kept for the polls'
+pre-compute).
 
 ## Corrections
 
@@ -305,6 +311,10 @@ without the station, to 1e-9: the fixture's RMSE and worst-fitting station,
 and an outlier in a synthetic lattice. It also covers the Features rules:
 `datetime`, the 96-analysis cap, paging, sorting, filters, ids, and a
 request that does not wait.
+`tests/queued.rs` holds every shared pool slot at a gated source over
+`testdata/weather.csv`: a request's analysis still queued past its deadline
+and the grace is dropped unread, a Features request queues at most 4
+analyses a try, and the poll's pre-compute still runs.
 `src/engine/revision_tests.rs` covers revisions found by a request, the
 round-robin re-checks of older cached times, and analysis times from the
 source's own instants.
