@@ -1754,9 +1754,14 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     }
     assert!(engine.voxel_reads().is_empty());
     assert_eq!(pool.available_permits(), 1);
-    // The next request computes. The render queue is process-wide, so the
-    // waiters of tests running alongside can fill it for a moment: a busy
-    // answer is retried, a bounded number of times.
+    // The next request computes. Let real time run from here: on a paused
+    // clock the runtime jumps to the next timer whenever it idles waiting on
+    // the blocking computation. The render queue is process-wide, so the
+    // waiters of tests running alongside can fill it for a moment, and a
+    // busy answer is retried a bounded number of times; under that load an
+    // attempt can compute and still answer busy, so the reads are counted as
+    // at least one.
+    tokio::time::resume();
     let mut status = StatusCode::SERVICE_UNAVAILABLE;
     for _ in 0..50 {
         status = get_on(&app, uri).await.0;
@@ -1766,7 +1771,7 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(engine.voxel_reads().len(), 1);
+    assert!(!engine.voxel_reads().is_empty());
 }
 
 /// Voxel content keys the volume the engine selects, not the instant asked
