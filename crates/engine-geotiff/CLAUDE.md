@@ -83,7 +83,14 @@ apply here.
   (`StacClient::head_asset_async`) without answer or with a 429 or a 5xx
   other than 501; its other non-404 statuses, such as a GET-only signed
   URL's 403, still mean an unknown size and a full download, whose 429,
-  502, 503 or 504 is `Unavailable` too.
+  502, 503 or 504 is `Unavailable` too. That download
+  (`StacClient::get_asset_async`) reads at most `MAX_REMOTE_FILE_SIZE`
+  bytes whatever the item's `file:size` or the HEAD stated: an answer
+  whose `Content-Length` states more is refused before its body, else the
+  body once the bytes read pass the cap. The collection document and every
+  `/items` page read at most `STAC_MAX_PAGE_BYTES` (16 MiB), a longer one
+  an invalid answer. All of them, and range reads, go through
+  `reader::read_body_within`, the one capped body reader.
 - **Remote metadata pass (#1042):** `catalog::load_remote` reads new files'
   headers newest first through `DataStore::get_range_many`,
   `SCAN_READ_CONCURRENCY` (4) in flight, in batches of `SCAN_READ_BATCH`

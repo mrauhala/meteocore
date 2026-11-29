@@ -219,6 +219,9 @@ All are in [`collections.d/`](../../collections.d/).
   more cells than the raster has pixels, and both budgets count its
   cells. The pixel window read for it is held to 1 M pixels per timestep
   as well.
+- STAC: an asset the reader cannot read by range is downloaded whole, and
+  at most 50 MiB of it is read whatever its `file:size` or HEAD states; a
+  collection document or `/items` page is read up to 16 MiB.
 - STAC: an EDR query whose window holds more than 400 items without loaded
   metadata is a 400, and so is one whose on-demand listing does not finish
   within 1000 pages or 10 minutes. Until an item's header loads, the native

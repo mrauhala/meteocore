@@ -1,6 +1,6 @@
 //! Payload retrieval: inline content first, HTTPS download otherwise.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,15 +22,103 @@ pub const CONCURRENCY: usize = 8;
 /// notification per alert × info × area, all pointing at the same CAP XML;
 /// the cache turns those into one download.
 const URL_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Most bodies the URL cache remembers.
 const URL_CACHE_MAX: usize = 256;
+/// Most body bytes the URL cache remembers in all. The documents a burst of
+/// notifications shares are kilobytes each, so this keeps the cache
+/// proportional to them rather than to [`URL_CACHE_MAX`] × the download cap;
+/// a body larger than this is not remembered.
+const URL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Fetcher {
     client: reqwest::Client,
     policy: DownloadPolicy,
     max_bytes: u64,
     limiter: Arc<Semaphore>,
-    cache: Mutex<HashMap<String, (Instant, Bytes)>>,
+    cache: Mutex<UrlCache>,
     status: Arc<Status>,
+}
+
+/// Downloaded bodies remembered by URL for [`URL_CACHE_TTL`]: at most
+/// `max_entries` of them and `max_bytes` in all, the oldest leaving first.
+/// Expired bodies are dropped whenever the cache is used, on every insert,
+/// lookup and [`Fetcher::resolve`], so the bodies of a burst do not outlive
+/// the TTL waiting for the cache to fill.
+struct UrlCache {
+    entries: HashMap<String, (Instant, Bytes)>,
+    /// The URLs of `entries`, oldest first.
+    order: VecDeque<String>,
+    /// The bytes of the bodies in `entries`.
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl UrlCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        UrlCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    /// The body remembered for `href`, unless it has expired by `now`.
+    fn get(&mut self, href: &str, now: Instant) -> Option<Bytes> {
+        self.expire(now);
+        self.entries.get(href).map(|(_, body)| body.clone())
+    }
+
+    /// Remember `body` for `href` as of `now`, which is never before the
+    /// previous insert's, making room by dropping the oldest bodies.
+    fn insert(&mut self, href: &str, body: Bytes, now: Instant) {
+        self.expire(now);
+        self.remove(href);
+        if body.len() > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        while self.entries.len() >= self.max_entries || body.len() > self.max_bytes - self.bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.forget(&oldest);
+        }
+        self.bytes += body.len();
+        self.order.push_back(href.to_string());
+        self.entries.insert(href.to_string(), (now, body));
+    }
+
+    /// Drop every body older than [`URL_CACHE_TTL`] at `now`.
+    fn expire(&mut self, now: Instant) {
+        while let Some(oldest) = self.order.front() {
+            let live = self
+                .entries
+                .get(oldest)
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) < URL_CACHE_TTL);
+            if live {
+                break;
+            }
+            if let Some(oldest) = self.order.pop_front() {
+                self.forget(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, href: &str) {
+        if self.entries.contains_key(href) {
+            self.order.retain(|url| url != href);
+            self.forget(href);
+        }
+    }
+
+    /// Drop `href`'s body from `entries`, keeping `bytes` in step.
+    fn forget(&mut self, href: &str) {
+        if let Some((_, body)) = self.entries.remove(href) {
+            self.bytes -= body.len();
+        }
+    }
 }
 
 impl Fetcher {
@@ -50,7 +138,7 @@ impl Fetcher {
             policy,
             max_bytes,
             limiter: Arc::new(Semaphore::new(CONCURRENCY)),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(UrlCache::new(URL_CACHE_MAX, URL_CACHE_MAX_BYTES)),
             status,
         })
     }
@@ -63,7 +151,10 @@ impl Fetcher {
     /// content when present, otherwise download the canonical link. Applies
     /// the size cap and, when the notification carries an `integrity` block,
     /// verifies the checksum. Records drop reasons on `Status` on failure.
+    /// Every call also drops the expired bodies of the URL cache, so they are
+    /// released on a stream that downloads nothing more.
     pub async fn resolve(&self, n: &Notification) -> Result<Payload, Wis2Error> {
+        self.expire_cached();
         let result = self.resolve_inner(n).await;
         if let Err(e) = &result {
             self.status.record_dropped(match e {
@@ -182,23 +273,24 @@ impl Fetcher {
         Ok(buf.freeze())
     }
 
+    fn cache(&self) -> std::sync::MutexGuard<'_, UrlCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Each reads the clock under the lock, so inserts see it in order.
     fn cached(&self, href: &str) -> Option<Bytes> {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .get(href)
-            .filter(|(t, _)| t.elapsed() < URL_CACHE_TTL)
-            .map(|(_, b)| b.clone())
+        let mut cache = self.cache();
+        cache.get(href, Instant::now())
     }
 
     fn remember(&self, href: &str, bytes: Bytes) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= URL_CACHE_MAX {
-            cache.retain(|_, (t, _)| t.elapsed() < URL_CACHE_TTL);
-            if cache.len() >= URL_CACHE_MAX {
-                cache.clear();
-            }
-        }
-        cache.insert(href.to_string(), (Instant::now(), bytes));
+        let mut cache = self.cache();
+        cache.insert(href, bytes, Instant::now());
+    }
+
+    fn expire_cached(&self) {
+        let mut cache = self.cache();
+        cache.expire(Instant::now());
     }
 }
 
@@ -254,6 +346,104 @@ mod tests {
         let f = fetcher();
         assert!(matches!(f.resolve(&n).await, Err(Wis2Error::Policy(_))));
         assert_eq!(f.status.snapshot().dropped(DropReason::Policy), 1);
+        assert_eq!(f.status.snapshot().downloads_total, 0);
+    }
+
+    fn body(n: usize) -> Bytes {
+        Bytes::from(vec![0u8; n])
+    }
+
+    /// The URL cache holds at most its byte budget, whatever its entry cap
+    /// allows: the oldest bodies leave first to make room, a body over the
+    /// whole budget is not remembered and moves nothing out, and a URL
+    /// remembered again replaces its body without counting it twice.
+    #[test]
+    fn url_cache_holds_at_most_its_byte_budget() {
+        let now = Instant::now();
+        let mut cache = UrlCache::new(256, 1000);
+        for i in 0..4 {
+            cache.insert(&format!("u{i}"), body(300), now);
+            assert!(cache.bytes <= 1000, "after {} bodies", i + 1);
+        }
+        assert_eq!(cache.bytes, 900);
+        assert!(cache.get("u0", now).is_none(), "the oldest made room");
+        for i in 1..4 {
+            assert!(cache.get(&format!("u{i}"), now).is_some(), "u{i}");
+        }
+
+        cache.insert("whole", body(1001), now);
+        assert!(cache.get("whole", now).is_none());
+        assert_eq!((cache.entries.len(), cache.bytes), (3, 900));
+
+        cache.insert("u3", body(100), now);
+        assert_eq!(
+            (cache.entries.len(), cache.order.len(), cache.bytes),
+            (3, 3, 700)
+        );
+    }
+
+    /// The entry cap holds as before, the oldest body leaving first.
+    #[test]
+    fn url_cache_holds_at_most_its_entries() {
+        let now = Instant::now();
+        let mut cache = UrlCache::new(2, 1000);
+        for href in ["a", "b", "c"] {
+            cache.insert(href, body(1), now);
+        }
+        assert!(cache.get("a", now).is_none());
+        assert!(cache.get("b", now).is_some() && cache.get("c", now).is_some());
+        assert_eq!((cache.entries.len(), cache.bytes), (2, 2));
+    }
+
+    /// Bodies past the TTL are dropped by the next insert or lookup, full
+    /// cache or not, so none is held once the TTL has passed.
+    #[test]
+    fn url_cache_drops_expired_bodies_on_every_use() {
+        let t0 = Instant::now();
+        let mut cache = UrlCache::new(256, 1 << 20);
+        cache.insert("a", body(100), t0);
+        cache.insert("b", body(100), t0 + Duration::from_secs(1));
+        let just_before = t0 + URL_CACHE_TTL - Duration::from_millis(1);
+        assert!(cache.get("a", just_before).is_some(), "within the TTL");
+
+        let later = t0 + URL_CACHE_TTL;
+        cache.insert("c", body(100), later);
+        assert!(cache.get("a", later).is_none());
+        assert_eq!(
+            (cache.entries.len(), cache.bytes),
+            (2, 200),
+            "an insert drops the expired body"
+        );
+
+        assert!(cache.get("other", later + URL_CACHE_TTL).is_none());
+        assert_eq!(
+            (cache.entries.len(), cache.order.len(), cache.bytes),
+            (0, 0, 0),
+            "a lookup drops the rest"
+        );
+    }
+
+    /// `resolve` drops the expired bodies too, so a stream of inline
+    /// notifications releases what a burst of downloads left, with no
+    /// further download.
+    #[tokio::test]
+    async fn resolving_an_inline_notification_releases_expired_bodies() {
+        let f = fetcher();
+        let past = Instant::now()
+            .checked_sub(URL_CACHE_TTL)
+            .expect("the clock has run for a minute");
+        {
+            let mut cache = f.cache();
+            for i in 0..4 {
+                cache.insert(&format!("https://gc.example.org/{i}"), body(1024), past);
+            }
+            assert_eq!(cache.bytes, 4096);
+        }
+        let (topic, raw) = fixture("wnm-se-smhi-synop-inline.json");
+        let n = parse_notification(&topic, &raw).unwrap();
+        f.resolve(&n).await.unwrap();
+        let cache = f.cache();
+        assert_eq!((cache.entries.len(), cache.bytes), (0, 0));
         assert_eq!(f.status.snapshot().downloads_total, 0);
     }
 
