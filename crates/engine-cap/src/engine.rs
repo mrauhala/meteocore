@@ -703,11 +703,13 @@ impl CapEngine {
         let s = src.restore(prev.export(), Utc::now());
         tracing::info!(
             "[{}] cap/wis2: took over {} alert(s) from the engine this reload replaced \
-             ({} expired, {} filtered, {} hint(s) dropped by config, {} tombstone(s))",
+             ({} expired, {} filtered, {} over the document budget, {} hint(s) dropped by \
+             config, {} tombstone(s))",
             self.collection_id,
             s.alerts,
             s.expired,
             s.filtered,
+            s.over_budget,
             s.hints_dropped,
             s.tombstones
         );
@@ -833,11 +835,13 @@ fn restore_snapshot(
     }
     tracing::info!(
         "[{collection_id}] cap/wis2: restored {} alert(s) from state snapshot {at} written {} \
-         ago ({} expired meanwhile, {} filtered, {} hint(s) dropped by config, {} tombstone(s))",
+         ago ({} expired meanwhile, {} filtered, {} over the document budget, {} hint(s) \
+         dropped by config, {} tombstone(s))",
         s.alerts,
         hours_minutes(age_std),
         s.expired,
         s.filtered,
+        s.over_budget,
         s.hints_dropped,
         s.tombstones
     );

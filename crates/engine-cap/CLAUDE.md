@@ -45,6 +45,20 @@ as a property.
 - Generic HTTP feed/index/document fetches through ds-storage reject redirects
   (#431), including same-origin redirects. Configure final URLs directly; a
   redirect is a refresh error and last-good documents follow normal retention.
+- **Per-document budget (`parser::check_budget`).** `parse_document`, the
+  one parser every source shares, rejects a document (an `Err`, counted
+  like any document that does not parse; never truncated) with more than
+  10 000 `<area>`s, 10 000 `<polygon>`s and `<circle>`s, 1 000 000 vertices
+  (a circle counted as its default 65-vertex ring), an `<identifier>` or
+  `<sender>` over 1 KiB (every record id, id index key and property map
+  repeats them), or more area-record bytes than it may derive:
+  `Catalog::build` copies the alert- and info-level fields into every area,
+  so the estimate charges them once per area, against max(8 MiB, 32 × the
+  document's parsed size), and each alert of a multi-alert document against
+  its own. Areas, shapes and vertices stop the read as soon as one is over.
+  A restored snapshot's alerts pass the same check one by one, so a restart
+  keeps whatever the parser accepted. A new field `build_properties` copies
+  goes into `per_area_copy_bytes`, a new parsed one into `parsed_bytes`.
 - Config (`CapConfig` in ds-core) validated at load: exactly one of
   `data_path` / `feed_url` / `[cap.wis2]`, `feed_url` http(s), non-empty
   `language`, `poll_interval_secs > 0`, positive ISO 8601 `default_ttl` /
@@ -191,9 +205,9 @@ memory. Things that differ from the pull sources:
   Restored by `new_with_state` BEFORE the first catalog build, and the
   restored catalog is published at once (still `connecting` until the
   session is up). Restore applies the CURRENT config: past validity + grace
-  at restore time, `status_filter` misses and hints `geometry_links` /
-  `bbox_fallback` no longer allow are dropped; tombstones are pruned as on a
-  rebuild. Anything wrong with the snapshot (unreadable, truncated, another
+  at restore time, `status_filter` misses, alerts over the parser's
+  per-document budget and hints `geometry_links` / `bbox_fallback` no longer
+  allow are dropped; tombstones are pruned as on a rebuild. Anything wrong with the snapshot (unreadable, truncated, another
   `format`/`version`/`collection`, a dangling geometry or area index) rejects
   the WHOLE snapshot: WARN + cold start, and the next write replaces it — a
   partially restored set would claim completeness. Directory/feed sources
