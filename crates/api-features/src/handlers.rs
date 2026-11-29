@@ -462,7 +462,7 @@ pub(crate) fn items_openapi_paths(
                     "name": filterable,
                     "in": "query",
                     "required": false,
-                    "description": "Exact, case-sensitive property equality (OGC API Features Part 1 §7.15.5–6). Lists match any element; numbers and booleans use canonical string form. Numeric values also accept comma-separated alternatives (OR within that predicate, no spaces); commas in strings remain literal. Null/missing never match. All predicates, including repeated names, are ANDed before paging.",
+                    "description": format!("Exact, case-sensitive property equality (OGC API Features Part 1 §7.15.5–6). Lists match any element; numbers and booleans use canonical string form. Numeric values also accept comma-separated alternatives (OR within that predicate, no spaces); commas in strings remain literal. Null/missing never match. All predicates, including repeated names, are ANDed before paging. A request takes at most {} property filters and a value at most {} bytes; more is a 400.", crate::params::MAX_PROPERTY_FILTERS, crate::params::MAX_PROPERTY_FILTER_BYTES),
                     "style": "form",
                     "explode": false,
                     "schema": {"type": "string"}

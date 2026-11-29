@@ -18,7 +18,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use ds_core::collection_search::{
     CollectionMatch, CollectionParameter, CollectionSortKey, CollectionSortProperty, SearchParams,
-    SearchQueryParams, DEFAULT_LIMIT, MAX_LIMIT,
+    SearchQueryParams, DEFAULT_LIMIT, MAX_LIMIT, MAX_SEARCH_TERMS,
 };
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
@@ -854,9 +854,9 @@ pub fn collection_parameters() -> Value {
             CollectionParameter::Datetime => (json!({"type": "string"}),
                 "Filter by temporal extent overlap with an RFC 3339 instant or interval (start/end, ../end, start/..). Unknown extents remain eligible.".into()),
             CollectionParameter::Q => (json!({"type": "array", "minItems": 1, "items": {"type": "string"}}),
-                "Case-insensitive text search over title, description, keywords and theme concept ids (WIS2 topics such as weather/prediction, where / separates words, so a topic also finds the collections classified below it). Comma-separated terms are OR; phrases match whole words with normalized whitespace within one property.".into()),
+                format!("Case-insensitive text search over title, description, keywords and theme concept ids (WIS2 topics such as weather/prediction, where / separates words, so a topic also finds the collections classified below it). Comma-separated terms are OR; phrases match whole words with normalized whitespace within one property. At most {MAX_SEARCH_TERMS} terms; more return 400.")),
             CollectionParameter::Query => (json!({"type": "array", "minItems": 1, "items": {"type": "string"}}),
-                "Text search with comma-separated OR alternatives. Within each alternative, + requires and - excludes the following term or phrase; required terms may match different properties. Phrases match within one property with normalized whitespace. Operators only apply at the start or after whitespace; internal signs are literal. Encode + as %2B. Empty alternatives or operators without an attached term return 400. Combined with q and other filters using AND.".into()),
+                format!("Text search with comma-separated OR alternatives. Within each alternative, + requires and - excludes the following term or phrase; required terms may match different properties. Phrases match within one property with normalized whitespace. Operators only apply at the start or after whitespace; internal signs are literal. Encode + as %2B. Empty alternatives or operators without an attached term return 400, and so do more than {MAX_SEARCH_TERMS} terms and phrases over all alternatives. Combined with q and other filters using AND.")),
             // OGC API - Common - Part 4 `sortby`, schema verbatim from the
             // pinned bundle (schemas/ogcapi-common-4.bundled.json).
             CollectionParameter::Sortby => (json!({"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "[+|-]?[A-Za-z_].*", "example": "title"}}),

@@ -893,12 +893,8 @@ impl ds_core::feature_engine::FeatureEngine for CapEngine {
             indices.retain(|&i| cat.records[i].window.intersects(dt.start, dt.end));
         }
 
-        indices.retain(|&i| {
-            ds_core::feature::matches_property_values(
-                &cat.records[i].properties,
-                &query.property_filters,
-            )
-        });
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
+        indices.retain(|&i| filters.matches(&cat.records[i].properties));
         let number_matched = indices.len();
         let offset = query.offset.min(number_matched);
         let end = offset.saturating_add(query.limit).min(number_matched);

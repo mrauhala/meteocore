@@ -415,6 +415,7 @@ impl FeatureEngine for CsvEngine {
         } else {
             let mut page = Vec::new();
             let mut matched = 0;
+            let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
             for station in &self.stations {
                 if let Some(bbox) = &query.bbox {
                     let Geometry::Point { x, y } = *station.geometry else {
@@ -424,7 +425,7 @@ impl FeatureEngine for CsvEngine {
                         continue;
                     }
                 }
-                if !ds_core::feature::matches_property_filters(station, &query.property_filters) {
+                if !filters.matches_feature(station) {
                     continue;
                 }
                 // `datetime`: stations with at least one observation row in

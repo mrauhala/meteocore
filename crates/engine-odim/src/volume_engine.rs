@@ -6228,12 +6228,8 @@ impl FeatureEngine for PolarVolumeEngine {
             .collect();
 
         if !query.property_filters.is_empty() {
-            filtered.retain(|(nod, m)| {
-                ds_core::feature::matches_property_filters(
-                    &self.site_to_feature(nod, m),
-                    &query.property_filters,
-                )
-            });
+            let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
+            filtered.retain(|(nod, m)| filters.matches_feature(&self.site_to_feature(nod, m)));
         }
         let number_matched = filtered.len();
         let offset = query.offset.min(number_matched);

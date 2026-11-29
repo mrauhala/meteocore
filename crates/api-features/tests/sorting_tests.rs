@@ -103,7 +103,8 @@ impl FeatureEngine for SortableEngine {
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
         let mut all: Vec<Feature> = self.features.clone();
-        all.retain(|f| matches_property_filters(f, &query.property_filters));
+        let filters = PropertyFilters::new(&query.property_filters);
+        all.retain(|f| filters.matches_feature(f));
         // Before paging — the contract sortables() opts into.
         sort_features(&mut all, &query.sortby);
         let number_matched = all.len();
@@ -600,6 +601,48 @@ async fn property_filters_survive_paging_sorting_and_url_encoding() {
     );
 }
 
+/// The per-request property filter bounds answer the JSON 400 naming the
+/// limit, and a request at either bound is served.
+#[tokio::test]
+async fn property_filter_count_and_value_length_are_bounded() {
+    use api_features::params::{MAX_PROPERTY_FILTERS, MAX_PROPERTY_FILTER_BYTES};
+    let repeated = |n: usize| vec!["size=10"; n].join("&");
+    let (status, doc) = get(&format!(
+        "/collections/sortable/items?{}",
+        repeated(MAX_PROPERTY_FILTERS)
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(ids(&doc), ["top"]);
+    let (status, doc) = get(&format!(
+        "/collections/sortable/items?{}",
+        repeated(MAX_PROPERTY_FILTERS + 1)
+    ))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(doc["code"], "BadRequest");
+    let message = doc["description"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("at most {MAX_PROPERTY_FILTERS}")),
+        "{message}"
+    );
+
+    // Numeric alternatives up to the byte bound: `10` is the last one.
+    let alternatives = |bytes: usize| format!("{}10", "1,".repeat((bytes - 2) / 2));
+    let at_limit = alternatives(MAX_PROPERTY_FILTER_BYTES);
+    assert_eq!(at_limit.len(), MAX_PROPERTY_FILTER_BYTES);
+    let (status, doc) = get(&format!("/collections/sortable/items?size={at_limit}")).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(ids(&doc), ["top"]);
+    let (status, doc) = get(&format!("/collections/sortable/items?size=1,{at_limit}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = doc["description"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("at most {MAX_PROPERTY_FILTER_BYTES} bytes")),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn openapi_advertises_collection_property_filters() {
     let (_, doc) = get("/api").await;
@@ -616,6 +659,10 @@ async fn openapi_advertises_collection_property_filters() {
         .as_str()
         .unwrap()
         .contains("comma-separated alternatives"));
+    assert!(p["description"].as_str().unwrap().contains(&format!(
+        "at most {} property filters",
+        api_features::params::MAX_PROPERTY_FILTERS
+    )));
     assert!(
         !params
             .iter()

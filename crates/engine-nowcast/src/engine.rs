@@ -2797,6 +2797,7 @@ impl FeatureEngine for NowcastEngine {
         let Some(snapshot) = select_snapshot(&state.cell_history, query.datetime.as_ref()) else {
             return empty();
         };
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
         let mut matched: Vec<Feature> = snapshot
             .cells
             .iter()
@@ -2812,8 +2813,7 @@ impl FeatureEngine for NowcastEngine {
                         return None;
                     }
                 }
-                ds_core::feature::matches_property_filters(&feature, &query.property_filters)
-                    .then_some(feature)
+                filters.matches_feature(&feature).then_some(feature)
             })
             .collect();
         // BEFORE paging: slicing first and sorting the slice would return the

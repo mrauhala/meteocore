@@ -4,7 +4,7 @@
 //! for JSON; this module supplies only presentation and progressive enhancement.
 use ds_core::collection_search::{
     sortby_value, CollectionParameter, CollectionSortKey, CollectionSortProperty, SearchParams,
-    SearchQueryParams,
+    SearchQueryParams, MAX_SEARCH_TERMS,
 };
 use ds_core::config::LicenseConfig;
 use ds_core::html::{escape, LinkView, FAVICON};
@@ -2895,7 +2895,8 @@ fn sort_label(keys: &[CollectionSortKey]) -> String {
 /// The same search with each multi-word alternative of `q` split into
 /// separate words (`radar composite` → `radar,composite`): what a search
 /// that matched nothing as a phrase offers instead (#1141). `None` when no
-/// alternative has more than one word.
+/// alternative has more than one word, or when the words are more terms
+/// than a `q` takes ([`MAX_SEARCH_TERMS`]), which the offer would ask for.
 fn comma_alternatives(q: &str) -> Option<String> {
     let alternatives: Vec<&str> = q.split(',').map(str::trim).collect();
     if !alternatives
@@ -2904,13 +2905,11 @@ fn comma_alternatives(q: &str) -> Option<String> {
     {
         return None;
     }
-    Some(
-        alternatives
-            .iter()
-            .flat_map(|alternative| alternative.split_whitespace())
-            .collect::<Vec<_>>()
-            .join(","),
-    )
+    let words: Vec<&str> = alternatives
+        .iter()
+        .flat_map(|alternative| alternative.split_whitespace())
+        .collect();
+    (words.len() <= MAX_SEARCH_TERMS).then(|| words.join(","))
 }
 
 /// The catalog search form over the request's decoded `pairs`; `invalid`
@@ -3825,6 +3824,15 @@ mod tests {
             Some("radar,composite,gfs".into())
         );
         assert_eq!(comma_alternatives("radar, gfs"), None);
+        // No offer the server would turn down: one term per word, at most
+        // `MAX_SEARCH_TERMS` of them.
+        let words = |n: usize| vec!["w"; n].join(" ");
+        let most = comma_alternatives(&words(MAX_SEARCH_TERMS)).unwrap();
+        assert!(SearchQueryParams::from_pairs(vec![("q".into(), most)])
+            .unwrap()
+            .parse()
+            .is_ok());
+        assert_eq!(comma_alternatives(&words(MAX_SEARCH_TERMS + 1)), None);
         let landing = landing_document(MAPS_PROXY, "Maps", "", &json!({"links": []}));
         assert!(landing.contains("placeholder=\"e.g. radar or GFS\""));
     }

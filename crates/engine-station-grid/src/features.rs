@@ -30,8 +30,8 @@ use std::time::Instant;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ds_core::error::DataServerError;
 use ds_core::feature::{
-    matches_property_filters, sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery,
-    FilterableProperties, Geometry, PropertyValue,
+    sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, FilterableProperties,
+    Geometry, PropertyFilters, PropertyValue,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::MapEngine;
@@ -85,7 +85,7 @@ fn time_text(time: DateTime<Utc>) -> String {
 }
 
 /// Whether `text` passes every `name` property filter: an exact string,
-/// as [`matches_property_filters`] compares a string property.
+/// as [`PropertyFilters`] compares a string property.
 fn passes(filters: &[(String, String)], name: &str, text: &str) -> bool {
     filters
         .iter()
@@ -207,6 +207,7 @@ impl FeatureEngine for StationGridEngine {
 
         let sorting = !query.sortby.is_empty();
         let checking = sorting || !filters.is_empty();
+        let prepared = PropertyFilters::new(filters);
         // Sorting: every match. Otherwise: the page alone.
         let mut kept: Vec<Feature> = Vec::new();
         let mut matched = 0usize;
@@ -224,7 +225,7 @@ impl FeatureEngine for StationGridEngine {
                     }
                     let feature = if checking {
                         let feature = build(parameter, &time, r, twin);
-                        if !matches_property_filters(&feature, filters) {
+                        if !prepared.matches_feature(&feature) {
                             continue;
                         }
                         Some(feature)

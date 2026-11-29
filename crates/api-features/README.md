@@ -135,6 +135,11 @@ Property filters:
   non-finite values never match.
 - All predicates, repeated names included, are ANDed with each other and
   with `bbox` and `datetime`, before counting, sorting and paging.
+- A request takes at most 16 property filters, repeated names included
+  (`params::MAX_PROPERTY_FILTERS`), and a value of at most 4096 bytes once
+  decoded (`MAX_PROPERTY_FILTER_BYTES`). Beyond either is a 400 naming the
+  filter and the limit. Engines read each filter's numeric alternatives
+  once per request (`ds_core::feature::PropertyFilters`), not per feature.
 
 Example: `/features/collections/cap-alerts/items?severity=Severe&limit=10`.
 
