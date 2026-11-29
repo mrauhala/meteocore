@@ -2192,9 +2192,14 @@ async fn render_vector_tile(
         })
         .await
         .map_err(TilesError::from)?
-        .map_err(|e| {
-            tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
-            TilesError::Internal(format!("Encode failed: {e}"))
+        .map_err(|e| match e {
+            // The encode stopped at the render deadline: the 503 a render
+            // that runs out of time answers.
+            ds_mvt::EncodeError::DeadlineExceeded => TilesError::ServiceUnavailable,
+            e => {
+                tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
+                TilesError::Internal(format!("Encode failed: {e}"))
+            }
         })?;
 
     let cached = CachedTile::new(bytes::Bytes::from(bytes));

@@ -1021,7 +1021,7 @@ impl MapEngine for CapEngine {
         _z: Option<f64>,
         _reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
-        Ok(self.render(bbox, width, height, time, output_crs, MAX_RENDER_RECORDS))
+        self.render(bbox, width, height, time, output_crs, MAX_RENDER_RECORDS)
     }
 
     fn raster_info(&self) -> RasterInfo {
@@ -1110,6 +1110,12 @@ impl CapEngine {
     }
     /// [`MapEngine::get_raster_tile`] with the per-render area cap as a
     /// parameter, so a test can exceed it with a handful of alerts.
+    ///
+    /// The request deadline ([`ds_core::deadline`]) is checked before each
+    /// area is projected and, inside a fill, every
+    /// [`ds_render::rasterize::DEADLINE_CHECK_ROWS`] rows: a render past it
+    /// is `Err(DeadlineExceeded)`, never a partly drawn tile, and releases
+    /// its render slot when it stops.
     fn render(
         &self,
         bbox: [f64; 4],
@@ -1118,7 +1124,7 @@ impl CapEngine {
         time: Option<DateTime<Utc>>,
         output_crs: &OutputCrs,
         max_records: usize,
-    ) -> RasterTile {
+    ) -> Result<RasterTile, DataServerError> {
         let cat = self.snapshot();
         // None ⇒ "now" (the snapshot's as_of); an explicit TIME selects that instant.
         let t = time.unwrap_or(cat.as_of);
@@ -1134,11 +1140,11 @@ impl CapEngine {
         let candidates: Vec<usize> = match Bbox::new(query_west, bbox[1], query_east, bbox[3]) {
             Ok(b) => cat.query_bbox(&b),
             Err(_) => {
-                return RasterTile {
+                return Ok(RasterTile {
                     width,
                     height,
                     values: values.into(),
-                }
+                })
             }
         };
         let (selected, undrawn) = select_for_render(&cat.records, candidates, t, max_records);
@@ -1168,6 +1174,7 @@ impl CapEngine {
                 if k != 0.0 && !rec.bbox.is_some_and(in_view) {
                     continue;
                 }
+                ds_core::deadline::check()?;
                 let view = [bbox[0] - k, bbox[1], bbox[2] - k, bbox[3]];
                 let px = ds_core::geo::geometry_to_pixels(
                     &rec.geometry,
@@ -1185,16 +1192,16 @@ impl CapEngine {
                         &poly.holes,
                         rec.severity_code,
                         Combine::Max, // higher severity wins on overlap, order-independent
-                    );
+                    )?;
                 }
             }
         }
 
-        RasterTile {
+        Ok(RasterTile {
             width,
             height,
             values: values.into(),
-        }
+        })
     }
 }
 
@@ -1786,7 +1793,11 @@ mod tests {
             ("urn:test:d-extreme", "Extreme", 23.5, VALID),
         ]);
         let bbox = [20.0, 59.5, 25.5, 61.5];
-        let render = |cap| engine.render(bbox, 55, 20, Some(render_time()), &OutputCrs::Wgs84, cap);
+        let render = |cap| {
+            engine
+                .render(bbox, 55, 20, Some(render_time()), &OutputCrs::Wgs84, cap)
+                .unwrap()
+        };
 
         // Over the cap: the two most severe ACTIVE areas, never the ended one.
         assert_eq!(
@@ -1814,6 +1825,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(drawn(&tile), all);
+    }
+
+    #[test]
+    fn a_render_past_its_deadline_is_an_error_not_a_partial_tile() {
+        let engine = area_engine(&[
+            ("urn:test:a-minor", "Minor", 20.5, VALID),
+            ("urn:test:b-severe", "Severe", 21.5, VALID),
+            ("urn:test:c-extreme", "Extreme", 22.5, VALID),
+        ]);
+        let render = || {
+            engine.get_raster_tile(
+                [20.0, 59.5, 25.5, 61.5],
+                55,
+                20,
+                Some(render_time()),
+                &OutputCrs::Wgs84,
+                None,
+                None,
+                None,
+            )
+        };
+        let full = render().unwrap();
+        assert!(full.values.iter_values().any(|v| v.is_some()));
+        {
+            let _deadline = ds_core::deadline::enter(Some(std::time::Instant::now()));
+            assert!(matches!(render(), Err(DataServerError::DeadlineExceeded)));
+        }
+        // Before its deadline the same render draws every area.
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let _deadline = ds_core::deadline::enter(Some(later));
+        let tile = render().unwrap();
+        assert_eq!(
+            tile.values.iter_values().collect::<Vec<_>>(),
+            full.values.iter_values().collect::<Vec<_>>()
+        );
     }
 
     #[test]
