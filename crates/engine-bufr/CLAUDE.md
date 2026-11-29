@@ -224,11 +224,18 @@ fact, download policy). Engine-side specifics:
   scanned file.
 - **Deletions:** the `(station, time)` rows every `data_id` produced are
   remembered (bounded, 200 k) so a `rel=deletion` withdraws exactly those
-  rows. The store keys rows by `(station, time)` alone, so ownership is
-  tracked **per key** (`Produced::owner`) and moves to the latest producer:
-  when a second `data_id` re-produces a key (overlapping bulletins, a
-  correction under a new id) the row is replaced and a later deletion of
-  the first, stale `data_id` leaves it alone; deleting the owner removes it.
+  rows. The index keys each `data_id` by its notification's centre-id
+  (`Notification::scoped`: `<centre>/<data_id>`, read
+  `crates/ds-wis2/CLAUDE.md`), so with several centres in one collection
+  (the `+` SYNOP topic) a deletion withdraws only rows its own centre
+  recorded under that `data_id`. The store keys rows by `(station, time)`
+  alone, so ownership is tracked **per key** (`Produced::owner`) and moves
+  to the latest producer: when a second `data_id` re-produces a key
+  (overlapping bulletins, a correction under a new id, another centre
+  reporting the same station, whose identity stays the decoded BUFR's) the
+  row is replaced and a later deletion of the first, stale `data_id` leaves
+  it alone; deleting the owner removes it. Nothing here orders on
+  `pubtime`; ds-wis2 drops one past its skew before it arrives.
 - **Health:** `Ready` = subscribed ∧ not disconnected for longer than
   `degrade_after_secs` ∧ a notification accepted within `stale_after`
   (default PT2H — hourly SYNOP with slack) ∧ at least one report ever

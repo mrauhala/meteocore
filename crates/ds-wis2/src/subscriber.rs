@@ -294,6 +294,17 @@ async fn run(
                             status.record_dropped(DropReason::Duplicate);
                             continue;
                         }
+                        Verdict::FuturePubtime => {
+                            status.record_dropped(DropReason::Pubtime);
+                            tracing::debug!(
+                                "[{label}] wis2: dropped {} on '{topic}': pubtime {} is more \
+                                 than {} min ahead",
+                                n.data_id,
+                                n.pubtime,
+                                crate::notification::MAX_PUBTIME_SKEW.num_minutes()
+                            );
+                            continue;
+                        }
                     }
                     status.record_accepted(n.pubtime.timestamp_millis().max(0) as u64);
                     if tx.send(n).await.is_err() {

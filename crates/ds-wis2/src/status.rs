@@ -23,10 +23,13 @@ pub enum DropReason {
     Download,
     /// Inline content could not be decoded (bad base64 / gzip).
     Decode,
+    /// `pubtime` more than [`crate::notification::MAX_PUBTIME_SKEW`] past
+    /// receipt.
+    Pubtime,
 }
 
 impl DropReason {
-    pub const ALL: [DropReason; 7] = [
+    pub const ALL: [DropReason; 8] = [
         DropReason::Parse,
         DropReason::Duplicate,
         DropReason::Policy,
@@ -34,6 +37,7 @@ impl DropReason {
         DropReason::Size,
         DropReason::Download,
         DropReason::Decode,
+        DropReason::Pubtime,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +49,7 @@ impl DropReason {
             DropReason::Size => "size",
             DropReason::Download => "download",
             DropReason::Decode => "decode",
+            DropReason::Pubtime => "pubtime",
         }
     }
 
@@ -57,6 +62,7 @@ impl DropReason {
             DropReason::Size => 4,
             DropReason::Download => 5,
             DropReason::Decode => 6,
+            DropReason::Pubtime => 7,
         }
     }
 }
@@ -74,7 +80,7 @@ pub struct Status {
     /// Epoch millis of the `pubtime` of the last accepted notification.
     last_pubtime_millis: AtomicU64,
     messages_received_total: AtomicU64,
-    dropped: [AtomicU64; 7],
+    dropped: [AtomicU64; 8],
     reconnects_total: AtomicU64,
     downloads_total: AtomicU64,
     download_failures_total: AtomicU64,
@@ -100,7 +106,7 @@ pub struct StatusSnapshot {
     /// `now − pubtime` of the last accepted notification, seconds.
     pub last_lag_secs: Option<u64>,
     pub messages_received_total: u64,
-    pub dropped_total: [u64; 7],
+    pub dropped_total: [u64; 8],
     pub reconnects_total: u64,
     pub downloads_total: u64,
     pub download_failures_total: u64,
@@ -201,7 +207,7 @@ impl Status {
         let now = now_millis();
         let age = |millis: u64| (millis > 0).then(|| now.saturating_sub(millis) / 1000);
         let connected = self.is_connected();
-        let mut dropped_total = [0u64; 7];
+        let mut dropped_total = [0u64; 8];
         for (i, c) in self.dropped.iter().enumerate() {
             dropped_total[i] = c.load(Ordering::Relaxed);
         }

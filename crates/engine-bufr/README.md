@@ -55,7 +55,9 @@ memory, and answers EDR and Features queries from that store.
   `kg m-2 s-1` as mm/h and a WMO proportion as %. Other units, geopotential's
   `m2 s-2` among them, are served as given.
 - **WIS2 deletions**: a `rel=deletion` notification removes the rows its
-  `data_id` produced. The last 200 000 `data_id`s are remembered.
+  `data_id` produced, from the same centre-id: with several centres
+  subscribed, one centre's deletion never removes another's rows. The last
+  200 000 `data_id`s are remembered.
 - **WIS2 discovery records**: the WCMP2 record each notification names
   (`properties.metadata_id`) is linked from the collection's descriptions as
   `describedby` (#1356), sorted by id. Ids that are not
@@ -193,7 +195,7 @@ curl 'localhost:8000/features/collections/obs-bufr-local/items?bbox=10,55,30,70'
 - Memory: `bufr_store_bytes` and `bufr_snapshot_bytes`, estimated at each
   snapshot rebuild; in WIS2 mode `bufr_deletion_index_entries` and
   `bufr_deletion_index_bytes` (about 145 MB at the 200 000 cap) and
-  `wis2_dedup_entries` and `wis2_dedup_bytes` (about 130 MB at its cap).
+  `wis2_dedup_entries` and `wis2_dedup_bytes` (about 140 MB at its cap).
 
 ## Limits
 

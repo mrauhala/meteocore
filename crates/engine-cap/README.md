@@ -94,6 +94,11 @@ and as a map layer that can be drawn for any time.
 - `Update` and `Cancel` messages and `rel=deletion` notifications apply on
   arrival. Withdrawn messages are remembered for `retention_grace`, at
   least an hour, so a late copy from another Global Cache cannot return.
+- Each alert belongs to the centre-id of the topic it arrived on. With
+  several centres subscribed, a deletion, a revision of the same CAP
+  identifier, an `Update` or a `Cancel` acts only on alerts from its own
+  centre. A notification whose `pubtime` is more than an hour ahead of
+  its arrival is dropped.
 - The catalog is rebuilt at most every 5 s when something changed, and at
   least every `poll_interval_secs`.
 - An alert is evicted `retention_grace` after its validity end (receipt +

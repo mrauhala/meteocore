@@ -19149,7 +19149,7 @@
         "spec": {
           "id": 123,
           "title": "Store memory",
-          "description": "Heap the in-memory stores hold, per collection, stacked: estimates weighed like cache entries (buffer capacities, map tables and nodes), computed when the store changes. bufr_store and bufr_snapshot follow retention and max_stations; bufr_deletion_index and wis2_dedup grow to 200000 data_ids (about 145 and 130 MB); cap is the WIS2 accumulator, the published catalog and the geocode lookup; nowcast_frame is exact, max_pixels × frames × generations × 1 or 4 bytes; pvol_catalog is parsed volume metadata; netcdf_open_file the readers' parsed metadata, modelled per file; zarr_icechunk_staged the chunk ranges an Icechunk collection fetched ahead that no decode has taken yet, at most one payload cache shard.",
+          "description": "Heap the in-memory stores hold, per collection, stacked: estimates weighed like cache entries (buffer capacities, map tables and nodes), computed when the store changes. bufr_store and bufr_snapshot follow retention and max_stations; bufr_deletion_index and wis2_dedup grow to 200000 data_ids (about 145 and 140 MB); cap is the WIS2 accumulator, the published catalog and the geocode lookup; nowcast_frame is exact, max_pixels × frames × generations × 1 or 4 bytes; pvol_catalog is parsed volume metadata; netcdf_open_file the readers' parsed metadata, modelled per file; zarr_icechunk_staged the chunk ranges an Icechunk collection fetched ahead that no decode has taken yet, at most one payload cache shard.",
           "links": [],
           "data": {
             "kind": "QueryGroup",

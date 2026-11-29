@@ -133,6 +133,25 @@ memory. Things that differ from the pull sources:
   through `Accumulator::remove_alert`; `assert_index_consistent()` is the
   test oracle. `len()` is an atomic mirror — `/metrics` never takes the
   accumulator lock from a request worker.
+- **Every record is bound to its centre-id** (`Notification::centre`, the
+  topic's; read `crates/ds-wis2/CLAUDE.md`): a collection may subscribe
+  several centres or a `+` centre level, and `data_id`, `pubtime` and the
+  CAP `sender`/`identifier`/`sent` are all the producer's own statements.
+  `Entry::centre` is the centre whose notification holds the current
+  content, and both tombstone maps key on `(centre, key)`
+  (`wis2::Scoped`). A deletion withdraws only alerts its own centre
+  published under that `data_id`; an alert reusing a held `(sender,
+  identifier)` from another centre is ignored, neither replacing nor
+  re-homing it (its references still act on its own centre's alerts); an
+  Update/Cancel withdraws only alerts held from its own centre; and a
+  tombstone blocks only its own centre's later copies. A record without a
+  centre (`None`: restored from a snapshot written before centres were
+  recorded) belongs to every centre, as it did; a revision records the
+  centre. The `data_id_index` stays keyed by `data_id`: the centre check
+  is in `delete`. The pipeline drops a `pubtime` more than
+  `MAX_PUBTIME_SKEW` (1 h) past receipt, and `apply_with_hint` ignores one
+  past its `now` the same way, so no ordering decision here sees it.
+  Feed and directory sources have one origin and none of this applies.
 - **Supersede/Cancel is NOT WIS2-specific.** `supersede::resolve_references`
   runs in `refresh()` for directory/feed sources after status filtering:
   newest `<sent>` per `(sender, identifier)`, exact `(sender, identifier,
@@ -195,7 +214,9 @@ memory. Things that differ from the pull sources:
   `<id>.cap` through `ds_core::state` — an `Arc<dyn StateStore>`, never a
   path (the file backend writes `<state_dir>/<id>.cap.state`; see
   `crates/server/CLAUDE.md`): alerts with their hints, both tombstone maps,
-  `filling_since` and the warm-up cause; the `data_id` index is rebuilt.
+  each record's centre-id (`centre`, optional: an older snapshot decodes
+  with none), `filling_since` and the warm-up cause; the `data_id` index is
+  rebuilt.
   Written on the poll runtime from the 5 s rebuild tick when the source's
   `revision` moved (every ingest, deletion and eviction bumps it), at most
   every five minutes; an unchanged accumulator is rewritten every

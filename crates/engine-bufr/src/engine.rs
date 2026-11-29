@@ -673,7 +673,8 @@ impl BufrEngine {
     }
 
     /// Remember the rows `data_id` produced in the WIS2 deletion index, as
-    /// an accepted notification's are; a no-op for a `data_path` source.
+    /// an accepted notification's are (whose key is its centre-scoped
+    /// `data_id`, `Notification::scoped`); a no-op for a `data_path` source.
     /// For the heap-gauge test (#1307); not part of the engine's API.
     #[doc(hidden)]
     pub fn record_deletion_keys(&self, data_id: String, keys: Vec<(String, DateTime<Utc>)>) {
