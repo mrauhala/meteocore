@@ -1118,8 +1118,9 @@ fn is_root_voxel_tile(tile: &str) -> bool {
 }
 
 /// `GET /collections/{id}/voxel/content/{*tile}` — the `EXT_primitive_voxels`
-/// glTF `.glb`. Samples the grid (blocking) under the 3D content pool, same as
-/// the mesh content path; content-derived ETag.
+/// glTF `.glb`. Samples the grid (blocking) under the same admission as the
+/// point and mesh content paths, keyed on the volume the engine selects;
+/// content-derived ETag.
 pub async fn get_voxel_content(
     headers: HeaderMap,
     Path((id, tile)): Path<(String, String)>,
@@ -1152,13 +1153,17 @@ pub async fn get_voxel_content(
     let dims = Resolution::parse(params.resolution.as_deref())?.dims();
 
     let exact = exact_volume_time(&info, time);
+    // The volume the engine reads for `time`, by its own selection rule:
+    // every instant nearest one volume keys one entry and one computation,
+    // which reads at that volume's time, so its bytes are that volume's.
+    let volume_time = engine.resolve_volume_time(time, None);
     let key = ContentKey {
         collection: id,
         kind: ContentKind::Voxels,
         quantity: quantity
             .clone()
             .unwrap_or_else(|| info.default_quantity.clone()),
-        datetime: time,
+        datetime: volume_time,
         param_bits: None,
         dims,
         // Voxel content is values only; the viewer colours it.
@@ -1172,17 +1177,20 @@ pub async fn get_voxel_content(
     let id_for_err = key.collection.clone();
     let content = CONTENT_CACHE
         .get_or_compute(key, move |admitted| async move {
-            // The 3D content pool (NOT the raster render slots) so a slow
-            // `high`-res encode can't hold a WMS/Maps/Tiles render slot — see
-            // `CONTENT_SLOTS`. Only the computing request pays.
-            let _permit = semaphore
-                .acquire_owned()
+            // Admitted as points and meshes are: a slot of the 3D content
+            // pool (never a raster render slot, see `CONTENT_SLOTS`), a
+            // place in the shared bounded render queue while it waits for
+            // one, and the 30 s volume deadline over the wait, the resample
+            // and the encode. The flight outlives its HTTP waiters, so the
+            // queue bound and the deadline are what end work nobody reads.
+            // Only the computing request pays.
+            let job = ds_executor::RenderJob::acquire_volume(semaphore)
                 .await
-                .map_err(|_| Tiles3dError::Internal("content semaphore closed".into()))?;
+                .map_err(Tiles3dError::from)?;
             admitted.mark();
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), Tiles3dError> {
-                let _permit = _permit;
-                let grid = engine.read_voxel_grid(quantity.as_deref(), time, Some(dims), None)?;
+            job.run(move || -> Result<(Vec<u8>, String), Tiles3dError> {
+                let grid =
+                    engine.read_voxel_grid(quantity.as_deref(), volume_time, Some(dims), None)?;
                 let bytes = ds_3dtiles::encode_voxels_glb(&grid).map_err(|e| match e {
                     ds_3dtiles::Tiles3dError::Empty => Tiles3dError::NotFound(format!(
                         "no voxel data for collection '{id_for_err}'"
@@ -1193,7 +1201,7 @@ pub async fn get_voxel_content(
                 Ok((bytes, etag))
             })
             .await
-            .map_err(|e| Tiles3dError::Internal(format!("voxel task failed: {e}")))?
+            .map_err(Tiles3dError::from)?
         })
         .await?;
 

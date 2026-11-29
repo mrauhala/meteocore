@@ -67,6 +67,9 @@ pub struct ContentKey {
     /// Requested valid time (`None` = latest). The engine's nearest-volume
     /// selection for a *pinned* time can change when data arrives; that (and
     /// "latest" advancing) is covered by `version`, not by this field.
+    /// Voxel content keys the time of the volume the engine selects instead
+    /// (`VolumeEngine::resolve_volume_time`), so every instant that selects
+    /// one volume shares its entry and its computation.
     pub datetime: Option<DateTime<Utc>>,
     /// Product parameter bits: `min_value` (points) or `threshold` (meshes),
     /// `f64::to_bits` for `Eq`/`Hash`. `None` when the request had none (the

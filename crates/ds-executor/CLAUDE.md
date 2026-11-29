@@ -102,7 +102,7 @@ Slot count: `render_concurrency()`, fixed by its first read — the server's
 `default_render_concurrency()` (2× CPUs, min 8). Nothing may read the slots,
 queue or metrics before the server sets it; tests of it need process isolation.
 Raster default: MC_RENDER_TIMEOUT_MS=3000, once per layer for a layered
-render. Shared 3D points/meshes use 30 s,
+render. Shared 3D content (points, meshes, voxels) uses 30 s,
 GetFeatureInfo MC_FEATURE_INFO_TIMEOUT_MS=10000.
 MC_RENDER_QUEUE_CAPACITY defaults to 3× render concurrency; zero permits no
 waiting. Global slots and queue survive reload. Metrics snapshot is exported
