@@ -290,6 +290,31 @@ pub trait VolumeEngine: Send + Sync {
         ))
     }
 
+    /// The time of the volume [`Self::read_point_cloud`] and
+    /// [`Self::read_voxel_grid`] read for a requested `time` (`None` ⇒
+    /// latest). The 3D Tiles content cache keys on it, so the instants that
+    /// select one volume share one computation and one entry, and the
+    /// computation reads at this time.
+    ///
+    /// An engine that snaps `time` to a retained volume MUST override this
+    /// with the SAME selection its reads use (one helper for both, so they
+    /// cannot drift), and a read at the returned time MUST select that
+    /// volume again. With no volume to read it returns `time`: the read
+    /// then fails, and failures are never cached.
+    ///
+    /// Default: identity, which keys every requested instant apart and so
+    /// never merges requests a read could answer differently. **From a
+    /// snapshot, without I/O**: it runs on the request worker, before the
+    /// cache lookup of a content request.
+    fn resolve_volume_time(
+        &self,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let _ = reference_time;
+        time
+    }
+
     /// Segment storm cells on the target scan and track them across the
     /// preceding `query.track_scans` scans (#367).
     ///

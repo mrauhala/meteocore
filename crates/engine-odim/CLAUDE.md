@@ -558,6 +558,9 @@ in `crates/api-3dtiles/CLAUDE.md`.
   envelope guards of `slant_cell` (the voxel grid's `resolve_column` mirrors
   them guard for guard) — never fabricate data across the
   cone of silence. Unknown quantity ⇒ `InvalidParameter` (→ 400).
+- `resolve_volume_time` is `MapEngine::resolve_time`: the volume time both
+  samplers read, through the same `select_volume_entry`. The 3D Tiles voxel
+  content cache keys on it (`resolve_volume_time_is_the_volume_the_reads_select`).
 - `read_point_cloud`/`read_voxel_grid` are sync (blocking HDF5 I/O + long
   CPU loops); the API layer bounds them with its 3D Tiles content pool and
   `spawn_blocking`.

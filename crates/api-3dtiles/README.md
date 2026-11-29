@@ -24,10 +24,9 @@ so a viewer that animates dozens of volumes does not recompute them.
 - On a cache miss, a content request reads the engine (`read_point_cloud`
   or `read_voxel_grid`) and encodes on a blocking thread. The work holds a
   slot of the 3D Tiles content pool (`CONTENT_SLOTS`: a quarter of the CPU
-  cores, at least 2), never a WMS/Maps/Tiles render slot. Points and meshes
-  also count against the shared render queue (`MC_RENDER_QUEUE_CAPACITY`)
-  and have 30 s to wait and compute. Voxels wait for a slot with no queue
-  limit or deadline.
+  cores, at least 2), never a WMS/Maps/Tiles render slot. Every product
+  also counts against the shared render queue (`MC_RENDER_QUEUE_CAPACITY`)
+  while it waits for a slot, and has 30 s to wait and compute.
 - Points and isosurface shells are painted with the default style of the
   quantity's WMS/Maps/Tiles parameter layer (`[[wms.parameters]]`, style
   bundles, built-in parameter defaults, the collection's `[wms]` fields), so
@@ -98,6 +97,8 @@ kept refusing the read. A 500 never carries internal detail.
   key covers collection, product, quantity, time, parameters, grid size,
   colour ramp, and a version hashed from the volume time axis, so a new
   volume moves "latest" while an exactly advertised time keeps its entry.
+  For voxels the time is the volume the engine selects, so every `datetime`
+  nearest one volume shares one entry.
 - Concurrent requests for one key share one computation, errors included.
   It finishes and fills the cache even if every client disconnects. Errors
   are not kept. A matching `If-None-Match` gets 304, compared weakly

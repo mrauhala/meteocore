@@ -7152,6 +7152,19 @@ impl VolumeEngine for PolarVolumeSiteView {
         Ok(grid)
     }
 
+    /// The volume both reads select (`select_entry_and_quantity`), through
+    /// the SAME `select_volume_entry` as `MapEngine::resolve_time`, which
+    /// this is: the nearest volume, the latest for `None`, `time` itself
+    /// for a site without volumes (whose reads then fail). The 3D Tiles
+    /// content cache keys on it.
+    fn resolve_volume_time(
+        &self,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        MapEngine::resolve_time(self, time, reference_time)
+    }
+
     fn volume_info(&self) -> Arc<VolumeInfo> {
         // O(1): clone the pre-built snapshot's `Arc`, not its `Vec`s (#211).
         // An unknown NOD (site dropped from the catalog since registration —
@@ -13083,6 +13096,56 @@ mod tests {
         )
         .expect("a higher-sweep-only quantity must render, not 400");
         assert_eq!(tile.values.len(), 16 * 4);
+    }
+
+    /// The 3D Tiles content cache keys on `resolve_volume_time`: the volume
+    /// the point-cloud and voxel-grid reads select, nearest the requested
+    /// instant (the earlier one on a tie), the latest without one, and the
+    /// same volume again when read at the resolved time. A site without
+    /// volumes echoes the requested time.
+    #[test]
+    fn resolve_volume_time_is_the_volume_the_reads_select() {
+        let at = |minute: u32, second: u32| -> DateTime<Utc> {
+            format!("2026-06-17T12:{minute:02}:{second:02}Z")
+                .parse()
+                .unwrap()
+        };
+        let volume = |minute: u32, id: &str| {
+            let mut volume = synthetic_volume(25.0, 60.0);
+            volume.time = at(minute, 0);
+            entry(volume, id)
+        };
+        let by_site = HashMap::from([(
+            "fivih".to_string(),
+            vec![volume(0, "resolve-v0"), volume(5, "resolve-v1")],
+        )]);
+        let view = site_view_for(by_site, "fivih");
+        let catalog = view.catalog.load();
+        let read = |time| {
+            view.select_entry_and_quantity(&catalog, None, time)
+                .map(|(entry, _)| entry.volume.time)
+                .unwrap()
+        };
+        for (requested, selected) in [
+            (None, at(5, 0)),
+            (Some(at(0, 0)), at(0, 0)),
+            (Some(at(0, 10)), at(0, 0)),
+            (Some(at(2, 30)), at(0, 0)),
+            (Some(at(2, 31)), at(5, 0)),
+            (Some(at(59, 0)), at(5, 0)),
+        ] {
+            let resolved = VolumeEngine::resolve_volume_time(&view, requested, None);
+            assert_eq!(resolved, Some(selected), "{requested:?}");
+            assert_eq!(read(requested), selected, "{requested:?}");
+            assert_eq!(read(resolved), selected, "read at {resolved:?}");
+            assert_eq!(resolved, MapEngine::resolve_time(&view, requested, None));
+        }
+        let gone = site_view_for(HashMap::new(), "fivih");
+        assert_eq!(
+            VolumeEngine::resolve_volume_time(&gone, Some(at(1, 0)), None),
+            Some(at(1, 0))
+        );
+        assert_eq!(VolumeEngine::resolve_volume_time(&gone, None, None), None);
     }
 
     /// `resolve_elevation` names the sweep `get_raster_tile` draws, so WMS

@@ -403,8 +403,8 @@ A reload cannot resize the slots: a changed value logs a restart WARN, and
 full queues shed immediately with 503 + Retry-After, and cached bytes bypass it.
 `MC_RENDER_TIMEOUT_MS` defaults to 3000 for raster work and MVT encoding. The
 absolute deadline includes memory and semaphore waits, blocking-pool dispatch, engine
-read and normal encoding. 3D points/meshes share the queue with a 30 s compute
-budget; dedicated voxel execution stays separate. Synchronous CPU work cannot
+read and normal encoding. 3D points, meshes and voxels share the queue with a
+30 s compute budget, on the 3D Tiles content pool. Synchronous CPU work cannot
 be preempted: it retains its CPU/memory permits after timeout/disconnect until
 completion. Pending blocking jobs are aborted before they start.
 
