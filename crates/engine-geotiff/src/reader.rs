@@ -1741,29 +1741,36 @@ pub(crate) fn http_status_error(read: &str, status: reqwest::StatusCode) -> Data
 /// The body of an HTTP answer to a range request, at most `limit` bytes,
 /// streamed with that cap even when the origin omits `Content-Length` or
 /// ignores `Range`: more is an error.
-async fn read_range_body(
-    mut resp: reqwest::Response,
-    limit: usize,
-) -> Result<Bytes, DataServerError> {
-    if resp.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(DataServerError::Engine(
-            "HTTP range body exceeds requested size".into(),
-        ));
-    }
-    let mut data = Vec::with_capacity(limit);
-    while let Some(chunk) = resp
-        .chunk()
+async fn read_range_body(resp: reqwest::Response, limit: usize) -> Result<Bytes, DataServerError> {
+    read_body_within(resp, limit)
         .await
         .map_err(|e| DataServerError::Engine(format!("Failed to read body: {e}")))?
-    {
+        .ok_or_else(|| DataServerError::Engine("HTTP range body exceeds requested size".into()))
+}
+
+/// The body of an HTTP answer if it holds at most `limit` bytes, else
+/// `None`: refused on a `Content-Length` over the cap before any of it is
+/// read, and otherwise as soon as the bytes read pass the cap, so an origin
+/// that omits or understates the length is held to it too. The buffer starts
+/// at the stated length. One home for range reads, STAC asset downloads and
+/// STAC pages.
+pub(crate) async fn read_body_within(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    let stated = resp.content_length();
+    if stated.is_some_and(|n| n > limit as u64) {
+        return Ok(None);
+    }
+    // At most `limit`, checked above.
+    let mut data = Vec::with_capacity(stated.map_or(0, |n| n as usize));
+    while let Some(chunk) = resp.chunk().await? {
         if chunk.len() > limit - data.len() {
-            return Err(DataServerError::Engine(
-                "HTTP range body exceeds requested size".into(),
-            ));
+            return Ok(None);
         }
         data.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(data))
+    Ok(Some(Bytes::from(data)))
 }
 
 /// The object's total size a `Content-Range: bytes a-b/total` header names.

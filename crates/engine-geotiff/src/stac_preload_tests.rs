@@ -14,6 +14,9 @@ mod listing_cap;
 #[path = "stac_breaker_tests.rs"]
 mod breaker;
 
+#[path = "stac_body_cap_tests.rs"]
+mod body_cap;
+
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/radar-tm35fin/radar_tm35_20260406T0640Z.tif"
@@ -65,6 +68,9 @@ struct MockOptions {
     /// List only this many of the items, oldest first, so a later poll
     /// discovers the rest once it is raised.
     listed: Option<Arc<AtomicUsize>>,
+    /// Answer each asset HEAD with 405 and send whole assets without a
+    /// `Content-Length`, as an origin that states no size does.
+    unsized_assets: bool,
 }
 
 /// One end of a STAC `datetime` interval, `None` where it is open (`..`).
@@ -184,6 +190,7 @@ async fn mock_stac_with(count: usize, options: MockOptions) -> MockStac {
         host_down,
         refusing,
         listed,
+        unsized_assets,
     } = options;
     let is_down = move || {
         host_down
@@ -347,10 +354,20 @@ async fn mock_stac_with(count: usize, options: MockOptions) -> MockStac {
                     if let Some(gate) = gate {
                         pass(gate).await;
                     }
+                    let whole = request.method() == axum::http::Method::GET && !ranged;
                     let response = if missing.as_deref() == path {
                         axum::response::IntoResponse::into_response(
                             axum::http::StatusCode::NOT_FOUND,
                         )
+                    } else if unsized_assets && request.method() == axum::http::Method::HEAD {
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                        )
+                    } else if unsized_assets && whole {
+                        let (mut parts, body) = next.run(request).await.into_parts();
+                        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                        let stream = axum::body::Body::from_stream(body.into_data_stream());
+                        axum::response::Response::from_parts(parts, stream)
                     } else if failing.as_deref() == path {
                         axum::response::IntoResponse::into_response(
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,

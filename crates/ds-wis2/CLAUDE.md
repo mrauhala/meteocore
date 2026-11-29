@@ -59,6 +59,13 @@ serde data); everything with a socket lives here.
   built-in cache-host allowlist**: the Global Cache hostnames vary per cache
   and change without notice. DNS-rebinding TOCTOU is accepted and
   documented in the module.
+- **URL cache** (`fetch.rs`, `UrlCache`): a downloaded body is remembered
+  by URL for 60 s, so the CAP document a burst of notifications names, or
+  a `rel=geometry` link, downloads once. At most 256 bodies and
+  `URL_CACHE_MAX_BYTES` (32 MiB) in all per fetcher, oldest out first; a
+  body over the budget is not remembered. Expired bodies are dropped on
+  every insert, lookup and `resolve`, never only when the cache is full,
+  so an inline-only stream releases what a burst of downloads left.
 - **No replay across restarts.** A new process is a new session (random
   client id), so whatever an engine accumulated is gone unless it persists
   it: engines snapshot through the server's `ds_core::state::StateStore`

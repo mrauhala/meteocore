@@ -3,9 +3,10 @@
 //!
 //! Both go through `ds-storage` (the sync object-store bridge), so this module
 //! must only ever be driven from the background poll runtime — never a request
-//! handler, never a rayon pool (`feedback_storage_sync_bridge_misuse`). The feed
-//! path fetches the linked CAP documents with `DataStore::get_many` (bounded
-//! concurrency, per-object timeout) rather than a sequential blocking loop.
+//! handler, never a rayon pool (`feedback_storage_sync_bridge_misuse`). Both
+//! fetch their CAP documents with `DataStore::get_many` (bounded concurrency,
+//! per-object timeout) rather than a sequential blocking loop, in chunks of
+//! [`FETCH_CHUNK`] that are parsed before the next is fetched.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use url::Url;
 
 use ds_core::error::DataServerError;
 use ds_core::temp_files;
+use ds_storage::bytes::Bytes;
 use ds_storage::object_store::path::Path as ObjectPath;
 use ds_storage::{build_http_store, build_store, DataStore};
 
@@ -26,6 +28,12 @@ use crate::wis2::Wis2CapSource;
 const MAX_DOC_BYTES: u64 = 8 * 1024 * 1024;
 /// Concurrency for the bounded `get_many` fetches.
 const FETCH_CONCURRENCY: usize = 8;
+/// Documents per `get_many` call. `get_many` holds a whole batch's bodies
+/// until it returns, so this, not the length of the feed or the directory,
+/// bounds the document bytes held at once (at most `FETCH_CHUNK` ×
+/// [`MAX_DOC_BYTES`]): each chunk is parsed and its bodies dropped before the
+/// next is fetched, as engine-bufr does.
+const FETCH_CHUNK: usize = FETCH_CONCURRENCY;
 /// Cap on `.xml` files pulled from a local directory per scan.
 const MAX_LOCAL_FILES: usize = 50_000;
 /// Cap on entry links followed from a feed index per fetch.
@@ -371,14 +379,28 @@ impl DocumentCache {
 
 /// Fetch documents concurrently, retaining an explicit failure for each URL.
 fn fetch_and_parse(store: &DataStore, paths: &[ObjectPath], origin: &str) -> Vec<DocumentResult> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    match store.get_many(paths, FETCH_CONCURRENCY, Some(MAX_DOC_BYTES)) {
-        Ok(results) => paths
-            .iter()
-            .zip(results)
-            .map(|(path, result)| {
+    fetch_and_parse_with(paths, origin, |chunk| {
+        store.get_many(chunk, FETCH_CONCURRENCY, Some(MAX_DOC_BYTES))
+    })
+}
+
+/// One chunk's fetched bodies, in its path order, or the failure of the
+/// whole chunk.
+type FetchedChunk = Result<Vec<Result<Bytes, DataServerError>>, DataServerError>;
+
+/// [`fetch_and_parse`] over `fetch`, called with at most [`FETCH_CHUNK`]
+/// paths at a time. Each chunk's bodies are parsed and dropped before the
+/// next chunk is fetched, so at most one chunk's bodies are held at once; a
+/// chunk that fails fails its own documents only.
+fn fetch_and_parse_with(
+    paths: &[ObjectPath],
+    origin: &str,
+    mut fetch: impl FnMut(&[ObjectPath]) -> FetchedChunk,
+) -> Vec<DocumentResult> {
+    let mut documents = Vec::with_capacity(paths.len());
+    for chunk in paths.chunks(FETCH_CHUNK) {
+        match fetch(chunk) {
+            Ok(results) => documents.extend(chunk.iter().zip(results).map(|(path, result)| {
                 let parsed = match result {
                     Ok(bytes) => parse_bytes(&bytes, path.as_ref()),
                     Err(e) => {
@@ -387,16 +409,14 @@ fn fetch_and_parse(store: &DataStore, paths: &[ObjectPath], origin: &str) -> Vec
                     }
                 };
                 (format!("{origin}/{path}"), parsed)
-            })
-            .collect(),
-        Err(e) => {
-            tracing::warn!("cap: batch fetch failed: {e}");
-            paths
-                .iter()
-                .map(|p| (format!("{origin}/{p}"), None))
-                .collect()
+            })),
+            Err(e) => {
+                tracing::warn!("cap: batch fetch failed: {e}");
+                documents.extend(chunk.iter().map(|p| (format!("{origin}/{p}"), None)))
+            }
         }
     }
+    documents
 }
 
 fn parse_bytes(bytes: &[u8], label: &str) -> Option<Vec<CapAlert>> {
@@ -584,6 +604,118 @@ fn looks_like_url(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn flood_document() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/cap/helsinki-flood.xml"),
+        )
+        .unwrap()
+    }
+
+    /// A fetched body that counts itself live until it is dropped.
+    struct Counted {
+        body: Vec<u8>,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            &self.body
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Documents are fetched `FETCH_CHUNK` at a time, and each chunk's bodies
+    /// are parsed and dropped before the next chunk is fetched, so no more
+    /// than one chunk's bodies are ever held at once. Every document keeps
+    /// its own key and result, in order.
+    #[test]
+    fn documents_are_fetched_and_parsed_one_chunk_at_a_time() {
+        let doc = flood_document();
+        let n = FETCH_CHUNK * 2 + 3;
+        let paths: Vec<ObjectPath> = (0..n)
+            .map(|i| ObjectPath::from(format!("cap/{i:02}.xml")))
+            .collect();
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut peak = 0;
+        let mut chunks = Vec::new();
+        let documents = fetch_and_parse_with(&paths, "https://feed.example", |chunk| {
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "the bodies of the chunk before are dropped before this fetch"
+            );
+            chunks.push(chunk.len());
+            let bodies = chunk
+                .iter()
+                .map(|_| {
+                    live.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_owner(Counted {
+                        body: doc.clone(),
+                        live: Arc::clone(&live),
+                    }))
+                })
+                .collect();
+            peak = peak.max(live.load(Ordering::SeqCst));
+            Ok(bodies)
+        });
+        assert_eq!(chunks, [FETCH_CHUNK, FETCH_CHUNK, 3]);
+        assert_eq!(peak, FETCH_CHUNK, "at most one chunk's bodies at once");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "and none once parsed");
+        assert_eq!(documents.len(), n);
+        for ((key, parsed), path) in documents.iter().zip(&paths) {
+            assert_eq!(key, &format!("https://feed.example/{path}"));
+            assert!(parsed.is_some(), "{path} parses");
+        }
+    }
+
+    /// A chunk whose fetch fails as a whole fails its own documents only.
+    #[test]
+    fn a_failed_chunk_fails_only_its_own_documents() {
+        let doc = flood_document();
+        let paths: Vec<ObjectPath> = (0..FETCH_CHUNK + 1)
+            .map(|i| ObjectPath::from(format!("{i:02}.xml")))
+            .collect();
+        let mut calls = 0;
+        let documents = fetch_and_parse_with(&paths, "", |chunk| {
+            calls += 1;
+            if calls == 1 {
+                return Err(DataServerError::Storage("batch failed".into()));
+            }
+            Ok(chunk.iter().map(|_| Ok(Bytes::from(doc.clone()))).collect())
+        });
+        let parsed: Vec<bool> = documents.iter().map(|(_, p)| p.is_some()).collect();
+        let mut expected = vec![false; FETCH_CHUNK];
+        expected.push(true);
+        assert_eq!(parsed, expected);
+    }
+
+    /// A directory of more documents than one chunk loads every one of them
+    /// through the chunked fetch.
+    #[test]
+    fn a_local_directory_larger_than_a_chunk_loads_every_document() {
+        let doc = flood_document();
+        let per_document = parse_document(&String::from_utf8_lossy(&doc))
+            .unwrap()
+            .len();
+        let dir = tempfile::tempdir().unwrap();
+        let n = FETCH_CHUNK * 2 + 1;
+        for i in 0..n {
+            std::fs::write(dir.path().join(format!("alert-{i:02}.xml")), &doc).unwrap();
+        }
+        let (store, base) = build_store(dir.path().to_str().unwrap()).unwrap();
+
+        let load = load_local(&store, &base, &Mutex::default()).unwrap();
+        assert_eq!(load.failed_documents, 0);
+        assert_eq!(load.alerts.len(), n * per_document);
+    }
 
     /// A publisher's in-progress `.name.xml`, truncated, next to a finished
     /// document is never fetched or parsed (#1009).

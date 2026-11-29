@@ -27,6 +27,32 @@ const STAC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Generous for initial bootstrap; incremental polls finish quickly.
 const STAC_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The most bytes one STAC collection document or `/items` page may hold.
+/// A page of [`STAC_PAGE_LIMIT`] items takes a few KiB per item, so this
+/// leaves room for items with many assets and links while keeping what one
+/// page holds in memory before it parses proportional to a page. A longer
+/// body is an invalid answer, as one that does not parse is.
+pub(crate) const STAC_MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The caps on the bodies a [`StacClient`] reads, on the bytes read
+/// whatever the answer states of its length.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyLimits {
+    /// A whole asset download ([`StacClient::get_asset_async`]).
+    pub(crate) asset_bytes: u64,
+    /// A collection document or an `/items` page.
+    pub(crate) page_bytes: usize,
+}
+
+impl Default for BodyLimits {
+    fn default() -> Self {
+        Self {
+            asset_bytes: crate::catalog::MAX_REMOTE_FILE_SIZE,
+            page_bytes: STAC_MAX_PAGE_BYTES,
+        }
+    }
+}
+
 /// A single item discovered from a STAC catalog.
 #[derive(Debug, Clone)]
 pub struct StacItem {
@@ -149,6 +175,7 @@ pub struct StacClient {
     asset_allowlist: Vec<Url>,
     http: Arc<reqwest::Client>,
     limits: ListingLimits,
+    body_limits: BodyLimits,
 }
 
 impl StacClient {
@@ -212,6 +239,7 @@ impl StacClient {
             asset_allowlist: parsed_allowlist,
             http: Arc::new(http),
             limits: ListingLimits::default(),
+            body_limits: BodyLimits::default(),
         })
     }
 
@@ -220,6 +248,19 @@ impl StacClient {
     #[cfg(test)]
     pub(crate) fn set_listing_limits(&mut self, limits: ListingLimits) {
         self.limits = limits;
+    }
+
+    /// Replace the body caps, so a test can reach them with small bodies.
+    #[cfg(test)]
+    pub(crate) fn set_body_limits(&mut self, limits: BodyLimits) {
+        self.body_limits = limits;
+    }
+
+    /// The most bytes a whole asset download reads
+    /// ([`get_asset_async`](Self::get_asset_async)): an asset that states
+    /// more is not fetched at all.
+    pub fn max_asset_bytes(&self) -> u64 {
+        self.body_limits.asset_bytes
     }
 
     /// Get a clone of the Arc-wrapped HTTP client for use in DataSource::HttpDirect.
@@ -252,6 +293,7 @@ impl StacClient {
         tracing::debug!("STAC collection fetch: {}", self.collection_url);
         let url = self.collection_url.as_str().to_string();
         let http = self.http.clone();
+        let page_bytes = self.body_limits.page_bytes;
         let body: serde_json::Value = self.block_on(async {
             let response = http.get(&url).send().await.map_err(|e| {
                 tracing::warn!("STAC collection request to {} failed: {}", url, e);
@@ -269,8 +311,8 @@ impl StacClient {
                 ));
             }
 
-            response.json().await.map_err(|e| {
-                tracing::warn!("STAC collection response from {} invalid JSON: {}", url, e);
+            read_json(response, page_bytes).await.map_err(|e| {
+                tracing::warn!("STAC collection response from {} invalid: {}", url, e);
                 DataServerError::Engine("STAC collection response invalid".into())
             })
         })?;
@@ -389,6 +431,7 @@ impl StacClient {
             tracing::debug!("STAC fetch: {}", url);
             let url_str = url.as_str().to_string();
             let http = self.http.clone();
+            let page_bytes = self.body_limits.page_bytes;
             let body: Option<serde_json::Value> = self.block_on(async {
                 let retry_delays = [
                     Duration::from_millis(100),
@@ -404,14 +447,16 @@ impl StacClient {
                         Ok(response) => {
                             let status = response.status();
                             if status.is_success() {
-                                return response.json().await.map(Some).map_err(|e| {
-                                    tracing::warn!(
-                                        "STAC response from {} is not valid JSON: {}",
-                                        url_str,
-                                        e
-                                    );
-                                    DataServerError::Engine("STAC response invalid".into())
-                                });
+                                return read_json(response, page_bytes).await.map(Some).map_err(
+                                    |e| {
+                                        tracing::warn!(
+                                            "STAC response from {} is invalid: {}",
+                                            url_str,
+                                            e
+                                        );
+                                        DataServerError::Engine("STAC response invalid".into())
+                                    },
+                                );
                             }
                             // 4xx: do not retry (client error)
                             if status.is_client_error() {
@@ -762,7 +807,14 @@ impl StacClient {
     /// (the poll-cycle metadata preload, #90). A 429, 502, 503 or 504 is
     /// `Unavailable`, which every API answers 503 `SourceUnavailable`
     /// ([`reader::http_status_error`], #1523).
+    ///
+    /// Reads at most [`max_asset_bytes`](Self::max_asset_bytes): an answer
+    /// whose `Content-Length` states more is refused before its body is read,
+    /// and a body that runs past the cap, stated or not, is refused as soon
+    /// as it does. The item's `file:size` and a HEAD only decide whether to
+    /// start the download; they do not bound it.
     pub async fn get_asset_async(&self, url: &str) -> Result<bytes::Bytes, DataServerError> {
+        let limit = self.body_limits.asset_bytes;
         let resp = self.http.get(url).send().await.map_err(|e| {
             tracing::warn!("Download failed for '{}': {:?}", url, e);
             DataServerError::Engine("Failed to download remote file".into())
@@ -774,12 +826,39 @@ impl StacClient {
                 resp.status(),
             ));
         }
-        let data = resp.bytes().await.map_err(|e| {
-            tracing::warn!("Failed to read download body from '{}': {}", url, e);
-            DataServerError::Engine("Failed to download remote file".into())
-        })?;
-        Ok(data)
+        let within = usize::try_from(limit).unwrap_or(usize::MAX);
+        match reader::read_body_within(resp, within).await {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => {
+                tracing::warn!(
+                    "STAC asset '{}' holds more than {} bytes, not downloading it",
+                    url,
+                    limit
+                );
+                Err(DataServerError::Engine(format!(
+                    "File too large (over {limit} bytes max)"
+                )))
+            }
+            Err(e) => {
+                tracing::warn!("Failed to read download body from '{}': {}", url, e);
+                Err(DataServerError::Engine(
+                    "Failed to download remote file".into(),
+                ))
+            }
+        }
     }
+}
+
+/// The JSON document of a STAC answer of at most `limit` bytes, read with
+/// that cap whatever its `Content-Length` states
+/// ([`reader::read_body_within`]). A longer, unreadable or invalid body is
+/// an `Err` with the detail for the caller to log.
+async fn read_json(resp: reqwest::Response, limit: usize) -> Result<serde_json::Value, String> {
+    let body = reader::read_body_within(resp, limit)
+        .await
+        .map_err(|e| format!("body: {e}"))?
+        .ok_or_else(|| format!("holds more than {limit} bytes"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("not valid JSON: {e}"))
 }
 
 #[cfg(test)]

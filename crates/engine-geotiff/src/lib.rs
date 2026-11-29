@@ -1404,7 +1404,9 @@ impl GeoTiffEngine {
     ///
     /// Reads the 512 KiB header by range (after a HEAD when the item states
     /// no `file:size`). Only a header that does not parse, an origin that
-    /// ignores `Range` and an unknown size fall back to a full download. A
+    /// ignores `Range` and an unknown size fall back to a full download, which
+    /// reads at most `catalog::MAX_REMOTE_FILE_SIZE` bytes whatever the item
+    /// or the HEAD stated ([`stac::StacClient::get_asset_async`]). A
     /// header read that fails or is forbidden (401/403), and a HEAD without
     /// answer or with a server error or a 429, fail this load instead
     /// (#1025): a full download would go to the same storage. They fail it
@@ -1435,11 +1437,15 @@ impl GeoTiffEngine {
             file_size
         };
 
-        if actual_size > catalog::MAX_REMOTE_FILE_SIZE {
+        // `catalog::MAX_REMOTE_FILE_SIZE` unless a test lowers it. The
+        // download below holds the bytes it reads to the same cap, so a
+        // size stated as 0 or too small cannot take it past.
+        let max_size = stac_client.max_asset_bytes();
+        if actual_size > max_size {
             return Err(DataServerError::Engine(format!(
                 "File too large ({} > {} max)",
                 format_bytes(actual_size),
-                format_bytes(catalog::MAX_REMOTE_FILE_SIZE)
+                format_bytes(max_size)
             )));
         }
 
@@ -1491,7 +1497,8 @@ impl GeoTiffEngine {
         }
 
         // Fallback: download the full file into memory (not a COG header this
-        // reader handles, the origin ignores Range, or the size is unknown).
+        // reader handles, the origin ignores Range, or the size is unknown),
+        // at most `max_size` bytes of it whatever the size stated.
         tracing::debug!(
             "[{}] STAC downloading '{}' ({})",
             self.collection_id,

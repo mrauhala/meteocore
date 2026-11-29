@@ -29,7 +29,11 @@ as a property.
   below). The first two go through `ds-storage` from the background poll
   runtime only. The feed fetches the index then the linked
   docs with `DataStore::get_many` (bounded concurrency, per-object timeout,
-  origin-grouped). Each source keeps its last successfully parsed copy per
+  origin-grouped). Both sources fetch their documents in chunks of
+  `FETCH_CHUNK` (8), each parsed and dropped before the next is fetched:
+  `get_many` holds a whole batch's bodies until it returns, so the chunk,
+  not the feed's or the directory's length, bounds the bytes held at once
+  (`fetch_and_parse_with`). Each source keeps its last successfully parsed copy per
   document URL/path. Failed downloads/parses keep that copy while successful
   documents update normally; a document absent from a successfully read index
   is removed. Partial refreshes publish usable data and return an error, with

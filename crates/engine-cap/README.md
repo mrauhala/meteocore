@@ -200,8 +200,9 @@ MeteoAlarm warnings topic.
   payloads: `max_download_bytes`), 4 MiB per `rel=geometry` polygon,
   50 000 files per directory scan, 2 000 feed entries (64 with a query
   string), 10 000 alerts per document, 50 000 vertices per polygon (a
-  larger one is dropped), 256 MiB lookup file. One render draws at most
-  50 000 areas, keeping the most severe.
+  larger one is dropped), 256 MiB lookup file. Directory and feed documents
+  are fetched eight at a time, each eight parsed before the next are
+  fetched. One render draws at most 50 000 areas, keeping the most severe.
 - Per-document budget: a document is rejected whole, as one that does not
   parse is, past 10 000 areas, 10 000 polygons and circles, 1 000 000
   vertices (a circle counts as 65), an identifier or sender over 1 KiB, or
