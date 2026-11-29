@@ -1497,43 +1497,107 @@ pub fn property_names<'a>(
     Arc::new(names.into_iter().map(String::from).collect())
 }
 
-/// Part 1 property filters are ANDed, including repeated names. Lists match
-/// any element; absent/null values never match. Scalars use exact strings
-/// (Rust's canonical Display form for finite numbers and booleans). Numeric
-/// values additionally accept comma-separated alternatives; commas stay literal
-/// for strings, and predicates (including repeated names) still combine by AND.
-pub fn matches_property_filters(feature: &Feature, filters: &[(String, String)]) -> bool {
-    matches_property_values(&feature.properties, filters)
+/// One Part 1 property equality predicate, its value read once when it is
+/// built, so matching a feature never splits or parses the value again.
+///
+/// Scalars use exact strings: a string property equals the whole value
+/// (commas stay literal), a boolean `true` or `false`, a finite number its
+/// canonical Rust `Display` form (`12`, `1.5`; never `012`, `1.50` or
+/// `+12`). A number also matches any of the value's comma-separated
+/// alternatives in that form: a numeric scalar could never have matched a
+/// comma. A list matches when any element does; an absent, null, non-finite
+/// or record value never matches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyFilter {
+    name: String,
+    expected: String,
+    /// The alternatives that are the canonical form of an `i64`, sorted.
+    integers: Vec<i64>,
+    /// The alternatives that are the canonical form of a finite `f64`, as
+    /// bits, sorted: bitwise equality is canonical-form equality, and keeps
+    /// `-0` apart from `0`.
+    floats: Vec<u64>,
 }
 
-/// The same predicate for engines that page stored properties before building
-/// Features, avoiding geometry/id allocations for rejected candidates.
-pub fn matches_property_values(
-    properties: &HashMap<String, PropertyValue>,
-    filters: &[(String, String)],
-) -> bool {
-    // Numeric alternatives are additive: a numeric scalar could never have
-    // matched a comma before. Text (including literal commas) stays exact.
-    fn numeric_matches(canonical: &str, expected: &str) -> bool {
-        expected
-            .split(',')
-            .any(|alternative| alternative == canonical)
+impl PropertyFilter {
+    pub fn new(name: impl Into<String>, expected: impl Into<String>) -> Self {
+        let expected = expected.into();
+        let mut integers = Vec::new();
+        let mut floats = Vec::new();
+        for alternative in expected.split(',') {
+            if let Ok(n) = alternative.parse::<i64>() {
+                if n.to_string() == alternative {
+                    integers.push(n);
+                }
+            }
+            if let Ok(x) = alternative.parse::<f64>() {
+                if x.is_finite() && x.to_string() == alternative {
+                    floats.push(x.to_bits());
+                }
+            }
+        }
+        integers.sort_unstable();
+        integers.dedup();
+        floats.sort_unstable();
+        floats.dedup();
+        Self {
+            name: name.into(),
+            expected,
+            integers,
+            floats,
+        }
     }
-    fn matches(value: &PropertyValue, expected: &str) -> bool {
+
+    /// Whether `properties` has the property with a matching value.
+    pub fn matches(&self, properties: &HashMap<String, PropertyValue>) -> bool {
+        properties
+            .get(&self.name)
+            .is_some_and(|value| self.matches_value(value))
+    }
+
+    /// Whether `value` matches, whatever property holds it.
+    pub fn matches_value(&self, value: &PropertyValue) -> bool {
         match value {
-            PropertyValue::String(s) => s == expected,
-            PropertyValue::Integer(n) => numeric_matches(&n.to_string(), expected),
-            PropertyValue::Float(n) => n.is_finite() && numeric_matches(&n.to_string(), expected),
-            PropertyValue::Bool(b) => b.to_string() == expected,
-            PropertyValue::List(values) => values.iter().any(|v| matches(v, expected)),
+            PropertyValue::String(s) => *s == self.expected,
+            PropertyValue::Integer(n) => self.integers.binary_search(n).is_ok(),
+            // Only finite values are listed, so NaN and ±∞ never match.
+            PropertyValue::Float(x) => self.floats.binary_search(&x.to_bits()).is_ok(),
+            PropertyValue::Bool(b) => self.expected == if *b { "true" } else { "false" },
+            PropertyValue::List(values) => values.iter().any(|v| self.matches_value(v)),
             // A record has no canonical string to compare against; engines
             // keep record-valued properties out of their filterables.
             PropertyValue::Null | PropertyValue::Object(_) => false,
         }
     }
-    filters
-        .iter()
-        .all(|(name, expected)| properties.get(name).is_some_and(|v| matches(v, expected)))
+}
+
+/// The Part 1 property filters of one query ([`FeatureQuery::
+/// property_filters`]), ANDed, repeated names included. An engine builds it
+/// once per query, before its loop over candidate features, and tests each
+/// candidate with [`matches`](Self::matches) (stored properties, before
+/// building a [`Feature`]) or [`matches_feature`](Self::matches_feature).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PropertyFilters(Vec<PropertyFilter>);
+
+impl PropertyFilters {
+    pub fn new(filters: &[(String, String)]) -> Self {
+        Self(
+            filters
+                .iter()
+                .map(|(name, expected)| PropertyFilter::new(name.as_str(), expected.as_str()))
+                .collect(),
+        )
+    }
+
+    /// Whether `properties` pass every filter (always, with none).
+    pub fn matches(&self, properties: &HashMap<String, PropertyValue>) -> bool {
+        self.0.iter().all(|filter| filter.matches(properties))
+    }
+
+    /// Whether `feature`'s properties pass every filter.
+    pub fn matches_feature(&self, feature: &Feature) -> bool {
+        self.matches(&feature.properties)
+    }
 }
 
 /// A page of features with pagination metadata.
@@ -1654,6 +1718,7 @@ pub struct FeatureQuery {
     /// [`sort_features`] does it correctly; call that rather than hand-rolling.
     pub sortby: Vec<SortKey>,
     /// Exact property predicates, applied before counting, sorting and paging.
+    /// An engine reads them through [`PropertyFilters::new`], once per query.
     pub property_filters: Vec<(String, String)>,
     /// Where a page starts for an engine that pages by cursor (#503): the
     /// previous page's [`FeaturePage::next_cursor`], opaque to the API layer;
@@ -1809,6 +1874,112 @@ impl Default for FeatureQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_property_filters(feature: &Feature, filters: &[(String, String)]) -> bool {
+        PropertyFilters::new(filters).matches_feature(feature)
+    }
+
+    /// A filter's numeric alternatives are parsed when it is built: matching
+    /// a number reads only the prepared sets, never the value text again.
+    #[test]
+    fn a_filter_reads_its_numeric_alternatives_once() {
+        let mut filter = PropertyFilter::new("code", "5,1,3,1.5,03,+4,1e3,-0,NaN,inf,3, 6,");
+        assert_eq!(filter.integers, [1, 3, 5]);
+        let mut floats: Vec<u64> = [-0.0_f64, 1.0, 1.5, 3.0, 5.0]
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        floats.sort_unstable();
+        assert_eq!(filter.floats, floats);
+        // With the text gone, numbers still match as the value read: the
+        // match no longer depends on splitting it per feature.
+        filter.expected.clear();
+        for (value, matched) in [
+            (PropertyValue::Integer(3), true),
+            (PropertyValue::Integer(4), false),
+            (PropertyValue::Integer(6), false),
+            (PropertyValue::Float(1.5), true),
+            (PropertyValue::Float(-0.0), true),
+            (PropertyValue::Float(0.0), false),
+            (PropertyValue::Float(1000.0), false),
+            (PropertyValue::Float(f64::NAN), false),
+            (PropertyValue::Float(f64::INFINITY), false),
+        ] {
+            assert_eq!(filter.matches_value(&value), matched, "{value:?}");
+        }
+    }
+
+    /// The prepared filter answers exactly as a comparison of the value
+    /// text with each feature value's canonical form, the rule it replaces.
+    #[test]
+    fn a_prepared_filter_matches_as_the_value_text_reads() {
+        fn by_text(value: &PropertyValue, expected: &str) -> bool {
+            let numeric = |canonical: String| expected.split(',').any(|a| a == canonical);
+            match value {
+                PropertyValue::String(s) => s == expected,
+                PropertyValue::Integer(n) => numeric(n.to_string()),
+                PropertyValue::Float(x) => x.is_finite() && numeric(x.to_string()),
+                PropertyValue::Bool(b) => b.to_string() == expected,
+                PropertyValue::List(values) => values.iter().any(|v| by_text(v, expected)),
+                PropertyValue::Null | PropertyValue::Object(_) => false,
+            }
+        }
+        let values = [
+            PropertyValue::Integer(0),
+            PropertyValue::Integer(3),
+            PropertyValue::Integer(-3),
+            PropertyValue::Integer(i64::MAX),
+            PropertyValue::Integer(i64::MIN),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(-0.0),
+            PropertyValue::Float(3.0),
+            PropertyValue::Float(1.5),
+            PropertyValue::Float(0.1),
+            PropertyValue::Float(1e21),
+            PropertyValue::Float(5e-324),
+            PropertyValue::Float(f64::MAX),
+            PropertyValue::Float(f64::NAN),
+            PropertyValue::Float(f64::NEG_INFINITY),
+            PropertyValue::Bool(true),
+            PropertyValue::Bool(false),
+            PropertyValue::String("3,4".into()),
+            PropertyValue::String(String::new()),
+            PropertyValue::String("true".into()),
+            PropertyValue::Null,
+            PropertyValue::List(vec![
+                PropertyValue::String("Met".into()),
+                PropertyValue::Integer(2),
+                PropertyValue::Float(1.5),
+            ]),
+            PropertyValue::Object(vec![("value".into(), PropertyValue::Integer(3))]),
+        ];
+        let mut texts: Vec<String> = [
+            "", ",", "0", "-0", "3", "-3", "03", "+3", " 3", "3.0", "1.5", "1.50", "0.1", "1e21",
+            "5e-324", "1,3,5", "1,,3", "3,4", "Met", "2", "true", "false", "True", "NaN", "inf",
+            "-inf", "null",
+        ]
+        .map(String::from)
+        .to_vec();
+        texts.extend([
+            i64::MAX.to_string(),
+            i64::MIN.to_string(),
+            1e21_f64.to_string(),
+            5e-324_f64.to_string(),
+            f64::MAX.to_string(),
+            format!("7,{},8", i64::MIN),
+            format!("{},1.5", 5e-324_f64),
+        ]);
+        for text in &texts {
+            let filter = PropertyFilter::new("p", text.as_str());
+            for value in &values {
+                assert_eq!(
+                    filter.matches_value(value),
+                    by_text(value, text),
+                    "{value:?} against {text:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn numeric_alternatives_preserve_text_commas_and_and_between_predicates() {

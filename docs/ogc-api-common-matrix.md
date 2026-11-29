@@ -320,7 +320,9 @@ collection.
     `q` and `query` combine with AND. Matching uses Unicode lowercase and
     alphanumeric boundaries; language-specific tokenization is unspecified by the
     draft. Negative-only alternatives are complements. Empty query alternatives
-    and dangling operators return 400 (an implementation validation choice).
+    and dangling operators return 400 (an implementation validation choice), as
+    do more than 32 `q` terms, or 32 `query` terms and phrases over all
+    alternatives (an implementation limit; the draft sets none).
     URL `+` operators require `%2B`; navigation preserves them. See the
     [text-search contract and examples](../crates/api-common/README.md).
 11. The published Part 4 draft requires `sd` and `resolution` in addition to

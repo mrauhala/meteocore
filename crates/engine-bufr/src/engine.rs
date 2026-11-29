@@ -1110,6 +1110,7 @@ impl FeatureEngine for BufrEngine {
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
         let snap = self.snapshot.load();
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
         // `datetime`: a station matches when it has at least one report
         // inside the interval (`has_report_in`). One read lock for the whole
         // filter.
@@ -1129,7 +1130,7 @@ impl FeatureEngine for BufrEngine {
                 (Some(dt), Some(store)) => has_report_in(store, s, dt),
                 _ => true,
             })
-            .filter(|(f, _)| ds_core::feature::matches_property_filters(f, &query.property_filters))
+            .filter(|(f, _)| filters.matches_feature(f))
             .map(|(f, _)| f.clone())
             .collect();
         drop(store);

@@ -85,13 +85,12 @@ impl FeatureEngine for PostgisEngine {
         }
         self.reject_invalid_schema()?;
         let meta = self.cache().load();
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
         let filtered: Vec<&FeatureStation> = meta
             .feature_stations
             .iter()
             .filter(|s| bbox_contains(query.bbox.as_ref(), s.lon, s.lat))
-            .filter(|s| {
-                ds_core::feature::matches_property_values(&s.properties, &query.property_filters)
-            })
+            .filter(|s| filters.matches(&s.properties))
             .collect();
 
         let number_matched = filtered.len();

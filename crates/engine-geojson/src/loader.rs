@@ -190,12 +190,8 @@ impl FeatureEngine for GeoJsonEngine {
                 }
                 None => (0..self.features.len()).collect(),
             };
-            indices.retain(|&i| {
-                ds_core::feature::matches_property_values(
-                    &self.features[i].properties,
-                    &query.property_filters,
-                )
-            });
+            let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
+            indices.retain(|&i| filters.matches(&self.features[i].properties));
             let number_matched = indices.len();
             let offset = query.offset.min(number_matched);
             let end = offset.saturating_add(query.limit).min(number_matched);

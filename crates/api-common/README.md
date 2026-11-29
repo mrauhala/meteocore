@@ -103,6 +103,10 @@ punctuation, so `q=weather/prediction` matches the topic
 - `q`, `query`, `bbox` and `datetime` combine with AND.
 - An empty `query` alternative returns 400, and so does a `+` or `-` with no
   term attached.
+- `q` takes at most 32 terms, and `query` at most 32 terms and phrases over
+  all its alternatives (`ds_core::collection_search::MAX_SEARCH_TERMS`).
+  More return 400, which keeps one search's work proportional to the
+  catalog.
 
 | Decoded `query` | Meaning |
 |---|---|
