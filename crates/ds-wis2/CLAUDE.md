@@ -13,10 +13,12 @@ serde data); everything with a socket lives here.
   `origin/…` carries the producer's own copy (and all `recommended` data,
   which the caches never mirror).
 - **Every `data_id` arrives once per Global Cache** — six copies in
-  practice, each with `links[rel=canonical]` rewritten to that cache's host.
-  `Dedup` (keyed by `data_id`, latest `pubtime` wins; message `id` for exact
-  redelivery) is not optional. Expect `wis2_messages_dropped_total{reason=
-  "duplicate"}` ≈ 5× the accepted count.
+  practice, each with `links[rel=canonical]` rewritten to that cache's host,
+  all on the producer's own `cache/a/wis2/{centre-id}/…` topic.
+  `Dedup` (keyed by centre-id + `data_id`, latest `pubtime` wins; centre-id
+  + message `id` for exact redelivery) is not optional. Expect
+  `wis2_messages_dropped_total{reason="duplicate"}` ≈ 5× the accepted
+  count.
 - Small objects (SYNOP BUFR, small CAP) ride **inline** in
   `properties.content` (base64/utf-8/gzip, ≤ 4096 encoded bytes) — no HTTP
   at all. Link-only notifications (us-noaa ship, il-ims, MeteoAlarm CAP) are
@@ -29,6 +31,25 @@ serde data); everything with a socket lives here.
   crate never interprets them.
 
 ## Rules
+
+- **Producer identity is the topic's centre-id** (`Notification::centre`,
+  `""` for a topic without the standard shape): the broker routes by topic,
+  while `data_id`, `pubtime` and the payload are the producer's own
+  statements. A collection may subscribe several centres or a `+` centre
+  level, so every WIS2 control decision is bound to it: `Dedup` scopes its
+  keys with `Notification::scoped`, engine-bufr's deletion index likewise,
+  and engine-cap binds held alerts and tombstones to their centre. A new
+  consumer that keys state on `data_id` or deletes, replaces or withdraws
+  by it does the same. Never trust a `data_id` prefix or a payload field
+  as the producer.
+- **`pubtime` is bounded:** one more than `MAX_PUBTIME_SKEW` (1 h) past
+  receipt is dropped by `Dedup` before it is recorded
+  (`Verdict::FuturePubtime`, `wis2_messages_dropped_total{reason=
+  "pubtime"}`), never clamped: a clamp would give each cache copy its own
+  receipt-based pubtime, and every copy would then pass as newer. So no
+  engine sees a `pubtime` that could order ahead of later notifications
+  for longer than the skew; engine-cap checks the same bound again at
+  apply.
 
 - **Runtime:** `spawn_pipeline` / `Subscriber::spawn` spawn onto the
   *current* runtime. Call them from an engine's `poll_loop()` (which runs on
@@ -79,7 +100,8 @@ serde data); everything with a socket lives here.
 - Dedup memory (#1307): `Dedup::heap_bytes()` is O(1), string capacities
   kept on every insert, re-queue, expiry and eviction. The subscriber
   publishes (len, bytes) through `Status::record_dedup` after every accept.
-  About 660 B per data id, about 130 MB at `MAX_ENTRIES`.
+  About 690 B per data id, its keys scoped to the centre-id, about 140 MB
+  at `MAX_ENTRIES`.
 
 ## Smoke test
 

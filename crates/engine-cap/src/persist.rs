@@ -29,6 +29,10 @@
 //! same bytes. `written_at` is when the blob was encoded: the engine
 //! rewrites an unchanged state now and then and flushes at shutdown, so it
 //! also says how long the server was down when it is restored.
+//!
+//! Each alert and tombstone carries the centre-id it is bound to
+//! (`centre`, additive: a snapshot written before it decodes with none, so
+//! its records belong to every centre, as they did).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::geometry_fingerprint;
 use crate::parser::{CapAlert, CapAreaHint, HintPart};
 use crate::supersede::{AlertKey, MessageKey};
-use crate::wis2::{AccumulatorState, Entry, Tombstone};
+use crate::wis2::{AccumulatorState, Entry, Scoped, Tombstone};
 
 /// The store key's kind: `<collection id>.cap` (`ds_core::state::collection_key`).
 pub(crate) const KIND: &str = "cap";
@@ -61,8 +65,8 @@ struct Snapshot {
     warmup_cause: CauseRepr,
     geometries: Vec<GeometryRepr>,
     alerts: Vec<EntryRepr>,
-    tombstones: Vec<(MessageKey, Tombstone)>,
-    data_tombstones: Vec<(String, Tombstone)>,
+    tombstones: Vec<(MessageKey, TombstoneRepr)>,
+    data_tombstones: Vec<(String, TombstoneRepr)>,
 }
 
 /// Read first, so a snapshot from another version or collection is
@@ -80,8 +84,44 @@ struct EntryRepr {
     received: DateTime<Utc>,
     pubtime: DateTime<Utc>,
     data_id: String,
+    /// The centre-id the alert is bound to; absent in a snapshot written
+    /// before centres were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    centre: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hints: Vec<HintRepr>,
+}
+
+/// A [`Tombstone`] with the centre-id it binds; absent in a snapshot
+/// written before centres were recorded.
+#[derive(Serialize, Deserialize)]
+struct TombstoneRepr {
+    pubtime: DateTime<Utc>,
+    received: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    centre: Option<String>,
+}
+
+/// A scoped tombstone as written: the key first, the centre with the times.
+fn tombstone_repr<K>(((centre, key), t): (Scoped<K>, Tombstone)) -> (K, TombstoneRepr) {
+    (
+        key,
+        TombstoneRepr {
+            pubtime: t.pubtime,
+            received: t.received,
+            centre,
+        },
+    )
+}
+
+fn tombstone_of<K>((key, t): (K, TombstoneRepr)) -> (Scoped<K>, Tombstone) {
+    (
+        (t.centre, key),
+        Tombstone {
+            pubtime: t.pubtime,
+            received: t.received,
+        },
+    )
 }
 
 /// One area's `hint_geometry`: `(info, area)` position in the alert, its
@@ -216,8 +256,9 @@ pub(crate) fn encode(
         warmup_cause,
     } = state;
     entries.sort_by_cached_key(|e| AlertKey::of(&e.alert));
-    tombstones.sort_by(|a, b| a.0.cmp(&b.0));
-    data_tombstones.sort_by(|a, b| a.0.cmp(&b.0));
+    // By key, then centre: the order the file lists them in.
+    tombstones.sort_by(|a, b| (&a.0 .1, &a.0 .0).cmp(&(&b.0 .1, &b.0 .0)));
+    data_tombstones.sort_by(|a, b| (&a.0 .1, &a.0 .0).cmp(&(&b.0 .1, &b.0 .0)));
     let mut table = GeometryTable::default();
     let alerts = entries
         .into_iter()
@@ -251,6 +292,7 @@ pub(crate) fn encode(
                 received: e.received,
                 pubtime: e.pubtime,
                 data_id: e.current_data_id,
+                centre: e.centre,
                 hints,
             }
         })
@@ -264,8 +306,8 @@ pub(crate) fn encode(
         warmup_cause: warmup_cause.into(),
         geometries: table.reprs,
         alerts,
-        tombstones,
-        data_tombstones,
+        tombstones: tombstones.into_iter().map(tombstone_repr).collect(),
+        data_tombstones: data_tombstones.into_iter().map(tombstone_repr).collect(),
     };
     serde_json::to_vec(&snapshot)
 }
@@ -352,13 +394,18 @@ pub(crate) fn decode(bytes: &[u8], collection_id: &str) -> Result<Decoded, Strin
             received: repr.received,
             pubtime: repr.pubtime,
             current_data_id: repr.data_id,
+            centre: repr.centre,
         });
     }
     Ok(Decoded {
         state: AccumulatorState {
             entries,
-            tombstones: snapshot.tombstones,
-            data_tombstones: snapshot.data_tombstones,
+            tombstones: snapshot.tombstones.into_iter().map(tombstone_of).collect(),
+            data_tombstones: snapshot
+                .data_tombstones
+                .into_iter()
+                .map(tombstone_of)
+                .collect(),
             filling_since: snapshot.filling_since,
             warmup_cause: snapshot.warmup_cause.into(),
         },
@@ -369,7 +416,7 @@ pub(crate) fn decode(bytes: &[u8], collection_id: &str) -> Result<Decoded, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wis2::test_support::{at, resolved};
+    use crate::wis2::test_support::{at, resolved, resolved_from};
     use crate::wis2::{Wis2CapSource, Wis2SourceConfig};
     use chrono::{Duration, TimeZone};
 
@@ -560,6 +607,126 @@ mod tests {
         // A deletion naming A's current data_id still withdraws it.
         restored.apply_with_hint(resolved("d-a", 40, None), None, "t", at(40));
         assert_eq!(restored.len(), 1);
+        restored.assert_index_consistent();
+    }
+
+    /// Every alert and tombstone keeps its centre across a restart: another
+    /// centre's notifications still do not act on them.
+    #[test]
+    fn centres_survive_a_round_trip() {
+        let src = populated(true);
+        let bytes = encoded(&src, at(10));
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let own = "eu-eumetnet-warnings";
+        assert!(v["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["centre"] == own));
+        assert_eq!(v["tombstones"][0][1]["centre"], own);
+        assert_eq!(v["data_tombstones"][0][1]["centre"], own);
+
+        let restored = Wis2CapSource::new(cfg(true));
+        restored.restore(decode(&bytes, "coll").unwrap().state, at(20));
+        restored.apply_with_hint(
+            resolved_from("xx-other", "d-a", 40, None),
+            None,
+            "t",
+            at(40),
+        );
+        assert_eq!(restored.len(), 2, "another centre's deletion leaves A");
+        // The tombstones bind their own centre only: another centre's
+        // copy of the cancelled C is its own record.
+        restored.apply_with_hint(
+            resolved_from("xx-other", "d-c", 6, Some(cap_xml("C", "Alert", "", FAR))),
+            None,
+            "t",
+            at(41),
+        );
+        assert_eq!(restored.len(), 3);
+        restored.apply_with_hint(resolved("d-a", 42, None), None, "t", at(42));
+        assert_eq!(restored.len(), 2);
+        restored.assert_index_consistent();
+    }
+
+    /// A snapshot written before centres were recorded decodes as it did:
+    /// its alerts and tombstones belong to every centre, so a restart
+    /// changes nothing for them. The next revision records its centre.
+    #[test]
+    fn a_snapshot_without_centres_restores_records_of_every_centre() {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&encoded(&populated(true), at(10))).unwrap();
+        for alert in v["alerts"].as_array_mut().unwrap() {
+            alert.as_object_mut().unwrap().remove("centre");
+        }
+        for list in ["tombstones", "data_tombstones"] {
+            for t in v[list].as_array_mut().unwrap() {
+                t[1].as_object_mut().unwrap().remove("centre");
+            }
+        }
+        let old = serde_json::to_vec(&v).unwrap();
+        assert!(!String::from_utf8_lossy(&old).contains("centre"));
+        let decoded = decode(&old, "coll").unwrap();
+        assert!(decoded.state.entries.iter().all(|e| e.centre.is_none()));
+        assert!(decoded
+            .state
+            .tombstones
+            .iter()
+            .all(|((c, _), _)| c.is_none()));
+        assert!(decoded
+            .state
+            .data_tombstones
+            .iter()
+            .all(|((c, _), _)| c.is_none()));
+
+        let restored = Wis2CapSource::new(cfg(true));
+        let summary = restored.restore(decoded.state, at(20));
+        assert_eq!((summary.alerts, summary.tombstones), (2, 2));
+        // The tombstones still bind every centre.
+        restored.apply_with_hint(
+            resolved_from("xx-other", "d-c", 6, Some(cap_xml("C", "Alert", "", FAR))),
+            None,
+            "t",
+            at(30),
+        );
+        restored.apply_with_hint(
+            resolved_from(
+                "xx-other",
+                "d-gone",
+                2,
+                Some(cap_xml("G", "Alert", "", FAR)),
+            ),
+            None,
+            "t",
+            at(30),
+        );
+        assert_eq!(restored.len(), 2);
+        // A revision from a centre records it: from then on only that
+        // centre's deletion withdraws the alert.
+        restored.apply_with_hint(
+            resolved_from("xx-other", "d-a2", 30, Some(cap_xml("A", "Alert", "", FAR))),
+            None,
+            "t",
+            at(31),
+        );
+        restored.apply_with_hint(resolved("d-a2", 32, None), None, "t", at(32));
+        assert_eq!(restored.len(), 2);
+        restored.apply_with_hint(
+            resolved_from("xx-other", "d-a2", 33, None),
+            None,
+            "t",
+            at(33),
+        );
+        assert_eq!(restored.len(), 1);
+        // B, never revised, is still anyone's: a deletion of its data_id
+        // from any centre withdraws it, as before the restart.
+        restored.apply_with_hint(
+            resolved_from("yy-third", "d-b", 34, None),
+            None,
+            "t",
+            at(34),
+        );
+        assert_eq!(restored.len(), 0);
         restored.assert_index_consistent();
     }
 

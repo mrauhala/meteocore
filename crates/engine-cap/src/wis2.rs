@@ -29,6 +29,17 @@
 //! after the alert it targeted was gone. `supersede::resolve_references`
 //! runs on rebuilds for directory/feed sources; WIS2 does not reapply old
 //! references after ingestion, since a newer publication may have reissued them.
+//!
+//! Every record is bound to the centre-id of the topic its notification
+//! came on ([`Notification::centre`]), the one producer identity the WIS2
+//! channel carries: a collection may subscribe several centres, or a `+`
+//! centre level. A deletion withdraws only alerts the same centre published
+//! under that `data_id`; an alert reusing a held `(sender, identifier)`
+//! replaces it only from the centre that holds it; an Update/Cancel
+//! withdraws only messages held from its own centre; and every tombstone
+//! binds only its own centre's later notifications. A record restored from a
+//! snapshot written before centres were recorded has none and belongs to
+//! every centre, as it did, until its next revision records one.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -38,7 +49,6 @@ use chrono::{DateTime, Duration, Utc};
 use ds_core::feature::Geometry;
 use ds_core::health::WarmupCause;
 use ds_wis2::{Fetcher, Notification, Payload, Resolved};
-use serde::{Deserialize, Serialize};
 
 use crate::catalog::{build_window, geometry_fingerprint};
 use crate::parser::{parse_document, CapAlert, CapAreaHint, HintPart};
@@ -80,14 +90,48 @@ pub(crate) struct Entry {
     /// deletion of an older revision (superseded in place by a newer
     /// `data_id`) must not remove the newer content.
     pub(crate) current_data_id: String,
+    /// The centre-id whose notification holds the current content: only
+    /// that centre's notifications revise, delete or withdraw it. `None`
+    /// for an alert restored from a snapshot written before centres were
+    /// recorded, which every centre may act on until a revision records
+    /// one.
+    pub(crate) centre: Option<String>,
+}
+
+impl Entry {
+    /// Whether `centre`'s notifications may act on this alert.
+    fn owned_by(&self, centre: &str) -> bool {
+        self.centre.as_deref().is_none_or(|c| c == centre)
+    }
 }
 
 /// Ordering uses source publication time; retention uses receipt time so a
 /// broker backlog does not immediately expire freshly received tombstones.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Tombstone {
     pub(crate) pubtime: DateTime<Utc>,
     pub(crate) received: DateTime<Utc>,
+}
+
+/// A tombstone's key with the centre-id whose notification withdrew it: it
+/// binds only that centre's later notifications. `None` for one restored
+/// from a snapshot written before centres were recorded, which binds every
+/// centre's, as it did when it was written.
+pub(crate) type Scoped<K> = (Option<String>, K);
+
+/// The newest withdrawal of `key` that binds `centre`'s notifications: its
+/// own centre's, or one without a centre.
+fn withdrawn_at<K: Eq + std::hash::Hash + Clone>(
+    map: &HashMap<Scoped<K>, Tombstone>,
+    centre: &str,
+    key: &K,
+) -> Option<DateTime<Utc>> {
+    if map.is_empty() {
+        return None;
+    }
+    let own = map.get(&(Some(centre.to_owned()), key.clone()));
+    let any = map.get(&(None, key.clone()));
+    own.into_iter().chain(any).map(|t| t.pubtime).max()
 }
 
 /// Everything the accumulator carries across a restart (#1000): the held
@@ -99,8 +143,8 @@ pub(crate) struct Tombstone {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AccumulatorState {
     pub(crate) entries: Vec<Entry>,
-    pub(crate) tombstones: Vec<(MessageKey, Tombstone)>,
-    pub(crate) data_tombstones: Vec<(String, Tombstone)>,
+    pub(crate) tombstones: Vec<(Scoped<MessageKey>, Tombstone)>,
+    pub(crate) data_tombstones: Vec<(Scoped<String>, Tombstone)>,
     /// See [`Wis2CapSource::filling_since`].
     pub(crate) filling_since: Option<DateTime<Utc>>,
     /// See [`Wis2CapSource::warmup_cause`].
@@ -162,9 +206,11 @@ fn prune_tombstones<K: Eq + std::hash::Hash + Clone>(
 #[derive(Debug, Default)]
 struct Accumulator {
     alerts: HashMap<AlertKey, Entry>,
-    /// Full message identity → withdrawal ordering and receipt-time retention.
-    tombstones: HashMap<MessageKey, Tombstone>,
-    data_tombstones: HashMap<String, Tombstone>,
+    /// Full message identity, with the centre that withdrew it →
+    /// withdrawal ordering and receipt-time retention.
+    tombstones: HashMap<Scoped<MessageKey>, Tombstone>,
+    /// Deleted `data_id`s, with the centre that deleted them.
+    data_tombstones: HashMap<Scoped<String>, Tombstone>,
     /// data_id → identifiers whose *current* content that document holds (a
     /// document may carry several `<alert>`s). Invariant: exactly the
     /// `(entry.current_data_id, identifier)` pairs of `alerts` — every path
@@ -175,7 +221,7 @@ struct Accumulator {
 
 impl ds_core::heap::HeapSize for Entry {
     fn heap_size(&self) -> usize {
-        self.alert.heap_size() + self.current_data_id.heap_size()
+        self.alert.heap_size() + self.current_data_id.heap_size() + self.centre.heap_size()
     }
 }
 
@@ -545,15 +591,29 @@ impl Wis2CapSource {
         now: DateTime<Utc>,
     ) {
         let n = r.notification;
+        // Every ordering decision here compares pubtimes: one stated past
+        // the skew would order ahead of every later notification. The
+        // pipeline's duplicate filter already drops it at receipt, which
+        // is never later than `now`.
+        if n.pubtime_ahead_of(now) {
+            tracing::debug!(
+                "[{label}] cap/wis2: {} ignored: pubtime {} is ahead of the clock",
+                n.data_id,
+                n.pubtime
+            );
+            return;
+        }
         // A sealed source belongs to a replaced or removed collection.
         if !self.sealed.load(Ordering::Relaxed) {
             self.records.learn(&self.cfg.label, &n);
         }
+        // The producer every decision below is bound to.
+        let centre = n.centre();
         let Some(payload) = r.payload else {
             // Tombstone in pubtime space like every other ordering decision
             // here: a QoS-1 backlog replays a deletion and a later re-issue
             // within the same wall-clock instant, and the re-issue must win.
-            self.delete(&n.data_id, n.pubtime, now);
+            self.delete(&n.data_id, centre, n.pubtime, now);
             return;
         };
         let alerts = match parse_payload(&payload, &n.data_id) {
@@ -599,10 +659,8 @@ impl Wis2CapSource {
         };
         let mut acc = self.acc.lock().unwrap_or_else(|e| e.into_inner());
         if self.sealed.load(Ordering::Relaxed)
-            || acc
-                .data_tombstones
-                .get(&n.data_id)
-                .is_some_and(|t| n.pubtime <= t.pubtime)
+            || withdrawn_at(&acc.data_tombstones, centre, &n.data_id)
+                .is_some_and(|t| n.pubtime <= t)
         {
             return;
         }
@@ -614,35 +672,49 @@ impl Wis2CapSource {
             }
             let identifier = AlertKey::of(&alert);
             let message = MessageKey::of(&alert);
-            if acc
-                .tombstones
-                .get(&message)
-                .is_some_and(|t| n.pubtime <= t.pubtime)
-            {
+            if withdrawn_at(&acc.tombstones, centre, &message).is_some_and(|t| n.pubtime <= t) {
                 continue;
             }
-            let stale = acc
-                .alerts
-                .get(&identifier)
-                .is_some_and(|e| e.pubtime > n.pubtime);
+            // A held identifier belongs to the centre that holds it: another
+            // centre's alert under it neither replaces it nor is held.
+            let held = acc.alerts.get(&identifier);
+            let foreign = held.is_some_and(|e| !e.owned_by(centre));
+            let stale = held.is_some_and(|e| e.owned_by(centre) && e.pubtime > n.pubtime);
             if !stale {
                 for withdrawn in references_withdrawn_by(&alert) {
                     // A delayed cancellation must not remove a newer reissue,
-                    // or another sender's message with the same identifier.
+                    // another sender's message with the same identifier, or a
+                    // message another centre holds.
                     let current = acc.alerts.get(&withdrawn.alert).is_some_and(|e| {
-                        MessageKey::of(&e.alert) == withdrawn && e.pubtime <= n.pubtime
+                        e.owned_by(centre)
+                            && MessageKey::of(&e.alert) == withdrawn
+                            && e.pubtime <= n.pubtime
                     });
                     if current {
                         acc.remove_alert(&withdrawn.alert);
                         self.stats.superseded.fetch_add(1, Ordering::Relaxed);
                     }
-                    remember(&mut acc.tombstones, withdrawn, n.pubtime, now);
+                    remember(
+                        &mut acc.tombstones,
+                        (Some(centre.to_owned()), withdrawn),
+                        n.pubtime,
+                        now,
+                    );
                 }
             }
             if !is_renderable(alert.msg_type.as_deref()) {
                 self.stats
                     .documents_ingested
                     .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if foreign {
+                tracing::debug!(
+                    "[{label}] cap/wis2: {} from {centre} ignored: alert '{}' is held from \
+                     another centre",
+                    n.data_id,
+                    alert.identifier
+                );
                 continue;
             }
             // Attach this notification's hints to the freshly parsed
@@ -712,6 +784,8 @@ impl Wis2CapSource {
                         std::mem::replace(&mut existing.current_data_id, n.data_id.clone());
                     existing.alert = alert;
                     existing.pubtime = n.pubtime;
+                    // Records the centre of an alert restored without one.
+                    existing.centre = Some(centre.to_owned());
                     // The source just re-affirmed this alert: its fallback
                     // lifetime and max_alerts age restart here.
                     existing.received = now;
@@ -731,6 +805,7 @@ impl Wis2CapSource {
                             received: now,
                             pubtime: n.pubtime,
                             current_data_id: n.data_id.clone(),
+                            centre: Some(centre.to_owned()),
                         },
                     );
                     true
@@ -759,31 +834,36 @@ impl Wis2CapSource {
         self.touch();
     }
 
-    /// `rel=deletion`: withdraw the alerts this `data_id`'s document holds —
-    /// but only where that document is still the *current* content. A
-    /// deletion of a revision that was since replaced in place by a newer
-    /// `data_id` only drops the stale index entry.
-    fn delete(&self, data_id: &str, pubtime: DateTime<Utc>, now: DateTime<Utc>) {
+    /// `rel=deletion` from `centre`: withdraw the alerts this `data_id`'s
+    /// document holds — but only where that document is still the *current*
+    /// content, and that content came from `centre`. A deletion of a
+    /// revision that was since replaced in place by a newer `data_id` only
+    /// drops the stale index entry.
+    fn delete(&self, data_id: &str, centre: &str, pubtime: DateTime<Utc>, now: DateTime<Utc>) {
         let mut acc = self.acc.lock().unwrap_or_else(|e| e.into_inner());
         if self.sealed.load(Ordering::Relaxed) {
             return;
         }
         // The resolver downloads concurrently: deletion may finish before the
         // document. Remember it even when no identifier has been indexed yet.
-        remember(&mut acc.data_tombstones, data_id.to_owned(), pubtime, now);
+        remember(
+            &mut acc.data_tombstones,
+            (Some(centre.to_owned()), data_id.to_owned()),
+            pubtime,
+            now,
+        );
         self.touch();
         let identifiers = acc.data_id_index.get(data_id).cloned().unwrap_or_default();
         let mut removed = 0;
         for identifier in identifiers {
-            let current = acc
-                .alerts
-                .get(&identifier)
-                .is_some_and(|e| e.current_data_id == data_id && e.pubtime <= pubtime);
+            let current = acc.alerts.get(&identifier).is_some_and(|e| {
+                e.current_data_id == data_id && e.owned_by(centre) && e.pubtime <= pubtime
+            });
             if current {
                 let entry = acc.remove_alert(&identifier).unwrap();
                 remember(
                     &mut acc.tombstones,
-                    MessageKey::of(&entry.alert),
+                    (Some(centre.to_owned()), MessageKey::of(&entry.alert)),
                     pubtime,
                     now,
                 );
@@ -1076,9 +1156,19 @@ pub(crate) mod test_support {
     /// `at(pub_secs)`, carrying `xml` inline — or, with `None`, a
     /// `rel=deletion`.
     pub(crate) fn resolved(data_id: &str, pub_secs: i64, xml: Option<String>) -> Resolved {
+        resolved_from("eu-eumetnet-warnings", data_id, pub_secs, xml)
+    }
+
+    /// [`resolved`] on `centre`'s topic.
+    pub(crate) fn resolved_from(
+        centre: &str,
+        data_id: &str,
+        pub_secs: i64,
+        xml: Option<String>,
+    ) -> Resolved {
         let n = Notification {
-            topic: "cache/a/wis2/eu-eumetnet-warnings/data/core/weather/advisories-warnings".into(),
-            centre_id: Some("eu-eumetnet-warnings".into()),
+            topic: format!("cache/a/wis2/{centre}/data/core/weather/advisories-warnings"),
+            centre_id: Some(centre.into()),
             id: format!("id-{data_id}-{pub_secs}"),
             data_id: data_id.into(),
             pubtime: at(pub_secs),
@@ -1117,7 +1207,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{at, resolved};
+    use super::test_support::{at, resolved, resolved_from};
     use super::*;
     use chrono::TimeZone;
     use ds_wis2::{DownloadPolicy, Status};
@@ -1323,6 +1413,136 @@ mod tests {
         )
         .await;
         assert_eq!(src.len(), 1);
+    }
+
+    /// The centre whose topic carries an alert, and another centre the
+    /// same collection subscribes to.
+    const OWN: &str = "eu-eumetnet-warnings";
+    const OTHER: &str = "xx-other";
+
+    fn event_of(src: &Wis2CapSource, identifier: &str) -> Option<String> {
+        src.snapshot(at(0))
+            .into_iter()
+            .find(|a| a.identifier == identifier)
+            .and_then(|a| a.infos[0].event.clone())
+    }
+
+    /// A deletion withdraws only alerts its own centre published under
+    /// that `data_id`, and its tombstone binds only that centre.
+    #[test]
+    fn a_deletion_withdraws_only_alerts_its_own_centre_published() {
+        let src = Wis2CapSource::new(cfg());
+        let far = "2026-09-13T00:00:00+00:00";
+        let apply = |r, now| src.apply_with_hint(r, None, "t", now);
+        apply(
+            resolved_from(OWN, "d1", 0, Some(cap_xml("A", "Alert", "", far))),
+            at(0),
+        );
+        apply(resolved_from(OTHER, "d1", 10, None), at(10));
+        assert_eq!(src.len(), 1, "another centre's deletion leaves the alert");
+        assert_eq!(src.stats.deletions.load(Ordering::Relaxed), 0);
+        // Nor does its tombstone stop the owner's documents under d1.
+        apply(
+            resolved_from(OWN, "d1", 5, Some(cap_xml("B", "Alert", "", far))),
+            at(11),
+        );
+        assert_eq!(src.len(), 2);
+        apply(resolved_from(OWN, "d1", 20, None), at(20));
+        assert_eq!(src.len(), 0, "the owner's deletion withdraws both");
+        assert_eq!(src.stats.deletions.load(Ordering::Relaxed), 2);
+        src.assert_index_consistent();
+    }
+
+    /// An alert reusing a held `(sender, identifier)` replaces it only from
+    /// the centre that holds it, whatever `pubtime` it states; the owner's
+    /// own revisions and deletions keep working.
+    #[test]
+    fn a_held_identifier_is_revised_only_by_its_centre() {
+        let src = Wis2CapSource::new(cfg());
+        let far = "2026-09-13T00:00:00+00:00";
+        let apply = |r, now| src.apply_with_hint(r, None, "t", now);
+        let rain = cap_xml("A", "Alert", "", far);
+        apply(resolved_from(OWN, "d1", 0, Some(rain.clone())), at(0));
+        let other = rain.replace("<event>Rain</event>", "<event>Other</event>");
+        apply(resolved_from(OTHER, "d9", 30, Some(other)), at(30));
+        assert_eq!(event_of(&src, "A").as_deref(), Some("Rain"));
+        assert_eq!(
+            src.index_len(),
+            1,
+            "another centre's data_id is not indexed"
+        );
+        src.assert_index_consistent();
+
+        let revised = rain.replace("<event>Rain</event>", "<event>Heavy rain</event>");
+        apply(resolved_from(OWN, "d2", 10, Some(revised)), at(31));
+        assert_eq!(event_of(&src, "A").as_deref(), Some("Heavy rain"));
+        apply(resolved_from(OWN, "d2", 40, None), at(40));
+        assert_eq!(src.len(), 0);
+        src.assert_index_consistent();
+    }
+
+    /// An Update/Cancel withdraws only messages held from its own centre,
+    /// and its tombstone binds only that centre's later notifications.
+    #[test]
+    fn references_withdraw_only_messages_held_from_the_same_centre() {
+        let src = Wis2CapSource::new(cfg());
+        let far = "2026-09-13T00:00:00+00:00";
+        let apply = |r, now| src.apply_with_hint(r, None, "t", now);
+        let cancel = |reference: &str| {
+            cap_xml(
+                "C",
+                "Cancel",
+                &format!("t@x,{reference},2026-09-12T10:00:00+00:00"),
+                far,
+            )
+        };
+        apply(
+            resolved_from(OWN, "d1", 0, Some(cap_xml("A", "Alert", "", far))),
+            at(0),
+        );
+        apply(resolved_from(OTHER, "d2", 10, Some(cancel("A"))), at(10));
+        assert_eq!(src.len(), 1, "another centre's Cancel leaves the alert");
+        assert_eq!(src.stats.superseded.load(Ordering::Relaxed), 0);
+        // Another centre's Cancel arriving first does not stop the
+        // owner's document either.
+        apply(resolved_from(OTHER, "d3", 10, Some(cancel("B"))), at(11));
+        apply(
+            resolved_from(OWN, "d4", 5, Some(cap_xml("B", "Alert", "", far))),
+            at(12),
+        );
+        assert_eq!(src.len(), 2);
+        // The owner's own Cancel withdraws its alert.
+        apply(resolved_from(OWN, "d5", 20, Some(cancel("A"))), at(20));
+        assert_eq!(src.len(), 1);
+        assert_eq!(src.stats.superseded.load(Ordering::Relaxed), 1);
+        assert!(event_of(&src, "A").is_none());
+        src.assert_index_consistent();
+    }
+
+    /// A notification stating a `pubtime` past the skew is not applied, so
+    /// it cannot order ahead of the centre's later notifications.
+    #[test]
+    fn a_pubtime_past_the_skew_is_not_applied() {
+        let src = Wis2CapSource::new(cfg());
+        let far = "2026-09-13T00:00:00+00:00";
+        let ahead = ds_wis2::notification::MAX_PUBTIME_SKEW.num_seconds() + 1;
+        let apply = |r, now| src.apply_with_hint(r, None, "t", now);
+        apply(
+            resolved_from(OWN, "d1", ahead, Some(cap_xml("A", "Alert", "", far))),
+            at(0),
+        );
+        assert_eq!(src.len(), 0);
+        apply(
+            resolved_from(OWN, "d1", 0, Some(cap_xml("A", "Alert", "", far))),
+            at(1),
+        );
+        apply(resolved_from(OWN, "d1", 2 + ahead, None), at(1));
+        assert_eq!(src.len(), 1, "a deletion past the skew is not applied");
+        // A revision at the receipt time replaces it as usual.
+        let revised = cap_xml("A", "Alert", "", far)
+            .replace("<event>Rain</event>", "<event>Heavy rain</event>");
+        apply(resolved_from(OWN, "d2", 2, Some(revised)), at(2));
+        assert_eq!(event_of(&src, "A").as_deref(), Some("Heavy rain"));
     }
 
     #[tokio::test]

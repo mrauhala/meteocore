@@ -6,7 +6,10 @@
 //! pipeline under its policy. Every accepted payload is decoded and
 //! ingested exactly like a scanned file; the `(station, time)` rows each
 //! `data_id` produced are remembered for a bounded time so a `rel=deletion`
-//! notification withdraws exactly those rows.
+//! notification withdraws exactly those rows. A `data_id` is scoped to the
+//! topic's centre-id ([`Notification::scoped`]): with several centres in
+//! one collection, a deletion withdraws only the rows its own centre
+//! recorded under that `data_id`.
 //!
 //! Runs from `BufrEngine::poll_loop` on the background runtime — the
 //! pipeline is started here, never in the constructor.
@@ -36,8 +39,8 @@ use crate::decode::{DecodeError, FailureKind};
 use crate::engine::BufrEngine;
 use crate::health::Health;
 
-/// `data_id` → rows it produced, remembered for deletions. Bounded by
-/// count (a global feed is ~10 messages/s; 200 k ≈ 5 h).
+/// Centre-scoped `data_id` → rows it produced, remembered for deletions.
+/// Bounded by count (a global feed is ~10 messages/s; 200 k ≈ 5 h).
 const MAX_REMEMBERED: usize = 200_000;
 /// Back-off between attempts to (re)start the broker pipeline after it
 /// failed to start or ended on its own.
@@ -89,12 +92,15 @@ pub struct Wis2Source {
 }
 
 /// Which `(station, time)` rows each `data_id` is responsible for, so a
-/// `rel=deletion` withdraws exactly those. The store keys rows by
-/// `(station, time)` alone and a second `data_id` re-producing a key (an
-/// overlapping bulletin, a correction re-issued under a new id) replaces
-/// the row — so ownership is tracked per key and moves to the latest
-/// producer: deleting the earlier, now-stale `data_id` leaves the live row
-/// alone. Invariant: `owner[k] == d` ⇔ `k ∈ by_data_id[d]`.
+/// `rel=deletion` withdraws exactly those. Every `data_id` here is scoped
+/// to its notification's centre-id (`<centre>/<data_id>`,
+/// [`Notification::scoped`]), so one centre's deletion never names another
+/// centre's entry. The store keys rows by `(station, time)` alone and a
+/// second `data_id` re-producing a key (an overlapping bulletin, a
+/// correction re-issued under a new id, another centre reporting the same
+/// station) replaces the row — so ownership is tracked per key and moves to
+/// the latest producer: deleting the earlier, now-stale `data_id` leaves
+/// the live row alone. Invariant: `owner[k] == d` ⇔ `k ∈ by_data_id[d]`.
 #[derive(Default)]
 struct Produced {
     by_data_id: HashMap<String, Vec<(String, DateTime<Utc>)>>,
@@ -436,8 +442,11 @@ impl Wis2Source {
     pub(crate) fn apply(&self, engine: &BufrEngine, r: Resolved) {
         let n = r.notification;
         self.records.learn(engine.collection_id(), &n);
+        // The deletion index's key: a deletion acts only on what the same
+        // centre recorded under its data_id.
+        let data_id = n.scoped(&n.data_id);
         let Some(payload) = r.payload else {
-            self.delete(engine, &n.data_id);
+            self.delete(engine, &data_id);
             return;
         };
         engine.health.files_total.fetch_add(1, Ordering::Relaxed);
@@ -461,10 +470,11 @@ impl Wis2Source {
         if keys.is_empty() {
             return;
         }
-        self.record_produced(n.data_id, keys);
+        self.record_produced(data_id, keys);
     }
 
-    /// Remember the rows `data_id` produced, for its deletion.
+    /// Remember the rows `data_id` (centre-scoped) produced, for its
+    /// deletion.
     pub(crate) fn record_produced(&self, data_id: String, keys: Vec<(String, DateTime<Utc>)>) {
         let mut produced = self.produced.lock().unwrap_or_else(|e| e.into_inner());
         produced.record(data_id, keys);
@@ -598,11 +608,17 @@ mod tests {
     }
 
     fn resolved(data_id: &str, bytes: Option<Vec<u8>>) -> Resolved {
+        resolved_from("se-smhi", data_id, bytes)
+    }
+
+    /// [`resolved`] on `centre`'s topic.
+    fn resolved_from(centre: &str, data_id: &str, bytes: Option<Vec<u8>>) -> Resolved {
         Resolved {
             notification: Notification {
-                topic: "cache/a/wis2/se-smhi/data/core/weather/surface-based-observations/synop"
-                    .into(),
-                centre_id: Some("se-smhi".into()),
+                topic: format!(
+                    "cache/a/wis2/{centre}/data/core/weather/surface-based-observations/synop"
+                ),
+                centre_id: Some(centre.into()),
                 id: format!("id-{data_id}"),
                 data_id: data_id.into(),
                 pubtime: Utc::now(),
@@ -788,23 +804,24 @@ mod tests {
             panic!()
         };
         let smhi = fixture("synop_se-smhi_20260912T0800Z.bufr");
-        src.apply(&e, resolved("se-smhi/first", Some(smhi.clone())));
-        src.apply(&e, resolved("se-smhi/second", Some(smhi.clone())));
+        src.apply(&e, resolved("first", Some(smhi.clone())));
+        src.apply(&e, resolved("second", Some(smhi.clone())));
         e.snapshot_if_dirty();
         assert_eq!(e.get_locations().unwrap().len(), 1);
         {
+            // Keyed by the centre-scoped data_id.
             let p = src.produced.lock().unwrap();
             assert!(p.by_data_id["se-smhi/first"].is_empty());
             assert_eq!(p.by_data_id["se-smhi/second"].len(), 1);
         }
-        src.apply(&e, resolved("se-smhi/first", None));
+        src.apply(&e, resolved("first", None));
         e.snapshot_if_dirty();
         assert_eq!(
             e.get_locations().unwrap().len(),
             1,
             "the live row belongs to 'second'"
         );
-        src.apply(&e, resolved("se-smhi/second", None));
+        src.apply(&e, resolved("second", None));
         e.snapshot_if_dirty();
         assert_eq!(e.get_locations().unwrap().len(), 0);
         assert!(src.produced.lock().unwrap().owner.is_empty());
@@ -818,6 +835,47 @@ mod tests {
         assert_eq!(e.get_locations().unwrap().len(), 0);
         src.apply(&e, resolved("a", None));
         assert!(src.produced.lock().unwrap().by_data_id.is_empty());
+    }
+
+    /// Several centres feed one collection: a deletion withdraws only the
+    /// rows its own centre recorded under that `data_id`, however the other
+    /// centre's notification names it.
+    #[test]
+    fn a_deletion_withdraws_only_what_its_own_centre_recorded() {
+        let e = engine();
+        let Source::Wis2(src) = e.source() else {
+            panic!()
+        };
+        let smhi = fixture("synop_se-smhi_20260912T0800Z.bufr");
+        src.apply(&e, resolved_from("se-smhi", "obs/a", Some(smhi.clone())));
+        e.snapshot_if_dirty();
+        assert_eq!(e.get_locations().unwrap().len(), 1);
+
+        src.apply(&e, resolved_from("fi-fmi", "obs/a", None));
+        e.snapshot_if_dirty();
+        assert_eq!(
+            e.get_locations().unwrap().len(),
+            1,
+            "another centre's deletion of the data_id leaves the row"
+        );
+        assert_eq!(src.produced.lock().unwrap().len(), 1);
+
+        src.apply(&e, resolved_from("se-smhi", "obs/a", None));
+        e.snapshot_if_dirty();
+        assert_eq!(e.get_locations().unwrap().len(), 0);
+        assert!(src.produced.lock().unwrap().by_data_id.is_empty());
+
+        // A second centre reporting the same (station, time) takes the row
+        // over, as a second data_id does: the first centre's deletion then
+        // leaves it, the owner's removes it.
+        src.apply(&e, resolved_from("se-smhi", "obs/a", Some(smhi.clone())));
+        src.apply(&e, resolved_from("fi-fmi", "obs/b", Some(smhi)));
+        src.apply(&e, resolved_from("se-smhi", "obs/a", None));
+        e.snapshot_if_dirty();
+        assert_eq!(e.get_locations().unwrap().len(), 1);
+        src.apply(&e, resolved_from("fi-fmi", "obs/b", None));
+        e.snapshot_if_dirty();
+        assert_eq!(e.get_locations().unwrap().len(), 0);
     }
 
     #[test]

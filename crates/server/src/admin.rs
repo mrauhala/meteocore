@@ -1359,7 +1359,7 @@ static WIS2_MESSAGES_DROPPED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     pg_int_counter(
         "wis2_messages_dropped_total",
         "WIS2 notifications dropped before reaching the engine, by reason \
-         (parse, duplicate, policy, integrity, size, download, decode)",
+         (parse, duplicate, policy, integrity, size, download, decode, pubtime)",
         &["collection", "reason"],
     )
 });
@@ -1539,9 +1539,15 @@ static BUFR_DECODE_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+/// WIS2 drop reasons, each its own counter.
+const WIS2_DROPS: usize = ds_wis2::DropReason::ALL.len();
+/// The `wis2_*` counters kept per collection: received, the drop reasons,
+/// reconnects, downloads, download failures, integrity unverified.
+const WIS2_COUNTERS: usize = WIS2_DROPS + 5;
+
 /// Emit the `wis2_*` series for one collection from a pipeline snapshot.
 fn scrape_wis2_status(
-    last: &mut HashMap<String, [u64; 12]>,
+    last: &mut HashMap<String, [u64; WIS2_COUNTERS]>,
     cid: &str,
     snap: &ds_wis2::StatusSnapshot,
 ) {
@@ -1564,13 +1570,14 @@ fn scrape_wis2_status(
             .with_label_values(&[cid])
             .set(lag as f64);
     }
-    let mut cur = [0u64; 12];
+    const AFTER: usize = 1 + WIS2_DROPS;
+    let mut cur = [0u64; WIS2_COUNTERS];
     cur[0] = snap.messages_received_total;
-    cur[1..8].copy_from_slice(&snap.dropped_total);
-    cur[8] = snap.reconnects_total;
-    cur[9] = snap.downloads_total;
-    cur[10] = snap.download_failures_total;
-    cur[11] = snap.integrity_unverified_total;
+    cur[1..AFTER].copy_from_slice(&snap.dropped_total);
+    cur[AFTER] = snap.reconnects_total;
+    cur[AFTER + 1] = snap.downloads_total;
+    cur[AFTER + 2] = snap.download_failures_total;
+    cur[AFTER + 3] = snap.integrity_unverified_total;
     let d = delta_counts(last, cid, cur);
     WIS2_MESSAGES_RECEIVED_TOTAL
         .with_label_values(&[cid])
@@ -1580,14 +1587,18 @@ fn scrape_wis2_status(
             .with_label_values(&[cid, reason.label()])
             .inc_by(d[1 + i]);
     }
-    WIS2_RECONNECTS_TOTAL.with_label_values(&[cid]).inc_by(d[8]);
-    WIS2_DOWNLOADS_TOTAL.with_label_values(&[cid]).inc_by(d[9]);
+    WIS2_RECONNECTS_TOTAL
+        .with_label_values(&[cid])
+        .inc_by(d[AFTER]);
+    WIS2_DOWNLOADS_TOTAL
+        .with_label_values(&[cid])
+        .inc_by(d[AFTER + 1]);
     WIS2_DOWNLOAD_FAILURES_TOTAL
         .with_label_values(&[cid])
-        .inc_by(d[10]);
+        .inc_by(d[AFTER + 2]);
     WIS2_INTEGRITY_UNVERIFIED_TOTAL
         .with_label_values(&[cid])
-        .inc_by(d[11]);
+        .inc_by(d[AFTER + 3]);
 }
 
 /// Increments to apply for a fixed set of per-collection counters read from
@@ -2281,9 +2292,10 @@ struct CacheCounterState {
     /// Nowcast per-collection fixed-lead pair counts `[scored, no_analysis,
     /// grid_mismatch]` per lead (#648), same scheme.
     nowcast_leads: HashMap<String, Vec<[u64; 3]>>,
-    /// WIS2 pipeline counters per collection (received, 7 drop reasons,
-    /// reconnects, downloads, download failures, integrity unverified).
-    wis2: HashMap<String, [u64; 12]>,
+    /// WIS2 pipeline counters per collection (received, one per drop
+    /// reason, reconnects, downloads, download failures, integrity
+    /// unverified).
+    wis2: HashMap<String, [u64; WIS2_COUNTERS]>,
     /// CAP engine counters per collection (superseded, wis2 ingested,
     /// rejected, deletions, hints attached, hints rejected, evicted,
     /// evicted valid).
