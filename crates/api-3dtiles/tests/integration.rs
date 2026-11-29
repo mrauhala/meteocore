@@ -1754,9 +1754,14 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     }
     assert!(engine.voxel_reads().is_empty());
     assert_eq!(pool.available_permits(), 1);
-    // The next request computes. The render queue is process-wide, so the
-    // waiters of tests running alongside can fill it for a moment: a busy
-    // answer is retried, a bounded number of times.
+    // The next request computes. On a paused clock the runtime would jump
+    // to the next timer, the request's deadline, whenever it idles waiting
+    // on the blocking computation, so a slow runner could answer 503 after
+    // computing; let real time run from here. The render queue is
+    // process-wide, so the waiters of tests running alongside can still fill
+    // it for a moment: a busy answer, which computes nothing, is retried a
+    // bounded number of times.
+    tokio::time::resume();
     let mut status = StatusCode::SERVICE_UNAVAILABLE;
     for _ in 0..50 {
         status = get_on(&app, uri).await.0;
