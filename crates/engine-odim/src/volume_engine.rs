@@ -14472,10 +14472,10 @@ mod tests {
         assert_eq!(scan().volumes, 2);
         let downloaded = store.bytes_read();
         assert_eq!(downloaded, 5 * COLD_BATCH.len() as u64, "each read once");
-        // A read is two store calls: the size check's HEAD and the GET.
+        // A read is one store call: the GET, which carries the size check.
         let calls = |key: &String| counted.gets(key);
         let after_first: Vec<usize> = keys.iter().map(calls).collect();
-        assert_eq!(after_first, [2; 5]);
+        assert_eq!(after_first, [1; 5]);
         for _ in 0..3 {
             assert_eq!(scan().volumes, 2);
         }
@@ -14833,9 +14833,9 @@ mod tests {
             .for_each(|key| rig.counted.forbid(key, true));
         assert!(rig.scan().is_empty(), "as a scan reading everything finds");
         assert_eq!(rig.remembered(), 5, "nothing forgotten");
-        // The HEAD that the failing store refuses, of the newest alone.
+        // The GET that the failing store refuses, of the newest alone.
         assert_eq!(rig.calls(&keys), read_all + 1);
-        assert_eq!(rig.counted.gets(&keys[4]), 2 + 1);
+        assert_eq!(rig.counted.gets(&keys[4]), 1 + 1);
         assert_eq!(rig.cache.counts.snapshot(0, 0).read_failures, 1);
 
         // The store recovers: one file read, and the catalog is whole again.
@@ -14844,11 +14844,7 @@ mod tests {
             .for_each(|key| rig.counted.forbid(key, false));
         assert_eq!(rig.scan(), [keys[4].clone()]);
         assert_eq!(rig.remembered(), 4);
-        assert_eq!(
-            rig.calls(&keys),
-            read_all + 1 + 2,
-            "HEAD and GET of that one"
-        );
+        assert_eq!(rig.calls(&keys), read_all + 1 + 1, "the GET of that one");
         assert_eq!(rig.cache.counts.snapshot(0, 0).parsed, 7);
     }
 
