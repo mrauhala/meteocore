@@ -1754,8 +1754,17 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     }
     assert!(engine.voxel_reads().is_empty());
     assert_eq!(pool.available_permits(), 1);
-    // The next request computes.
-    let (status, _, _) = get_on(&app, uri).await;
+    // The next request computes. The render queue is process-wide, so the
+    // waiters of tests running alongside can fill it for a moment: a busy
+    // answer is retried, a bounded number of times.
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..50 {
+        status = get_on(&app, uri).await.0;
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert_eq!(status, StatusCode::OK);
     assert_eq!(engine.voxel_reads().len(), 1);
 }
