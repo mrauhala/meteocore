@@ -841,9 +841,10 @@ fn fetch_file_bytes<'a>(
             file_fetches::record(file_id);
             use ds_storage::object_store::path::Path as ObjectPath;
             let object = ObjectPath::from(file_id);
+            let cap = Some(MAX_REMOTE_FILE_SIZE);
             let bytes = match handle {
-                Some(h) => store.get_or_refusal_on(&object, h),
-                None => store.get_or_refusal(&object),
+                Some(h) => store.get_or_refusal_on(&object, cap, h),
+                None => store.get_or_refusal(&object, cap),
             };
             Ok((classify_remote_read(&cache_id, file_id, bytes)?, None))
         }
@@ -1088,7 +1089,7 @@ fn start_get(
     #[cfg(test)]
     file_fetches::record(file_id);
     let object = ds_storage::object_store::path::Path::from(file_id);
-    store.start_get_or_refusal(&object, runtime)
+    store.start_get_or_refusal(&object, Some(MAX_REMOTE_FILE_SIZE), runtime)
 }
 
 /// A remote whole-file read as the pixel reader sees it (#993, #1046): a

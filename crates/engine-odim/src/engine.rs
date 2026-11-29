@@ -469,7 +469,10 @@ fn file_size(location: &Location) -> Result<u64, FetchError> {
 }
 
 /// The bytes of the ODIM file at `location`, without the `head` of
-/// [`fetch_bytes`]: for a caller that took the size with [`file_size`].
+/// [`fetch_bytes`]: for a caller that took the size with [`file_size`]. A
+/// remote GET advertising more than
+/// [`crate::catalog::MAX_REMOTE_FILE_SIZE`] is refused before its body is
+/// read, whatever the `head` said.
 fn read_bytes(location: &Location) -> Result<Bytes, FetchError> {
     use ds_storage::ReadAnswer;
     match location {
@@ -478,7 +481,7 @@ fn read_bytes(location: &Location) -> Result<Bytes, FetchError> {
             .map_err(|e| local_read_error(path, e)),
         Location::Remote { store, key } => {
             let object = ds_storage::object_store::path::Path::from(key.as_str());
-            match store.get_or_refusal(&object) {
+            match store.get_or_refusal(&object, Some(crate::catalog::MAX_REMOTE_FILE_SIZE)) {
                 Ok(ReadAnswer::Read(bytes)) => Ok(bytes),
                 Ok(ReadAnswer::Refused(refusal)) => Err(refused(key, refusal)),
                 Err(source) => Err(FetchError::Failed {

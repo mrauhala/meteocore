@@ -409,15 +409,28 @@ impl DataStore {
         path: &ObjectPath,
         budget: FetchBudget,
     ) -> Result<Bytes, DataServerError> {
-        let result = self.block_on_with(None, budget, Some(path), self.whole(path))?;
+        let result = self.block_on_result(None, budget, Some(path), self.whole(path, None))?;
         self.bytes_read
             .fetch_add(result.len() as u64, Ordering::Relaxed);
         Ok(result)
     }
 
-    /// The whole object at `path`, body included.
-    async fn whole(&self, path: &ObjectPath) -> Result<Bytes, object_store::Error> {
-        self.inner.get(path).await?.bytes().await
+    /// The whole object at `path`, body included, in one buffer of the size
+    /// its GET advertises, reserved fallibly: a GET advertising more than
+    /// `max_bytes` is refused before any of its body is read, and a body
+    /// running past what it advertised is refused before the buffer grows
+    /// ([`admitted::collect_whole`]).
+    async fn whole(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<Bytes, DataServerError> {
+        let result = self
+            .inner
+            .get(path)
+            .await
+            .map_err(|e| DataServerError::from(StorageError::from(e)))?;
+        admitted::collect_whole(path, result, max_bytes).await
     }
 
     /// Get a byte range from an object, under [`FetchBudget::Request`].
@@ -692,11 +705,11 @@ impl DataStore {
         path: &ObjectPath,
         handle: &tokio::runtime::Handle,
     ) -> Result<Bytes, DataServerError> {
-        let result = self.block_on_with(
+        let result = self.block_on_result(
             Some(handle),
             FetchBudget::Request,
             Some(path),
-            self.whole(path),
+            self.whole(path, None),
         )?;
         self.bytes_read
             .fetch_add(result.len() as u64, Ordering::Relaxed);
@@ -748,11 +761,11 @@ impl DataStore {
     /// (an unwritten chunk, an optional metadata file) as "use the fill value"
     /// / "not present", so the engine needs this distinction.
     pub fn get_opt(&self, path: &ObjectPath) -> Result<Option<Bytes>, DataServerError> {
-        self.block_on_with(None, FetchBudget::Request, Some(path), async {
+        self.block_on_result(None, FetchBudget::Request, Some(path), async {
             let bytes = match self.inner.get(path).await {
-                Ok(res) => res.bytes().await?,
+                Ok(res) => admitted::collect_whole(path, res, None).await?,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) => return Err(StorageError::from(e).into()),
             };
             self.bytes_read
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -769,12 +782,20 @@ impl DataStore {
     /// so a caller tells "the object is gone" or "it is not ours to read"
     /// from "this read failed" without matching error strings. Under
     /// [`FetchBudget::Request`].
-    pub fn get_or_refusal(&self, path: &ObjectPath) -> Result<ReadAnswer, DataServerError> {
-        self.block_on_with(
+    ///
+    /// With `max_bytes`, an object whose GET advertises more is an `Err`
+    /// before any of its body is read, as in [`Self::get_many`]: the cap
+    /// holds whatever an earlier HEAD or listing said.
+    pub fn get_or_refusal(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<ReadAnswer, DataServerError> {
+        self.block_on_result(
             None,
             FetchBudget::Request,
             Some(path),
-            self.whole_or_refusal(path),
+            self.whole_or_refusal(path, max_bytes),
         )
     }
 
@@ -783,22 +804,29 @@ impl DataStore {
     pub fn get_or_refusal_on(
         &self,
         path: &ObjectPath,
+        max_bytes: Option<u64>,
         handle: &tokio::runtime::Handle,
     ) -> Result<ReadAnswer, DataServerError> {
-        self.block_on_with(
+        self.block_on_result(
             Some(handle),
             FetchBudget::Request,
             Some(path),
-            self.whole_or_refusal(path),
+            self.whole_or_refusal(path, max_bytes),
         )
     }
 
-    /// The whole object at `path`, or the store's lasting refusal; counted
-    /// in [`Self::bytes_read`].
-    async fn whole_or_refusal(&self, path: &ObjectPath) -> Result<ReadAnswer, object_store::Error> {
+    /// The whole object at `path`, read as [`Self::whole`] reads it, or the
+    /// store's lasting refusal; counted in [`Self::bytes_read`].
+    async fn whole_or_refusal(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<ReadAnswer, DataServerError> {
         let bytes = match self.inner.get(path).await {
-            Ok(res) => res.bytes().await?,
-            Err(e) => return refusal_or(e),
+            Ok(res) => admitted::collect_whole(path, res, max_bytes).await?,
+            Err(e) => {
+                return refusal_or(e).map_err(|e| DataServerError::from(StorageError::from(e)))
+            }
         };
         self.bytes_read
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -825,13 +853,16 @@ impl DataStore {
     /// `handle` must be a multi-thread runtime: a current-thread runtime
     /// runs the task only while something drives it, so the reads would not
     /// progress while the caller works.
+    ///
+    /// `max_bytes` caps the object as in [`Self::get_or_refusal`].
     pub fn start_get_or_refusal(
         &self,
         path: &ObjectPath,
+        max_bytes: Option<u64>,
         handle: &tokio::runtime::Handle,
     ) -> PendingGet {
-        self.start(path, handle, |store, object| async move {
-            store.whole_or_refusal(&object).await
+        self.start(path, handle, move |store, object| async move {
+            store.whole_or_refusal(&object, max_bytes).await
         })
     }
 
@@ -852,7 +883,10 @@ impl DataStore {
     ) -> PendingGet<Vec<Bytes>> {
         let ranges: Vec<Range<u64>> = ranges.iter().cloned().map(to_u64).collect();
         self.start(path, handle, |store, object| async move {
-            store.ranges_or_refusal(&object, &ranges).await
+            store
+                .ranges_or_refusal(&object, &ranges)
+                .await
+                .map_err(|e| DataServerError::from(StorageError::from(e)))
         })
     }
 
@@ -866,9 +900,7 @@ impl DataStore {
     ) -> PendingGet<T>
     where
         T: Clone + Send + Sync + 'static,
-        F: std::future::Future<Output = Result<ReadAnswer<T>, object_store::Error>>
-            + Send
-            + 'static,
+        F: std::future::Future<Output = Result<ReadAnswer<T>, DataServerError>> + Send + 'static,
     {
         use futures::FutureExt;
         debug_assert_eq!(
@@ -884,13 +916,8 @@ impl DataStore {
         }
         let read = read(self.clone(), path.clone());
         let object = path.clone();
-        let task = handle.spawn(async move {
-            within(FetchBudget::Request, None, Some(&object), async move {
-                read.await
-                    .map_err(|e| DataServerError::from(StorageError::from(e)))
-            })
-            .await
-        });
+        let task = handle
+            .spawn(async move { within(FetchBudget::Request, None, Some(&object), read).await });
         let abort = task.abort_handle();
         let result = async move {
             match task.await {
@@ -931,9 +958,12 @@ impl DataStore {
     /// `concurrency` bounds in-flight requests (`buffer_unordered`), which
     /// also bounds peak memory to ~`concurrency × object size` — so call
     /// this with a bounded batch (a chunk), not thousands of paths at once.
-    /// When `max_bytes` is set, each object's size is checked with `head`
-    /// before `get`, so an object that grew past the cap isn't pulled into
-    /// memory.
+    /// When `max_bytes` is set, it caps each object's GET itself: one that
+    /// advertises more is that slot's `Err` before any of its body is read,
+    /// so an object that grew past the cap since it was listed, or whose
+    /// GET and HEAD disagree, isn't pulled into memory. Every body is read
+    /// as [`Self::get`] reads it, into a buffer of its advertised size
+    /// reserved fallibly and never grown past it.
     ///
     /// Drives the whole batch on ONE bridge call, so — like every other
     /// [`DataStore`] method — it is safe at startup and on a multi-thread
@@ -996,26 +1026,9 @@ impl DataStore {
         use futures::StreamExt;
 
         let conc = concurrency.max(1);
-        let inner = &self.inner;
         let mut results: Vec<(usize, Result<Bytes, DataServerError>)> =
             futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
-                let fetch = async {
-                    if let Some(cap) = max_bytes {
-                        let meta = inner
-                            .head(p)
-                            .await
-                            .map_err(|e| DataServerError::from(StorageError::from(e)))?;
-                        if meta.size > cap {
-                            return Err(DataServerError::Storage(format!(
-                                "object `{p}` is {} bytes — exceeds the {cap}-byte limit",
-                                meta.size
-                            )));
-                        }
-                    }
-                    self.whole(p)
-                        .await
-                        .map_err(|e| DataServerError::from(StorageError::from(e)))
-                };
+                let fetch = self.whole(p, max_bytes);
                 let r = match tokio::time::timeout(budget.timeout(), fetch).await {
                     Ok(r) => r,
                     Err(_) => Err(DataServerError::Storage(format!(
@@ -2528,9 +2541,12 @@ mod deadline_tests {
             ObjectPath::from("forbidden.h5"),
             ObjectPath::from("failing.h5"),
         );
-        assert_eq!(read(store.get_or_refusal(&present).unwrap()), &b"data"[..]);
         assert_eq!(
-            store.get_or_refusal(&forbidden).unwrap(),
+            read(store.get_or_refusal(&present, None).unwrap()),
+            &b"data"[..]
+        );
+        assert_eq!(
+            store.get_or_refusal(&forbidden, None).unwrap(),
             ReadAnswer::Refused(RangeRefusal::Forbidden)
         );
         assert_eq!(
@@ -2540,7 +2556,7 @@ mod deadline_tests {
             ReadAnswer::Refused(RangeRefusal::Forbidden)
         );
         assert!(matches!(
-            store.get_or_refusal(&failing),
+            store.get_or_refusal(&failing, None),
             Err(DataServerError::Storage(_))
         ));
         assert!(
@@ -2550,21 +2566,21 @@ mod deadline_tests {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             assert_eq!(
-                store.get_or_refusal_on(&missing, &handle).unwrap(),
+                store.get_or_refusal_on(&missing, None, &handle).unwrap(),
                 ReadAnswer::Refused(RangeRefusal::NotFound)
             );
             assert_eq!(
-                store.get_or_refusal_on(&forbidden, &handle).unwrap(),
+                store.get_or_refusal_on(&forbidden, None, &handle).unwrap(),
                 ReadAnswer::Refused(RangeRefusal::Forbidden)
             );
             assert_eq!(
-                read(store.get_or_refusal_on(&present, &handle).unwrap()),
+                read(store.get_or_refusal_on(&present, None, &handle).unwrap()),
                 &b"data"[..]
             );
             let _scope = ds_core::deadline::enter(Some(std::time::Instant::now()));
             for path in [&missing, &present, &forbidden] {
                 assert!(matches!(
-                    store.get_or_refusal_on(path, &handle),
+                    store.get_or_refusal_on(path, None, &handle),
                     Err(DataServerError::DeadlineExceeded)
                 ));
             }
@@ -2643,7 +2659,8 @@ mod deadline_tests {
         let handle = tokio::runtime::Handle::current();
         let on_worker = (store.clone(), handle.clone());
         tokio::task::spawn_blocking(move || {
-            let start = |key: &str| store.start_get_or_refusal(&ObjectPath::from(key), &handle);
+            let start =
+                |key: &str| store.start_get_or_refusal(&ObjectPath::from(key), None, &handle);
             let reads: Vec<_> = ["a", "b", "c", "missing", "failing", "forbidden"]
                 .into_iter()
                 .map(start)
@@ -2730,7 +2747,7 @@ mod deadline_tests {
         let (store, handle) = on_worker;
         let collected = tokio::spawn(async move {
             store
-                .start_get_or_refusal(&ObjectPath::from("b"), &handle)
+                .start_get_or_refusal(&ObjectPath::from("b"), None, &handle)
                 .wait(None)
         });
         assert!(matches!(collected.await.unwrap(), Ok(ReadAnswer::Read(_))));

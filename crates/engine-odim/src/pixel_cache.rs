@@ -683,7 +683,7 @@ mod tests {
         let start = || {
             starts.fetch_add(1, Ordering::Relaxed);
             let object = ds_storage::object_store::path::Path::from("volume");
-            store.start_get_or_refusal(&object, runtime.handle())
+            store.start_get_or_refusal(&object, None, runtime.handle())
         };
         let cache = PixelCache::new(1);
         let first = cache.join_or_start_read("volume", start);
