@@ -388,6 +388,13 @@ memory. Things that differ from the pull sources:
   path costs nothing extra; `Combine::Max` keeps the pixels independent of
   drawing order either way. Never cut the candidates in storage order:
   that leaves out an arbitrary set, possibly a valid Extreme warning.
+- **Deadline.** `render` checks `ds_core::deadline` before it projects each
+  area (each world copy drawn), and `fill_polygon` checks it every
+  `DEADLINE_CHECK_ROWS` (16) rows of a fill. Past it the render is
+  `Err(DeadlineExceeded)`, a 503, never a partly drawn `Ok` tile, which the
+  no-TTL caches would keep. The fill's active-edge sweep tests each edge
+  only on the rows it spans in view, so a fill costs its edges plus the
+  crossings it draws.
 - Style: the `cap_severity` builtin colormap (grey→green→yellow→orange→red
   with alpha; codes sit exactly on the 0–4 stops — no inter-code blending).
   Set `[wms] colormap = "cap_severity"`.

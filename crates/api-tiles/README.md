@@ -22,7 +22,9 @@ rendered on demand by the collection's engine, then cached.
   white in JPEG).
 - **Vector tiles**: the box becomes a `FeatureQuery` on the collection's
   `FeatureEngine`. `ds-mvt` encodes the features into one layer named after
-  the collection id (extent 4096), with every feature property.
+  the collection id (extent 4096), with every feature property. The layer's
+  key and value tables are interned per tile, so the encode is linear in its
+  features and tags.
 - Before building the cache key, the handler asks the engine which time step
   and model run it will render, so "latest" and a time not yet arrived are
   cached under the step actually rendered.
@@ -34,6 +36,8 @@ rendered on demand by the collection's engine, then cached.
   gzipped tile.
 - Rendering and MVT encoding run through `ds-executor`, on render slots and a
   deadline shared with WMS and Maps; map tiles also reserve output memory.
+  The MVT encode checks the deadline every 32 features and stops with the
+  503 a render past it answers.
 - `TilesState` (swapped on reload) holds the map and feature engine registries
   for both the per-API `router` and the shared root's `TilesBlock`.
 
