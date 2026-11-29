@@ -195,10 +195,11 @@ fn load_feed(
     // Both index and document fetches use ds-storage's no-redirect HTTP
     // connector. The entry allowlist below validates linked request URLs;
     // redirects cannot bypass that boundary (#431).
-    // Fetch the index through the size-guarded path (HEAD-checks the body
-    // against MAX_DOC_BYTES before pulling it into memory), so an oversized or
-    // malicious feed can't exhaust the heap before a post-hoc length check —
-    // the same cap the entry fetches use.
+    // Fetch the index through the size-guarded path (the GET's advertised
+    // size is checked against MAX_DOC_BYTES before any of its body is
+    // buffered, and the body may not run past it), so an oversized feed
+    // can't grow the heap before a post-hoc length check — the same cap the
+    // entry fetches use.
     let index_bytes = match index_store
         .get_many(std::slice::from_ref(index_path), 1, Some(MAX_DOC_BYTES))?
         .into_iter()
@@ -306,7 +307,7 @@ fn load_feed(
         }
     }
     // Rare query-bearing links: fetch individually through the size-guarded
-    // `get_many` (HEAD-checks the body against MAX_DOC_BYTES before pulling it),
+    // `get_many` (caps the GET at MAX_DOC_BYTES before buffering its body),
     // still bounded by the entry count cap.
     for u in with_query {
         let fetched = build_http_store(u.as_str()).and_then(|(store, path)| {

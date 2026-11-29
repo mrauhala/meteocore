@@ -824,11 +824,12 @@ fn download_whole(
             return files.len() - started * SCAN_READ_CONCURRENCY;
         }
         let paths: Vec<ObjectPath> = group.iter().map(|f| f.object.location.clone()).collect();
-        // Background work, as the header reads are (#1530).
+        // Background work, as the header reads are (#1530). The listing
+        // kept files under the size limit; the cap holds it on the GET too.
         let downloads = match store.clone().for_background().get_many_with_budget(
             &paths,
             SCAN_READ_CONCURRENCY,
-            None,
+            Some(MAX_REMOTE_FILE_SIZE),
             ds_storage::FetchBudget::Background,
         ) {
             Ok(downloads) => downloads,

@@ -81,6 +81,23 @@ A read whose last answer, after all retries, was 429, 502, 503 or 504 is
 rule, for an engine that reads a host by its own HTTP client: GeoTIFF's
 STAC assets (#1523).
 
+# Whole-object reads
+
+Every whole-object read, `get` and its budgeted and `_on` forms, `get_opt`,
+`get_or_refusal` with its `_on` and started forms, and `get_many`, collects
+the body into one buffer of the size its GET advertises. The buffer is
+reserved fallibly before any of the body is read and never grows past that
+size: a size no buffer can hold is the read's `Storage` error, and so is a
+body that runs past its advertised size or ends short of it. A local file is read in one blocking read, as object_store reads it.
+
+`get_many`'s `max_bytes` and the `max_bytes` of the `_or_refusal` reads cap
+the GET itself: a GET advertising more is refused before any of its body is
+read, whatever an earlier HEAD or listing said, and no HEAD is sent for it.
+A caller passes the limit its listings already apply: the ODIM engines
+64 MiB, GeoTIFF's whole downloads 50 MiB, CAP documents 8 MiB, BUFR files
+16 MiB. `get_opt_admitted` collects the same way, after its caller admits
+the advertised size.
+
 # Catalog discovery
 
 `discovery` holds what every engine that polls one file per timestep needs:
