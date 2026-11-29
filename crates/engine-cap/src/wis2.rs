@@ -117,6 +117,9 @@ pub(crate) struct RestoreSummary {
     pub(crate) filtered: usize,
     /// Hints the current `geometry_links` / `bbox_fallback` no longer allow.
     pub(crate) hints_dropped: usize,
+    /// Over the parser's per-document budget (`parser::check_budget`): a
+    /// snapshot an older build wrote may hold one.
+    pub(crate) over_budget: usize,
     pub(crate) tombstones: usize,
 }
 
@@ -375,8 +378,9 @@ impl Wis2CapSource {
 
     /// Replace the accumulator with a restored snapshot (#1000), applying
     /// the current config to it: alerts past validity + grace at `now`
-    /// (expired while the server was down) and those the `status_filter`
-    /// rejects are dropped, so are hints `geometry_links` / `bbox_fallback`
+    /// (expired while the server was down), those the `status_filter`
+    /// rejects and those over the parser's per-document budget are
+    /// dropped, so are hints `geometry_links` / `bbox_fallback`
     /// no longer allow; tombstones are pruned like on every rebuild. The
     /// `data_id` index is rebuilt from the alerts. `max_alerts` applies at
     /// the next rebuild, as always. The warm-up clock and its cause are
@@ -391,6 +395,17 @@ impl Wis2CapSource {
             }
             if self.is_expired(&entry, now) {
                 summary.expired += 1;
+                continue;
+            }
+            // Checked alone, as the parser checks each alert of a document
+            // too, so a restart keeps everything the parser accepted.
+            if let Err(e) = crate::parser::check_budget(std::slice::from_ref(&entry.alert)) {
+                tracing::warn!(
+                    "[{}] cap/wis2: restored alert from {} dropped: {e}",
+                    self.cfg.label,
+                    entry.current_data_id
+                );
+                summary.over_budget += 1;
                 continue;
             }
             for area in entry
@@ -1740,6 +1755,35 @@ mod tests {
             .await;
         assert_eq!(src.len(), 0);
         assert_eq!(src.stats.documents_rejected.load(Ordering::Relaxed), 1);
+    }
+
+    /// A revision over the parser's per-document budget is rejected and
+    /// counted like any document that does not parse; the copy held stays.
+    #[tokio::test]
+    async fn document_over_its_budget_is_rejected_and_counted() {
+        let src = Wis2CapSource::new(cfg());
+        let f = fetcher();
+        let far = "2026-09-13T00:00:00+00:00";
+        src.apply_at(
+            resolved("d1", 0, Some(cap_xml("A", "Alert", "", far))),
+            &f,
+            "t",
+            at(0),
+        )
+        .await;
+        let copied = format!(
+            "<description>{}</description>{}</info>",
+            "x".repeat(16 * 1024),
+            "<area></area>".repeat(1_600)
+        );
+        let revision = cap_xml("A", "Alert", "", far).replace("</info>", &copied);
+        src.apply_at(resolved("d2", 1, Some(revision)), &f, "t", at(1))
+            .await;
+        assert_eq!(src.stats.documents_rejected.load(Ordering::Relaxed), 1);
+        let held = src.snapshot(at(2));
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].infos[0].areas.len(), 1);
+        src.assert_index_consistent();
     }
 
     #[tokio::test]

@@ -202,6 +202,11 @@ MeteoAlarm warnings topic.
   string), 10 000 alerts per document, 50 000 vertices per polygon (a
   larger one is dropped), 256 MiB lookup file. One render draws at most
   50 000 areas, keeping the most severe.
+- Per-document budget: a document is rejected whole, as one that does not
+  parse is, past 10 000 areas, 10 000 polygons and circles, 1 000 000
+  vertices (a circle counts as 65), an identifier or sender over 1 KiB, or
+  when the copies of its alert and info text into every area would exceed
+  both 8 MiB and 32 times its parsed size.
 
 ## Testing
 

@@ -626,6 +626,33 @@ mod tests {
         assert_eq!((s.alerts, s.filtered), (0, 2));
     }
 
+    /// A snapshot an older build wrote may hold an alert the parser now
+    /// rejects as over its per-document budget: it is dropped at restore,
+    /// the rest kept.
+    #[test]
+    fn restore_drops_alerts_over_the_document_budget() {
+        let mut state = populated(true).export();
+        let mut big = state
+            .entries
+            .iter()
+            .find(|e| e.alert.identifier == "B")
+            .unwrap()
+            .clone();
+        big.alert.identifier = "BIG".into();
+        big.current_data_id = "d-big".into();
+        big.alert.infos[0].description = Some("x".repeat(16 * 1024));
+        big.alert.infos[0].areas = vec![crate::parser::CapArea::default(); 1_600];
+        state.entries.push(big);
+        let bytes = encode("coll", state, at(10)).unwrap();
+
+        let restored = Wis2CapSource::new(cfg(true));
+        let s = restored.restore(decode(&bytes, "coll").unwrap().state, at(20));
+        assert_eq!((s.alerts, s.over_budget), (2, 1));
+        let held = restored.snapshot(at(20));
+        assert!(held.iter().all(|a| a.identifier != "BIG"));
+        restored.assert_index_consistent();
+    }
+
     /// Full-precision coordinates (17 significant digits, as a reprojected
     /// or computed outline carries) read back bit for bit: serde_json
     /// guarantees that only with its `float_roundtrip` feature, which this
