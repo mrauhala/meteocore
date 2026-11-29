@@ -14,6 +14,7 @@ pub use engine::PostgisEngine;
 pub use health::{Health, HealthSnapshot, HealthStatus, LiveHealth};
 pub use maps::{resize_strike_window_cache, strike_window_cache_metrics};
 pub use metadata::LocationsCut;
+pub use statement_deadline::MAP_FILL_GRACE;
 pub use station_map::{station_frame_cache_metrics, StationSymbols, NODATA_MARKER};
 
 pub use config::{

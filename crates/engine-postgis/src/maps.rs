@@ -14,11 +14,17 @@
 //! ## DB access contract
 //!
 //! `get_raster_tile` is dispatched inside `spawn_blocking` by every raster
-//! API, where the engine's usual `block_in_place` bridge PANICS (root
-//! CLAUDE.md Critical Rule 7). The window fetch therefore drives the pool
-//! via `Handle::block_on` (valid on a `spawn_blocking` pool thread — the
-//! ODIM PVOL pixel-fetch pattern), falling back to a throwaway
-//! current-thread runtime outside any runtime (unit tests).
+//! API, under the render's request deadline. The window fetch runs through
+//! `statement_deadline::Checkouts::for_fill`, as the station frames do: its
+//! bridge is `block_in_place` over the calling runtime, which runs in place
+//! on a `spawn_blocking` thread (root CLAUDE.md Critical Rule 7), and a
+//! throwaway current-thread runtime outside any runtime (unit tests). The
+//! fetch takes one of the pool key's fan-out permits, then a connection,
+//! waiting for each until the request deadline, and its statement runs at
+//! most [`crate::MAP_FILL_GRACE`] past it, then is canceled and its
+//! connection discarded: a window cannot hold a connection the EDR and
+//! Features collections on the same database need past the render that
+//! asked for it.
 //!
 //! One frame is ONE whole-extent DB fetch, cached: the meta-tile loop calls
 //! `get_raster_tile` up to ~200 times per viewport, so per-tile queries
@@ -47,10 +53,11 @@ use ds_core::map_engine::{MapEngine, OutputCrs, ParameterInfo, RasterInfo, Raste
 use tokio_postgres::Row;
 
 use crate::config::PostgisEngineConfig;
-use crate::engine::PostgisEngine;
+use crate::engine::{fanout_limiter, fanout_width, PostgisEngine};
 use crate::metadata::CollectionMeta;
-use crate::query::{build_events_window, params_as_refs, BuiltQuery, WindowAttrs};
+use crate::query::{build_events_window, BuiltQuery, WindowAttrs};
 use crate::schema::EventsShape;
+use crate::statement_deadline::Checkouts;
 
 /// One strike ready to splat.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -323,46 +330,27 @@ pub fn resize_strike_window_cache(bytes: u64) -> u64 {
     strike_window_cache().set_capacity(bytes)
 }
 
-/// Run one built query on a pooled connection from a `spawn_blocking`
-/// thread. `Handle::block_on` is the ONLY valid bridge there — the engine's
-/// `block_in_place` helper panics off a runtime worker. Outside any runtime
-/// (unit tests) a throwaway current-thread runtime serves.
-fn run_query_from_blocking(
-    pool: &deadpool_postgres::Pool,
-    built: &BuiltQuery,
-) -> Result<Vec<Row>, DataServerError> {
-    block_on_from_blocking(async {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
-        let refs = params_as_refs(&built.params);
-        client
-            .query(&built.sql, &refs)
-            .await
-            .map_err(|e| crate::engine::map_pg_error(e, built))
-    })?
-}
-
-/// Drive `fut` to completion from a `spawn_blocking` thread, the bridge
-/// [`run_query_from_blocking`] and the station-map frame fetch (#1063)
-/// share. `Err` only when no runtime exists and none can be built.
-pub(crate) fn block_on_from_blocking<F: std::future::Future>(
-    fut: F,
-) -> Result<F::Output, DataServerError> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => Ok(handle.block_on(fut)),
-        Err(_) => Ok(tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| DataServerError::Engine(format!("runtime build failed: {e}")))?
-            .block_on(fut)),
-    }
+/// Read one strike window's statement as a map-layer cache fill: one of
+/// the pool key's fan-out permits, then a connection, under the render's
+/// request deadline and [`crate::MAP_FILL_GRACE`] ([`Checkouts::for_fill`]).
+/// The permit keeps the pool's headroom for the EDR and Features
+/// collections on the same database, as the station frames and the EDR
+/// area paths do.
+fn read_window(engine: &PostgisEngine, built: &BuiltQuery) -> Result<Vec<Row>, DataServerError> {
+    let pool = engine.pool();
+    let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(pool));
+    let checkouts = Checkouts::for_fill();
+    checkouts.block_on(async {
+        let _permit = checkouts.permit(&limiter).await?;
+        checkouts.get(pool).await?.rows(built).await
+    })
 }
 
 /// Fetch (or reuse) the strike window `(start, end]` of `key`
 /// ([`window_key`]). Single-flight per key: concurrent meta-tile renders of
-/// one frame share one DB query.
+/// one frame share one DB query, and a render waits for another's read of
+/// its window until its own request deadline, then is `DeadlineExceeded`;
+/// none starts a read past it.
 fn fetch_window(
     engine: &PostgisEngine,
     shape: &EventsShape,
@@ -370,7 +358,7 @@ fn fetch_window(
 ) -> Result<Arc<Vec<Strike>>, DataServerError> {
     engine.require_validated()?;
     let (_, start, end, _) = key;
-    strike_window_cache().get_or_insert_with(&key, || {
+    let fill = || {
         let built = build_events_window(
             shape,
             (start, end),
@@ -378,7 +366,7 @@ fn fetch_window(
             WindowAttrs::Omit,
         )
         .map_err(|e| DataServerError::Engine(format!("build_events_window: {e}")))?;
-        let rows = run_query_from_blocking(engine.pool(), &built)?;
+        let rows = read_window(engine, &built)?;
         let truncated = rows.len() > MAX_WINDOW_STRIKES;
         let mut strikes = Vec::with_capacity(rows.len().min(MAX_WINDOW_STRIKES));
         // Rows arrive newest-first (truncation keeps the newest); take the
@@ -414,6 +402,9 @@ fn fetch_window(
             );
         }
         Ok(Arc::new(strikes))
+    };
+    strike_window_cache().get_or_insert_with_until(&key, ds_core::deadline::current(), fill, || {
+        DataServerError::DeadlineExceeded
     })
 }
 

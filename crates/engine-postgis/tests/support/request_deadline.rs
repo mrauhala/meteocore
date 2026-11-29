@@ -9,7 +9,14 @@
 //! gone within seconds of the answer. A canceled statement that went back
 //! to the pool would leave its backend connected, idle; one that was not
 //! canceled would leave it active until the sleep ends.
+//!
+//! The map layers' cache fills, a station frame and an events window, run
+//! under the render's request deadline too: a statement already running
+//! gets [`MAP_FILL_GRACE`] past it, and a wait for a fan-out permit or a
+//! connection ends at it.
 use super::*;
+use ds_core::map_engine::{MapEngine, OutputCrs, RasterTile};
+use engine_postgis::MAP_FILL_GRACE;
 
 /// The request deadline the engine calls run under.
 const DEADLINE: Duration = Duration::from_millis(1500);
@@ -288,5 +295,176 @@ async fn the_request_deadline_cancels_every_fanout_statement() {
         CoverageResponse::Collection(coverages) => assert_eq!(coverages.len(), 3),
         CoverageResponse::Single(_) => panic!("an area answers a collection"),
     }
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
+/// A map-layer fill whose statement ran at its request deadline: stopped at
+/// the end of the grace after it, not at the deadline and not when the
+/// statement would have ended.
+fn assert_fill_deadline<T: std::fmt::Debug>(result: Result<T, DataServerError>, started: Instant) {
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(DataServerError::DeadlineExceeded)),
+        "{result:?}"
+    );
+    assert!(
+        elapsed >= DEADLINE + MAP_FILL_GRACE,
+        "answered after {elapsed:?}: a running fill has the grace"
+    );
+    assert!(
+        elapsed < DEADLINE + MAP_FILL_GRACE + Duration::from_secs(2),
+        "answered after {elapsed:?}, not at the end of the grace"
+    );
+}
+
+/// `engine`'s map layer at `at` over 0°–2° in 20 × 20 CRS:84 pixels, as the
+/// render executor draws it on its blocking thread.
+fn draw(
+    engine: &PostgisEngine,
+    parameter: Option<&str>,
+    at: DateTime<Utc>,
+) -> Result<RasterTile, DataServerError> {
+    engine.get_raster_tile(
+        [0.0, 0.0, 2.0, 2.0],
+        20,
+        20,
+        Some(at),
+        &OutputCrs::Wgs84,
+        parameter,
+        None,
+        None,
+    )
+}
+
+/// A station frame's read: its one statement, running at the render's
+/// deadline, is stopped at the end of the grace, its backend gone, and the
+/// collection's one fan-out permit and its pool serve the next frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_station_frame_fill_ends_with_the_grace_after_its_render() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc_fill_frame";
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, STATIONS_ABC).await;
+    }
+    let mut cfg = long_config(schema);
+    // A pool of three: one fan-out permit, on a limiter of its own.
+    cfg.pool_size = Some(3);
+    cfg.pool_label = Some("mc-fill-frame".into());
+    // Empty while the refresh reads the temporal extent through the view.
+    let engine = engine("mc-fill-frame", &cfg).await;
+    // Station `a` is slow at `t0`; every station reports 1 two hours before.
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.base
+         SELECT s, '2026-01-01T06:00:00Z'::timestamptz - h * interval '1 hour', 't2m',
+                CASE WHEN h = 0 AND s = 'a' THEN 999 ELSE 1 END
+         FROM unnest(ARRAY['a', 'b', 'c']) AS s, generate_series(0, 2, 2) AS h;",
+    )
+    .await;
+
+    let started = Instant::now();
+    let call = under_deadline({
+        let engine = Arc::clone(&engine);
+        move || draw(&engine, Some("t2m"), t0()).map(drop)
+    });
+    let pids = wait_running(&client, (schema, "obs"), 1, &call).await;
+    assert_fill_deadline(call.await.expect("render task"), started);
+    assert_eq!(
+        pids.len(),
+        1,
+        "the frame's statement ran before the deadline"
+    );
+    wait_gone(&client, &pids).await;
+
+    // The permit and a connection are free: the frame two hours earlier,
+    // whose window holds no slow row, draws under a deadline too.
+    let earlier = t0() - hours(2);
+    let tile = under_deadline(move || draw(&engine, Some("t2m"), earlier))
+        .await
+        .expect("render task")
+        .expect("the next frame draws");
+    assert!(!tile.is_empty(), "the stations are drawn");
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
+/// An events window's read holds one of the pool key's fan-out permits, as
+/// a station frame's does: with one permit, a second frame waits for it
+/// until its own request deadline and starts no statement, while the first
+/// runs into the grace; then the permit and the pool serve the next frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_events_window_fill_holds_a_fanout_permit() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc_fill_events";
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, EVENTS).await;
+    }
+    let mut cfg = events_config(schema);
+    // A pool of three: one fan-out permit, on a limiter of its own.
+    cfg.pool_size = Some(3);
+    cfg.pool_label = Some("mc-fill-events".into());
+    // Empty while the refresh validates the view.
+    let engine = engine("mc-fill-events", &cfg).await;
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.base VALUES
+         (1, '2026-01-10 10:30:00', ST_SetSRID(ST_MakePoint(1, 1), 4326), 999),
+         (2, '2026-01-10 08:30:00', ST_SetSRID(ST_MakePoint(1, 1), 4326), 5);",
+    )
+    .await;
+    let at = |s: &str| -> DateTime<Utc> { s.parse().unwrap() };
+    // One-hour windows: the slow strike's, and one without it.
+    let slow = at("2026-01-10T11:00:00Z");
+    let fast = at("2026-01-10T09:00:00Z");
+
+    let started = Instant::now();
+    let first = under_deadline({
+        let engine = Arc::clone(&engine);
+        move || draw(&engine, None, slow).map(drop)
+    });
+    let pids = wait_running(&client, (schema, "strikes"), 1, &first).await;
+    assert_eq!(pids.len(), 1, "the first window's statement runs");
+
+    let waited = Instant::now();
+    let second = under_deadline({
+        let engine = Arc::clone(&engine);
+        move || draw(&engine, None, fast).map(drop)
+    })
+    .await
+    .expect("render task");
+    let elapsed = waited.elapsed();
+    assert!(
+        matches!(second, Err(DataServerError::DeadlineExceeded)),
+        "{second:?}: the second window waits for the permit the first holds"
+    );
+    assert!(
+        elapsed < DEADLINE + MAP_FILL_GRACE / 2,
+        "answered after {elapsed:?}: a wait for the permit ends at the request deadline"
+    );
+    assert_eq!(
+        running(&client, schema, "strikes").await,
+        pids,
+        "the second window started no statement"
+    );
+
+    assert_fill_deadline(first.await.expect("render task"), started);
+    wait_gone(&client, &pids).await;
+
+    let tile = under_deadline(move || draw(&engine, None, fast))
+        .await
+        .expect("render task")
+        .expect("the next window draws");
+    assert!(!tile.is_empty(), "the strike is drawn");
     exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
 }

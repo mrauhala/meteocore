@@ -109,15 +109,32 @@ Derivation rules (hard-won from production timeouts):
   through `Conn::rows`/`row_opt`, or `Conn::run` for a stream or a
   prepared statement, so the log names it. No deadline: nothing tracked,
   no token taken, the call runs to its end as before. Never add a
-  request-path statement outside `Checkouts`. The map layers' strike-window
-  and station-frame fills (`maps.rs`, `station_map.rs`) stay outside on
-  purpose: other renders join them, and a fill that outlives its render's
-  deadline still serves the retry. A station grid's analysis reads run on
-  its compute pool, without a deadline.
+  request-path statement outside `Checkouts`.
+- **Map-layer cache fills end with their render.** The strike-window and
+  station-frame reads (`maps::read_window`, `station_map::read_frame`) run
+  through `Checkouts::for_fill` on the render's blocking thread, under its
+  request deadline. Each takes one of the pool key's `fanout_limiter`
+  permits (`Checkouts::permit`), then a connection, waiting for each only
+  until the request deadline, so no fill starts a statement past it. A
+  statement already running gets `MAP_FILL_GRACE` (3 s, one default render
+  deadline) more, so a frame read just past the deadline lands in the
+  cache for the 503's retry; then it is stopped, canceled and discarded as
+  a request's is. The render answers at its deadline; the fill holds its
+  render slot, permit and connection at most the grace longer. A frame
+  slower than the deadline plus the grace is never drawn: each retry reads
+  it again and is stopped again. Other renders wait for a fill until their
+  own deadline (`get_or_insert_with_until`, `DeadlineExceeded`). The grace
+  needs a call whose statements run one at a time on one connection (a
+  wait it ends early drops no running statement): never give it to a
+  fan-out. A station grid's analysis reads run on its compute pool, without
+  a deadline.
 - **Per-URL pool** shared across collections on the same
   `(host, port, db, user, sslmode)` tuple; first-caller-wins on size;
-  `HARD_POOL_CAP = 32`. Across incremental reloads (#574) a reused engine
-  keeps its pool, and `PoolRegistry::seed` pre-registers those pools into
+  `HARD_POOL_CAP = 32`. A checkout waits at most `pool::POOL_WAIT_TIMEOUT`
+  (30 s, the longest request deadline) for a free connection; past it the
+  checkout is `ResourceExhausted` (`pool::checkout_error`), so a call
+  without a deadline (the metadata refresh) never waits without bound.
+  Across incremental reloads (#574) a reused engine keeps its pool, and `PoolRegistry::seed` pre-registers those pools into
   each load so rebuilt collections on the same DSN join them — DSN sharing
   is a standing invariant, not load-time-only.
 
@@ -379,10 +396,10 @@ in step when changing this lifecycle.
 - **Area fan-out is concurrent** (#115): `stream::iter().buffered(n)`,
   `n = clamp(pool max_size − 2, 1, 16)`, AND a **process-global
   per-pool-key semaphore** (`fanout_limiter`) holds that width across ALL
-  concurrent area requests — the pool is shared per-DSN across
-  collections, and per-request widths alone let two simultaneous fan-outs
-  jointly drain it. Permit acquired before the pooled connection, always
-  in that order (no circular wait). One pooled connection per in-flight
+  concurrent area requests and map-layer fills — the pool is shared
+  per-DSN across collections, and per-request widths alone let two
+  simultaneous fan-outs jointly drain it. Permit acquired before the
+  pooled connection, always in that order (no circular wait). One pooled connection per in-flight
   station, station order preserved, first error cancels the rest. Never
   make it unbounded and never re-serialize it — 8k stations × ~2.4 ms
   sequential was ~20 s. A 200 can never exceed the value budget; transient
@@ -411,7 +428,8 @@ in step when changing this lifecycle.
   validated the tables (`require_validated`, pending) is
   `ResourceExhausted`, a 503, logged at WARN; a confirmed schema mismatch
   stays the 500. A pool checkout that fails is still the 500; one still
-  waiting at the request deadline is `DeadlineExceeded` (above).
+  waiting at the request deadline is `DeadlineExceeded` (above), and one
+  the pool's wait timeout ends `ResourceExhausted`, a 503.
 - No data in window → `LocationNotFound` → 404 (an empty PointSeries fails
   CoverageJSON validation).
 - Supported `pg_type`s for `property_cols`: `bool`, `int2/4/8`, `float4/8`,
@@ -620,6 +638,12 @@ in step when changing this lifecycle.
   recycled connection would stay connected idle); the next query under a
   deadline answers. The fan-out collection sets its own `pool_label` so its
   fan-out limiter's width is its own.
+  `a_station_frame_fill_ends_with_the_grace_after_its_render`
+  (`mc_fill_frame`) and `an_events_window_fill_holds_a_fanout_permit`
+  (`mc_fill_events`), each on a pool of three (one permit): a map fill's
+  running statement is stopped at the deadline plus `MAP_FILL_GRACE` and
+  its backend gone; a second events window waits for the permit only until
+  its own deadline and starts no statement; the next frame draws.
 - The timing test prints both paths by stations × steps on a TimescaleDB
   hypertable, each path's time to the value-budget 400 for a week over
   20 000 stations, and that set-based statement's `EXPLAIN ANALYZE`. It
