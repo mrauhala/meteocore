@@ -3943,6 +3943,155 @@ mod tests {
         ));
     }
 
+    // ---- map-layer cache fills end with the render that started them ------
+
+    /// The frame both map-layer fill tests draw: on the station layers'
+    /// 10-minute step and the events layer's minute.
+    fn map_fill_end() -> DateTime<Utc> {
+        "2026-07-11T20:00:00Z".parse().unwrap()
+    }
+
+    /// A station engine whose snapshot holds two stations and whose tables
+    /// are validated, on a fan-out limiter of its own (`label`).
+    fn map_fill_station_engine(label: &str) -> Arc<PostgisEngine> {
+        let mut cfg = crate::station_map::tests::station_config();
+        cfg.pool_label = Some(label.into());
+        let engine = engine_with(cfg);
+        let set = crate::metadata::LocationSet::of_station_rows(
+            engine.config(),
+            vec![station("a"), station("b")],
+        );
+        engine.cache().store(CollectionMeta::build(
+            engine.config(),
+            set,
+            crate::metadata::TemporalRead::default(),
+            1,
+        ));
+        engine.schema_state.store(SCHEMA_VALID, Ordering::Release);
+        Arc::new(engine)
+    }
+
+    /// An events engine with strikes up to half an hour after
+    /// [`map_fill_end`], validated, on a fan-out limiter of its own.
+    fn map_fill_events_engine(label: &str) -> Arc<PostgisEngine> {
+        let mut cfg = events_engine_config();
+        cfg.pool_label = Some(label.into());
+        let engine = engine_with(cfg);
+        let end = map_fill_end();
+        engine.cache().store(CollectionMeta::build(
+            engine.config(),
+            crate::metadata::LocationSet::default(),
+            crate::metadata::TemporalRead {
+                extent: Some((
+                    end - chrono::Duration::days(3),
+                    end + chrono::Duration::minutes(30),
+                )),
+                future_latest: None,
+            },
+            1,
+        ));
+        engine.schema_state.store(SCHEMA_VALID, Ordering::Release);
+        Arc::new(engine)
+    }
+
+    /// Every permit of `engine`'s fan-out limiter, held by the caller.
+    fn hold_fanout(engine: &PostgisEngine) -> tokio::sync::OwnedSemaphorePermit {
+        let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(engine.pool()));
+        let width = limiter.available_permits() as u32;
+        limiter
+            .try_acquire_many_owned(width)
+            .expect("no one else holds the test's limiter")
+    }
+
+    /// `engine`'s layer at [`map_fill_end`] drawn on a thread of its own
+    /// under a request deadline 50 ms away, as the render executor runs it:
+    /// whether it drew, and when it answered.
+    fn render_under_deadline(
+        engine: &Arc<PostgisEngine>,
+        parameter: Option<&'static str>,
+    ) -> (Result<(), DataServerError>, Duration) {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let engine = Arc::clone(engine);
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let _deadline = ds_core::deadline::enter(Some(started + Duration::from_millis(50)));
+            let tile = engine.get_raster_tile(
+                [0.0, 0.0, 30.0, 70.0],
+                8,
+                8,
+                Some(map_fill_end()),
+                &OutputCrs::Wgs84,
+                parameter,
+                None,
+                None,
+            );
+            let _ = answer.send((tile.map(drop), started.elapsed()));
+        });
+        answered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the render answers at its deadline")
+    }
+
+    fn assert_ended_at_the_request_deadline(answer: (Result<(), DataServerError>, Duration)) {
+        let (tile, elapsed) = answer;
+        assert!(
+            matches!(tile, Err(DataServerError::DeadlineExceeded)),
+            "{tile:?}"
+        );
+        assert!(
+            elapsed < crate::MAP_FILL_GRACE,
+            "answered after {elapsed:?}: a fill that has not started ends at the request deadline"
+        );
+    }
+
+    /// A station frame's read waits for the pool key's fan-out permit until
+    /// the render's request deadline, then is `DeadlineExceeded`, and a
+    /// render waits for another's read of its frame no longer either.
+    #[test]
+    fn a_station_frame_fill_waits_no_longer_than_the_request_deadline() {
+        let engine = map_fill_station_engine("test-map-fill-station-permit");
+        let held = hold_fanout(&engine);
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, Some("t2m")));
+        drop(held);
+
+        let engine = map_fill_station_engine("test-map-fill-station-claim");
+        let parameter =
+            crate::station_map::layer_parameter(engine.config(), Some("t2m")).expect("t2m");
+        let key = crate::station_map::frame_key(&engine, parameter, map_fill_end());
+        let cache = ds_render::station_symbols::frame_cache();
+        let ds_cache::CacheEntry::Vacant(claim) =
+            cache.get_value_or_guard_untracked(&key, Duration::ZERO)
+        else {
+            panic!("the frame is neither cached nor being read");
+        };
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, Some("t2m")));
+        drop(claim);
+    }
+
+    /// An events window's read takes one of the pool key's fan-out permits,
+    /// as the station frames and the EDR area paths do, and waits for it
+    /// until the render's request deadline; a render waits for another's
+    /// read of its window no longer either.
+    #[test]
+    fn an_events_window_fill_takes_a_fanout_permit_and_waits_no_longer_than_the_deadline() {
+        let engine = map_fill_events_engine("test-map-fill-events-permit");
+        let held = hold_fanout(&engine);
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, None));
+        drop(held);
+
+        let engine = map_fill_events_engine("test-map-fill-events-claim");
+        let shape = engine.config().events().expect("events shape").clone();
+        let key = crate::maps::window_key(&engine, &shape, &engine.cache().load(), map_fill_end());
+        let ds_cache::CacheEntry::Vacant(claim) =
+            crate::maps::strike_window_cache().get_value_or_guard_untracked(&key, Duration::ZERO)
+        else {
+            panic!("the window is neither cached nor being read");
+        };
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, None));
+        drop(claim);
+    }
+
     // ---- #1061: a station list cut at max_locations ------------------------
 
     fn station(id: &str) -> crate::metadata::FeatureStation {

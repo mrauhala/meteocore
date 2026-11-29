@@ -27,11 +27,32 @@
 //! round trip. Without a deadline nothing is tracked, and a call runs to
 //! its end as before.
 //!
+//! A checkout waits for a free connection until the deadline, and never
+//! longer than the pool's own wait timeout (`pool::POOL_WAIT_TIMEOUT`), which
+//! is `ResourceExhausted`.
+//!
+//! ## Map-layer cache fills
+//!
 //! The map layers' strike-window and station-frame reads (`maps.rs`,
-//! `station_map.rs`) do not come here. They fill caches other renders
-//! join, and a fill that outlives the render that started it still serves
-//! the retry; stopping it at that render's deadline would leave a frame
-//! slower than the deadline never drawn.
+//! `station_map.rs`) fill caches other renders join, so a fill that ends a
+//! little after the render that started it still serves that render's
+//! retry. They run here too ([`Checkouts::for_fill`], on the thread of the
+//! render that claimed the fill), under the render's request deadline:
+//!
+//! - Their waits for a fan-out permit ([`Checkouts::permit`]) and for a
+//!   pooled connection end at the request deadline: `DeadlineExceeded`, and
+//!   no fill starts a statement after it.
+//! - A statement already running gets [`MAP_FILL_GRACE`] past the request
+//!   deadline, then is stopped, canceled and its connection discarded as
+//!   above. The render answers at its own deadline; the fill holds its
+//!   render slot, permit and connection at most the grace longer, and a
+//!   frame read within it lands in the cache for the retry.
+//!
+//! A frame whose read takes longer than the deadline and the grace is not
+//! drawn: each retry reads it again and is stopped again, so the resources a
+//! render holds stay bounded by its deadline plus the grace. Other renders
+//! wait for a fill no longer than their own deadline
+//! (`ByteBoundedCache::get_or_insert_with_until`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -41,14 +62,25 @@ use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Object, Pool};
 use ds_core::error::DataServerError;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_postgres::{CancelToken, NoTls, Row};
 
 use crate::engine::map_pg_error;
+use crate::pool::checkout_error;
 use crate::query::{params_as_refs, BuiltQuery};
 
 /// How long one cancel request may take to reach the server: it opens a
 /// connection of its own, which a dead server would hold.
 pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a map layer's cache fill may run its statements past the
+/// request deadline of the render that started it (module docs): one
+/// default render deadline. A render answered 503 at its deadline is retried
+/// after `Retry-After: 1` and waits for the fill until its own deadline, so
+/// a frame read within the grace serves the retry, while the fill holds its
+/// render slot, fan-out permit and connection no longer than this past the
+/// request that started it.
+pub const MAP_FILL_GRACE: Duration = Duration::from_secs(3);
 
 /// The pooled connections one engine call checks out, under the calling
 /// thread's request deadline if it runs under one. Build it on the thread
@@ -57,6 +89,10 @@ pub(crate) const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct Checkouts {
     /// `None` without a deadline: nothing is tracked.
     tracker: Option<Arc<Tracker>>,
+    /// A map-layer cache fill's request deadline ([`Self::for_fill`]): its
+    /// waits for a permit or a connection end there, before the tracker's
+    /// deadline. `None` for a request call, whose waits end with the call.
+    start_by: Option<Instant>,
 }
 
 /// One call's deadline and the connections it holds.
@@ -236,17 +272,63 @@ impl Checkouts {
     fn until(deadline: Option<Instant>) -> Self {
         Self {
             tracker: deadline.map(|deadline| Arc::new(Tracker::new(deadline))),
+            start_by: None,
         }
     }
 
+    /// A map layer's cache fill on the calling thread (module docs): its
+    /// waits end at the thread's request deadline, its statements
+    /// [`MAP_FILL_GRACE`] after it. Without a deadline, as [`Self::current`]:
+    /// nothing is tracked and the fill runs to its end.
+    ///
+    /// For a fill whose statements run one at a time on one connection: a
+    /// wait it ends early drops nothing the deadline would have to cancel.
+    pub(crate) fn for_fill() -> Self {
+        Self::fill_until(ds_core::deadline::current(), MAP_FILL_GRACE)
+    }
+
+    fn fill_until(deadline: Option<Instant>, grace: Duration) -> Self {
+        match deadline {
+            None => Self::until(None),
+            Some(deadline) => Self {
+                tracker: Some(Arc::new(Tracker::new(deadline + grace))),
+                start_by: Some(deadline),
+            },
+        }
+    }
+
+    /// `wait`, for a permit or a connection, ended at a fill's request
+    /// deadline (`DeadlineExceeded`). A request call's waits end with it.
+    async fn before_start<T>(&self, wait: impl Future<Output = T>) -> Result<T, DataServerError> {
+        match self.start_by {
+            None => Ok(wait.await),
+            Some(at) => tokio::time::timeout_at(at.into(), wait)
+                .await
+                .map_err(|_| DataServerError::DeadlineExceeded),
+        }
+    }
+
+    /// One of `limiter`'s permits (a pool key's fan-out limiter), waited for
+    /// as [`Self::get`] waits for a connection. Take it before the
+    /// connection, as every holder of the limiter does.
+    pub(crate) async fn permit<'a>(
+        &self,
+        limiter: &'a Semaphore,
+    ) -> Result<SemaphorePermit<'a>, DataServerError> {
+        self.before_start(limiter.acquire())
+            .await?
+            .map_err(|_| DataServerError::Engine("fanout limiter closed".into()))
+    }
+
     /// A pooled connection for this call. A failed checkout is the opaque
-    /// 500, as before; the deadline ends a wait for one.
+    /// 500, as before, and one the pool's wait timeout ended the 503
+    /// ([`checkout_error`]); the deadline ends a wait for one first.
     pub(crate) async fn get(&self, pool: &Pool) -> Result<Conn, DataServerError> {
         let waiting = InFlight::new(self.tracker.as_deref(), Doing::Connection);
-        let object = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+        let object = self
+            .before_start(pool.get())
+            .await?
+            .map_err(checkout_error)?;
         waiting.finish();
         let slot = self.tracker.as_ref().map(|tracker| {
             let token = object.cancel_token();
@@ -267,7 +349,8 @@ impl Checkouts {
         let Some(tracker) = &self.tracker else {
             return block_on_async(work);
         };
-        if Instant::now() >= tracker.deadline {
+        // A fill starts nothing past its request deadline either.
+        if Instant::now() >= self.start_by.unwrap_or(tracker.deadline) {
             tracker.log(0);
             return Err(DataServerError::DeadlineExceeded);
         }
@@ -518,6 +601,119 @@ mod tests {
         });
         assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
         assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    /// A request call's wait for a connection ends with the call at its
+    /// deadline, recorded for the log, so the deadline also cancels and
+    /// discards what the call's other branches hold.
+    #[test]
+    fn a_request_waits_for_a_connection_until_its_deadline() {
+        let full = crate::pool::test_pool(0, None);
+        let checkouts = Checkouts::until(Some(Instant::now() + Duration::from_millis(50)));
+        let started = Instant::now();
+        let result = checkouts.block_on(async { checkouts.get(&full).await.map(drop) });
+        assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let tracker = checkouts.tracker.as_deref().unwrap();
+        assert!(tracker.lock().held.expired, "the deadline ended it");
+        assert_eq!(tracker.lock().stopped.connection_waits, 1);
+    }
+
+    /// The pool's wait timeout ends a checkout no deadline ends first: the
+    /// retryable 503.
+    #[test]
+    fn a_checkout_waits_no_longer_than_the_pool_wait_timeout() {
+        let full = crate::pool::test_pool(0, Some(Duration::from_millis(20)));
+        for checkouts in [
+            Checkouts::until(None),
+            Checkouts::until(Some(Instant::now() + Duration::from_secs(30))),
+        ] {
+            let started = Instant::now();
+            let result = checkouts.block_on(async { checkouts.get(&full).await.map(drop) });
+            assert!(
+                matches!(result, Err(DataServerError::ResourceExhausted)),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    /// A map-layer fill waits for a connection and for a fan-out permit
+    /// until its request deadline, not into the grace: no fill starts a
+    /// statement past the request that started it.
+    #[test]
+    fn a_fill_waits_for_a_connection_or_permit_no_longer_than_its_request_deadline() {
+        let full = crate::pool::test_pool(0, None);
+        let no_permit = Semaphore::new(0);
+        let grace = Duration::from_secs(30);
+        let deadline = || Some(Instant::now() + Duration::from_millis(50));
+
+        let checkouts = Checkouts::fill_until(deadline(), grace);
+        let started = Instant::now();
+        let result = checkouts.block_on(async { checkouts.get(&full).await.map(drop) });
+        assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "not into the grace"
+        );
+
+        let checkouts = Checkouts::fill_until(deadline(), grace);
+        let started = Instant::now();
+        let result = checkouts.block_on(async { checkouts.permit(&no_permit).await.map(drop) });
+        assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "not into the grace"
+        );
+    }
+
+    /// A fill's statement runs on past the request deadline for the grace,
+    /// so a read that ends within it fills the cache, and no further: then
+    /// it is stopped as a request's is.
+    #[test]
+    fn a_fill_runs_its_statements_into_the_grace_and_no_further() {
+        let grace = Duration::from_millis(200);
+        let checkouts =
+            Checkouts::fill_until(Some(Instant::now() + Duration::from_millis(20)), grace);
+        let result = checkouts.block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(7)
+        });
+        assert_eq!(result.unwrap(), 7, "a read ending within the grace");
+
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let checkouts = Checkouts::fill_until(Some(deadline), grace);
+        let result: Result<(), _> = checkouts.block_on(async {
+            let tracker = checkouts.tracker.as_deref();
+            let _running = InFlight::new(tracker, Doing::Statement("SELECT pg_sleep(60)"));
+            std::future::pending().await
+        });
+        assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
+        let now = Instant::now();
+        assert!(now >= deadline + grace, "the statement ran into the grace");
+        assert!(now < deadline + grace + Duration::from_secs(5));
+        let tracker = checkouts.tracker.as_deref().unwrap();
+        assert_eq!(tracker.lock().stopped.statements, 1);
+    }
+
+    /// A fill claimed at or past its request deadline starts nothing; one
+    /// without a deadline tracks nothing.
+    #[test]
+    fn a_fill_past_its_request_deadline_does_not_start() {
+        let checkouts = Checkouts::fill_until(Some(Instant::now()), Duration::from_secs(30));
+        let polled = Arc::new(AtomicBool::new(false));
+        let result: Result<(), _> = checkouts.block_on({
+            let polled = Arc::clone(&polled);
+            async move {
+                polled.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
+        assert!(!polled.load(Ordering::SeqCst));
+
+        let unbounded = Checkouts::fill_until(None, Duration::from_secs(30));
+        assert!(unbounded.tracker.is_none() && unbounded.start_by.is_none());
     }
 
     /// On the query runtime the call returns at the deadline: the bridge

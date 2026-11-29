@@ -64,10 +64,19 @@ every engine. A statement still running at the request deadline of an EDR
 query, a Features page of events or a GetFeatureInfo pick gets the same
 answer at that deadline: the engine logs its SQL template at WARN, asks the
 server to cancel it and closes its connection rather than return it to the
-pool. The role's `statement_timeout` stays the backstop, for a cancel that
-cannot reach the server and for the reads no request deadline ends: the
-metadata refresh, a station grid's analysis reads, and the map layers'
-strike-window and station-frame reads, cache fills other requests join.
+pool. The map layers' strike-window and station-frame reads, cache fills
+other map requests join, are bounded the same way by the deadline of the
+map request that started them: they wait for a connection only until it,
+and a read already running gets 3 seconds past it, so a frame that takes a
+little longer than the deadline still serves the retry, before it is
+canceled too. Area queries and these reads together use at most the pool
+size minus two connections (at most 16), so map requests leave connections
+free for the other queries on the same database. No request waits for a
+free pooled connection longer than 30 seconds; past that it is answered
+503 with `Retry-After: 1`. The role's `statement_timeout` stays the
+backstop, for a cancel that cannot reach the server and for the reads no
+request deadline ends: the metadata refresh and a station grid's analysis
+reads.
 Until a metadata refresh has checked the tables, queries answer 503 with
 `Retry-After: 1` too. Any other database error is a 500 whose body names
 nothing internal.
