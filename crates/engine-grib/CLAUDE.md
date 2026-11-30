@@ -260,7 +260,23 @@ hourly re-list read back an evicted one. While it publishes, or on a
 restart (an empty catalog, which cannot tell), the scan lists one more run
 prefix, so a restart during publication finds the run being replaced; a
 restart afterwards reads one more run and keeps it for the grace. A scan
-without new indexes still evicts once the grace passes. Every run
+without new indexes still evicts once the grace passes. A settled run
+prefix the scan skips counts toward that budget as when it was listed
+(#1567): without it, each poll after a restart listed, read and evicted
+the run below those the first scan settled, back through the scan
+window. The index files of a run `max_runs` evicted that the evicting
+scan listed are remembered with their listed version
+(`evicted_indexes`, memory only) and not read again while listed
+unchanged: a fixed-prefix source, or a remote day's prefix holding
+several runs, lists them on every poll, which read them all again. One
+written again is read again, since a sync may reuse a file name for a
+newer run. Each is forgotten `EVICTED_MEMORY` (`SCAN_DAYS`) after a scan
+last listed it. A file the time window dropped is not remembered: a step
+past the window's end enters it later. Pinned by
+`quiet_polls_after_a_restart_list_only_the_kept_runs` and
+`a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll`
+(`run_eviction_tests.rs`, over a `TestStore` counting LISTs and index
+GETs per poll). Every run
 accessor reads the catalog's `runs`, so instances, `run_times`, the map
 axes and defaults and both run selections include the run kept on top.
 The cache demands (#1309) count fields, not runs. Pinned by

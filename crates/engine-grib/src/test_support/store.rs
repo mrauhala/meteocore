@@ -20,6 +20,8 @@ pub struct Reads {
     pub ranges: Vec<(String, Option<object_store::GetRange>)>,
     /// The thread each instrumented GET ran on, in `ranges` order.
     pub threads: Vec<String>,
+    /// The prefix of every LIST, in order.
+    pub lists: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -165,6 +167,11 @@ impl ObjectStore for TestStore {
         &self,
         prefix: Option<&Path>,
     ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.reads
+            .lock()
+            .unwrap()
+            .lists
+            .push(prefix.map(ToString::to_string).unwrap_or_default());
         self.inner.list(prefix)
     }
 

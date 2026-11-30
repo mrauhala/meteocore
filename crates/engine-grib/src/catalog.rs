@@ -850,12 +850,15 @@ impl Catalog {
     /// construction (the poll's `Publication` tracks no other), so the runs
     /// kept are always the newest `max_runs + 1`: a run with its first
     /// steps adds to the runs that cover the horizon until it has them all,
-    /// instead of replacing the oldest.
-    pub fn evict(&mut self, max_runs: usize, publishing: bool) {
+    /// instead of replacing the oldest. Returns the runs evicted, oldest
+    /// first: the scan reads their listed index files no more (#1567).
+    pub fn evict(&mut self, max_runs: usize, publishing: bool) -> Vec<ForecastRun> {
         let keep = max_runs.saturating_add(usize::from(publishing));
+        let mut evicted = Vec::new();
         while self.runs.len() > keep {
-            self.runs.pop_first();
+            evicted.extend(self.runs.pop_first().map(|(_, run)| run));
         }
+        evicted
     }
 }
 
@@ -973,12 +976,18 @@ mod tests {
         let days = |catalog: &Catalog| catalog.runs.keys().map(|t| t.day()).collect::<Vec<_>>();
         // While the newest publishes, it is kept on top of the two newest
         // runs that have finished (#1562).
-        catalog.evict(2, true);
+        let evicted_days = |evicted: Vec<ForecastRun>| {
+            evicted
+                .iter()
+                .map(|run| run.reference_time.day())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(evicted_days(catalog.evict(2, true)), [1, 2]);
         assert_eq!(days(&catalog), [3, 4, 5]);
         // Once it has finished, it is one of them.
-        catalog.evict(2, false);
+        assert_eq!(evicted_days(catalog.evict(2, false)), [3]);
         assert_eq!(days(&catalog), [4, 5]);
-        catalog.evict(2, true);
+        assert!(catalog.evict(2, true).is_empty());
         assert_eq!(days(&catalog), [4, 5], "nothing to keep on top");
     }
 }
