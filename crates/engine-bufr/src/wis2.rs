@@ -460,6 +460,14 @@ impl Wis2Source {
         for e in &outcome.failed {
             self.record_failure(engine, &n, e);
         }
+        if let Some(ceiling) = outcome.value_ceiling {
+            tracing::warn!(
+                "[{}] bufr/wis2: a payload on '{}' decodes to more than {ceiling} values; its \
+                 remaining messages are counted as failed",
+                engine.collection_id(),
+                n.topic
+            );
+        }
         // Ready only once this feed has produced a report the decoder
         // understood — a payload that failed (or a bulletin whose every
         // message failed) proves nothing about the pipeline.

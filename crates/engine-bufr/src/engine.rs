@@ -66,6 +66,10 @@ pub struct IngestOutcome {
     pub decoded_reports: usize,
     /// Per-message decode failures (a concatenated bulletin keeps going).
     pub failed: Vec<DecodeError>,
+    /// The decoder's per-payload value ceiling when this payload reached
+    /// it; its remaining messages are in `failed`. The caller WARNs once,
+    /// naming the file or topic.
+    pub value_ceiling: Option<u64>,
 }
 
 /// Estimated heap the collection holds outside every cache (#1307), for the
@@ -564,11 +568,20 @@ impl BufrEngine {
 
     /// Decode one BUFR byte stream and ingest its reports. Returns the number
     /// of reports inserted or replaced. Shared by the local scan and the
-    /// WIS2 source.
+    /// WIS2 source. WARNs naming `label` when the stream reaches the
+    /// decoder's per-payload value ceiling.
     pub fn ingest_bytes(&self, bytes: &[u8], label: &str, now: DateTime<Utc>) -> usize {
-        self.ingest_bytes_keyed(bytes, label, now)
-            .map(|o| o.keys.len())
-            .unwrap_or(0)
+        let Ok(outcome) = self.ingest_bytes_keyed(bytes, label, now) else {
+            return 0;
+        };
+        if let Some(ceiling) = outcome.value_ceiling {
+            tracing::warn!(
+                "[{}] bufr: '{label}' decodes to more than {ceiling} values; its remaining \
+                 messages are counted as failed",
+                self.collection_id
+            );
+        }
+        outcome.keys.len()
     }
 
     /// [`Self::ingest_bytes`] with the full outcome: the `(station_id, time)`
@@ -650,6 +663,9 @@ impl BufrEngine {
             keys,
             decoded_reports: decoded.reports.len(),
             failed: decoded.failed,
+            value_ceiling: decoded
+                .values_capped
+                .then(|| self.decoder.max_payload_values()),
         })
     }
 

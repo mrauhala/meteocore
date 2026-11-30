@@ -36,6 +36,19 @@ live decode failure fixed in #1008; its README names the cause of each).
   with its `data_id` (a sample to fetch from a Global Cache) and an hourly
   per-centre summary (`decode failures in the last 60 min: …`); the metric
   stays per collection, since centres are unbounded.
+- A message past one of ds-bufr's decoding budgets (resolved descriptors,
+  nesting depth, events and decoded values per byte of section 4; see
+  `crates/ds-bufr/CLAUDE.md`) fails alone, as `unsupported`. A compressed
+  message's subsets are created from its first decoded values, never from
+  the count section 3 declares. Pinned by
+  `a_message_past_its_decoding_budget_fails_alone`.
+- **One payload, a WIS2 payload or a polled file, decodes to at most
+  `decode::MAX_PAYLOAD_VALUES` values** across its messages, which bounds
+  the `Element`s held until it is ingested. The message that would pass it
+  and every later one fail as `unsupported`, counted per message; the
+  messages before it are kept. The scan WARNs once per file naming it, the
+  WIS2 source once per payload naming its topic, never the `data_id`.
+  Pinned by `a_payload_past_its_value_ceiling_keeps_the_messages_before`.
 - **NIL bulletins are not failures (#1043).** A payload whose text is
   `NIL` once whitespace and control characters are trimmed (a centre with
   no report to send) is recognised before decoding

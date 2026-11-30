@@ -180,6 +180,18 @@ impl SkipReason {
     }
 }
 
+/// The most values one payload, a WIS2 payload or a polled file, may decode
+/// to across all its messages: one per element of an uncompressed subset,
+/// and one per subset for each compressed element. The engine keeps at most
+/// one [`Element`] of 32 bytes per value until the payload is ingested:
+/// 256 MiB at this ceiling, up to twice that with vector growth. The largest
+/// real file in testdata decodes to 420 values and a real station to at most
+/// 229, so a national bulletin of 5,000 stations fits seven times over. The
+/// message that would pass the ceiling fails, as does every later message of
+/// the payload, as [`FailureKind::Unsupported`]; the messages before it are
+/// kept.
+pub const MAX_PAYLOAD_VALUES: u64 = 8 * 1024 * 1024;
+
 /// Outcome of decoding one file: reports plus per-subset skips and
 /// per-message failures.
 #[derive(Debug, Default)]
@@ -193,6 +205,12 @@ pub struct Decoded {
     /// before and after it (the failing message contributes nothing — its
     /// subsets are only emitted once the whole message has been read).
     pub failed: Vec<DecodeError>,
+    /// Values the messages decoded to, counted against the payload's ceiling.
+    pub values: u64,
+    /// The payload reached its value ceiling ([`MAX_PAYLOAD_VALUES`]): the
+    /// message that would have passed it and every later one are in
+    /// `failed`.
+    pub values_capped: bool,
 }
 
 /// A DWD (originating centre 78) local Table B element.
@@ -318,6 +336,8 @@ pub struct Decoder {
     /// Master + DWD local entries, indexed by local-table version − 1.
     /// Versions that add no entry share the previous version's tables.
     dwd_tables: Vec<Arc<Tables>>,
+    /// [`MAX_PAYLOAD_VALUES`] unless set otherwise.
+    max_payload_values: u64,
 }
 
 impl Default for Decoder {
@@ -381,7 +401,33 @@ impl Decoder {
             tables,
             legacy_master,
             dwd_tables,
+            max_payload_values: MAX_PAYLOAD_VALUES,
         }
+    }
+
+    /// This decoder with another per-payload value ceiling than
+    /// [`MAX_PAYLOAD_VALUES`].
+    pub fn with_max_payload_values(mut self, values: u64) -> Self {
+        self.max_payload_values = values;
+        self
+    }
+
+    /// The values one payload may decode to.
+    pub fn max_payload_values(&self) -> u64 {
+        self.max_payload_values
+    }
+
+    /// Count `n` decoded values against the payload's ceiling.
+    fn count_values(&self, out: &mut Decoded, n: u64) -> Result<(), DecodeError> {
+        if out.values_capped || n > self.max_payload_values - out.values {
+            out.values_capped = true;
+            return Err(DecodeError::Unsupported(format!(
+                "payload decodes to more than {} values",
+                self.max_payload_values
+            )));
+        }
+        out.values += n;
+        Ok(())
     }
 
     /// The tables a message decodes against: the master tables of its
@@ -420,7 +466,13 @@ impl Decoder {
             } else {
                 bytes.len()
             };
-            if let Err(e) = self.decode_message(&bytes[start..end], &mut out) {
+            // Past the value ceiling, the rest of the payload fails unread.
+            let decoded = if out.values_capped {
+                self.count_values(&mut out, 0)
+            } else {
+                self.decode_message(&bytes[start..end], &mut out)
+            };
+            if let Err(e) = decoded {
                 out.failed.push(e);
             }
             out.messages += 1;
@@ -439,15 +491,10 @@ impl Decoder {
         let id = &header.identification_section;
         let tables = self.tables_for(id.centre, id.master_table_version, id.local_tables_version);
         let spec = DataSpec::from_data_description(&header.data_description_section, tables)?;
-        let n_subsets = spec.number_of_subsets as usize;
         let mut dr = DataReader::new(&mut reader, &spec)?;
 
         let mut subsets: Vec<Subset> = Vec::new();
         let mut current: Option<Subset> = None;
-        let compressed = spec.is_compressed;
-        if compressed {
-            subsets.resize_with(n_subsets, Subset::default);
-        }
         loop {
             match dr.read_event()? {
                 DataEvent::SubsetStart(_) => current = Some(Subset::default()),
@@ -458,11 +505,19 @@ impl Decoder {
                 }
                 DataEvent::CompressedStart => {}
                 DataEvent::Data { xy, value, .. } => {
+                    self.count_values(out, 1)?;
                     if let Some(s) = current.as_mut() {
                         s.take(xy, &value);
                     }
                 }
                 DataEvent::CompressedData { xy, values, .. } => {
+                    self.count_values(out, values.len() as u64)?;
+                    // One subset per value, created from the first values
+                    // the reader decoded within the message's budget rather
+                    // than from the count section 3 declares.
+                    if subsets.is_empty() {
+                        subsets.resize_with(values.len(), Subset::default);
+                    }
                     for (s, v) in subsets.iter_mut().zip(values.iter()) {
                         s.take(xy, v);
                     }
@@ -1010,6 +1065,123 @@ mod tests {
             reports[2].value(xy_from_code("012101").unwrap(), None),
             Some(281.0)
         );
+    }
+
+    /// An edition 4 message from centre 98 of `subsets` subsets of
+    /// `descriptors` (F, X, Y), with `data` as section 4.
+    fn message(
+        subsets: u16,
+        compressed: bool,
+        descriptors: &[(u8, u8, u8)],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let length = |section: &mut Vec<u8>| {
+            let n = u32::try_from(section.len()).unwrap().to_be_bytes();
+            section[..3].copy_from_slice(&n[1..]);
+        };
+        // Master table 0, centre 98, master version 31, 2026-09-12 08:00.
+        let identification = [
+            0, 0, 22, 0, 0, 98, 0, 0, 0, 0, 0, 0, 0, 31, 0, 0x07, 0xea, 9, 12, 8, 0, 0,
+        ];
+        let mut description = vec![0, 0, 0, 0];
+        description.extend(subsets.to_be_bytes());
+        description.push(if compressed { 0xc0 } else { 0x80 });
+        for &(f, x, y) in descriptors {
+            description.extend([(f << 6) | x, y]);
+        }
+        length(&mut description);
+        let mut section4 = vec![0, 0, 0, 0];
+        section4.extend(data);
+        length(&mut section4);
+        let mut msg = b"BUFR\0\0\0\x04".to_vec();
+        msg.extend(identification);
+        msg.extend(description);
+        msg.extend(section4);
+        msg.extend(b"7777");
+        let total = u32::try_from(msg.len()).unwrap().to_be_bytes();
+        msg[4..7].copy_from_slice(&total[1..]);
+        msg
+    }
+
+    #[test]
+    fn a_message_past_its_decoding_budget_fails_alone() {
+        use ds_bufr::{BASE_BUDGET, VALUES_PER_BYTE};
+        // 012101 constant over every subset: 16 bits and a zero increment
+        // width, three bytes of section 4, one value per subset.
+        let data = [0x70, 0x6c, 0x00];
+        let budget = BASE_BUDGET + VALUES_PER_BYTE * data.len() as u64;
+        let fanned_out = message(budget as u16 + 1, true, &[(0, 12, 101)], &data);
+        // Fixed replications of an operator, 40 × 40, with no data at all.
+        let expanded = message(1, false, &[(1, 2, 40), (1, 1, 40), (2, 1, 0)], &[]);
+        // No element: no subset is created, whatever section 3 declares.
+        let empty = message(2000, true, &[(2, 1, 0)], &[]);
+        let fixture = std::fs::read(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/bufr-synop/").to_string()
+                + "synop_se-smhi_20260912T0800Z.bufr",
+        )
+        .unwrap();
+        let stream = [fanned_out, expanded, empty, fixture].concat();
+
+        let decoded = Decoder::new().decode(&stream).unwrap();
+        assert_eq!(decoded.messages, 4);
+        let kinds: Vec<_> = decoded.failed.iter().map(DecodeError::kind).collect();
+        assert_eq!(kinds, [FailureKind::Unsupported, FailureKind::Unsupported]);
+        assert!(decoded.skipped.is_empty());
+        assert_eq!(decoded.reports.len(), 1);
+        assert_eq!(decoded.reports[0].station_id, "0-20000-0-02598");
+
+        // At its budget the same element decodes, one subset per value.
+        let at_budget = message(budget as u16, true, &[(0, 12, 101)], &data);
+        let decoded = Decoder::new().decode(&at_budget).unwrap();
+        assert!(decoded.failed.is_empty());
+        assert_eq!(decoded.skipped.len(), budget as usize);
+    }
+
+    #[test]
+    fn a_payload_past_its_value_ceiling_keeps_the_messages_before() {
+        let fixture = |name: &str| {
+            std::fs::read(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/bufr-synop/").to_string()
+                    + name,
+            )
+            .unwrap()
+        };
+        let smhi = fixture("synop_se-smhi_20260912T0800Z.bufr");
+        let za = fixture("synop_za-weathersa_20260912T0800Z.bufr");
+        let d = Decoder::new();
+        let (first, second) = (
+            d.decode(&smhi).unwrap().values,
+            d.decode(&za).unwrap().values,
+        );
+        let stream = [smhi.clone(), za, smhi].concat();
+        let stations = |decoded: &Decoded| -> Vec<String> {
+            decoded
+                .reports
+                .iter()
+                .map(|r| r.station_id.clone())
+                .collect()
+        };
+
+        // The ceiling falls inside the second message: the first is kept,
+        // the second and the third fail.
+        let decoded = d
+            .with_max_payload_values(first + second - 1)
+            .decode(&stream)
+            .unwrap();
+        assert_eq!(decoded.messages, 3);
+        assert!(decoded.values_capped);
+        let kinds: Vec<_> = decoded.failed.iter().map(DecodeError::kind).collect();
+        assert_eq!(kinds, [FailureKind::Unsupported, FailureKind::Unsupported]);
+        assert_eq!(stations(&decoded), ["0-20000-0-02598"]);
+
+        // At the ceiling the second message decodes too; only the third fails.
+        let decoded = Decoder::new()
+            .with_max_payload_values(first + second)
+            .decode(&stream)
+            .unwrap();
+        assert_eq!(decoded.values, first + second);
+        assert_eq!(decoded.failed.len(), 1);
+        assert_eq!(stations(&decoded), ["0-20000-0-02598", "0-20000-0-68155"]);
     }
 
     #[test]
