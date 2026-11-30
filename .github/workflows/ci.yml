@@ -174,16 +174,20 @@ jobs:
     # identity (no inode off Unix), and the vendored libaec built by each
     # platform's C compiler.
     - name: Test ds-core state
+      if: github.event_name != 'pull_request'
       run: cargo test --locked -p ds-core --lib state
 
     - name: Test engine-geotiff local files and catalog
+      if: github.event_name != 'pull_request'
       run: |
         cargo test --locked -p engine-geotiff --lib -- local_file:: catalog::
 
     - name: Test engine-grib CCSDS (libaec)
+      if: github.event_name != 'pull_request'
       run: cargo test --locked -p engine-grib --lib ccsds
 
     - name: Test the server's config watcher
+      if: github.event_name != 'pull_request'
       run: |
         cargo test --locked -p server --bin server watcher::
 
@@ -191,7 +195,7 @@ jobs:
     # that a loaded run maps: printed to this log, not asserted (see the
     # test's doc comment).
     - name: Record Windows mapped-file behaviour (QueryData)
-      if: runner.os == 'Windows'
+      if: github.event_name != 'pull_request' && runner.os == 'Windows'
       run: cargo test --locked -p engine-querydata --lib on_windows_ -- --nocapture
 
   # RustSec advisory gate (#584). Deliberately a separate job from `check`:

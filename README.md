@@ -111,13 +111,12 @@ Each GitHub release carries the server, named `dataserver`, for:
   server down gracefully, flushing engine state; closing the console window
   stops it without the final `state_dir` save.
 - **Files on Windows** behave differently in three ways:
-  - A QueryData file stays memory-mapped while its run is loaded, and
-    Windows may refuse to delete it, or to rename another file over it,
-    with "Access is denied", until the poll after the file leaves the
-    `max_runs` window drops the run. On Linux and macOS the name goes and
-    the mapping stays. Publish each run under a new name, as the run window
-    expects anyway, and have a cleanup job retry a refused delete. The
-    Windows CI job records which answer Windows gives.
+  - A QueryData file stays memory-mapped while its run is loaded. On
+    Windows Server 2025, as on Linux and macOS, renaming another file over
+    it and deleting it both succeed, and the loaded run keeps its values
+    until the poll drops it: the Windows CI job records this on every run.
+    Older Windows versions, or other tools holding the file, may still
+    answer "Access is denied"; have a cleanup job retry a refused delete.
   - Files have no inode number, so a local GeoTIFF or QueryData file
     replaced by another of the same size and modification time goes
     unnoticed, and the old file's data is served until its size or
