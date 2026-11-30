@@ -156,7 +156,7 @@ groups:
       # data it named gone (`not_found`) or a request the engine refused
       # (`invalid_request`, such as an elevation the layer does not have).
       # An engine may report a data fault with them too, such as a GeoTIFF
-      # source over its pixel cap; this rule misses those (#1506). Served
+      # source over its pixel cap; WmsRefusedTiles below counts those. Served
       # GetMaps are every error tile plus the renders in
       # render_duration_seconds; a collection that serves only error tiles
       # has no render series, hence the `or`.
@@ -184,6 +184,48 @@ groups:
         annotations:
           summary: "WMS serves error tiles for {{ $labels.collection }}"
           description: "{{ $value | humanizePercentage }} of GetMap responses for {{ $labels.collection }} on {{ $labels.instance }} are the red error tile of a failed source read or render; the server log has the render errors."
+
+      # Error tiles with a client reason, `not_found` or `invalid_request`,
+      # over the same GetMaps WmsErrorTiles counts. A client's own bad
+      # request draws them, which is why that rule leaves them out, but so
+      # does a data fault an engine reports with a client class: a COG that
+      # lost its overviews is over the GeoTIFF source pixel cap in every
+      # zoomed-out view, a 400 as root CLAUDE.md requires of a source cap
+      # (#1506). Three guards keep one client's bad requests from firing
+      # it: over half of the collection's GetMaps refused and at least one
+      # refused GetMap a minute, both over 30 minutes, holding for an hour.
+      # A busy collection's few refusals stay under the share, an idle
+      # one's under the minimum, and one client's burst leaves the window
+      # before the hour is out.
+      - alert: WmsRefusedTiles
+        expr: |
+          sum by (job, instance, collection) (
+            rate(wms_error_tiles_total{job="meteocore", reason=~"not_found|invalid_request"}[30m])
+          )
+          /
+          (
+              sum by (job, instance, collection) (rate(wms_error_tiles_total{job="meteocore"}[30m]))
+            +
+              (
+                  sum by (job, instance, collection) (
+                    rate(render_duration_seconds_count{job="meteocore", api="wms"}[30m])
+                  )
+                or
+                  sum by (job, instance, collection) (rate(wms_error_tiles_total{job="meteocore"}[30m])) * 0
+              )
+          )
+          > 0.5
+          and
+          sum by (job, instance, collection) (
+            rate(wms_error_tiles_total{job="meteocore", reason=~"not_found|invalid_request"}[30m])
+          )
+          >= 1 / 60
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "WMS refuses most GetMaps for {{ $labels.collection }}"
+          description: "{{ $value | humanizePercentage }} of GetMap responses for {{ $labels.collection }} on {{ $labels.instance }} over the past 30 minutes are the red error tile of a refused request or of data that was gone, and over half have been for an hour. One client's bad requests rarely do this; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The server log has the render errors."
 
       # Requests answered 503 by admission: a full render queue, a render too
       # large for memory, an expired render deadline, and each read budget.

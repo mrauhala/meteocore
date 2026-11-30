@@ -582,7 +582,7 @@
                                 "spec": {
                                   "x": 0,
                                   "y": 18,
-                                  "width": 12,
+                                  "width": 24,
                                   "height": 8,
                                   "element": {
                                     "kind": "ElementReference",
@@ -593,13 +593,26 @@
                               {
                                 "kind": "GridLayoutItem",
                                 "spec": {
-                                  "x": 12,
-                                  "y": 18,
+                                  "x": 0,
+                                  "y": 26,
                                   "width": 12,
                                   "height": 8,
                                   "element": {
                                     "kind": "ElementReference",
                                     "name": "panel-153"
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 12,
+                                  "y": 26,
+                                  "width": 12,
+                                  "height": 8,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "panel-232"
                                   }
                                 }
                               }
@@ -23066,7 +23079,7 @@
         "spec": {
           "id": 152,
           "title": "WMS error tiles",
-          "description": "WMS GetMaps answered with the red error tile per second, by collection and reason (wms_error_tiles_total). They are HTTP 200, so the status code panels never count them. reason: not_found = the data the request named was gone, invalid_request = the engine refused the request (such as a source read over its pixel cap), storage = a source read failed, internal = any other. The WmsErrorTiles alert counts only storage and internal; the other two are mostly a client's request, though some engines report a data fault with them, which only this panel shows. The server log has each render error.",
+          "description": "WMS GetMaps answered with the red error tile per second, by collection and reason (wms_error_tiles_total). They are HTTP 200, so the status code panels never count them. reason: not_found = the data the request named was gone, invalid_request = the engine refused the request (such as a source read over its pixel cap), storage = a source read failed, internal = any other. The WmsErrorTiles alert counts only storage and internal. The other two are mostly a client's request, though some engines report a data fault with them; the WmsRefusedTiles alert counts those once they are most of a collection's GetMaps for an hour. The server log has each render error.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -23172,7 +23185,7 @@
         "spec": {
           "id": 153,
           "title": "WMS server error-tile ratio by collection",
-          "description": "The share of each collection's GetMap responses that are the red error tile of a server-class error, the ratio the WmsErrorTiles alert counts: error tiles with reason storage or internal over every error tile plus served renders (render_duration_seconds, api wms). Tiles with reason not_found or invalid_request, mostly a client's request, count only as GetMaps served; WMS error tiles shows every reason. The red line is the alert's 5 %, which fires once it has held for 10 min.",
+          "description": "The share of each collection's GetMap responses that are the red error tile of a server-class error, the ratio the WmsErrorTiles alert counts: error tiles with reason storage or internal over every error tile plus served renders (render_duration_seconds, api wms). Tiles with reason not_found or invalid_request, mostly a client's request, count only as GetMaps served; WMS error tiles shows every reason, and WMS refused-tile ratio their share. The red line is the alert's 5 %, which fires once it has held for 10 min.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -23269,6 +23282,116 @@
                   },
                   "links": [],
                   "min": 0
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "panel-232": {
+        "kind": "Panel",
+        "spec": {
+          "id": 232,
+          "title": "WMS refused-tile ratio by collection",
+          "description": "The share of each collection's GetMap responses over 30 minutes that are the red error tile of a client-reason error, the ratio the WmsRefusedTiles alert counts: error tiles with reason not_found or invalid_request over every error tile plus served renders (render_duration_seconds, api wms). One client's bad requests seldom hold it high; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The red line is the alert's 50 %. The alert also needs at least one such tile a minute, and fires once both have held for 1 h. WMS error tiles shows the tiles by reason.",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${DS_PROMETHEUS}"
+                      },
+                      "spec": {
+                        "expr": "sum by (collection) (rate(wms_error_tiles_total{job=~\"$job\", collection=~\"$collection\", reason=~\"not_found|invalid_request\"}[30m])) / (sum by (collection) (rate(wms_error_tiles_total{job=~\"$job\", collection=~\"$collection\"}[30m])) + (sum by (collection) (rate(render_duration_seconds_count{job=~\"$job\", api=\"wms\", collection=~\"$collection\"}[30m])) or sum by (collection) (rate(wms_error_tiles_total{job=~\"$job\", collection=~\"$collection\"}[30m])) * 0))",
+                        "legendFormat": "{{collection}}",
+                        "range": true,
+                        "instant": false,
+                        "editorMode": "code"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {}
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "table",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": [
+                    "lastNotNull",
+                    "max"
+                  ],
+                  "sortBy": "Last *",
+                  "sortDesc": true
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "percentunit",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineWidth": 1,
+                    "fillOpacity": 10,
+                    "gradientMode": "none",
+                    "showPoints": "never",
+                    "pointSize": 4,
+                    "spanNulls": false,
+                    "lineInterpolation": "linear",
+                    "axisPlacement": "auto",
+                    "axisLabel": "",
+                    "barAlignment": 0,
+                    "stacking": {
+                      "mode": "none",
+                      "group": "A"
+                    },
+                    "thresholdsStyle": {
+                      "mode": "line"
+                    },
+                    "insertNulls": false
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": null
+                      },
+                      {
+                        "color": "red",
+                        "value": 0.5
+                      }
+                    ]
+                  },
+                  "links": [],
+                  "min": 0,
+                  "max": 1
                 },
                 "overrides": []
               }

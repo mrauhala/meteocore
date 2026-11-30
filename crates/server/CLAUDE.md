@@ -880,10 +880,12 @@ response timeouts.
   The `WmsErrorTiles` alert counts only `reason=~"storage|internal"`, the
   class-`Internal` errors (#1476). `not_found` and `invalid_request` are
   mostly a client's request; an engine may report a data fault with them
-  too (a GeoTIFF source over its pixel cap), which the alert misses
-  (#1506). The reason is `DataServerError::failure_reason` in ds-core,
-  from the error's class (#1484). A new reason goes there, in the rule,
-  its test and the dashboard's ratio panel when it is server-side.
+  too (a GeoTIFF source over its pixel cap), which `WmsRefusedTiles`
+  counts: over half of a collection's GetMaps, at least one a minute, for
+  an hour (#1506). The reason is `DataServerError::failure_reason` in
+  ds-core, from the error's class (#1484). A new reason goes there, in the
+  rule whose side it is on (`WmsErrorTiles` server-side, `WmsRefusedTiles`
+  client-side), its test and that rule's dashboard ratio panel.
 
 ## Operational notes
 

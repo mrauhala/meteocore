@@ -259,7 +259,8 @@ pub struct ErrorTile {
 /// `WmsErrorTiles` alert counts (`docker/prometheus/rules/meteocore.yml`,
 /// #1476). The first two are mostly a client's request, but an engine may
 /// report a data fault with them too, such as a GeoTIFF source over its
-/// pixel cap; the alert misses those (#1506).
+/// pixel cap. The `WmsRefusedTiles` alert counts those once they are most
+/// of a collection's GetMaps for an hour (#1506).
 pub const ERROR_TILE_REASONS: [&str; 4] = DataServerError::FAILURE_REASONS;
 
 impl ErrorTile {

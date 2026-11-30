@@ -627,6 +627,81 @@ tests:
               summary: "WMS serves error tiles for mixed"
               description: "6% of GetMap responses for mixed on a:8000 are the red error tile of a failed source read or render; the server log has the render errors."
 
+  # Per minute: cog 40 refused tiles and 10 renders (80 %), a source every
+  # zoomed-out view of which is over its pixel cap; gone 20 not_found tiles
+  # and no WMS render series, its Maps renders not GetMaps (100 %). Both
+  # hold from minute 1, so they are pending at 55m and fire after the hour.
+  # The guards, each kept quiet by one of them:
+  #   busy: one client's 3 refused tiles among 100 renders (2.9 %), share.
+  #   idle: one client's refused tile every 2 minutes, a render every 5
+  #     (71 %), under one a minute.
+  #   burst: one client's 40 refused tiles at minute 11, a zoomed-out view
+  #     of a tiled map, a render every 2 minutes (73 % and 1.3 a minute
+  #     while the burst is in the 30-minute window, minutes 11 to 39), so
+  #     pending at 39m and gone before the hour; a `for` under 29 minutes
+  #     fires it there.
+  #   edge: 30 refused tiles of 60 GetMaps is 50 % exactly, so `> 0.5`
+  #     stays quiet while `>= 0.5` fires.
+  #   broken: only internal tiles, WmsErrorTiles's case.
+  # Another job never matches.
+  - name: WmsRefusedTiles
+    interval: 1m
+    input_series:
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="cog", reason="invalid_request"}'
+        values: '0+40x120'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="wms", collection="cog", outcome="cold"}'
+        values: '0+10x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="gone", reason="not_found"}'
+        values: '0+20x120'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="maps", collection="gone", outcome="cold"}'
+        values: '0+100x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="busy", reason="invalid_request"}'
+        values: '0+3x120'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="wms", collection="busy", outcome="hit"}'
+        values: '0+100x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="idle", reason="invalid_request"}'
+        values: '0+0.5x120'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="wms", collection="idle", outcome="cold"}'
+        values: '0+0.2x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="burst", reason="invalid_request"}'
+        values: '0x10 40x110'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="wms", collection="burst", outcome="cold"}'
+        values: '0+0.5x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="edge", reason="invalid_request"}'
+        values: '0+30x120'
+      - series: 'render_duration_seconds_count{job="meteocore", instance="a:8000", api="wms", collection="edge", outcome="cold"}'
+        values: '0+30x120'
+      - series: 'wms_error_tiles_total{job="meteocore", instance="a:8000", collection="broken", reason="internal"}'
+        values: '0+5x120'
+      - series: 'wms_error_tiles_total{job="other", instance="x:80", collection="cog", reason="invalid_request"}'
+        values: '0+100x120'
+    alert_rule_test:
+      - eval_time: 39m
+        alertname: WmsRefusedTiles
+        exp_alerts: []
+      - eval_time: 55m
+        alertname: WmsRefusedTiles
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: WmsRefusedTiles
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: meteocore
+              instance: a:8000
+              collection: cog
+            exp_annotations:
+              summary: "WMS refuses most GetMaps for cog"
+              description: "80% of GetMap responses for cog on a:8000 over the past 30 minutes are the red error tile of a refused request or of data that was gone, and over half have been for an hour. One client's bad requests rarely do this; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The server log has the render errors."
+          - exp_labels:
+              severity: warning
+              job: meteocore
+              instance: a:8000
+              collection: gone
+            exp_annotations:
+              summary: "WMS refuses most GetMaps for gone"
+              description: "100% of GetMap responses for gone on a:8000 over the past 30 minutes are the red error tile of a refused request or of data that was gone, and over half have been for an hour. One client's bad requests rarely do this; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The server log has the render errors."
+
   # 1000 requests a minute on each instance.
   #   a: queue 3, GeoTIFF decode 4 and Zarr read 4 rejections (1.1 %).
   #     Summed as three counters; collapsed onto one label set, the two
