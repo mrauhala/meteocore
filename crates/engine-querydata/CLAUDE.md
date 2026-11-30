@@ -150,3 +150,11 @@ runtime).
   or `2r`/`2d` for `2t`); `engine/moisture_tests.rs`.
 - Config: `wms_parameter`, `poll_interval_secs` (default 30), `max_runs`
   (default 4; set 1 for latest-only).
+- **Header counts:** every list count is checked by
+  `TextReader::check_count` against the rest of the file (at the format's
+  fewest bytes per entry) and against `MAX_LIST_ENTRIES` (65 536) or
+  `MAX_TIME_STEPS` (1 048 576), before anything is allocated. A time bag's
+  step count is checked the same way and needs a positive step.
+  Sub-parameters nest at most `MAX_PARAM_NESTING` (4) levels. A refused
+  file is `QueryDataError::HeaderCount` or `Parse`, logged at ERROR and
+  skipped.

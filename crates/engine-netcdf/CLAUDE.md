@@ -342,6 +342,13 @@ Read in place by HTTP range, never downloaded whole (decision 4).
   size from `Content-Range`, `Last-Modified` and ETag compared:
   ds-storage's `range_tests::a_conditional_read_over_http_sends_and_checks_the_version`
   pins that a 206 carries the whole object's size).
+- **Read cap:** `remote::MAX_READ_BYTES` (128 MiB) bounds one
+  `RemoteFile::read_range`, checked before any GET. The reader asks for
+  lengths the file's metadata states (a chunk's stored size, a heap's),
+  which the decode budget does not count. A refused read is
+  `ResourceLimit`, not a failed read: an open it fails is `Skipped`, and a
+  field read it fails is a `Storage` error. The prober's `max_size` stays
+  unset.
 - **Runtime (Critical Rule 7, a tested exception):** the callback is
   synchronous; `io::blocking` runs the GET on the persistent `netcdf-io`
   runtime (`Handle::block_on`): `block_in_place` on a multi-thread worker

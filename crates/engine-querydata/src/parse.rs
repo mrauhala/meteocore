@@ -33,7 +33,28 @@ pub enum QueryDataError {
     UnsupportedArea(u32),
     #[error("Data size mismatch: expected {expected} bytes, got {actual}")]
     DataSizeMismatch { expected: usize, actual: usize },
+    /// A header count, or a time bag's step count, larger than the rest of
+    /// the file can hold or than [`MAX_LIST_ENTRIES`] / [`MAX_TIME_STEPS`]:
+    /// refused before anything is allocated or read for it.
+    #[error("Header declares {count} {what} at offset {offset}, more than the {most} it can hold")]
+    HeaderCount {
+        what: &'static str,
+        count: u64,
+        most: u64,
+        offset: usize,
+    },
 }
+
+/// The most entries one header list may declare: header text and
+/// post-processing lines, parameters, the sub-parameters or secondary
+/// producers of one parameter, levels. The fixtures hold at most 3
+/// parameters, 1 level and no header lines; a model-level file holds at
+/// most ECMWF's 137 levels.
+pub(crate) const MAX_LIST_ENTRIES: u64 = 65_536;
+
+/// The most valid times a time list or time bag may declare: about 120
+/// years of hourly steps. The fixtures hold 4.
+pub(crate) const MAX_TIME_STEPS: u64 = 1_048_576;
 
 /// A parsed parameter descriptor.
 #[derive(Debug, Clone)]
@@ -303,9 +324,21 @@ impl QueryData {
 
         let data_offset = reader.pos;
 
-        // Validate data size
-        let expected =
-            params.len() * (grid.nx as usize * grid.ny as usize) * levels.len() * times.len() * 4;
+        // Validate data size, in checked arithmetic: every factor comes
+        // from the header.
+        let expected = [
+            grid.nx as usize,
+            grid.ny as usize,
+            levels.len(),
+            times.len(),
+            4,
+        ]
+        .into_iter()
+        .try_fold(params.len(), usize::checked_mul)
+        .ok_or_else(|| QueryDataError::Parse {
+            offset: data_offset,
+            message: "Declared data size overflows".into(),
+        })?;
         if pool_size != expected {
             return Err(QueryDataError::DataSizeMismatch {
                 expected,
@@ -314,9 +347,10 @@ impl QueryData {
         }
 
         // Verify we have enough bytes
-        if data_offset + pool_size > mmap.len() {
+        let end = data_offset.saturating_add(pool_size);
+        if end > mmap.len() {
             return Err(QueryDataError::DataSizeMismatch {
-                expected: data_offset + pool_size,
+                expected: end,
                 actual: mmap.len(),
             });
         }
@@ -469,6 +503,50 @@ impl<'a> TextReader<'a> {
         Self { data, pos: start }
     }
 
+    /// Bytes of the file after the read position.
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// `count` entries of `what`, each taking at least `min_bytes` of the
+    /// file after the read position, and at most `cap` of them: the count,
+    /// else an error, before anything is allocated or read for them.
+    fn check_count(
+        &self,
+        what: &'static str,
+        count: u64,
+        min_bytes: usize,
+        cap: u64,
+    ) -> Result<usize, QueryDataError> {
+        let fit = (self.remaining() / min_bytes.max(1)) as u64;
+        let most = cap.min(fit);
+        if count > most {
+            return Err(QueryDataError::HeaderCount {
+                what,
+                count,
+                most,
+                offset: self.pos,
+            });
+        }
+        // At most the remaining bytes, so it converts.
+        Ok(count as usize)
+    }
+
+    /// A count on a line of its own, checked by [`Self::check_count`].
+    fn read_count(
+        &mut self,
+        what: &'static str,
+        min_bytes: usize,
+        cap: u64,
+    ) -> Result<usize, QueryDataError> {
+        let line = self.read_line()?;
+        let count: u64 = line.trim().parse().map_err(|_| QueryDataError::Parse {
+            offset: self.pos,
+            message: format!("Invalid {what} count: '{line}'"),
+        })?;
+        self.check_count(what, count, min_bytes, cap)
+    }
+
     /// Read the next line (up to \n). Returns the line content without the newline.
     fn read_line(&mut self) -> Result<String, QueryDataError> {
         let start = self.pos;
@@ -509,7 +587,7 @@ impl<'a> TextReader<'a> {
         })?;
         self.pos += space_pos + 1; // skip past the space
 
-        if self.pos + len > self.data.len() {
+        if len > self.remaining() {
             return Err(QueryDataError::Parse {
                 offset: self.pos,
                 message: format!("String length {len} exceeds remaining data"),
@@ -536,16 +614,36 @@ fn header_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Bytes of the file every entry of a header list takes at least, as the
+/// parser reads it, which [`TextReader::check_count`] divides the rest of
+/// the file by:
+///
+/// - a string list item, a line: its newline;
+/// - a parameter or sub-parameter (`NFmiDataIdent`): an identifier line
+///   (`0\n`), a name and a producer name (`0 ` each), and the values,
+///   producer identifier, type flags and secondary producer count lines;
+/// - a secondary producer: an identifier line and a name;
+/// - a level: its type line, a name and its value line;
+/// - a valid time of a time list: `Y M D h m s\n`, six numbers;
+/// - a valid time of a time bag: its activity flag, `1 `, which newbase
+///   writes for every valid time after the origin time bag.
+const STRING_BYTES: usize = 1;
+const PARAM_BYTES: usize = 10;
+const PRODUCER_BYTES: usize = 3;
+const LEVEL_BYTES: usize = 4;
+const TIME_LINE_BYTES: usize = 12;
+const TIME_STEP_BYTES: usize = 2;
+
+/// The most levels of sub-parameters a parameter may hold, one inside
+/// another. newbase nests one level: a combined parameter such as total
+/// wind holds sub-parameters that hold none. Each level is a call of
+/// [`read_data_ident`], so the limit bounds its recursion, which the
+/// file's length alone would leave deep enough to exhaust a thread's stack.
+const MAX_PARAM_NESTING: usize = 4;
+
 /// Read an NFmiStringList (headerText or postProc).
 fn read_string_list(r: &mut TextReader) -> Result<Vec<String>, QueryDataError> {
-    let count_line = r.read_line()?;
-    let count: usize = count_line
-        .trim()
-        .parse()
-        .map_err(|_| QueryDataError::Parse {
-            offset: r.pos,
-            message: format!("Invalid string list count: '{count_line}'"),
-        })?;
+    let count = r.read_count("string list entries", STRING_BYTES, MAX_LIST_ENTRIES)?;
     let mut strings = Vec::with_capacity(count);
     for _ in 0..count {
         // Each item: "<classId> <NFmiString>"
@@ -564,18 +662,11 @@ fn read_param_descriptor(r: &mut TextReader) -> Result<Vec<ParamInfo>, QueryData
     let _flags = r.read_line()?;
 
     // NFmiParamBag: <size>\n then that many NFmiDataIdent entries
-    let size_line = r.read_line()?;
-    let size: usize = size_line
-        .trim()
-        .parse()
-        .map_err(|_| QueryDataError::Parse {
-            offset: r.pos,
-            message: format!("Invalid param count: '{size_line}'"),
-        })?;
+    let size = r.read_count("parameters", PARAM_BYTES, MAX_LIST_ENTRIES)?;
 
     let mut params = Vec::with_capacity(size);
     for _ in 0..size {
-        let param = read_data_ident(r)?;
+        let param = read_data_ident(r, 0)?;
         params.push(param);
     }
 
@@ -585,8 +676,9 @@ fn read_param_descriptor(r: &mut TextReader) -> Result<Vec<ParamInfo>, QueryData
     Ok(params)
 }
 
-/// Read a single NFmiDataIdent (parameter entry).
-fn read_data_ident(r: &mut TextReader) -> Result<ParamInfo, QueryDataError> {
+/// Read a single NFmiDataIdent (parameter entry), `depth` levels of
+/// sub-parameters below a top-level parameter ([`MAX_PARAM_NESTING`]).
+fn read_data_ident(r: &mut TextReader, depth: usize) -> Result<ParamInfo, QueryDataError> {
     // NFmiParam (extends NFmiIndividual):
     // <ident>\n
     let id_line = r.read_line()?;
@@ -639,15 +731,29 @@ fn read_data_ident(r: &mut TextReader) -> Result<ParamInfo, QueryDataError> {
         // Note: NFmiParamBag does NOT have activity flags; those belong to
         // NFmiParamDescriptor which wraps the top-level bag only.
         let sub_count_line = r.read_line()?;
-        let sub_count: usize = sub_count_line.trim().parse().unwrap_or(0);
+        let sub_count = sub_count_line.trim().parse().unwrap_or(0);
+        let sub_count =
+            r.check_count("sub-parameters", sub_count, PARAM_BYTES, MAX_LIST_ENTRIES)?;
+        if sub_count > 0 && depth >= MAX_PARAM_NESTING {
+            return Err(QueryDataError::Parse {
+                offset: r.pos,
+                message: format!("Sub-parameters nest more than {MAX_PARAM_NESTING} levels deep"),
+            });
+        }
         for _ in 0..sub_count {
-            let _sub = read_data_ident(r)?;
+            let _sub = read_data_ident(r, depth + 1)?;
         }
     }
 
     // Number of secondary producers
     let secondary_line = r.read_line()?;
-    let secondary_count: usize = secondary_line.trim().parse().unwrap_or(0);
+    let secondary_count = secondary_line.trim().parse().unwrap_or(0);
+    let secondary_count = r.check_count(
+        "secondary producers",
+        secondary_count,
+        PRODUCER_BYTES,
+        MAX_LIST_ENTRIES,
+    )?;
     for _ in 0..secondary_count {
         // Skip each secondary producer (NFmiIndividual: id + string)
         let _id = r.read_line()?;
@@ -733,15 +839,16 @@ fn read_hplace_descriptor(r: &mut TextReader) -> Result<GridInfo, QueryDataError
     let _data_type = r.read_line()?; // "6"
     let binary_flag_line = r.read_line()?; // "0" or "1"
     let pool_size_line = r.read_line()?;
-    let pool_size: usize = pool_size_line.trim().parse().unwrap_or(0);
+    let pool_size: u64 = pool_size_line.trim().parse().unwrap_or(0);
     if pool_size > 0 {
-        // Skip embedded data
+        // Skip embedded data, which the rest of the file must hold.
         let binary = binary_flag_line.trim() == "1";
         if binary {
-            r.pos += pool_size;
+            r.pos += r.check_count("grid data bytes", pool_size, 1, u64::MAX)?;
         } else {
             // Text floats — skip lines
-            for _ in 0..pool_size / 4 {
+            let values = r.check_count("grid data values", pool_size / 4, 1, u64::MAX)?;
+            for _ in 0..values {
                 let _ = r.read_line()?;
             }
         }
@@ -976,14 +1083,7 @@ fn read_lcc_area(r: &mut TextReader) -> Result<GridArea, QueryDataError> {
 /// Read NFmiVPlaceDescriptor → returns Vec<f32> of level values.
 fn read_vplace_descriptor(r: &mut TextReader) -> Result<Vec<f32>, QueryDataError> {
     // NFmiLevelBag: <size>\n
-    let size_line = r.read_line()?;
-    let size: usize = size_line
-        .trim()
-        .parse()
-        .map_err(|_| QueryDataError::Parse {
-            offset: r.pos,
-            message: format!("Invalid level count: '{size_line}'"),
-        })?;
+    let size = r.read_count("levels", LEVEL_BYTES, MAX_LIST_ENTRIES)?;
 
     let mut levels = Vec::with_capacity(size);
     for _ in 0..size {
@@ -1021,14 +1121,7 @@ fn read_time_descriptor(r: &mut TextReader) -> Result<TimeDescriptorResult, Quer
 
     let times = if time_list_ident == 1 {
         // NFmiTimeList: <count>\n then <year month day hour min sec>\n per item
-        let count_line = r.read_line()?;
-        let count: usize = count_line
-            .trim()
-            .parse()
-            .map_err(|_| QueryDataError::Parse {
-                offset: r.pos,
-                message: format!("Invalid time count: '{count_line}'"),
-            })?;
+        let count = r.read_count("valid times", TIME_LINE_BYTES, MAX_TIME_STEPS)?;
         let mut times = Vec::with_capacity(count);
         for _ in 0..count {
             let time_line = r.read_line()?;
@@ -1043,16 +1136,7 @@ fn read_time_descriptor(r: &mut TextReader) -> Result<TimeDescriptorResult, Quer
         let last = parse_time(&last_line)?;
         let res_line = r.read_line()?;
         let res_minutes: i64 = res_line.trim().parse().unwrap_or(60);
-
-        let mut times = vec![first];
-        let mut t = first;
-        while t < last {
-            t += chrono::Duration::minutes(res_minutes);
-            if t <= last {
-                times.push(t);
-            }
-        }
-        times
+        time_bag(r, first, last, res_minutes)?
     };
 
     // Origin time bag (always NFmiTimeBag): first_time, last_time
@@ -1089,6 +1173,39 @@ fn read_time_descriptor(r: &mut TextReader) -> Result<TimeDescriptorResult, Quer
             // Not the raw data marker — continue scanning
         }
     }
+}
+
+/// The valid times of an `NFmiTimeBag`: `first`, then one every
+/// `res_minutes` up to `last` (`first` alone when `last` is not after it).
+/// The step count is worked out before anything is allocated and checked
+/// like a header count ([`TIME_STEP_BYTES`], [`MAX_TIME_STEPS`]); a bag
+/// reaching past `first` needs a positive step.
+fn time_bag(
+    r: &TextReader,
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
+    res_minutes: i64,
+) -> Result<Vec<DateTime<Utc>>, QueryDataError> {
+    let span = (last - first).num_seconds().max(0);
+    let (step, after) = if span == 0 {
+        (chrono::TimeDelta::zero(), 0)
+    } else {
+        let step = chrono::TimeDelta::try_minutes(res_minutes)
+            .filter(|step| *step > chrono::TimeDelta::zero())
+            .ok_or_else(|| QueryDataError::Parse {
+                offset: r.pos,
+                message: format!("Invalid time bag resolution: {res_minutes} minutes"),
+            })?;
+        (step, span / step.num_seconds())
+    };
+    let count = r.check_count(
+        "valid times",
+        (after as u64).saturating_add(1),
+        TIME_STEP_BYTES,
+        MAX_TIME_STEPS,
+    )?;
+    // `count` is at most MAX_TIME_STEPS, and `first + step * k` at most `last`.
+    Ok((0..count as i32).map(|k| first + step * k).collect())
 }
 
 /// Parse "x y" as (f64, f64).
@@ -1225,7 +1342,21 @@ mod tests {
     /// The Kenya fixture with `renames` spliced into its header, parsed
     /// from memory.
     fn kenya_renamed(renames: &[(&[u8], &[u8])]) -> Result<QueryData, QueryDataError> {
-        let mut bytes = std::fs::read(test_file()).unwrap();
+        spliced(&test_file(), renames)
+    }
+
+    /// The MEPS fixture, 277 KB, with `renames` spliced into its header,
+    /// parsed from memory.
+    fn meps_renamed(renames: &[(&[u8], &[u8])]) -> Result<QueryData, QueryDataError> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/meps/20260405T180000Z_meps_northeurope_surface.sqd");
+        spliced(&path, renames)
+    }
+
+    /// The file at `path` with `renames` spliced into its header, parsed
+    /// from memory.
+    fn spliced(path: &Path, renames: &[(&[u8], &[u8])]) -> Result<QueryData, QueryDataError> {
+        let mut bytes = std::fs::read(path).unwrap();
         for (from, to) in renames {
             let at = bytes
                 .windows(from.len())
@@ -1236,6 +1367,166 @@ mod tests {
         let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
         map.copy_from_slice(&bytes);
         QueryData::from_mmap(map.make_read_only().unwrap())
+    }
+
+    /// The header count error of `result`, as `(what, count, most)`.
+    fn header_count(result: Result<QueryData, QueryDataError>) -> (&'static str, u64, u64) {
+        match result {
+            Err(QueryDataError::HeaderCount {
+                what, count, most, ..
+            }) => (what, count, most),
+            Err(e) => panic!("expected a header count error, got {e}"),
+            Ok(_) => panic!("expected a header count error, the file loaded"),
+        }
+    }
+
+    /// A count in the header that the rest of the file cannot hold is
+    /// refused before anything is allocated or read for it: each list, the
+    /// grid's embedded data, and a time bag reaching further than the
+    /// activity flags after it.
+    #[test]
+    fn header_counts_past_the_file_are_refused() {
+        let size = std::fs::metadata(test_file()).unwrap().len();
+        for (what, from, to, count) in [
+            (
+                "string list entries",
+                &b"\n0\n0\n34 NFmiParamDescriptor\n"[..],
+                &b"\n1000000000000000\n0\n34 NFmiParamDescriptor\n"[..],
+                1_000_000_000_000_000,
+            ),
+            (
+                "parameters",
+                b"NFmiParamDescriptor\n0 0 0 0 \n3\n",
+                b"NFmiParamDescriptor\n0 0 0 0 \n18446744073709551615\n",
+                u64::MAX,
+            ),
+            (
+                "grid data bytes",
+                b"16 21\n6\n0\n0\n",
+                b"16 21\n6\n1\n100000000\n",
+                100_000_000,
+            ),
+            (
+                "levels",
+                b"16 21\n6\n0\n0\n1\n",
+                b"16 21\n6\n0\n0\n4000000000\n",
+                4_000_000_000,
+            ),
+            (
+                "valid times",
+                b"1 NFmiTimeDescriptor\n4\n",
+                b"1 NFmiTimeDescriptor\n1000000000000\n",
+                1_000_000_000_000,
+            ),
+            (
+                "valid times",
+                b"1 NFmiTimeDescriptor\n4\n2026 4 4 6 0 0\n2026 4 4 9 0 0\n\
+                  2026 4 4 12 0 0\n2026 4 4 15 0 0\n",
+                // A year of hourly steps, two bytes of activity flags each.
+                b"0 NFmiTimeDescriptor\n2025 4 4 15 0 0\n2026 4 4 15 0 0\n60\n",
+                365 * 24 + 1,
+            ),
+        ] {
+            let (refused, declared, most) = header_count(kenya_renamed(&[(from, to)]));
+            assert_eq!((refused, declared), (what, count));
+            assert!(most < size, "{what}: at most {most}");
+        }
+
+        // A string longer than the rest of the file, and a data size whose
+        // product overflows.
+        for (from, to) in [
+            (
+                &b"\n29 Mean Sea Level Pressure (msl)\n"[..],
+                &b"\n18446744073709551615 Mean Sea Level Pressure (msl)\n"[..],
+            ),
+            (b"\n16 21\n", b"\n4294967295 4294967295\n"),
+        ] {
+            assert!(matches!(
+                kenya_renamed(&[(from, to)]),
+                Err(QueryDataError::Parse { .. })
+            ));
+        }
+    }
+
+    /// A count the file could hold is still refused past the cap of its
+    /// list: the MEPS fixture has room for 277 k one-byte header lines.
+    #[test]
+    fn header_counts_past_the_cap_are_refused() {
+        let declared = MAX_LIST_ENTRIES + 1;
+        let to = format!("\n{declared}\n0\n34 NFmiParamDescriptor\n");
+        let result = meps_renamed(&[(b"\n0\n0\n34 NFmiParamDescriptor\n", to.as_bytes())]);
+        assert_eq!(
+            header_count(result),
+            ("string list entries", declared, MAX_LIST_ENTRIES)
+        );
+    }
+
+    /// The Kenya fixture with its 2 m temperature holding sub-parameters
+    /// `levels` deep, one per level, the deepest holding none: its type
+    /// flags' `hasDataParams` set, then a count of one and the next.
+    fn nested(levels: usize) -> Result<QueryData, QueryDataError> {
+        const T2M: &[u8] = b"\n4\n24 2 Metre Temperature (2t)\n\
+            32700 32700 1 32700 32700 4 %.1f\n240\n13 ECMWF Surface\n\
+            1 1 1 1 1 0 0 0 \n0\n353\n";
+        let mut entry = String::from("\n");
+        for level in 0..=levels {
+            entry += if level == 0 {
+                "4\n24 2 Metre Temperature (2t)\n"
+            } else {
+                "40\n3 sub\n"
+            };
+            entry += "32700 32700 1 32700 32700 4 %.1f\n240\n13 ECMWF Surface\n";
+            entry += if level < levels {
+                "1 1 1 1 1 1 0 0 \n1\n"
+            } else {
+                "1 1 1 1 1 0 0 0 \n"
+            };
+        }
+        // Each level's secondary producer count, the deepest's first.
+        entry += &"0\n".repeat(levels + 1);
+        entry += "353\n";
+        kenya_renamed(&[(T2M, entry.as_bytes())])
+    }
+
+    /// Sub-parameters nest at most `MAX_PARAM_NESTING` levels deep: the
+    /// parameter holding them reads as before, and one level more is
+    /// refused.
+    #[test]
+    fn sub_parameters_nest_at_most_the_limit() {
+        let original = QueryData::open(&test_file()).unwrap();
+        let qd = nested(MAX_PARAM_NESTING).unwrap();
+        assert_eq!(qd.params.len(), 3);
+        assert_eq!(qd.params[1].name, original.params[1].name);
+        assert_eq!(qd.params[2].name, original.params[2].name);
+        assert_eq!(qd.grid_values(1, 0, 0), original.grid_values(1, 0, 0));
+        assert!(matches!(
+            nested(MAX_PARAM_NESTING + 1),
+            Err(QueryDataError::Parse { .. })
+        ));
+    }
+
+    /// A time bag lists `first`, then one time per step up to `last`, as the
+    /// time list it stands for; a bag reaching past `first` without a
+    /// positive step, or with a step no duration holds, is refused.
+    #[test]
+    fn time_bags_list_their_steps() {
+        const LIST: &[u8] = b"1 NFmiTimeDescriptor\n4\n2026 4 4 6 0 0\n2026 4 4 9 0 0\n\
+            2026 4 4 12 0 0\n2026 4 4 15 0 0\n";
+        let bag =
+            |step: &str| format!("0 NFmiTimeDescriptor\n2026 4 4 6 0 0\n2026 4 4 15 0 0\n{step}\n");
+        let original = QueryData::open(&test_file()).unwrap();
+        let qd = kenya_renamed(&[(LIST, bag("180").as_bytes())]).unwrap();
+        assert_eq!(qd.times, original.times);
+        assert_eq!(qd.grid_values(1, 0, 3), original.grid_values(1, 0, 3));
+        for step in ["0", "-180", "9223372036854775807"] {
+            assert!(
+                matches!(
+                    kenya_renamed(&[(LIST, bag(step).as_bytes())]),
+                    Err(QueryDataError::Parse { .. })
+                ),
+                "step {step}"
+            );
+        }
     }
 
     /// newbase writes header strings as 8-bit text, ISO-8859-1 in FMI's
