@@ -74,6 +74,11 @@ cargo build --release -p server
 
 The release binary is self-contained — deploy it alongside `config.toml` and your data files.
 
+Building needs Rust 1.91 or newer, or 1.95 or newer with `--features
+icechunk`, which the Docker image and the release binaries are built with:
+zarrs 0.23 and icechunk 2.3 set those minimums. GRIB's CCSDS decoder builds
+the bundled libaec, which needs CMake, and libclang for its bindings.
+
 ### Release binaries
 
 Each GitHub release carries the server, named `dataserver`, for:
@@ -92,11 +97,35 @@ Each GitHub release carries the server, named `dataserver`, for:
   is quarantined and Gatekeeper refuses to start it; clear that with
   `xattr -d com.apple.quarantine dataserver`. `curl` and `gh release download`
   downloads are not quarantined. macOS allows only 256 open files per shell
-  by default; raise it with `ulimit -n 10240` before serving many collections.
+  by default; the server raises its own limit at boot, up to
+  `kern.maxfilesperproc`, and logs the result as `Open-file limit`.
 - **Windows:** needs the Microsoft Visual C++ 2015–2022 Redistributable (x64),
-  which most machines already have. Only Ctrl+C shuts the server down
-  gracefully, flushing engine state; closing the console window stops it
-  without the final `state_dir` save.
+  which most machines already have. The release build checks that the exe
+  imports no DLL but that runtime's, the Universal CRT's and Windows' own.
+  The binary is not signed. A zip downloaded with a browser carries the Mark
+  of the Web, which Explorer passes on to the files it extracts, and
+  SmartScreen then warns before `dataserver.exe` starts: unblock the zip
+  before extracting it, with `Unblock-File .\meteocore-<tag>-x86_64-pc-windows-msvc.zip`
+  in PowerShell, or `Unblock-File .\dataserver.exe` after. `curl` and
+  `gh release download` downloads carry no mark. Only Ctrl+C shuts the
+  server down gracefully, flushing engine state; closing the console window
+  stops it without the final `state_dir` save.
+- **Files on Windows** behave differently in three ways:
+  - A QueryData file stays memory-mapped while its run is loaded, and
+    Windows may refuse to delete it, or to rename another file over it,
+    with "Access is denied", until the poll after the file leaves the
+    `max_runs` window drops the run. On Linux and macOS the name goes and
+    the mapping stays. Publish each run under a new name, as the run window
+    expects anyway, and have a cleanup job retry a refused delete. The
+    Windows CI job records which answer Windows gives.
+  - Files have no inode number, so a local GeoTIFF or QueryData file
+    replaced by another of the same size and modification time goes
+    unnoticed, and the old file's data is served until its size or
+    modification time changes. Linux and macOS see the replacement's new
+    inode.
+  - No directory sync follows the rename that saves a `state_dir`
+    snapshot, so after a power cut or a crash of Windows itself the
+    snapshot before the last one can come back.
 - **Memory:** jemalloc, and with it the `jemalloc_*` metrics, is in every
   build but the Windows one. The server turns on jemalloc's background
   threads at startup, so freed pages go back to the OS over jemalloc's 10 s
@@ -2012,7 +2041,7 @@ Plain-Zarr generations isolate cache entries; they are not transactional snapsho
 | `data_path` | * | — | Local store root directory, or an `s3://` / `http(s)://` URL. Mutually exclusive with `endpoint`+`bucket`. |
 | `endpoint` | * | — | S3-compatible endpoint URL. Required with `bucket`. |
 | `bucket` | * | — | S3 bucket name. Required when `endpoint` is set. |
-| `path` | no | — | Store path within the bucket (S3); optional sub-path for a local `data_path`. |
+| `path` | no | — | Store path within the bucket (S3); optional sub-path for a local `data_path`. Relative on every platform: no leading `/` or `\`, no drive such as `C:`, no `..`. |
 | `zarr_version` | no | auto | Metadata version `2` or `3` (advisory — `zarrs` auto-detects). |
 | `parameters` | no | all | Only expose these variables as parameters. |
 | `poll_interval_secs` | no | `300` | Store re-read cadence in seconds. |

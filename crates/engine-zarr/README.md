@@ -210,7 +210,7 @@ styles draws a generic palette.
 |---|---|---|
 | `data_path` | – | Local store root, or an `s3://` or `http(s)://` URL |
 | `endpoint`, `bucket` | – | S3 source instead of `data_path`; needs `path` too |
-| `path` | – | Store path in the bucket, or a sub-path under `data_path`; relative, no `..` |
+| `path` | – | Store path in the bucket, or a sub-path under `data_path`; relative on every platform: no leading `/` or `\`, no drive, no `..` |
 | `parameters` | every variable | Variables to serve (names ignore case) |
 | `poll_interval_secs` | `300` | Catalog rebuild period; must be above 0 |
 | `cache_mb` | `256` | Plain: whole-object byte cache. Icechunk: compressed chunk-range cache (`zarr_icechunk_payload_cache`). `0` keeps nothing; `{ min, max }` leaves it to the memory plan within those bounds |

@@ -423,7 +423,14 @@ mod tests {
             store.path(&collection_key("x/y", "cap")),
             Path::new("/var/lib/mc/x%2Fy.cap.state")
         );
-        assert_eq!(store.describe("c.cap"), "/var/lib/mc/c.cap.state");
+        // With the platform's separator: `\` before the name on Windows.
+        assert_eq!(
+            store.describe("c.cap"),
+            Path::new("/var/lib/mc")
+                .join("c.cap.state")
+                .display()
+                .to_string()
+        );
     }
 
     #[test]
@@ -477,7 +484,15 @@ mod tests {
         fs::write(&blocker, b"").unwrap();
         let store = FileStateStore::new(&blocker);
         assert!(matches!(store.save("c.cap", b"x"), Err(StateError::Io(_))));
-        assert!(store.load("c.cap").is_err());
+        // A path through a file is "not a directory" on Unix, an error.
+        // Windows may answer "path not found", which reads as no snapshot.
+        // Either way nothing is restored.
+        let loaded = store.load("c.cap");
+        if cfg!(unix) {
+            assert!(loaded.is_err(), "{loaded:?}");
+        } else {
+            assert!(!matches!(loaded, Ok(Some(_))), "{loaded:?}");
+        }
         assert!(store.prepare(Duration::ZERO).is_err());
     }
 
