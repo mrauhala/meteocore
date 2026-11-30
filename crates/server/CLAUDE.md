@@ -1208,6 +1208,17 @@ PR:
 - **Metrics:** `/metrics` on the main port, for the ServiceMonitor.
 - **Shutdown:** the SIGTERM flush of `state_dir` snapshots must finish
   within `terminationGracePeriodSeconds`, 60 s.
+- **Open files:** engines keep local files open while they serve them,
+  one descriptor per catalogued local GeoTIFF file (never mapped) and per
+  catalogued local NetCDF file (`max_files`, 1024 by default). At boot,
+  before any engine loads, `fd_limit::raise` lifts the soft
+  `RLIMIT_NOFILE` to the hard limit (on macOS within
+  `kern.maxfilesperproc`), logs `Open-file limit` at INFO, and WARNs when
+  the result is below `fd_limit::MIN_OPEN_FILES` (8192). The chart sets
+  no limit: the container runtime's hard limit (524288 or more under
+  common containerd and Docker defaults) is what the server reaches; a
+  runtime whose hard limit is 1024 needs `--ulimit nofile` or its
+  equivalent. Past the limit the listener cannot accept connections.
 - **Dashboard:** the chart ships `docker/grafana/dashboards/
   meteocore-overview.json` compacted in a ConfigMap, at most 1 MiB;
   `helm.yml` fails above 900 KB rendered.

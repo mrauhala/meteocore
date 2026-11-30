@@ -205,10 +205,15 @@ impl QueryDataEngine {
         // merely a readable directory).
         *self.polled_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Utc::now());
 
-        // Swap only when the retained file set actually changed (add/remove).
-        let prev_paths: BTreeSet<&Path> = prev.runs.values().map(|e| e.path.as_path()).collect();
-        let new_paths: BTreeSet<&Path> = new_set.runs.values().map(|e| e.path.as_path()).collect();
-        if prev_paths != new_paths {
+        // Swap only when the retained runs changed: a file added or removed,
+        // or one reloaded because it changed under its name.
+        let runs_of = |set: &RunSet| -> BTreeSet<(PathBuf, *const QueryData)> {
+            set.runs
+                .values()
+                .map(|e| (e.path.clone(), Arc::as_ptr(&e.data)))
+                .collect()
+        };
+        if runs_of(&prev) != runs_of(&new_set) {
             self.runs.store(Arc::new(new_set));
         }
     }
@@ -233,6 +238,29 @@ impl QueryDataEngine {
                 )),
                 None => DataServerError::no_data_yet(),
             })
+    }
+
+    /// The run a request reads values from: [`Self::select_data`], once its
+    /// file is still as long as its mapping ([`QueryData::check_length`]).
+    /// A run whose file was shortened in place since it was loaded answers
+    /// 503 until the poll reloads it, and warns once.
+    fn select_readable(
+        &self,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<Arc<QueryData>, DataServerError> {
+        let data = self.select_data(reference_time)?;
+        if let Err(e) = data.check_length() {
+            if data.first_shortened() {
+                tracing::warn!(
+                    "[{}] run {}: {e}; its values are not read until the poll reloads it \
+                     (replace .sqd files by rename, not in place)",
+                    self.collection_id,
+                    data.origin_time
+                );
+            }
+            return Err(DataServerError::ResourceExhausted);
+        }
+        Ok(data)
     }
 
     /// A snapshot of the latest run's data (for run-agnostic metadata). The
@@ -393,7 +421,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let path = TrajectoryPath::parse(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
         // A 2-D path takes the position query's steps; an M path snaps to
         // any step of the run.
         let time_indices = find_time_range(&data, datetime.filter(|_| !path.has_m));
@@ -470,7 +498,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let polygon = parse_area_coords(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
 
         let time_indices = find_time_range(&data, datetime);
         if time_indices.is_empty() {
@@ -603,7 +631,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let (lat, lon) = parse_coords(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
 
         let time_indices = find_time_range(&data, datetime);
         if time_indices.is_empty() {
@@ -681,7 +709,7 @@ impl MapEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
         let _ = z; // QueryData collections expose no vertical dimension yet (#185)
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
         let param_idx = if let Some(param_name) = parameter {
             data.param_index_by_name(param_name)
                 .unwrap_or_else(|| self.resolve_map_param_idx(&data))
@@ -973,8 +1001,10 @@ fn raster_info_of(
 
 /// Build a [`RunSet`] from the directory: load the most recent `max_runs` files
 /// as model runs (keyed by origin time), reusing already-parsed entries from
-/// `prev` whose path is unchanged (so poll never re-parses a stable run).
-/// Unloadable files are logged and skipped.
+/// `prev` whose file is unchanged (so poll never re-parses a stable run).
+/// A file whose size, mtime or inode changed is loaded again: a run is
+/// mapped, and a file rewritten in place shows other bytes, or none, under
+/// it ([`QueryData::check_length`]). Unloadable files are logged and skipped.
 ///
 /// `files` is the directory listing (ascending; see [`list_sqd_files`]) — the
 /// caller lists once and passes it in so poll never reads the directory twice.
@@ -1002,7 +1032,10 @@ fn build_runset(
 
     let mut runs: BTreeMap<DateTime<Utc>, RunEntry> = BTreeMap::new();
     for path in window {
-        let entry = if let Some(existing) = by_path.get(path.as_path()) {
+        let reused = by_path
+            .get(path.as_path())
+            .filter(|existing| unchanged(existing, path));
+        let entry = if let Some(existing) = reused {
             RunEntry {
                 data: existing.data.clone(),
                 path: path.clone(),
@@ -1034,6 +1067,13 @@ fn build_runset(
         }
     }
     RunSet::new(runs, wms_parameter)
+}
+
+/// Whether `path` still names the file `existing` was mapped from: the same
+/// size, mtime and inode. A path that cannot be read now keeps its run,
+/// whose mapping a deleted file leaves whole; the next listing drops it.
+fn unchanged(existing: &RunEntry, path: &Path) -> bool {
+    std::fs::metadata(path).map_or(true, |meta| existing.data.is_version(&meta))
 }
 
 /// What a run states about its wind components (#897) and humidity
@@ -2233,6 +2273,108 @@ mod tests {
             panic!("a hidden .sqd must not be loaded as a run");
         };
         assert!(err.to_string().contains("No loadable .sqd files"), "{err}");
+    }
+
+    /// A run whose file now reads shorter than its mapping, as a file cut
+    /// in place would, is not read: every map and EDR query of it answers
+    /// 503 before touching the mapping, while its time axis still
+    /// resolves. The length here is read from a second, shorter file: no
+    /// test changes a mapped file.
+    #[test]
+    fn a_run_whose_file_is_now_shorter_is_not_read() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let engine = QueryDataEngine::new(&test_dir(), "test", None, 30, 4).unwrap();
+        let position = |engine: &QueryDataEngine| {
+            engine.query_position("POINT(37 -1)", None, None, None, None)
+        };
+        assert!(position(&engine).is_ok(), "the whole file reads");
+
+        let short = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(short.path(), b"cut short").unwrap();
+        let path = test_dir().join(FIXTURE);
+        let data = QueryData::open(&path)
+            .unwrap()
+            .reading_length_from(std::fs::File::open(short.path()).unwrap());
+        let origin = data.origin_time;
+        engine.runs.store(Arc::new(RunSet::new(
+            BTreeMap::from([(origin, RunEntry::new(Arc::new(data), path))]),
+            None,
+        )));
+
+        let busy = |answer: Result<(), DataServerError>| {
+            matches!(answer, Err(DataServerError::ResourceExhausted))
+        };
+        assert!(busy(position(&engine).map(drop)));
+        assert!(busy(
+            engine
+                .query_area("36,-2,38,0", None, None, None, None)
+                .map(drop)
+        ));
+        assert!(busy(
+            engine
+                .query_trajectory("LINESTRING(36 -1, 38 -2)", None, None, None, None)
+                .map(drop)
+        ));
+        assert!(busy(
+            engine
+                .get_raster_tile(
+                    [34.0, -5.0, 41.0, 4.0],
+                    64,
+                    64,
+                    None,
+                    &OutputCrs::Wgs84,
+                    None,
+                    None,
+                    None
+                )
+                .map(drop)
+        ));
+        assert!(engine.resolve_time(None, None).is_some());
+        assert_eq!(engine.instance_reference_times(), [origin]);
+    }
+
+    /// The poll reuses a run while its file is the one it mapped, and loads
+    /// it again once its path names other bytes: replaced under its name
+    /// (a new inode) or rewritten in place (a new mtime). Reusing a mapping
+    /// of a file rewritten in place would read the new bytes through the
+    /// old header, or past the file's end.
+    #[test]
+    fn the_poll_reloads_a_run_whose_file_changed() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FIXTURE);
+        std::fs::copy(test_dir().join(FIXTURE), &path).unwrap();
+        let engine = QueryDataEngine::new(dir.path(), "test", None, 30, 4).unwrap();
+        let mapped = |engine: &QueryDataEngine| Arc::as_ptr(&engine.latest_data().unwrap());
+
+        let first = mapped(&engine);
+        engine.poll_once();
+        assert_eq!(mapped(&engine), first, "an unchanged file keeps its run");
+
+        // Replaced by rename: the mapping stays whole, the path names a new
+        // file.
+        let staged = dir.path().join(format!(".{FIXTURE}"));
+        std::fs::copy(test_dir().join(FIXTURE), &staged).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        engine.poll_once();
+        let renamed = mapped(&engine);
+        assert_ne!(renamed, first, "a file replaced by rename is loaded again");
+        assert!(engine
+            .query_position("POINT(37 -1)", None, None, None, None)
+            .is_ok());
+
+        // A new mtime, as a rewrite in place leaves; the length is kept so
+        // the mapping stays whole in this test.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        engine.poll_once();
+        assert_ne!(
+            mapped(&engine),
+            renamed,
+            "a file with a new mtime is loaded again"
+        );
+        assert_eq!(engine.instance_reference_times().len(), 1);
     }
 
     /// #1007: `data_age` is now minus the newest run's origin time, not the

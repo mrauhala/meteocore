@@ -584,7 +584,9 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    tiles as nodata (EDR: nulls) and drops its entry at once, so the time
    snaps past it; a forbidden object or a fetch out of retries is
    `ResourceExhausted` (503); a local file deleted after the scan serves
-   its mapped bytes until the next scan (#1074).
+   the bytes catalogued, through the handle the scan opened, until the
+   next scan (#1074), and a read past the end of one shortened in place
+   is `ResourceExhausted` until the next scan reads it again.
    **If the engine snaps a requested time to an available timestep**
    (latest-not-after, nearest, …) instead of exact-matching, it MUST
    override `MapEngine::resolve_time` with the SAME selection logic

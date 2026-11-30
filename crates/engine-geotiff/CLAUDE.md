@@ -261,7 +261,7 @@ engine-zarr.
 ## Caches
 
 - **Tile cache:** compressed bytes in an LRU (default 256 MB), **remote
-  sources only** — local files get compressed bytes free from the mmap/page
+  sources only** — local files read compressed bytes cheaply from the page
   cache. Keyed by object path, layout generation, IFD and chunk: the
   generation (`RemoteTileInfo::generation`) is unique per header read, so an
   object republished under its path and read again never meets the tiles of
@@ -489,14 +489,32 @@ depends on the kind:
   (`gone::ForbiddenWarnings`); `note_object_health` runs before an EDR
   query returns the error, and from the drop guard on the map path.
 - **Local files (#234):** never take this path, and have no
-  `ObjectHealth`. The scan maps every file it catalogues (#204) and every
-  read uses that mapping, never the path: map renders, the u8 fast path,
+  `ObjectHealth`. The scan opens every file it catalogues (#204) and every
+  read uses that handle, never the path: map renders, the u8 fast path,
   overviews and EDR. A file deleted after the scan serves the bytes
   catalogued, without error, until the next scan, whose listing leaves it
   out; a file re-created under its name is a new file. A permission change
   after the scan changes nothing. `local_removal_tests` pins this: a change
   that opens the path per read brings back #234's per-request `Cannot
   open` error, and must give local files the gone path first.
+- **Never memory-map a local file.** Reads are positional (`pread`,
+  `seek_read` on Windows) through `local_file::LocalFileReader` under an
+  8 KiB `BufReader`, ending at the length the file was opened with. A read
+  before that length that finds the file's end is a `local_file::Shortened`
+  error (`is_shortened`, kept through the decompressors), which
+  `reader::decoder_read_error` answers as a failed read:
+  `ResourceExhausted`, a 503 in every API and EDR, with a WARN at most once
+  a minute, until the next scan sees the new size and mtime. Every other
+  local decode or read error stays `Engine` (a 500, WMS's error tile, an
+  EDR area timestep of nulls), including offsets past a whole file's end.
+  A mapping turns the same read into SIGBUS, which no error path catches. Against reading a mapping, measured on the
+  fixtures: decoding every tile of a file within 0.3 % (decompression
+  dominates), one cold tile read 2–12 µs more, a decoder open on the last
+  overview 3–8 µs more. The price is one open descriptor per catalogued
+  local file, which `max_files` bounds: the server raises its soft
+  `RLIMIT_NOFILE` to the hard limit at boot and warns under 8192
+  (`server/src/fd_limit.rs`), since a 1024 soft limit does not hold a few
+  local collections of a day's 5-minute frames each.
 
 ## Rendering gotchas (hard-won)
 

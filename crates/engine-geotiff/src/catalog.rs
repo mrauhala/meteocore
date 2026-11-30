@@ -432,9 +432,9 @@ pub fn scan_directory(
             // else: initial scan (existing empty) — accept immediately
         }
 
-        // Reuse the prior entry's `DataSource` (and its warm mmap cache from
+        // Reuse the prior entry's `DataSource` (and its open handle from
         // #204) when the file is unchanged — otherwise the OnceLock would be
-        // replaced every poll cycle and the mmap re-issued on the next render.
+        // replaced every poll cycle and the file opened again on the next render.
         //
         // The unchanged-test compares `file_size` + `mtime` + `inode`. Size
         // alone misses a same-byte-count atomic replacement (#253 round-2);
@@ -444,7 +444,7 @@ pub fn scan_directory(
         // that gap on Unix: every atomic rename produces a new inode number.
         // If any side's mtime or inode is `None` (unusual filesystem,
         // non-Unix), we conservatively rebuild the source — costs one extra
-        // mmap, never serves stale data.
+        // open, never serves stale data.
         let cached_unchanged = existing_entry
             .filter(|e| {
                 e.file_size == file_size
@@ -1215,7 +1215,7 @@ mod tests {
 
     /// Regression test for the #253 reviewer catch (#204 follow-up): a poll
     /// cycle that re-scans the same directory must reuse the prior
-    /// `DataSource` for unchanged files, so the `mmap_cache` from #204
+    /// `DataSource` for unchanged files, so the open handle from #204
     /// survives across scans instead of being thrown away on every cycle.
     #[test]
     fn scan_directory_reuses_data_source_across_polls() {
@@ -1236,25 +1236,25 @@ mod tests {
         .unwrap();
         let mut pending = BTreeMap::new();
 
-        // First scan — `existing` is empty, all files freshly mmapped.
+        // First scan — `existing` is empty, all files freshly opened.
         let first =
             scan_directory(&dir, &pattern, &[], &mut pending, &HashMap::new()).expect("first scan");
         assert!(!first.entries.is_empty(), "fixture should contain TIFFs");
 
-        // Force the lazy mmap_cache to populate on one entry so we can prove
+        // Force the lazy handle to populate on one entry so we can prove
         // its Arc identity survives the second scan. `from_source` opens a
-        // decoder internally → triggers `load_mmap` → populates the OnceLock.
+        // decoder internally → triggers `open_local` → populates the OnceLock.
         let (sample_ts, sample_entry) = first.entries.iter().next().unwrap();
         let sample_source = sample_entry.source().expect("loaded entry has source");
         let _ = TiffMetadata::from_source(sample_source)
-            .expect("from_source should succeed and populate the mmap cache");
+            .expect("from_source should succeed and open the handle");
 
-        // Snapshot the Arc<Mmap> pointer that lives inside the LocalFile.
-        let cached_mmap_ptr = match &**sample_source {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                let cached = mmap_cache.get().expect("mmap_cache populated");
-                let (mmap, _) = cached.as_ref().expect("mmap succeeded");
-                Arc::as_ptr(mmap)
+        // Snapshot the Arc<File> pointer that lives inside the LocalFile.
+        let cached_file_ptr = match &**sample_source {
+            DataSource::LocalFile { handle, .. } => {
+                let cached = handle.get().expect("handle populated");
+                let (file, _) = cached.as_ref().expect("open succeeded");
+                Arc::as_ptr(file)
             }
             _ => panic!("expected LocalFile"),
         };
@@ -1269,14 +1269,14 @@ mod tests {
             scan_directory(&dir, &pattern, &[], &mut pending, &path_index).expect("second scan");
 
         // The entry for the same timestamp must reuse the prior source (same
-        // mmap_cache OnceLock, populated with the same Arc<Mmap>).
+        // handle OnceLock, populated with the same Arc<File>).
         let reused_entry = second
             .entries
             .get(sample_ts)
             .expect("second scan keeps the same entry");
         let reused_source = reused_entry.source().expect("loaded after reuse");
-        let reused_mmap_ptr = match &**reused_source {
-            DataSource::LocalFile { mmap_cache, .. } => {
+        let reused_file_ptr = match &**reused_source {
+            DataSource::LocalFile { handle, .. } => {
                 // If get() returns None here, EITHER scan_directory rebuilt
                 // the DataSource (the bug this test guards against) OR the
                 // committed fixture's mtime/inode changed between the two
@@ -1284,41 +1284,41 @@ mod tests {
                 // touched testdata/radar between the two scan calls).
                 // Surface both possibilities so a failing CI run isn't
                 // misleading.
-                let cached = match mmap_cache.get() {
+                let cached = match handle.get() {
                     Some(c) => c,
                     None => panic!(
-                        "second-scan mmap_cache is empty — either scan_directory \
+                        "second-scan handle is empty — either scan_directory \
                          rebuilt the DataSource instead of reusing it (the regression \
                          this test guards against), OR the fixture's mtime/inode was \
                          touched between the two scans. Verify the fixture wasn't \
                          modified by checking `stat testdata/radar/*.tif`."
                     ),
                 };
-                let (mmap, _) = cached
+                let (file, _) = cached
                     .as_ref()
-                    .expect("mmap was successful on the first scan");
-                Arc::as_ptr(mmap)
+                    .expect("open was successful on the first scan");
+                Arc::as_ptr(file)
             }
             _ => panic!("expected LocalFile after reuse"),
         };
 
-        // The strongest assertion is that the inner `Arc<Mmap>` is literally
+        // The strongest assertion is that the inner `Arc<File>` is literally
         // the same allocation across scans: if `scan_directory` had rebuilt
         // the `DataSource` from scratch (the bug), the new OnceLock would be
         // empty and we couldn't even reach the assertion above — `.get()`
         // would return None. As a belt-and-braces check, also assert the
         // OnceLock allocation itself is the same.
         assert_eq!(
-            cached_mmap_ptr, reused_mmap_ptr,
-            "scan_directory must reuse the prior DataSource's mmap, not re-issue Mmap::map"
+            cached_file_ptr, reused_file_ptr,
+            "scan_directory must reuse the prior DataSource's handle, not open the file again"
         );
 
         let cached_lock_ptr = match &**sample_source {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => unreachable!(),
         };
         let reused_lock_ptr = match &**reused_source {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => unreachable!(),
         };
         assert_eq!(
@@ -1398,7 +1398,7 @@ mod tests {
 
     /// Regression test for the #253 round-2 reviewer catch: when a local file
     /// is atomically replaced with a new file of the SAME byte count, the
-    /// cached mmap must NOT be reused — otherwise renders would keep serving
+    /// open handle must NOT be reused — otherwise renders would keep serving
     /// the prior inode's pixels until the next size-changing publish.
     ///
     /// Reproduces by copying a real fixture into a tempdir, scanning it,
@@ -1466,7 +1466,7 @@ mod tests {
 
         let first_entry = first.entries.values().next().unwrap();
         let first_lock_ptr = match &**first_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
         let original_size = first_entry.file_size;
@@ -1498,7 +1498,7 @@ mod tests {
 
         let second_entry = second.entries.values().next().unwrap();
         let second_lock_ptr = match &**second_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
 
@@ -1579,7 +1579,7 @@ mod tests {
         let first_inode = first_entry.inode.expect("Unix scan captures inode");
         let first_mtime = first_entry.mtime.expect("Unix scan captures mtime");
         let first_lock_ptr = match &**first_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
 
@@ -1628,7 +1628,7 @@ mod tests {
 
         let second_entry = second.entries.values().next().unwrap();
         let second_lock_ptr = match &**second_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
         let second_inode = second_entry.inode.expect("Unix scan captures inode");

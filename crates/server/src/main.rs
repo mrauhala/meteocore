@@ -3,6 +3,7 @@ mod auto;
 mod cache_plan;
 mod colormaps;
 mod delivery_delay;
+mod fd_limit;
 mod governor;
 #[cfg(not(target_env = "msvc"))]
 mod jemalloc;
@@ -294,6 +295,8 @@ fn main() {
     // their own text.
     let cli = parse_cli_args();
     init_tracing();
+    // Before any engine opens the local files it keeps open.
+    fd_limit::raise();
     // Before any runtime starts its worker threads (#1310).
     #[cfg(not(target_env = "msvc"))]
     jemalloc::configure();
