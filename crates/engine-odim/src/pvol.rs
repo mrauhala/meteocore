@@ -405,22 +405,19 @@ fn read_moment(
     let nodata = read_scaling("nodata", None)?;
     let undetect = read_scaling("undetect", None)?;
 
-    // Validate the data array exists and matches the sweep's declared
-    // `(nrays, nbins)` at scan time — cheap (a shape/metadata check, not a
-    // decode), so a malformed file is rejected up front rather than only on
-    // first render. The array bytes are read lazily via `read_moment_pixels`.
+    // Validate the data array exists, is no larger than an ODIM grid may be
+    // (`grid_shape`) and matches the sweep's declared `(nrays, nbins)` at
+    // scan time — cheap (a shape/metadata check, not a decode), so a
+    // malformed file is rejected up front rather than only on first render.
+    // The array bytes are read lazily via `read_moment_pixels`.
     let dataset_path = format!("{data_path}/data");
     let ds = file
         .dataset(&dataset_path)
         .map_err(|_| ReadError::MissingGroup(dataset_path.clone()))?;
-    let shape = ds.shape();
-    if shape.len() != 2 {
-        return Err(ReadError::UnsupportedRank(shape.len()));
-    }
-    if shape[0] as usize != nrays || shape[1] as usize != nbins {
+    let shape = crate::reader::grid_shape(&ds, &dataset_path)?;
+    if shape != (nrays, nbins) {
         return Err(ReadError::DatasetRead(format!(
-            "{dataset_path}: array shape {:?} doesn't match sweep metadata {nrays}x{nbins}",
-            (shape[0], shape[1])
+            "{dataset_path}: array shape {shape:?} doesn't match sweep metadata {nrays}x{nbins}"
         )));
     }
 
@@ -557,6 +554,46 @@ mod tests {
             results.iter().map(|(_, ok)| *ok).collect::<Vec<_>>(),
             vec![true, false, true]
         );
+    }
+
+    /// A sweep whose moments' dataspaces, and its `nrays` and `nbins`,
+    /// all declare more cells than an ODIM grid may hold is refused when
+    /// the volume is parsed, before any moment is decoded: the fixture with
+    /// every 4 × 8 shape made 20 000 × 20 000.
+    #[test]
+    fn a_sweep_past_the_grid_caps_is_refused_at_parse() {
+        use crate::reader::tests::{dims, replace_all};
+        let mut bytes = COLD_BATCH.to_vec();
+        // Every moment's dataspace: its size and maximum size.
+        assert_eq!(
+            replace_all(&mut bytes, &dims(4, 8), &dims(20_000, 20_000)),
+            8
+        );
+        // Each sweep's `nrays` and `nbins`, `i64` attributes whose value
+        // follows the name within the attribute message.
+        for (name, old) in [(&b"nrays\0\0\0"[..], 4i64), (b"nbins\0\0\0", 8)] {
+            let mut at = 0;
+            let mut found = 0;
+            while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name) {
+                let message = at + i..at + i + 48;
+                assert_eq!(
+                    replace_all(
+                        &mut bytes[message.clone()],
+                        &old.to_le_bytes(),
+                        &20_000i64.to_le_bytes()
+                    ),
+                    1
+                );
+                at = message.end;
+                found += 1;
+            }
+            assert_eq!(found, 2);
+        }
+        match read_polar_volume(&Bytes::from(bytes)) {
+            Err(ReadError::GridTooLarge(_)) => {}
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("parsed"),
+        }
     }
 
     /// #1309: a moment's `cell_bytes`, read from its HDF5 type at parse

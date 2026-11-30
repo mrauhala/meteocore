@@ -668,6 +668,35 @@ fn reads_run_on_the_poll_runtime_render_jobs_and_async_workers() {
     assert_eq!(gets(&server.take()).len(), 2, "one chunk per field");
 }
 
+/// A read longer than [`MAX_READ_BYTES`], as a chunk index or a heap in a
+/// file's metadata may state, is refused before any GET: here of a file
+/// listed larger than the cap, so the listed size alone would not refuse
+/// it. It is not a failed read: an open it fails is skipped until the file
+/// changes, not tried again every poll.
+#[test]
+fn a_read_past_the_cap_is_refused_before_any_get() {
+    let server = server();
+    let data_path = format!("{}/thredds/fileServer/meps25epsarchive/", server.url);
+    let (host, _) = host("remote-cap", &data_path).unwrap();
+    let file = RemoteFile::new(
+        host,
+        origin(&server.url),
+        &key(slot(), 0),
+        ObjectVersion::sized(2 * MAX_READ_BYTES),
+        0,
+        TUNING,
+        Arc::default(),
+    );
+    let refused = file.read_range(0, MAX_READ_BYTES as usize + 1);
+    assert!(
+        matches!(refused, Err(hdf5_reader::error::Error::ResourceLimit(_))),
+        "{:?}",
+        refused.err()
+    );
+    assert!(gets(&server.take()).is_empty());
+    assert!(!file.read_failed());
+}
+
 /// The failure behind a reader's error is found through netcdf-reader's
 /// and hdf5-reader's wrapping, and keeps its meaning for a request.
 #[test]
