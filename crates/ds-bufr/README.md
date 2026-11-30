@@ -46,6 +46,23 @@ Local changes for #1008, each found in live WIS2 SYNOP messages:
   SYNOP and remain absent.
 - Descriptor errors name the descriptor as `FXXYYY` on one line.
 
+Local changes keeping decoding work and output proportional to the message:
+
+- Descriptor resolution stops past `MAX_RESOLVED_DESCRIPTORS` resolved
+  descriptors and `MAX_NESTING_DEPTH` nested replications and sequences. The
+  first also keeps every sequence within the reader's `u16` cursor.
+- `DataReader` reads section 4 whole and allows `BASE_BUDGET` plus
+  `EVENTS_PER_BYTE` events and `VALUES_PER_BYTE` decoded values per byte of
+  it, see `Limits`: fixed replications and operators expand without reading
+  data, and a compressed element yields one value per subset. A string counts
+  one value per eight bytes.
+- The open associated fields may add up to `MAX_ASSOCIATED_FIELD_BITS`,
+  checked where each opens.
+- A `203YYY` redefinition of an element replaces its earlier one, and a
+  subset may redefine at most `MAX_REDEFINED_REFERENCES` elements.
+
+Past any of these a message fails with `Error::NotSupported`.
+
 The engine-facing boundary remains `engine-bufr/src/decode.rs`. This is not a
 complete BUFR implementation: operators 207/22x and 203 in compressed data
 remain unsupported.
