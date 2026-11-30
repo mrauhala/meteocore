@@ -132,6 +132,24 @@ ConfigMaps, and secrets such as `ADMIN_TOKEN` from existing Secrets. Keep one
 replica unless request load needs more: every replica polls every source
 itself. The [chart README](charts/meteocore/README.md) describes every value.
 
+### Connections
+
+The server speaks HTTP/1.1 and HTTP/2 without TLS (h2c, by prior
+knowledge) on one port, and bounds how long a connection may stay open
+without doing anything:
+
+- A client has 130 s to send a request head, and an HTTP/1.1 keep-alive
+  connection is closed after 130 s idle between requests. That is longer
+  than common reverse proxies keep an idle upstream connection (60 s for
+  nginx and cloud load balancers, 90 s for Traefik, 2 min for Caddy), so a
+  proxy closes its own idle connections first.
+- An HTTP/2 connection nothing has been read from for 30 s is pinged, and
+  closed when the ping is not answered within 30 s.
+
+Neither limits how long a request takes or how long its response takes to
+download. They are fixed; a reverse proxy in front keeps its own header,
+idle and response timeouts, which apply first to its clients.
+
 ### Command-Line Options
 
 ```
