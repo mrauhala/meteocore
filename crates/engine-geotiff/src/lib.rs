@@ -13,6 +13,7 @@ mod frames;
 mod gone;
 #[cfg(test)]
 mod gone_object_tests;
+mod local_file;
 #[cfg(all(test, unix))]
 mod local_removal_tests;
 mod map_read;
@@ -1030,21 +1031,17 @@ impl GeoTiffEngine {
                 let directory = directory.canonicalize().map_err(|e| {
                     DataServerError::Engine(format!("Cannot resolve directory {data_path}: {e}"))
                 })?;
-                // Local-file path uses `mmap` (#204). The kernel raises
-                // `SIGBUS` — unrecoverable, kills the process — if a mapped
-                // file is truncated while the mapping is live. Publishers MUST
-                // use atomic rename (write a tempfile, then `rename(2)` into
-                // place), not in-place overwrite (`cp`, `rsync --inplace`,
-                // FTP). Atomic rename creates a new inode, leaving the
-                // existing mmap valid; the catalog rescan picks up the new
-                // inode on the next poll. Log this at startup so operators
-                // don't silently enable the crash path.
-                tracing::warn!(
+                // Local files are read by position through a handle the
+                // scan opens once (#204), never memory-mapped
+                // (`local_file`): a file rewritten in place fails or tears
+                // the reads of requests until the next poll reads it again,
+                // which replacing it by rename (write a temporary name,
+                // then `rename(2)`) never does.
+                tracing::info!(
                     collection = %collection_id,
                     data_path = %data_path,
-                    "Local GeoTIFF data_path uses mmap for #204; publishers MUST use \
-                     atomic rename (NOT in-place overwrite like `cp`/`rsync --inplace`). \
-                     In-place overwrite can raise SIGBUS and kill the server."
+                    "Local GeoTIFF data_path: replace files by atomic rename, not in place; \
+                     a file rewritten in place fails its reads until the next poll"
                 );
                 (
                     StoreMode::Local {

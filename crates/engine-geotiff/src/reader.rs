@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -8,11 +8,11 @@ use bytes::Bytes;
 use ds_core::error::DataServerError;
 use ds_core::model::ValuePrecision;
 use ds_storage::{RangeAnswer, RangeRefusal};
-use memmap2::Mmap;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 
 use crate::decode_budget::{Permit, BUDGET};
+use crate::local_file::LocalFileReader;
 use ds_core::geo::{Crs, Ellipsoid, GeoTransform, WGS84_A};
 
 /// Bridge async to sync for standalone functions.
@@ -136,27 +136,57 @@ impl RemoteTileInfo {
     }
 }
 
-/// Backing bytes for a [`Decoder`] — either heap-owned (downloaded payload) or
-/// memory-mapped (local file). Both impl `AsRef<[u8]>` so a single
-/// [`DecoderWrapper`] variant covers both.
-#[derive(Clone)]
-enum SharedBytes {
-    Heap(Bytes),
-    Mmap(Arc<Mmap>),
+/// What a [`Decoder`] reads: bytes held in memory (a downloaded payload or
+/// a remote header), or a local file by position
+/// ([`crate::local_file`]), never through a memory mapping.
+enum TiffBytes {
+    Heap(Cursor<Bytes>),
+    File(BufReader<LocalFileReader>),
 }
 
-impl AsRef<[u8]> for SharedBytes {
-    fn as_ref(&self) -> &[u8] {
+impl TiffBytes {
+    fn heap(bytes: Bytes) -> Self {
+        Self::Heap(Cursor::new(bytes))
+    }
+
+    fn file(file: Arc<File>, len: u64) -> Self {
+        Self::File(BufReader::with_capacity(
+            crate::local_file::READ_BUFFER_BYTES,
+            LocalFileReader::new(file, len),
+        ))
+    }
+}
+
+impl Read for TiffBytes {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Heap(b) => b,
-            Self::Mmap(m) => m,
+            Self::Heap(bytes) => bytes.read(buf),
+            Self::File(file) => file.read(buf),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::Heap(bytes) => bytes.read_exact(buf),
+            Self::File(file) => file.read_exact(buf),
         }
     }
 }
 
-/// Lazily-populated mmap cache. Shared across clones of `DataSource::LocalFile`
-/// so the file is mmaped once per catalog entry and reused on every render.
-type MmapCache = Arc<OnceLock<Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), String>>>;
+impl Seek for TiffBytes {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Heap(bytes) => bytes.seek(to),
+            Self::File(file) => file.seek(to),
+        }
+    }
+}
+
+/// A local file opened once, on its first decoder open (in practice the
+/// catalog scan), with the identity of the bytes it was opened on. Shared
+/// across clones of `DataSource::LocalFile`, so every render of a catalog
+/// entry reads the one handle.
+type LocalHandle = Arc<OnceLock<Result<(Arc<File>, crate::decoded_cache::FileIdentity), String>>>;
 
 /// What tile reads learned about a remote object after the scan catalogued
 /// it (#1074): whether the store refused one of its ranges for good. Clones
@@ -213,14 +243,12 @@ impl ObjectHealth {
 /// Data source for reading GeoTIFF data.
 #[derive(Debug, Clone)]
 pub enum DataSource {
-    /// Local filesystem path. The mmap is built lazily on first decoder open
-    /// (which in practice is the catalog scan) and cached for the lifetime of
-    /// this entry — every subsequent render reuses the same mapping with no
-    /// per-request `File::open` / `BufReader` / IFD re-parse from disk (#204).
-    LocalFile {
-        path: PathBuf,
-        mmap_cache: MmapCache,
-    },
+    /// Local filesystem path. The file is opened lazily on first decoder
+    /// open (which in practice is the catalog scan) and the handle kept for
+    /// the lifetime of this entry: every later render reads that handle by
+    /// position, with no per-request `File::open` of the path (#204). It is
+    /// never memory-mapped ([`crate::local_file`]).
+    LocalFile { path: PathBuf, handle: LocalHandle },
     /// In-memory bytes (downloaded from S3/HTTP). Used as fallback.
     InMemory(Bytes),
     /// Remote file accessed via byte-range reads. Only IFD metadata is cached;
@@ -288,7 +316,7 @@ impl DataSource {
     pub fn from_path(path: &Path) -> Self {
         DataSource::LocalFile {
             path: path.to_path_buf(),
-            mmap_cache: Arc::new(OnceLock::new()),
+            handle: Arc::new(OnceLock::new()),
         }
     }
 
@@ -296,28 +324,29 @@ impl DataSource {
         DataSource::InMemory(data.into())
     }
 
-    /// Map a local file lazily and cache the result (success or error) for the
-    /// lifetime of this `DataSource`. A cached error means this `DataSource`
-    /// won't retry — but the next catalog scan rebuilds a fresh `DataSource`
-    /// when the file is new or its size has changed, so the recovery window
-    /// for a transient failure (`EMFILE`, `ENOMEM`, NFS hiccup, …) is at most
-    /// one `poll_interval_secs`. Files whose mmap fails on the initial scan
-    /// are skipped by the scan loop with a warning rather than poisoning the
-    /// catalog.
+    /// Open a local file lazily and cache the result (success or error) for
+    /// the lifetime of this `DataSource`. A cached error means this
+    /// `DataSource` won't retry — but the next catalog scan rebuilds a fresh
+    /// `DataSource` when the file is new or its size has changed, so the
+    /// recovery window for a transient failure (`EMFILE`, NFS hiccup, …) is
+    /// at most one `poll_interval_secs`. Files that fail to open on the
+    /// initial scan are skipped by the scan loop with a warning rather than
+    /// poisoning the catalog.
     ///
-    /// Safety note on `Mmap::map`: read-only mapping of a file that, by our
-    /// publishing convention, is replaced via atomic rename (creating a new
-    /// inode) rather than overwritten in place. An in-place overwrite would
-    /// produce torn reads — same hazard as the previous `File::open` path.
-    fn load_mmap(
+    /// The handle is read by position, never mapped
+    /// ([`crate::local_file`]): a file rewritten in place after the scan
+    /// fails or tears that request's reads until the next scan reads it
+    /// again, as a replace by rename never does. A deleted or renamed-over
+    /// file keeps serving the bytes catalogued through the open handle.
+    fn open_local(
         path: &Path,
-        cache: &OnceLock<Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), String>>,
-    ) -> Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), DataServerError> {
+        cache: &OnceLock<Result<(Arc<File>, crate::decoded_cache::FileIdentity), String>>,
+    ) -> Result<(Arc<File>, crate::decoded_cache::FileIdentity), DataServerError> {
         let cached = cache.get_or_init(|| {
             let file =
                 File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
             // Content identity for the decoded-chunk cache (#463), read from
-            // the SAME handle the mapping is created from — it describes the
+            // the SAME handle every read goes through — it describes the
             // bytes the decoder will see, not whatever inode later sits at
             // this path.
             let identity = crate::decoded_cache::FileIdentity::from_metadata(
@@ -325,14 +354,10 @@ impl DataSource {
                     .metadata()
                     .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?,
             );
-            // SAFETY: see the doc comment above — read-only mapping of a file
-            // we treat as immutable for the lifetime of this `DataSource`.
-            let mmap = unsafe { Mmap::map(&file) }
-                .map_err(|e| format!("Cannot mmap {}: {e}", path.display()))?;
-            Ok((Arc::new(mmap), identity))
+            Ok((Arc::new(file), identity))
         });
         match cached {
-            Ok((m, identity)) => Ok((Arc::clone(m), *identity)),
+            Ok((file, identity)) => Ok((Arc::clone(file), *identity)),
             Err(msg) => Err(DataServerError::Engine(msg.clone())),
         }
     }
@@ -340,27 +365,23 @@ impl DataSource {
     /// Open a decoder for this data source (LocalFile and InMemory only).
     fn open_decoder(&self) -> Result<DecoderWrapper, DataServerError> {
         match self {
-            DataSource::LocalFile { path, mmap_cache } => {
-                let (mmap, _) = Self::load_mmap(path, mmap_cache)?;
-                let cursor = Cursor::new(SharedBytes::Mmap(mmap));
+            DataSource::LocalFile { path, handle } => {
+                let (file, identity) = Self::open_local(path, handle)?;
                 Ok(DecoderWrapper(
-                    Decoder::new(cursor)
+                    Decoder::new(TiffBytes::file(file, identity.size))
                         .map_err(|e| {
-                            DataServerError::Engine(format!("Invalid TIFF {}: {e}", path.display()))
+                            decoder_read_error(self, e, |e| {
+                                format!("Invalid TIFF {}: {e}", path.display())
+                            })
                         })?
                         .with_limits(decode_limits()),
                 ))
             }
-            DataSource::InMemory(bytes) => {
-                let cursor = Cursor::new(SharedBytes::Heap(bytes.clone()));
-                Ok(DecoderWrapper(
-                    Decoder::new(cursor)
-                        .map_err(|e| {
-                            DataServerError::Engine(format!("Invalid TIFF (in-memory): {e}"))
-                        })?
-                        .with_limits(decode_limits()),
-                ))
-            }
+            DataSource::InMemory(bytes) => Ok(DecoderWrapper(
+                Decoder::new(TiffBytes::heap(bytes.clone()))
+                    .map_err(|e| DataServerError::Engine(format!("Invalid TIFF (in-memory): {e}")))?
+                    .with_limits(decode_limits()),
+            )),
             DataSource::Remote { .. } | DataSource::HttpDirect { .. } => {
                 Err(DataServerError::Engine(
                     "Cannot open decoder for remote source; use range reads".into(),
@@ -380,15 +401,15 @@ impl DataSource {
 
     /// Scope for the process-global decoded-chunk cache (#463) on the local
     /// decoder path: local files have a stable path + content identity
-    /// (captured at mmap time). `InMemory` fallbacks decode uncached (no
-    /// stable identity); remote reads key by their engine's tile-cache
-    /// namespace instead (`remote_scope`, #468).
+    /// (captured when the file was opened). `InMemory` fallbacks decode
+    /// uncached (no stable identity); remote reads key by their engine's
+    /// tile-cache namespace instead (`remote_scope`, #468).
     fn decoded_cache_scope(
         &self,
     ) -> Result<Option<crate::decoded_cache::FileScope>, DataServerError> {
         match self {
-            DataSource::LocalFile { path, mmap_cache } => {
-                let (_, identity) = Self::load_mmap(path, mmap_cache)?;
+            DataSource::LocalFile { path, handle } => {
+                let (_, identity) = Self::open_local(path, handle)?;
                 Ok(Some(crate::decoded_cache::FileScope::new(
                     path.to_string_lossy().as_ref(),
                     identity,
@@ -560,12 +581,34 @@ fn ensure_decoder<'a>(
         let mut decoder = source.open_decoder()?;
         if ifd_index > 0 {
             decoder.seek_to_image(ifd_index as usize).map_err(|e| {
-                DataServerError::Engine(format!("Failed to seek to overview IFD {ifd_index}: {e}"))
+                decoder_read_error(source, e, |e| {
+                    format!("Failed to seek to overview IFD {ifd_index}: {e}")
+                })
             })?;
         }
         *slot = Some(decoder);
     }
     Ok(slot.as_mut().expect("decoder was just initialised"))
+}
+
+/// The error for a failed decoder read of `source`. A read past the current
+/// end of a local file shortened since the scan opened it is a failed read
+/// (root CLAUDE.md, a `MapEngine` failed read): `ResourceExhausted`, a 503
+/// in every API, with the detail logged, until the next poll reads the
+/// file again. Any other is `Engine`, as `context` describes it: a file
+/// whose bytes do not decode, or whose offsets point past its own end.
+fn decoder_read_error(
+    source: &DataSource,
+    error: tiff::TiffError,
+    context: impl FnOnce(&tiff::TiffError) -> String,
+) -> DataServerError {
+    if let (DataSource::LocalFile { path, .. }, tiff::TiffError::IoError(io)) = (source, &error) {
+        if crate::local_file::is_shortened(io) {
+            crate::local_file::warn_shortened(path, io);
+            return DataServerError::ResourceExhausted;
+        }
+    }
+    DataServerError::Engine(context(&error))
 }
 
 /// Read one decoded chunk for the local/in-memory path, memoized in the
@@ -595,7 +638,7 @@ fn read_chunk_cached(
         let _permit = BUDGET.reserve((size + MAX_DECODED_TILE_BYTES) as u64)?;
         decoder
             .read_chunk(chunk_index)
-            .map_err(|e| DataServerError::Engine(format!("Failed to read tile: {e}")))
+            .map_err(|e| decoder_read_error(source, e, |e| format!("Failed to read tile: {e}")))
     };
     match scope {
         Some(scope) => {
@@ -605,9 +648,9 @@ fn read_chunk_cached(
     }
 }
 
-/// Newtype over the unified `Decoder<Cursor<SharedBytes>>` so existing call
-/// sites in this file don't need to thread the cursor type around.
-struct DecoderWrapper(Decoder<Cursor<SharedBytes>>);
+/// Newtype over the unified `Decoder<TiffBytes>` so existing call sites in
+/// this file don't need to thread the reader type around.
+struct DecoderWrapper(Decoder<TiffBytes>);
 
 impl DecoderWrapper {
     fn dimensions(&mut self) -> Result<(u32, u32), DataServerError> {
@@ -908,8 +951,7 @@ impl TiffMetadata {
     /// Parse the metadata and tile layout from the first bytes of a COG, or
     /// `None` when they are not a COG header this reader handles.
     fn parse_header(header_bytes: Bytes, source_name: String) -> Option<(Self, RemoteTileInfo)> {
-        let cursor = Cursor::new(SharedBytes::Heap(header_bytes));
-        let mut decoder = DecoderWrapper(Decoder::new(cursor).ok()?);
+        let mut decoder = DecoderWrapper(Decoder::new(TiffBytes::heap(header_bytes)).ok()?);
         let metadata = Self::from_decoder_wrapper(&mut decoder, source_name).ok()?;
         let tile_info = extract_tile_info(&mut decoder, &metadata)?;
         Some((metadata, tile_info))
@@ -3701,10 +3743,6 @@ mod tests {
         panic!("No .tif files found in {}", dir.display());
     }
 
-    /// Regression test for #204: a `DataSource::LocalFile` must mmap the file
-    /// exactly once and reuse the same `Arc<Mmap>` across every subsequent
-    /// decoder open, so per-request rendering avoids `File::open`/`BufReader`
-    /// and the on-disk IFD re-parse.
     #[test]
     fn direct_http_range_rejects_oversized_bodies_with_or_without_length() {
         use std::io::{Read, Write};
@@ -4090,52 +4128,128 @@ mod tests {
         ));
     }
 
+    /// Regression test for #204: a `DataSource::LocalFile` opens its file
+    /// exactly once and every later decoder open reads the same handle, so
+    /// per-request rendering makes no `File::open` of the path.
     #[test]
-    fn local_file_mmaps_once_and_reuses_across_calls() {
+    fn local_file_opens_once_and_reuses_across_calls() {
         let dir = find_test_radar_dir();
         let tif_path = find_first_tif(&dir);
 
         let source = DataSource::from_path(&tif_path);
-        // First open populates the cache.
-        let _decoder1 = source.open_decoder().expect("first open");
-
-        let cached_ptr = match &source {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                let entry = mmap_cache
+        let handle_of = |source: &DataSource| match source {
+            DataSource::LocalFile { handle, .. } => {
+                let (file, _) = handle
                     .get()
-                    .expect("mmap cache populated after first open");
-                let (mmap, _) = entry.as_ref().expect("mmap should succeed for the fixture");
-                Arc::as_ptr(mmap)
+                    .expect("handle opened by the first decoder open")
+                    .as_ref()
+                    .expect("the fixture opens");
+                Arc::as_ptr(file)
             }
             _ => panic!("from_path should produce LocalFile"),
         };
+        // First open populates the handle.
+        let _decoder1 = source.open_decoder().expect("first open");
+        let opened = handle_of(&source);
 
-        // Subsequent opens must NOT re-mmap — they must yield the same Arc.
+        // Subsequent opens must NOT open the path again.
         for _ in 0..5 {
             let _ = source.open_decoder().expect("subsequent open");
-            let entry = match &source {
-                DataSource::LocalFile { mmap_cache, .. } => mmap_cache.get().unwrap(),
-                _ => unreachable!(),
-            };
-            let (mmap, _) = entry.as_ref().unwrap();
             assert_eq!(
-                Arc::as_ptr(mmap),
-                cached_ptr,
-                "open_decoder must reuse the cached Arc<Mmap>, not allocate a fresh one"
+                handle_of(&source),
+                opened,
+                "open_decoder must reuse the cached handle, not open the path again"
             );
         }
 
-        // Cloning the DataSource shares the cache too — a fresh clone must see
-        // the same mmap, not start over.
+        // Cloning the DataSource shares the handle too.
         let source_clone = source.clone();
         let _ = source_clone.open_decoder().unwrap();
-        let cloned_ptr = match &source_clone {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                Arc::as_ptr(&mmap_cache.get().unwrap().as_ref().unwrap().0)
-            }
+        assert_eq!(
+            handle_of(&source_clone),
+            opened,
+            "Clone must share the handle"
+        );
+    }
+
+    /// A local file shorter now than when it was catalogued: its tiles are
+    /// read through the handle by position, so a tile past the file's
+    /// current end fails that read as a failed read, `ResourceExhausted`,
+    /// and the bytes before it still read. The handle here is a second file
+    /// holding the catalogued file's first bytes: no file changes under a
+    /// reader.
+    #[test]
+    fn a_local_tile_past_the_files_current_end_is_a_read_error() {
+        let bytes = std::fs::read(find_first_tif(&find_test_radar_dir())).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "meteocore_short_local_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalogued_path = dir.join("catalogued.tif");
+        std::fs::write(&catalogued_path, &bytes).unwrap();
+        let catalogued = DataSource::from_path(&catalogued_path);
+        let metadata = TiffMetadata::from_source(&catalogued).expect("the fixture parses");
+
+        // The first full-resolution tile's offset: everything before it
+        // (the header and its tag values) stays readable.
+        let (_, layout) = TiffMetadata::parse_header(Bytes::from(bytes.clone()), String::new())
+            .expect("the fixture is a COG");
+        let tiles_start = layout
+            .tile_offsets
+            .iter()
+            .copied()
+            .filter(|&o| o > 0)
+            .min()
+            .unwrap() as usize;
+        let short_path = dir.join("short.tif");
+        std::fs::write(&short_path, &bytes[..tiles_start]).unwrap();
+
+        let identity = match &catalogued {
+            DataSource::LocalFile { handle, .. } => handle.get().unwrap().as_ref().unwrap().1,
             _ => unreachable!(),
         };
-        assert_eq!(cloned_ptr, cached_ptr, "Clone must share the mmap cache");
+        let short = DataSource::LocalFile {
+            path: catalogued_path.clone(),
+            handle: Arc::new(OnceLock::from(Ok((
+                Arc::new(File::open(&short_path).unwrap()),
+                identity,
+            )))),
+        };
+        assert_eq!(
+            TiffMetadata::from_source(&short).unwrap().width,
+            metadata.width,
+            "the header before the tiles still reads"
+        );
+
+        let (cols, rows) = (metadata.tile_width.min(metadata.width), 1);
+        let read = |source: &DataSource| {
+            read_bbox(
+                source,
+                &metadata,
+                0,
+                0,
+                cols,
+                rows,
+                None,
+                &catalogued_path,
+                0,
+            )
+        };
+        // Read the short handle first: the decoded-chunk cache keys on the
+        // catalogued identity, which both sources share.
+        let error = read(&short).expect_err("a tile past the file's end");
+        assert!(
+            matches!(error, DataServerError::ResourceExhausted),
+            "a failed read is a 503: {error:?}"
+        );
+        assert_eq!(read(&catalogued).unwrap().len(), cols as usize);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

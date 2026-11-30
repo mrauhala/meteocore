@@ -11,7 +11,8 @@ runtime).
   `max_runs` `.sqd` files as model runs, keyed by each file's **origin
   (analysis) time** (`RunSet: BTreeMap<DateTime<Utc>, _>`), atomically
   swapped via `ArcSwap`. Already-loaded files are reused on poll (not
-  re-parsed). Each run is an EDR instance / `RasterInfo.reference_times`
+  re-parsed) while their size, mtime and inode are the ones they were
+  mapped with (`QueryData::is_version`); a changed file is loaded again. Each run is an EDR instance / `RasterInfo.reference_times`
   entry; the latest run is the default for un-pinned queries. Implements the
   shared `ds_core::instances` contract (root CLAUDE.md).
   `RunSet::new` builds the set's wind facts and its `RasterInfo` (#1485),
@@ -20,6 +21,19 @@ runtime).
   `list_sqd_files` skips temporary names (`ds_core::temp_files::is_temporary`):
   a publisher writes `.name.sqd` and renames it, and parsing it mid-write
   logged a spurious ERROR and read up to 1 GB (#1009).
+- **Mapped files must be replaced by rename.** A run is a shared memory
+  map (`parse.rs`): reading a mapped page past the end of a file cut in
+  place raises SIGBUS, which no bounds check catches. Every value read
+  goes through `select_readable`, whose `QueryData::check_length` compares
+  the length of the open handle (one `fstat`) with the mapping's and
+  answers 503 (`ResourceExhausted`, one WARN per run) when it is shorter.
+  That narrows the window to a cut during a request's reads; it does not
+  close it. Only reading without a mapping would, and the layout makes
+  that costly: a positional read per value is about 400× a mapped read
+  (measured on the MEPS fixture: 88 ms against 0.22 ms for one 256² tile's
+  262 144 values), and a resident copy costs each retained run's file size
+  in memory or disk. `MAP_PRIVATE` does not help: truncation unmaps private
+  pages too.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.

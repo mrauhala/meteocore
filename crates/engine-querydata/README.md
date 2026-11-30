@@ -183,9 +183,12 @@ max_runs = 4                         # default 4; 1 keeps only the latest run
   the later name is kept.
 - An unloadable file is skipped but still takes a place in the `max_runs`
   window.
-- Files are memory-mapped and matched by path. Publish each run under a new
-  name, written under a temporary name and then renamed. A file rewritten
-  in place under the same name is not re-read.
+- Files are memory-mapped. Publish each run under a new name, written
+  under a temporary name and then renamed. A file whose size, mtime or
+  inode changes is loaded again at the next poll. Until then a file cut in
+  place answers 503 to every query that reads it, from a length check made
+  before each read. A file cut while a query is reading it can still end
+  the server process, which only replacing it by rename avoids.
 - A directory with no loadable `.sqd` file at startup fails the collection
   in `/health`.
 - No EDR `locations`, `cube` or `corridor` query.

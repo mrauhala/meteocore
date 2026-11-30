@@ -1490,7 +1490,6 @@ dependencies = [
  "ds-storage",
  "flate2",
  "futures",
- "memmap2",
  "rayon",
  "reqwest 0.12.28",
  "serde_json",

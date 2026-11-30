@@ -1,6 +1,6 @@
 //! A local file removed or made unreadable after the scan catalogued it
-//! (#234). The scan maps every local file it catalogues, and every read uses
-//! that mapping (#204), never the path again: a map render, the u8 fast
+//! (#234). The scan opens every local file it catalogues, and every read uses
+//! that handle (#204), never the path again: a map render, the u8 fast
 //! path, overviews and EDR. So a request never meets a missing file. A file
 //! deleted after the scan serves the bytes catalogued until the next scan,
 //! whose listing no longer names it; a file re-created under the same name is
@@ -104,7 +104,7 @@ fn area(engine: &GeoTiffEngine, time: DateTime<Utc>) -> Vec<Option<f64>> {
 /// the same name, it is a new file: catalogued once the readiness check
 /// settles, and served again.
 #[test]
-fn a_local_file_deleted_after_the_scan_serves_its_mapping_until_the_next_scan() {
+fn a_local_file_deleted_after_the_scan_serves_its_handle_until_the_next_scan() {
     let reference = engine(&fixture_dir());
     let dir = TwoFrames::new();
     let engine = engine(&dir.0);
@@ -143,7 +143,7 @@ fn a_local_file_deleted_after_the_scan_serves_its_mapping_until_the_next_scan() 
 }
 
 /// A catalogued file made unreadable keeps its timestep: requests read the
-/// mapping, and the poll reuses the entry, whose size, mtime and inode a
+/// open handle, and the poll reuses the entry, whose size, mtime and inode a
 /// permission change leaves as they were.
 #[test]
 fn a_permission_change_after_the_scan_keeps_the_timestep() {
@@ -157,4 +157,86 @@ fn a_permission_change_after_the_scan_keeps_the_timestep() {
     engine.poll_once();
     assert_eq!(engine.raster_info().times, [older(), newer()]);
     assert_eq!(area(&engine, newer()), area(&reference, newer()));
+}
+
+/// A catalogued file that now ends before the length the scan opened it
+/// with: a map, an EDR area and an EDR position reading it answer 503
+/// `ResourceExhausted`, a failed read, never a 500 or a tile of nodata,
+/// while the other frame still renders. The newer frame's handle here
+/// reads a second file holding only its first bytes: no catalogued file
+/// changes under a reader.
+#[test]
+fn a_local_file_now_shorter_than_catalogued_answers_503() {
+    use std::sync::{Arc, OnceLock};
+
+    let reference = engine(&fixture_dir());
+    let dir = TwoFrames::new();
+    let engine = engine(&dir.0);
+
+    let bytes = std::fs::read(dir.file(NEWER)).unwrap();
+    let short_path = dir.0.join("short.bin");
+    std::fs::write(&short_path, &bytes[..bytes.len() / 4]).unwrap();
+    let mut catalog = (**engine.catalog.load()).clone();
+    let entry = catalog.entries.get_mut(&newer()).unwrap();
+    let (identity, metadata) = match (entry.source().map(|s| &**s), entry.metadata()) {
+        (Some(reader::DataSource::LocalFile { handle, .. }), Some(metadata)) => (
+            handle.get().unwrap().as_ref().unwrap().1,
+            (**metadata).clone(),
+        ),
+        _ => panic!("a loaded local entry"),
+    };
+    let short = reader::DataSource::LocalFile {
+        path: entry.path.clone(),
+        handle: Arc::new(OnceLock::from(Ok((
+            Arc::new(std::fs::File::open(&short_path).unwrap()),
+            identity,
+        )))),
+    };
+    *entry = catalog::FileEntry::loaded(
+        entry.path.clone(),
+        short,
+        metadata,
+        entry.file_size,
+        entry.mtime,
+        entry.inode,
+    );
+    // The copied frame's identity is its own, so no decoded chunk of it is
+    // cached: every read below goes to the handle.
+    engine.catalog.store(std::sync::Arc::new(catalog));
+    let (lon, lat) = (25.0, 61.0);
+
+    let busy = |answer: Result<(), DataServerError>| {
+        matches!(answer, Err(DataServerError::ResourceExhausted))
+    };
+    assert!(busy(
+        engine
+            .get_raster_tile(
+                [19.0, 59.0, 32.0, 70.0],
+                400,
+                220,
+                Some(newer()),
+                &OutputCrs::Wgs84,
+                None,
+                None,
+                None,
+            )
+            .map(drop)
+    ));
+    assert!(busy(
+        engine
+            .query_bbox(24.0, 60.0, 26.0, 62.0, Some((newer(), newer())), None)
+            .map(drop)
+    ));
+    assert!(busy(
+        engine
+            .query_position(
+                &format!("POINT({lon} {lat})"),
+                Some((newer(), newer())),
+                None,
+                None,
+                None,
+            )
+            .map(drop)
+    ));
+    assert_eq!(render(&engine, older()), render(&reference, older()));
 }

@@ -36,7 +36,8 @@ tiles a request touches, so a remote COG is not downloaded whole.
   backlog never holds back the latest frame.
 - **Reading.** A request reads only the tiles that cover its window; a map
   reads the overview level that fits its output resolution. Remote tiles
-  are fetched in parallel by byte range; local files are memory-mapped.
+  are fetched in parallel by byte range; local files are read by position
+  through a handle the scan opens, never memory-mapped.
 - **Rendering.** Output pixels map to source pixels through a coarse
   projection grid, sampled nearest-neighbour. Pixels outside the source
   footprint are nodata.
@@ -227,8 +228,13 @@ All are in [`collections.d/`](../../collections.d/).
   within 1000 pages or 10 minutes. Until an item's header loads, the native
   CRS is reported as `CRS:84`. After three failed on-demand STAC listings in
   a row, the collection's map and EDR requests fail at once for 5 minutes.
-- Local files are memory-mapped. Replace them by atomic rename, never by
-  writing in place: truncating a mapped file can crash the server.
+- Local files: replace them by atomic rename, never by writing in place.
+  Each catalogued file stays open, one descriptor each, and is read by
+  position: a read past the end of a file shortened in place answers 503,
+  and a file rewritten in place may give torn pixels, until the next poll
+  reads it again. The server raises its soft open-file limit to the hard
+  limit at boot and warns when that is below 8192; bound a large directory
+  with `max_files` or `time_window`.
 - `--auto-collections` skips GeoTIFF directories; configure them explicitly.
 
 ## Testing

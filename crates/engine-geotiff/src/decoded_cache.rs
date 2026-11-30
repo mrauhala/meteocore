@@ -4,8 +4,8 @@
 //! The WMS meta-tile loop renders a full viewport as ~50–190 independent
 //! `get_raster_tile` calls, and adjacent meta-tiles share covering source
 //! tiles — without a decode memo each 512×512 source tile is
-//! LZW/DEFLATE-decoded ~6× per frame. For a local mmap'd file the compressed
-//! bytes are already free from the page cache; for a remote COG the
+//! LZW/DEFLATE-decoded ~6× per frame. For a local file the compressed
+//! bytes are already cheap reads from the page cache; for a remote COG the
 //! compressed-byte [`crate::cache::TileCache`] saves the fetch but not the
 //! decode. Either way the redundant cost is decompress + predictor, so this
 //! cache memoizes the *decoded* chunk — the native [`DecodingResult`] buffer
@@ -13,7 +13,7 @@
 //! deferred to the copy into the output window.
 //!
 //! Local keys are `(path, mtime, size, inode, ifd, chunk)`. The identity is
-//! captured from the same file handle the mmap was created from, so a file
+//! captured from the same file handle every read goes through, so a file
 //! replaced via atomic rename (new inode → new identity on the next catalog
 //! scan) can never serve stale pixels; stale-generation entries age out of
 //! the LRU. Same single-flight + byte-bounded LRU shape as `engine-odim`'s
@@ -44,8 +44,8 @@ use ds_core::error::DataServerError;
 use tiff::decoder::DecodingResult;
 
 /// Identity of a local file's contents, captured from the open file handle
-/// at mmap time (so it describes exactly the bytes the decoder sees, not
-/// whatever inode currently sits at the path).
+/// when the file is opened (so it describes exactly the bytes the decoder
+/// sees, not whatever inode currently sits at the path).
 ///
 /// Carries `inode` alongside `mtime` + `size` for the same reason the
 /// catalog's unchanged-file test does (#253 rounds 2–3): size alone misses a
@@ -108,7 +108,7 @@ pub(crate) struct FileScope {
 }
 
 impl FileScope {
-    /// A local file, keyed by the content identity its mmap was captured under.
+    /// A local file, keyed by the content identity its handle was opened with.
     pub(crate) fn new(file: impl Into<Arc<str>>, identity: FileIdentity) -> Self {
         FileScope {
             file: file.into(),

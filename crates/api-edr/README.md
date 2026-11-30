@@ -320,6 +320,13 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   statuses, a tile range after two retries. ODIM PVOL answers any remote
   read that keeps failing with 503 `ServerBusy` and `Retry-After: 1`, and
   so does a GeoTIFF or ODIM composite read that fails for another reason.
+- **A local file changed in place.** Local files are to be replaced by
+  rename. A QueryData run whose file has become shorter than it was when
+  loaded answers every query that reads it with 503 `ServerBusy` and
+  `Retry-After: 1`, checked before any value is read, and the next poll
+  loads the changed file again. A GeoTIFF read past the new end of a local
+  file shortened in place answers the same 503, until the next poll reads
+  the file again.
 - **Caching.** Every 200 carries `Cache-Control` and a weak ETag,
   `W/"…"`, one tag for the plain and the gzipped body, and
   `If-None-Match` gets a 304, compared weakly: `W/"x"` and `"x"` match each

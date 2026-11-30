@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use ds_core::geo::{Crs, Ellipsoid, GeoTransform};
@@ -33,6 +36,49 @@ pub enum QueryDataError {
     UnsupportedArea(u32),
     #[error("Data size mismatch: expected {expected} bytes, got {actual}")]
     DataSizeMismatch { expected: usize, actual: usize },
+    #[error(
+        "{} is {now} bytes, shorter than the {mapped} it was loaded with",
+        path.display()
+    )]
+    Shortened {
+        path: PathBuf,
+        mapped: u64,
+        now: u64,
+    },
+}
+
+/// What a run's file was when it was mapped, read from the open handle:
+/// its length, mtime and inode. The poll reuses a run only while its path
+/// still names this version ([`QueryData::is_version`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified: Option<SystemTime>,
+    inode: Option<u64>,
+}
+
+impl FileVersion {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        };
+        #[cfg(not(unix))]
+        let inode = None;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            inode,
+        }
+    }
+}
+
+/// The file a run is mapped from, kept open for [`QueryData::check_length`].
+struct MappedFile {
+    path: PathBuf,
+    file: File,
+    version: FileVersion,
 }
 
 /// A parsed parameter descriptor.
@@ -222,6 +268,12 @@ pub struct QueryData {
     pub origin_time: DateTime<Utc>,
     /// Memory-mapped file data.
     mmap: Mmap,
+    /// The file the mapping was made from; `None` for bytes mapped without
+    /// a file (tests).
+    source: Option<MappedFile>,
+    /// Whether a request has met this run's file shortened
+    /// ([`Self::first_shortened`]).
+    shortened: AtomicBool,
     /// Offset in bytes to the start of binary float data.
     data_offset: usize,
     /// Whether float bytes need endian swapping (always false for now).
@@ -231,11 +283,73 @@ pub struct QueryData {
 impl QueryData {
     /// Open and parse a querydata file from disk.
     pub fn open(path: &Path) -> Result<Self, QueryDataError> {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: we don't modify the file while mapped, and we handle SIGBUS
-        // by treating all data access through bounds-checked methods.
+        let file = File::open(path)?;
+        let version = FileVersion::of(&file.metadata()?);
+        // SAFETY: the mapping is read-only and this process never writes
+        // the file. Another process may: a file it shortens in place makes
+        // every read of a mapped page past the new end raise SIGBUS, which
+        // the bounds checks in `value` cannot catch, as they compare with
+        // the mapping's length. Files are to be replaced by rename, which
+        // leaves a mapping whole. Each request reading values first checks
+        // the file is still as long as its mapping (`check_length`), and
+        // the poll reloads a run whose file changed (`is_version`).
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap)
+        let mut data = Self::from_mmap(mmap)?;
+        data.source = Some(MappedFile {
+            path: path.to_path_buf(),
+            file,
+            version,
+        });
+        Ok(data)
+    }
+
+    /// `Shortened` when the run's file, read through the handle it was
+    /// mapped from, is now shorter than its mapping. Every read of values
+    /// checks this first ([`Self::value`] reads the mapping), so no
+    /// request starts reading a file cut in place since it was loaded. It
+    /// narrows the window without closing it: a file cut while a request
+    /// is reading it still faults that read. One `fstat` per request.
+    pub fn check_length(&self) -> Result<(), QueryDataError> {
+        let Some(source) = &self.source else {
+            return Ok(());
+        };
+        let now = source.file.metadata()?.len();
+        let mapped = self.mmap.len() as u64;
+        if now < mapped {
+            return Err(QueryDataError::Shortened {
+                path: source.path.clone(),
+                mapped,
+                now,
+            });
+        }
+        Ok(())
+    }
+
+    /// This run with its length read from `file` instead of the file it was
+    /// mapped from: a test's stand-in for a file cut in place, which no
+    /// test does to a mapped file.
+    #[cfg(test)]
+    pub(crate) fn reading_length_from(mut self, file: File) -> Self {
+        if let Some(source) = &mut self.source {
+            source.file = file;
+        }
+        self
+    }
+
+    /// `true` the first time a request meets this run's file shortened, so
+    /// the engine warns once per run, not once per request.
+    pub fn first_shortened(&self) -> bool {
+        !self.shortened.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether `meta`, the metadata its path has now, describes the file
+    /// this run was mapped from: the same length, mtime and inode. A file
+    /// rewritten in place or replaced under its name is not, and neither is
+    /// a run mapped without a file.
+    pub fn is_version(&self, meta: &Metadata) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.version == FileVersion::of(meta))
     }
 
     /// Parse a querydata file from a memory-mapped buffer.
@@ -328,6 +442,8 @@ impl QueryData {
             times,
             origin_time,
             mmap,
+            source: None,
+            shortened: AtomicBool::new(false),
             data_offset,
             swap_endian: false,
         })
@@ -1614,5 +1730,49 @@ mod tests {
         );
         assert_eq!(grid.lonlat_extent(), [34.0, -5.25, 41.5, 4.75]);
         assert_eq!(grid.bbox(), [33.75, -5.5, 41.75, 5.0]);
+    }
+
+    /// The length check reads the handle the run was mapped from: a file
+    /// as long as the mapping passes, a shorter one is `Shortened`, naming
+    /// both lengths. The shorter file is a second file whose handle stands
+    /// in for the mapped one: no test changes a mapped file.
+    #[test]
+    fn a_file_shorter_than_its_mapping_fails_the_length_check() {
+        let qd = QueryData::open(&test_file()).unwrap();
+        qd.check_length().expect("the fixture is whole");
+        let mapped = std::fs::metadata(test_file()).unwrap().len();
+
+        let short = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(short.path(), [0u8; 100]).unwrap();
+        let qd = qd.reading_length_from(File::open(short.path()).unwrap());
+        match qd.check_length() {
+            Err(QueryDataError::Shortened {
+                path,
+                mapped: m,
+                now,
+            }) => {
+                assert_eq!((path, m, now), (test_file(), mapped, 100));
+            }
+            other => panic!("expected Shortened, got {other:?}"),
+        }
+        assert!(qd.first_shortened());
+        assert!(!qd.first_shortened(), "reported once per run");
+    }
+
+    /// A run is the version its path names while the size, mtime and inode
+    /// are the ones it was mapped with; a copy of the same bytes is another
+    /// file, and a run mapped without a file is no file's version.
+    #[test]
+    fn a_run_is_the_version_of_the_file_it_was_mapped_from() {
+        let qd = QueryData::open(&test_file()).unwrap();
+        assert!(qd.is_version(&std::fs::metadata(test_file()).unwrap()));
+
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::copy(test_file(), copy.path()).unwrap();
+        assert!(!qd.is_version(&std::fs::metadata(copy.path()).unwrap()));
+
+        assert!(!kenya_renamed(&[])
+            .unwrap()
+            .is_version(&std::fs::metadata(test_file()).unwrap()));
     }
 }

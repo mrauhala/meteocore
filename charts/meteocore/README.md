@@ -39,6 +39,9 @@ curl http://localhost:8000/health
   filesystem, no capabilities and the `RuntimeDefault` seccomp profile. The
   pod passes the `restricted` Pod Security Standard.
 - No ServiceAccount token: the server never calls the Kubernetes API.
+- No open-file limit of its own. At boot the server raises its soft limit to
+  the container runtime's hard limit and warns below 8192, because it keeps
+  each catalogued local GeoTIFF and NetCDF file open.
 
 ## Configuration files
 
