@@ -3798,7 +3798,8 @@ pub struct ZarrConfig {
     /// Path of the Zarr store within the bucket (S3 source), e.g.
     /// "zarr/2026/01/data/air_temperature_at_2_metres.zarr". Required for the
     /// remote source. For a local `data_path` it is an optional sub-path
-    /// appended to the directory.
+    /// appended to the directory. Always relative, on every platform: no
+    /// leading `/` or `\`, no drive (`C:`) and no `..` component.
     pub path: Option<String>,
     /// Zarr metadata version to read: `2` or `3`. Default: auto-detect
     /// (try V3 metadata, fall back to V2).
@@ -3850,6 +3851,24 @@ impl ZarrConfig {
     pub fn effective_cache_mb(&self) -> u64 {
         resolve_cache_size(self.cache_mb, DEFAULT_ZARR_CACHE_MB)
     }
+}
+
+/// Whether a Zarr `path` could leave the source root it is joined onto, by
+/// the same rule on every platform (#1049): a root, a drive, or a `..`
+/// component.
+///
+/// A root is a leading `/` or `\`, which also starts every other Windows
+/// prefix (`\\server\share`, `\\?\`, `\\.\`); a drive is an ASCII letter
+/// and a colon (`C:x`, `C:\x`). That is what `Path::has_root` and
+/// `Component::Prefix` find on Windows, a superset of what they find on
+/// Unix, where `\x` and `C:x` are plain names. `Path::is_absolute`, which
+/// this replaces, differed by platform: on Windows it is false for `/x`
+/// and `\x`, on Unix for `\x` and `C:x`.
+fn zarr_path_escapes_its_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let rooted = matches!(bytes.first(), Some(b'/' | b'\\'));
+    let drive = matches!(bytes, [letter, b':', ..] if letter.is_ascii_alphabetic());
+    rooted || drive || path.split(['/', '\\']).any(|c| c == "..")
 }
 
 /// Icechunk settings for `[collections.zarr.icechunk]`.
@@ -5691,16 +5710,15 @@ impl ServerConfig {
                     }
                 }
 
-                // `path` is joined onto the source root; an absolute path or one
-                // with `..` would silently escape it (`PathBuf::join` discards
-                // the base on an absolute child), so reject those at load.
+                // `path` is joined onto the source root; a root, a drive or a
+                // `..` would silently escape it (`PathBuf::join` discards the
+                // base on an absolute child), so reject those at load, by
+                // one rule on every platform.
                 if let Some(p) = &zarr.path {
-                    if std::path::Path::new(p).is_absolute()
-                        || p.split(['/', '\\']).any(|c| c == "..")
-                    {
+                    if zarr_path_escapes_its_root(p) {
                         return Err(crate::error::DataServerError::Config(format!(
                             "Collection '{id}': zarr 'path' must be a relative path without \
-                             '..' components"
+                             a leading '/' or '\\', a drive or '..' components"
                         )));
                     }
                 }
@@ -6941,6 +6959,58 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         // A normal relative sub-path is fine.
         let ok = zarr_collection("data_path = \"x\"\npath = \"sub/data.zarr\"\n");
         assert!(ok.validate().is_ok());
+    }
+
+    /// #1049: a root or a drive is refused on every platform, as Windows
+    /// parses it, though on Unix `\x` and `C:x` are plain names and on
+    /// Windows `/x` and `\x` are not absolute. Literal TOML strings, so
+    /// the backslashes reach `path` as written.
+    #[test]
+    fn zarr_rejects_a_root_or_drive_path_on_every_platform() {
+        let path = |p: &str| zarr_collection(&format!("data_path = \"x\"\npath = '{p}'\n"));
+        for rejected in [
+            "/x",
+            r"\x",
+            "C:x",
+            r"C:\x",
+            "c:/x",
+            "//server/share/x",
+            r"\\server\share\x",
+            r"\\?\C:\x",
+            r"sub\..\..\x",
+        ] {
+            let Err(err) = path(rejected).validate() else {
+                panic!("{rejected:?} must be rejected");
+            };
+            assert!(
+                err.to_string()
+                    .contains("zarr 'path' must be a relative path"),
+                "{rejected:?}: {err}"
+            );
+            assert!(zarr_path_escapes_its_root(rejected), "{rejected:?}");
+        }
+        // A colon anywhere but after a single leading letter is no drive.
+        for accepted in [
+            "x",
+            "sub/data.zarr",
+            r"sub\data.zarr",
+            "ab:c/data.zarr",
+            "2026-01-01T00:00:00Z.zarr",
+            "store/C:x",
+        ] {
+            assert!(path(accepted).validate().is_ok(), "{accepted:?}");
+        }
+        // Whatever this platform's `Path` finds is refused too.
+        for case in ["/x", r"\x", "C:x", r"\\server\share\x", "x", "ab:c"] {
+            let parsed = std::path::Path::new(case);
+            if parsed.has_root()
+                || parsed
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Prefix(_)))
+            {
+                assert!(zarr_path_escapes_its_root(case), "{case:?}");
+            }
+        }
     }
 
     #[test]

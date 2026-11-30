@@ -2377,6 +2377,82 @@ mod tests {
         assert_eq!(engine.instance_reference_times().len(), 1);
     }
 
+    /// #1049: on Windows a loaded run's file has a mapped view, and Windows
+    /// is expected to refuse deleting such a file, or renaming another over
+    /// it, where Unix unlinks the name and keeps the mapping whole. Nobody
+    /// has watched it happen, so the runner's answer to each is printed for
+    /// the CI log (`--nocapture`), not asserted. Either way the run keeps
+    /// reading the values it was loaded with and answers queries; the path
+    /// keeps its file when an attempt is refused and changes when it is
+    /// not; and once the engine has dropped the run, both succeed.
+    /// `std::fs::rename` and `remove_file` retry a refusal with POSIX
+    /// semantics, so a refusal here is one any publisher meets.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_mapped_run_keeps_its_values_through_a_rename_over_and_a_delete() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let fixture = test_dir().join(FIXTURE);
+        let bytes = std::fs::read(&fixture).unwrap();
+        let values = |data: &QueryData| -> Vec<Option<f64>> {
+            (0..data.params.len())
+                .flat_map(|p| (0..data.times.len()).map(move |t| (p, t)))
+                .flat_map(|(p, t)| data.grid_values(p, 0, t))
+                .collect()
+        };
+        let expected = values(&QueryData::open(&fixture).unwrap());
+
+        // One collection per attempt, each mapping its own copy.
+        let load = |dir: &Path| {
+            std::fs::write(dir.join(FIXTURE), &bytes).unwrap();
+            QueryDataEngine::new(dir, "test", None, 30, 4).unwrap()
+        };
+        let rename_dir = tempfile::tempdir().unwrap();
+        let delete_dir = tempfile::tempdir().unwrap();
+        let rename_engine = load(rename_dir.path());
+        let delete_engine = load(delete_dir.path());
+        let renamed = rename_dir.path().join(FIXTURE);
+        let deleted = delete_dir.path().join(FIXTURE);
+
+        let staged = rename_dir.path().join(format!(".{FIXTURE}"));
+        let next_run = b"the next run".as_slice();
+        std::fs::write(&staged, next_run).unwrap();
+        let rename = std::fs::rename(&staged, &renamed);
+        let delete = std::fs::remove_file(&deleted);
+        eprintln!("Rename over a mapped QueryData file: {rename:?}");
+        eprintln!("Delete of a mapped QueryData file: {delete:?}");
+
+        if rename.is_ok() {
+            assert_eq!(std::fs::read(&renamed).unwrap(), next_run);
+            assert!(!staged.exists());
+        } else {
+            assert_eq!(std::fs::read(&renamed).unwrap(), bytes);
+            assert!(staged.exists());
+        }
+        if delete.is_ok() {
+            assert!(!deleted.exists());
+        } else {
+            assert_eq!(std::fs::read(&deleted).unwrap(), bytes);
+        }
+        for engine in [&rename_engine, &delete_engine] {
+            assert_eq!(values(&engine.latest_data().unwrap()), expected);
+            assert!(engine
+                .query_position("POINT(37 -1)", None, None, None, None)
+                .is_ok());
+        }
+
+        // Unmapped, each is a file like any other.
+        drop(rename_engine);
+        drop(delete_engine);
+        if rename.is_err() {
+            std::fs::rename(&staged, &renamed).unwrap();
+        }
+        if delete.is_err() {
+            std::fs::remove_file(&deleted).unwrap();
+        }
+        assert_eq!(std::fs::read(&renamed).unwrap(), next_run);
+        assert!(!deleted.exists());
+    }
+
     /// #1007: `data_age` is now minus the newest run's origin time, not the
     /// time since the last poll. A stalled feeder leaves its files in place,
     /// so every poll still finds them: that resets `poll_age` but not

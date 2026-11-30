@@ -119,6 +119,85 @@ jobs:
         cargo clippy -p engine-zarr --features icechunk --all-targets -- -D warnings
         cargo test -p engine-zarr --features icechunk
 
+  # macOS and Windows (#1049). Every other job here runs on Linux, and
+  # build-binaries.yml builds those platforms' release binaries without
+  # tests, so a break there used to show at a release or in its weekly run.
+  # `cargo check --all-targets` runs on every pull request, so the one that
+  # breaks a platform's build fails; the tests of the code that differs by
+  # platform run on `main` and weekly. Not a required check, and no job
+  # needs it.
+  platforms:
+    name: Check & platform tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    # A cold Windows build checks every target, then builds the tests;
+    # a warm run takes a fraction of it.
+    timeout-minutes: 120
+    # Git Bash on Windows, as in build-binaries.yml.
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    # Git for Windows checks text files out with CRLF endings; the tests
+    # read their text fixtures as Linux and macOS check them out.
+    - name: Check out with LF endings
+      if: runner.os == 'Windows'
+      run: git config --global core.autocrlf false
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+    # Restored on every run, saved only by `main` and the weekly run, which
+    # check as well, so a pull request starts warm. The repository's cache
+    # budget is full (build-binaries.yml): pull requests save nothing.
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        key: ${{ matrix.os }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: Check all targets
+      run: cargo check --locked --all-targets
+
+    # The code that differs by platform: the state_dir store (no directory
+    # sync off Unix), the collections_dir and colormaps_dir watcher
+    # (FSEvents on macOS, ReadDirectoryChangesW on Windows), local GeoTIFF
+    # reads by position (`pread`, `seek_read`) and their catalog's file
+    # identity (no inode off Unix), and the vendored libaec built by each
+    # platform's C compiler.
+    - name: Test ds-core state
+      if: github.event_name != 'pull_request'
+      run: cargo test --locked -p ds-core --lib state
+
+    - name: Test engine-geotiff local files and catalog
+      if: github.event_name != 'pull_request'
+      run: |
+        cargo test --locked -p engine-geotiff --lib -- local_file:: catalog::
+
+    - name: Test engine-grib CCSDS (libaec)
+      if: github.event_name != 'pull_request'
+      run: cargo test --locked -p engine-grib --lib ccsds
+
+    - name: Test the server's config watcher
+      if: github.event_name != 'pull_request'
+      run: |
+        cargo test --locked -p server --bin server watcher::
+
+    # What Windows answers a rename over, and a delete of, a QueryData file
+    # that a loaded run maps: printed to this log, not asserted (see the
+    # test's doc comment).
+    - name: Record Windows mapped-file behaviour (QueryData)
+      if: github.event_name != 'pull_request' && runner.os == 'Windows'
+      run: cargo test --locked -p engine-querydata --lib on_windows_ -- --nocapture
+
   # RustSec advisory gate (#584). Deliberately a separate job from `check`:
   # it needs no compilation (it reads Cargo.lock), finishes in well under a
   # minute, and — unlike `check` — it also runs on the weekly `schedule`.

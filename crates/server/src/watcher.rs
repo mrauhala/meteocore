@@ -797,10 +797,12 @@ poll_interval_secs = 3600
         false
     }
 
+    /// `data_path` is written escaped, as the other tests here write theirs:
+    /// a Windows temp path's `\U` would be a TOML escape.
     fn collection_toml(id: &str, csv: &Path) -> String {
         format!(
-            "id = \"{id}\"\ntitle = \"{id}\"\ndescription = \"{id}\"\ndata_path = \"{}\"\n",
-            csv.display()
+            "id = \"{id}\"\ntitle = \"{id}\"\ndescription = \"{id}\"\ndata_path = {:?}\n",
+            csv.to_string_lossy()
         )
     }
 
