@@ -766,3 +766,12 @@ configuration and existing healthy engines; it does not turn scan errors into
 empty catalogs. A local `data_path` that is missing still fails the load: an
 empty directory is a `Degraded` source whose poll keeps scanning, a missing one
 a configuration error.
+
+## Grid caps
+
+`reader::grid_shape` checks a data array's dataspace before any decode, in
+`read_composite`, PVOL `read_moment` at scan, and `read_raw_pixels_2d`.
+Each axis must be at most `MAX_GRID_DIM` (100 000), the array at most
+`MAX_GRID_CELLS` (100 M) cells and `MAX_DECODED_BYTES` (512 MiB) at its
+stored element size, else `ReadError::GridTooLarge`. `/where/xsize` and
+`ysize`, when present, must equal the dataspace's shape.

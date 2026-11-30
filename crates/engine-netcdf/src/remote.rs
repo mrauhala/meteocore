@@ -57,6 +57,18 @@ pub(crate) const HOST_REQUEST_LIMIT: usize = 8;
 /// a poll leaves the rest to requests.
 pub(crate) const BACKGROUND_SHARE: usize = 2;
 
+/// The most bytes one read of a remote file may ask for, checked by
+/// [`RemoteFile::read_range`] before any GET. The reader asks for the
+/// lengths the file's own metadata states (a chunk's stored size from its
+/// index, a heap's size), and a read is fetched and held whole, outside
+/// the decode budget ([`crate::decode_budget`]), which counts decoded
+/// bytes. A MEPS field's chunk is about 1.5 MB stored and 4.06 MB decoded
+/// (a fill reserves ~24 MB); 128 MiB holds a chunk of about 33 such
+/// decoded fields, or a global 0.05° `float` field stored contiguous and
+/// uncompressed (7 200 × 3 600 cells, 103.7 MB), and is an eighth of the
+/// default 1 GiB budget. A whole MEPS surface file (168 MB) is past it.
+pub(crate) const MAX_READ_BYTES: u64 = 128 * 1024 * 1024;
+
 /// The sizes of a remote file's reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tuning {
@@ -635,6 +647,16 @@ impl Storage for RemoteFile {
                 needed: len as u64,
                 available: self.len().saturating_sub(offset),
             })?;
+        // The file's metadata sized this read: refused past the cap, before
+        // any GET. Not a failed read: an open it fails is skipped until the
+        // file changes, not tried again every poll.
+        if len as u64 > MAX_READ_BYTES {
+            return Err(hdf5_reader::error::Error::ResourceLimit(format!(
+                "{}: a read of {len} bytes at offset {offset} exceeds the \
+                 {MAX_READ_BYTES}-byte limit of one remote read",
+                self.id.url
+            )));
+        }
         if len == 0 {
             return Ok(StorageBuffer::from_vec(Vec::new()));
         }
