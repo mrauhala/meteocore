@@ -312,6 +312,15 @@ on the request path. Single-level and legacy views require exact metadata.
 - Strongly advise a `parameters` filter with `index_format = "wgrib2"` — a
   single GFS 0.25° file has ~700 messages.
 - CCSDS/AEC compression needs the `libaec` C library (via `libaec-sys`).
+  libaec 1.1.8 is vendored with its `libaec-sys` crate in
+  `third-party/libaec-sys`, which the root manifest's `[patch.crates-io]`
+  puts in place of crates.io's (that bundles 1.1.4), so `grib` links it too.
+  Update it as its README says: the release tarball extracted as
+  `libaec-<version>/` without the autotools files, `LIBAEC_DIR` in
+  `build.rs`, the `+libaec-<version>` of its version, then
+  `cargo update -p libaec-sys` and the CCSDS tests;
+  `ccsds::tests::the_linked_libaec_is_at_least_1_1_8` fails if crates.io's
+  copy comes back.
 
 ## Decoded-grid memory
 
@@ -784,9 +793,10 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   decode succeeds) or one GET. Metadata and geometry come from the index's
   header and equal a decode's (`header_metadata_is_the_full_decode_metadata`).
 - `ccsds/aec.rs` holds the crate's only `unsafe`, each with `SAFETY:`; check
-  every length and offset before libaec. Never `aec_decode_range` (copies
-  uninitialized memory on short input, leaks on error); `decode_rsi` seeks
-  and decodes into the caller's buffer and requires every byte.
+  every length and offset before libaec. Never `aec_decode_range` (a buffer
+  per call; before 1.1.8 it copied uninitialized memory on short input and
+  leaked on error); `decode_rsi` seeks and decodes into the caller's buffer
+  and requires every byte.
 - `/metrics`: `grib_point_index_cache_{hits_total,misses_total,bytes,
   capacity_bytes}` and `grib_point_fields_total{collection,path}` (`partial`
   | `full`) per source.

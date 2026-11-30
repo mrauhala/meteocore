@@ -667,6 +667,21 @@ fn malformed_messages_fail_or_agree_with_the_full_decode() {
     assert!(small.rsi_offsets(&offsets, true).is_err());
 }
 
+/// The libaec engine-grib and `grib` link is at least 1.1.8, which
+/// `third-party/libaec-sys` builds; crates.io's libaec-sys 0.1.3 bundles
+/// 1.1.4, without the decoder fixes of 1.1.6–1.1.8. A crates.io libaec-sys
+/// back in the graph, as when the root manifest's `[patch.crates-io]` no
+/// longer matches the version engine-grib asks for, fails here.
+#[test]
+fn the_linked_libaec_is_at_least_1_1_8() {
+    let version = (
+        libaec_sys::AEC_VERSION_MAJOR,
+        libaec_sys::AEC_VERSION_MINOR,
+        libaec_sys::AEC_VERSION_PATCH,
+    );
+    assert!(version >= (1, 1, 8), "libaec {version:?}");
+}
+
 #[test]
 fn rsi_decodes_check_their_input_and_output() {
     let message = fixture();

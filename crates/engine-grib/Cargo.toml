@@ -10,7 +10,9 @@ ds-poll = { path = "../ds-poll" }
 ds-storage = { path = "../storage" }
 grib = { version = "0.20", default-features = false, features = ["ccsds-unpack-with-libaec"] }
 # The libaec that `grib` links: RSI offsets and single-RSI decodes for
-# point reads of CCSDS fields (#1300). Same version as `grib` resolves.
+# point reads of CCSDS fields (#1300). Same version as `grib` resolves:
+# the root manifest patches it with third-party/libaec-sys, which builds
+# libaec 1.1.8.
 libaec-sys = "0.1.3"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
