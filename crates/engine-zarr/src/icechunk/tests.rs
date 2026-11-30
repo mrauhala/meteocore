@@ -791,6 +791,75 @@ async fn absent_icechunk_payloads_still_return_fill_under_encoded_admission() {
     assert_eq!(budget.metrics().0, 0);
 }
 
+/// A catalog build reserves nothing from the read budget: its coordinate
+/// chunks are checked against their cap at the length the manifest gives
+/// them, before Icechunk reads or allocates any of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_build_checks_coordinate_chunks_against_their_cap_from_the_manifest() {
+    use crate::{catalog::MAX_COORDINATE_CHUNK_BYTES, decoded::DecodedCache, read_budget::Budget};
+    use icechunk::format::{
+        manifest::{ChunkPayload, ChunkRef},
+        ChunkIndices, Path,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(dir.path()).await;
+    let source = Source::open("declared", &config(dir.path())).unwrap();
+    // No room in the budget at all.
+    let budget = Arc::new(Budget::new(0));
+    let build = |store| {
+        crate::catalog::build_with_codec_setup(
+            store,
+            "declared",
+            None,
+            Arc::new(DecodedCache::new(0)),
+            budget.clone(),
+            crate::codec_limits::bounded_array,
+        )
+    };
+    let catalog = build(source.snapshot(None).unwrap().unwrap()).unwrap();
+    assert_eq!(catalog.times.len(), 2);
+    assert_eq!(budget.metrics(), (0, 0, 0), "nothing reserved or refused");
+
+    let mut session = repo.writable_session("main").await.unwrap();
+    let (path, coords) = (Path::try_from("/lat").unwrap(), ChunkIndices(vec![0]));
+    let Some(ChunkPayload::Ref(chunk)) = session.get_chunk_ref(&path, &coords).await.unwrap()
+    else {
+        panic!("an external latitude chunk");
+    };
+    assert_eq!(chunk.length, 16, "two float64 latitudes");
+    // The object still holds 16 bytes; only the manifest says more.
+    let length = MAX_COORDINATE_CHUNK_BYTES + 1;
+    session
+        .set_chunk_ref(
+            path,
+            coords,
+            Some(ChunkPayload::Ref(ChunkRef { length, ..chunk })),
+        )
+        .await
+        .unwrap();
+    session
+        .commit("declare a longer latitude chunk")
+        .execute()
+        .await
+        .unwrap();
+
+    let store = source.snapshot(None).unwrap().unwrap();
+    source.meter().take_log();
+    let error = build(store).err().expect("refused");
+    assert!(
+        matches!(&error, DataServerError::Engine(message) if message.contains(&format!(
+            "holds {length} bytes, more than the {MAX_COORDINATE_CHUNK_BYTES} this read accepts"
+        ))),
+        "{error:?}"
+    );
+    assert_eq!(budget.metrics(), (0, 0, 0));
+    let log = source.meter().take_log();
+    assert!(
+        log.iter().all(|(path, _)| !path.starts_with("chunks/")),
+        "refused before the chunk read: {log:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_maps_read_icechunk_through_render_executor() {
     // Maps, WMS, and Tiles all use acquire_raster + RenderJob::run. Exercise

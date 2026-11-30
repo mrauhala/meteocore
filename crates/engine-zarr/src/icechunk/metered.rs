@@ -21,6 +21,11 @@
 //! and fills the cache as if it had just read it from storage. Each range a
 //! query plans to fetch ahead is counted once, in one [`Prefetched`]
 //! outcome.
+//!
+//! Reads are bounded here as well, before Icechunk sizes a buffer from
+//! them: a chunk payload range by [`MAX_CHUNK_RANGE_BYTES`], and every
+//! other object, Icechunk's metadata, by [`MAX_METADATA_BYTES`] as stored
+//! and [`MAX_METADATA_DECODED_BYTES`] as its zstd frame may decode.
 
 use std::{
     fmt,
@@ -50,6 +55,24 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt as _, ReadBuf};
 
 /// Object paths of chunk payloads, below the repository root.
 const CHUNKS: &str = icechunk::format::CHUNKS_FILE_PATH;
+
+/// The longest chunk payload range read, whatever length a manifest gives
+/// it. Each range is read whole into a buffer of that length, and Icechunk
+/// copies it into another, so a longer one is refused before either exists.
+/// Real chunk objects, whole shards included, are tens to a few hundred MB;
+/// a read the read budget admits is at most half its capacity.
+pub(crate) const MAX_CHUNK_RANGE_BYTES: u64 = 4 << 30;
+
+/// The largest repository metadata object read (repository info, snapshot,
+/// manifest, transaction log, config or ref), as stored. Real ones are
+/// under a megabyte.
+pub(crate) const MAX_METADATA_BYTES: u64 = 256 << 20;
+
+/// The most a metadata object may decode to: what its zstd frame declares,
+/// or else what its block count allows. Icechunk decodes the object whole
+/// once it is read, so the size is checked here, before Icechunk has the
+/// bytes. Real ones decode to about a megabyte.
+pub(crate) const MAX_METADATA_DECODED_BYTES: u64 = 1 << 30;
 
 tokio::task_local! {
     /// Set around each range a query fetches ahead of its decodes (#1353):
@@ -339,8 +362,14 @@ impl MeteredStorage {
         path: &str,
         range: &Range<u64>,
     ) -> StorageResult<(Bytes, VersionInfo)> {
-        let (mut reader, version) = self.get_object_concurrently(ctx, path, range).await?;
         let length = range.end.saturating_sub(range.start);
+        if length > MAX_CHUNK_RANGE_BYTES {
+            return Err(refused(format!(
+                "a chunk range of {length} bytes is longer than the \
+                 {MAX_CHUNK_RANGE_BYTES} bytes a chunk read may take"
+            )));
+        }
+        let (mut reader, version) = self.get_object_concurrently(ctx, path, range).await?;
         let mut body = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
         reader
             .read_to_end(&mut body)
@@ -348,6 +377,74 @@ impl MeteredStorage {
             .map_err(|e| StorageError::capture(StorageErrorKind::IOError(e)))?;
         Ok((Bytes::from(body), version))
     }
+
+    /// Read a metadata object, or a range of one, whole and checked
+    /// ([`read_metadata`]), before Icechunk reads and decodes it.
+    async fn get_metadata(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+        let (reader, version) = match range {
+            Some(range) => {
+                let length = range.end.saturating_sub(range.start);
+                if length > MAX_METADATA_BYTES {
+                    return Err(refused(format!(
+                        "{path}: a metadata range of {length} bytes is longer than the \
+                         {MAX_METADATA_BYTES} bytes a metadata object may hold"
+                    )));
+                }
+                self.get_object_concurrently(ctx, path, range).await?
+            }
+            None => self.get_object_range_read(ctx, path, None).await?,
+        };
+        let body = read_metadata(reader, path, MAX_METADATA_BYTES).await?;
+        Ok((Box::pin(Cursor::new(body)), version))
+    }
+}
+
+/// A read refused by this wrapper's bounds, as Icechunk reports a failed
+/// storage operation.
+fn refused(message: String) -> StorageError {
+    StorageError::capture(StorageErrorKind::Other(message))
+}
+
+/// Read a metadata object whole, at most `limit` bytes, and refuse one whose
+/// zstd frame decodes to more than [`MAX_METADATA_DECODED_BYTES`]: by the
+/// size the frame declares, or else by its block count, without decoding
+/// it. Icechunk's binary objects are its header and then one zstd frame;
+/// other objects (YAML config, JSON refs) are only held to `limit`.
+async fn read_metadata(
+    reader: Pin<Box<dyn AsyncBufRead + Send>>,
+    path: &str,
+    limit: u64,
+) -> StorageResult<Bytes> {
+    let mut body = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut body)
+        .await
+        .map_err(|e| StorageError::capture(StorageErrorKind::IOError(e)))?;
+    if body.len() as u64 > limit {
+        return Err(refused(format!(
+            "{path}: metadata object is larger than the {limit} bytes a metadata object may hold"
+        )));
+    }
+    use icechunk::format::format_constants::{
+        ICECHUNK_FILE_HEADER_LEN, ICECHUNK_FORMAT_MAGIC_BYTES,
+    };
+    if body.starts_with(ICECHUNK_FORMAT_MAGIC_BYTES) && body.len() > ICECHUNK_FILE_HEADER_LEN {
+        // A frame zstd cannot bound is not one Icechunk wrote.
+        let decoded = zstd::bulk::Decompressor::upper_bound(&body[ICECHUNK_FILE_HEADER_LEN..]);
+        if decoded.is_none_or(|bytes| bytes as u64 > MAX_METADATA_DECODED_BYTES) {
+            return Err(refused(format!(
+                "{path}: metadata object may decode to more than the \
+                 {MAX_METADATA_DECODED_BYTES} bytes a metadata object may hold"
+            )));
+        }
+    }
+    Ok(Bytes::from(body))
 }
 
 impl fmt::Display for MeteredStorage {
@@ -382,8 +479,10 @@ impl Storage for MeteredStorage {
     }
 
     /// A chunk payload range is served from the cache, or read and kept.
-    /// Everything else takes the trait's own path, whose ranged parts come
-    /// back through [`Self::get_object_range`] and are counted there.
+    /// Everything else is metadata, read whole within its bounds
+    /// ([`Self::get_metadata`]) through the trait's own path, whose ranged
+    /// parts come back through [`Self::get_object_range`] and are counted
+    /// there.
     async fn get_object(
         &self,
         ctx: &StorageContext<'_>,
@@ -395,10 +494,7 @@ impl Storage for MeteredStorage {
                 .is_some_and(|id| id.starts_with('/'))
         });
         let Some(range) = payload else {
-            return match range {
-                Some(range) => self.get_object_concurrently(ctx, path, range).await,
-                None => self.get_object_range_read(ctx, path, None).await,
-            };
+            return self.get_metadata(ctx, path, range).await;
         };
         let key = PayloadKey {
             path: path.into(),
@@ -555,13 +651,18 @@ impl Storage for MeteredStorage {
                 .get_object_conditional(ctx, path, previous_version)
                 .await?
             {
-                GetModifiedResult::Modified { data, new_version } => GetModifiedResult::Modified {
-                    data: Box::pin(Counted {
+                // The repository info, metadata like any other.
+                GetModifiedResult::Modified { data, new_version } => {
+                    let counted = Box::pin(Counted {
                         inner: data,
                         meter: Arc::clone(&self.meter),
-                    }),
-                    new_version,
-                },
+                    });
+                    let body = read_metadata(counted, path, MAX_METADATA_BYTES).await?;
+                    GetModifiedResult::Modified {
+                        data: Box::pin(Cursor::new(body)),
+                        new_version,
+                    }
+                }
                 unchanged => unchanged,
             },
         )

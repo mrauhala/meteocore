@@ -198,7 +198,9 @@ impl DsStore {
     fn get_full(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
         ds_core::deadline::check().map_err(io_err)?;
         let encoded = crate::encoded::current();
+        let cap = crate::encoded::object_cap();
         let admit = |size| {
+            crate::encoded::within_cap(cap, key.as_str(), size)?;
             encoded
                 .as_ref()
                 .map_or(Ok(()), |context| context.object(key.as_str(), size))
@@ -231,7 +233,9 @@ impl DsStore {
                     ds_core::deadline::check().map_err(io_err)?;
                     self.generation.check_active()?;
                     let path = self.object_path(key.as_str());
-                    let bytes = if encoded.is_some() {
+                    // The size the GET advertises is admitted, and checked
+                    // against a cap, before its body is read.
+                    let bytes = if encoded.is_some() || cap.is_some() {
                         self.shared.store.get_opt_admitted(&path, admit)
                     } else {
                         self.shared.store.get_opt(&path)

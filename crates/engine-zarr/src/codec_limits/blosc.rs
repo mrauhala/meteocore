@@ -64,6 +64,16 @@ pub(super) fn validate_and_admit(
     if block == 0 || block > length as u64 || block > MAX_BLOCK || typesize == 0 {
         return Err(CodecError::Other("invalid Blosc block/type size".into()));
     }
+    // c-blosc's encoder writes a block of more than one element as a whole
+    // number of elements (compute_blocksize). Its decoder splits such a block
+    // into typesize streams of block / typesize bytes each, so a remainder
+    // would be bytes of the output no stream writes, while the call still
+    // counts them as decoded. Refuse a header no encoder writes.
+    if block > typesize && !block.is_multiple_of(typesize) {
+        return Err(CodecError::Other(
+            "Blosc block size is not a whole number of elements".into(),
+        ));
+    }
     let scratch = if let Some(context) = context {
         // serial_blosc uses 2*block + 4*typesize; getitem uses 3*block +
         // 4*typesize, independently of how few values the request selects.

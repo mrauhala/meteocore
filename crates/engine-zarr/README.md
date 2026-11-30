@@ -89,7 +89,14 @@ or map window. Nothing is converted or copied first.
 - **Memory admission.** A read first reserves its estimated source buffers
   from one process-wide budget, `[memory.caches] zarr_read` (default 1024 MiB,
   an estimate, not a RAM limit); one that does not fit fails at once with
-  503. gzip, zstd and Blosc output is capped at the chunk's decoded size.
+  503. gzip, zstd and Blosc output is capped at the chunk's decoded size,
+  and a Blosc block must be a whole number of elements. Coordinate
+  variables, read at each catalog build, take nothing from the budget:
+  each is at most 4 Mi values by its metadata, decodes through the same
+  capped codecs, and has stored chunks of at most 36 MiB, by the size the
+  store states before the read. An Icechunk chunk range over 4 GiB is
+  refused, and a metadata object over 256 MiB, or one whose zstd frame
+  may decode to over 1 GiB.
 - **Diagnostics.** Catalog builds log chunk shapes and warn when each time
   step is one whole-field chunk (a point time series then decodes whole
   fields). `/metrics` has `zarr_read_*` and `zarr_decoded_cache_*`; for

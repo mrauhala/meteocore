@@ -17,8 +17,9 @@ pub(crate) fn serial(
         deadline::check()?;
         result.map(ArrayBytes::into_owned).map_err(chunk_read_error)
     };
-    // Coordinate/metadata reads keep their existing path, outside source
-    // admission. Variable callers already hold native/source reservations.
+    // Coordinate reads keep zarrs' own path, outside source admission,
+    // bounded by caps instead (`catalog::read_coordinate`). Variable
+    // callers already hold native/source reservations.
     let Some(context) = encoded::current() else {
         return retrieve();
     };
