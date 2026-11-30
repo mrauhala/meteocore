@@ -583,10 +583,12 @@ async fn serve(cli: CliArgs) {
         Some((swap, auth, hosts))
     });
 
-    // Resolve admin token: ADMIN_TOKEN env var takes priority over config
-    let admin_token = std::env::var("ADMIN_TOKEN")
-        .ok()
-        .or(config.server.admin_token.clone());
+    // Resolve admin token: ADMIN_TOKEN env var takes priority over config;
+    // an empty one counts as unset.
+    let admin_token = admin::resolve_admin_token(
+        std::env::var("ADMIN_TOKEN").ok().as_deref(),
+        config.server.admin_token.as_deref(),
+    );
     if admin_token.is_some() {
         info!("Admin endpoint authentication enabled");
     } else {

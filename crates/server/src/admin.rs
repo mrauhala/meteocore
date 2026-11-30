@@ -7827,13 +7827,40 @@ pub fn update_health_gauges(health: &[CollectionHealth]) -> HealthCounts {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// The admin token the server runs with: `ADMIN_TOKEN` (`env`) when it
+/// holds one, else `[server] admin_token` (`config`), trimmed as the MCP
+/// token is: a value read from a file often ends in a newline. A setting
+/// that is empty or only whitespace counts as unset, with a WARN naming
+/// it, so it never enables the admin endpoints with an empty token.
+pub(crate) fn resolve_admin_token(env: Option<&str>, config: Option<&str>) -> Option<String> {
+    let usable = |value: Option<&str>, setting: &str| {
+        let value = value?.trim();
+        if value.is_empty() {
+            tracing::warn!(
+                "{setting} is set but empty: ignored, as if unset. Set a non-empty token \
+                 to enable the admin endpoints"
+            );
+            return None;
+        }
+        Some(value.to_string())
+    };
+    usable(env, "ADMIN_TOKEN").or_else(|| usable(config, "[server] admin_token"))
+}
+
 /// The `ADMIN_TOKEN` guard of every `/admin` endpoint: 403 while no token
-/// is set, 401 unless the request carries it as a Bearer token.
+/// is set, 401 unless the request carries it as a Bearer token. An empty
+/// or whitespace-only token counts as no token, whatever built the state.
+/// Tokens are compared in constant time, as the MCP guard compares its own.
 pub(crate) fn require_admin_token(
     state: &ServerState,
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match &state.admin_token {
+    let expected = state
+        .admin_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    match expected {
         None => Err((
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -7844,9 +7871,10 @@ pub(crate) fn require_admin_token(
             let provided = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "));
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
             match provided {
-                Some(token) if token == expected_token => Ok(()),
+                Some(token) if api_mcp::auth::token_matches(expected_token, token) => Ok(()),
                 _ => Err((
                     StatusCode::UNAUTHORIZED,
                     Json(json!({ "error": "Invalid or missing Bearer token" })),
@@ -11179,6 +11207,33 @@ pub async fn loading_cache_control(
     response
 }
 
+/// The `path` metric label and request-log `query_type` of a request no
+/// route matched: one constant, never a value taken from its path.
+const UNMATCHED: &str = "unmatched";
+
+/// The MCP endpoint's path. Its transport is a fallback service, so its
+/// requests match no route template; the request log names them `mcp`.
+const MCP_PATH: &str = "/mcp";
+
+/// The `method` label of the HTTP metrics: a standard method's name, else
+/// `OTHER`. A request may carry any token as its method, and every label
+/// value is a series kept until restart, so the label set stays fixed.
+fn method_label(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "OTHER",
+    }
+}
+
 /// Middleware that records HTTP request metrics.
 pub async fn metrics_middleware(
     matched_path: Option<MatchedPath>,
@@ -11186,10 +11241,10 @@ pub async fn metrics_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let start = Instant::now();
-    let method = req.method().to_string();
+    let method = method_label(req.method());
     let path = matched_path
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
+        .unwrap_or_else(|| UNMATCHED.to_string());
 
     let response = next.run(req).await;
 
@@ -11209,15 +11264,15 @@ pub async fn metrics_middleware(
     // acceptable — no handler in this codebase streams.
     if let Some(len) = http_body::Body::size_hint(response.body()).exact() {
         HTTP_RESPONSE_BYTES
-            .with_label_values(&[method.as_str(), path.as_str(), api])
+            .with_label_values(&[method, path.as_str(), api])
             .inc_by(len);
     }
 
     HTTP_REQUESTS_TOTAL
-        .with_label_values(&[method.as_str(), path.as_str(), status.as_str(), api])
+        .with_label_values(&[method, path.as_str(), status.as_str(), api])
         .inc();
     HTTP_REQUEST_DURATION
-        .with_label_values(&[method.as_str(), path.as_str(), api])
+        .with_label_values(&[method, path.as_str(), api])
         .observe(duration);
 
     if let Some(timing) = response.extensions().get::<ds_executor::RenderTiming>() {
@@ -11282,6 +11337,9 @@ fn response_api<'a>(response: &'a axum::response::Response, template: &'a str) -
 ///     -> ("features", Some("roads"), "items")
 ///   `/health` -> ("", None, "health")
 ///   `/wms`    -> ("wms", None, "")
+///   `/edr/collections/weather/nope`, no template
+///     -> ("edr", Some("weather"), "unmatched")
+///   `/mcp`, no template -> ("", None, "mcp")
 fn classify_route<'a>(
     uri_path: &'a str,
     matched: Option<&'a str>,
@@ -11304,14 +11362,21 @@ fn classify_route<'a>(
         .and_then(|i| uri_segs.get(i).copied())
         .filter(|s| !s.is_empty());
 
-    // Derive the query/operation type from the matched route template,
-    // falling back to the real URI path when no template is available.
-    // For e.g. `/edr/collections/{id}/position` this yields "position".
-    let query_type = template
-        .trim_matches('/')
-        .rsplit('/')
-        .find(|s| !s.is_empty() && !s.starts_with('{'))
-        .unwrap_or("");
+    // Derive the query/operation type from the matched route template.
+    // For e.g. `/edr/collections/{id}/position` this yields "position". A
+    // request no route matched is `unmatched`, as its metrics `path` label
+    // is, but for the MCP endpoint, served by a fallback: log pipelines
+    // index `query_type`, so it is never a value taken from the path a
+    // client sent.
+    let query_type = match matched {
+        Some(template) => template
+            .trim_matches('/')
+            .rsplit('/')
+            .find(|s| !s.is_empty() && !s.starts_with('{'))
+            .unwrap_or(""),
+        None if uri_path == MCP_PATH => "mcp",
+        None => UNMATCHED,
+    };
 
     (api, collection_id, query_type)
 }
@@ -11362,7 +11427,9 @@ pub async fn correlation_id_middleware(
 
     req.extensions_mut().insert(RequestId(request_id.clone()));
 
-    let span = tracing::info_span!("http_request", request_id = %request_id);
+    // Recorded as a string, so the text format quotes it: an id may hold
+    // spaces, which must not read as fields of their own.
+    let span = tracing::info_span!("http_request", request_id = request_id.as_str());
     let mut response = next.run(req).instrument(span).await;
 
     if let Ok(header_value) = request_id.parse() {
@@ -11413,8 +11480,10 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
 /// Fields: request_id, method, path, route (template), api, collection,
 /// query_type, query (raw query string), user_agent, referer (without its
 /// query string and fragment), status, duration_ms, result_size (bytes from
-/// Content-Length header if present). `user_agent` and `referer` are cut to
-/// [`MAX_LOGGED_HEADER_LEN`] bytes and are empty when the header is absent.
+/// Content-Length header if present), and on an error response `error`.
+/// `user_agent` and `referer` are cut to [`MAX_LOGGED_HEADER_LEN`] bytes and
+/// are empty when the header is absent. A request no route matched has
+/// `query_type` `unmatched`, but `mcp` on the MCP endpoint's path.
 pub async fn request_logging_middleware(
     matched_path: Option<MatchedPath>,
     req: axum::extract::Request,
@@ -11471,7 +11540,7 @@ pub async fn request_logging_middleware(
     macro_rules! log_request {
         ($($error_field:tt)*) => {
             tracing::info!(
-                request_id = %request_id,
+                request_id = request_id.as_str(),
                 method = %method,
                 path = %uri_path,
                 route = route_str,
@@ -11490,8 +11559,11 @@ pub async fn request_logging_middleware(
         };
     }
 
+    // The reason can quote request input. Recorded as a string, like the
+    // other free-text fields, the text format escapes its control
+    // characters and JSON keeps it as a plain string.
     if let Some(reason) = error_reason {
-        log_request!(error = %reason,);
+        log_request!(error = reason.as_str(),);
     } else {
         log_request!();
     }
@@ -14476,19 +14548,43 @@ prewarm_sweeps = 0
         }
     }
 
-    /// The `request` log line `request_logging_middleware` writes for
-    /// `headers`, as the JSON object production's `LOG_FORMAT=json` emits.
-    /// The subscriber is the thread's default, and the current-thread test
-    /// runtime keeps the whole request on this thread.
-    async fn request_log_line(headers: &[(&str, &[u8])]) -> serde_json::Value {
+    /// The status `app` answers `request` with, and what a `fmt` subscriber
+    /// writes meanwhile: JSON as production's `LOG_FORMAT=json` emits it, or
+    /// the default text format without colours. The subscriber is the
+    /// thread's default, and the current-thread test runtime keeps the
+    /// whole request on this thread.
+    async fn served_log(
+        app: axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+        json: bool,
+    ) -> (axum::http::StatusCode, String) {
         use tower::ServiceExt;
         let logs = CapturedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_writer(logs.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let builder = tracing_subscriber::fmt().with_writer(logs.clone());
+        let _guard = if json {
+            tracing::subscriber::set_default(builder.json().flatten_event(true).finish())
+        } else {
+            tracing::subscriber::set_default(builder.with_ansi(false).finish())
+        };
+        let status = app.oneshot(request).await.unwrap().status();
+        let bytes = logs.0.lock().unwrap().clone();
+        (status, String::from_utf8(bytes).unwrap())
+    }
+
+    /// The one `request` line of a JSON log.
+    fn the_request_line(log: &str) -> serde_json::Value {
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|line: &serde_json::Value| line["message"] == "request")
+            .collect();
+        assert_eq!(lines.len(), 1, "one request line: {lines:?}");
+        lines.into_iter().next().unwrap()
+    }
+
+    /// The `request` log line `request_logging_middleware` writes for
+    /// `headers`, as the JSON object production's `LOG_FORMAT=json` emits.
+    async fn request_log_line(headers: &[(&str, &[u8])]) -> serde_json::Value {
         let app = axum::Router::new()
             .route(
                 "/edr/collections/{id}/position",
@@ -14500,17 +14596,115 @@ prewarm_sweeps = 0
             request = request.header(*name, axum::http::HeaderValue::from_bytes(value).unwrap());
         }
         let request = request.body(axum::body::Body::empty()).unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = logs.0.lock().unwrap().clone();
-        let lines: Vec<serde_json::Value> = String::from_utf8(bytes)
+        let (status, log) = served_log(app, request, true).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        the_request_line(&log)
+    }
+
+    /// A GET of `uri`.
+    fn get(uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
             .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|line: &serde_json::Value| line["message"] == "request")
-            .collect();
-        assert_eq!(lines.len(), 1, "one request line: {lines:?}");
-        lines.into_iter().next().unwrap()
+    }
+
+    /// A request no route matched logs `query_type` `unmatched`, the value
+    /// its metrics `path` label has, whatever its path; the path itself
+    /// stays in the line's `path`.
+    #[tokio::test]
+    async fn an_unmatched_path_logs_a_constant_query_type() {
+        let app = axum::Router::new()
+            .route(
+                "/edr/collections/{id}/position",
+                axum::routing::get(|| async { "ok" }),
+            )
+            .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+            .layer(axum::middleware::from_fn(super::request_logging_middleware));
+        let (status, log) = served_log(app, get("/edr/collections/obs/x7f3a9"), true).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        let line = the_request_line(&log);
+        assert_eq!(line["query_type"], "unmatched");
+        assert_eq!(line["path"], "/edr/collections/obs/x7f3a9");
+        assert_eq!(line["api"], "edr");
+        assert_eq!(line["route"], "");
+    }
+
+    /// A router whose one route, `/wms`, answers 400 with `reason` as its
+    /// `ErrorReason`, behind the request log.
+    fn answering_400_with(reason: &'static str) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/wms",
+                axum::routing::get(move || async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Extension(ds_core::error::ErrorReason(reason.to_string())),
+                        "bad request",
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::request_logging_middleware))
+    }
+
+    /// An error reason can quote request input: the text log writes its
+    /// control characters escaped, so the request stays one line and no
+    /// escape sequence reaches a terminal.
+    #[tokio::test]
+    async fn the_text_log_escapes_control_characters_in_the_error_reason() {
+        let reason = "OperationNotSupported: Unknown request a\r\nsecond line \u{1b}";
+        let (status, log) = served_log(answering_400_with(reason), get("/wms"), false).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(log.lines().count(), 1, "{log:?}");
+        assert!(!log.contains('\u{1b}') && !log.contains('\r'), "{log:?}");
+        assert!(
+            log.contains(
+                r#"error="OperationNotSupported: Unknown request a\r\nsecond line \u{1b}""#
+            ),
+            "{log:?}"
+        );
+    }
+
+    /// The JSON log keeps the error reason as the text it is.
+    #[tokio::test]
+    async fn the_json_log_keeps_the_error_reason_as_plain_text() {
+        let reason = "OperationNotSupported: Unknown request a\nsecond line";
+        let (_, log) = served_log(answering_400_with(reason), get("/wms"), true).await;
+        assert_eq!(the_request_line(&log)["error"], reason);
+    }
+
+    /// A request id may hold spaces: the text log quotes it, in the request
+    /// span and in the request line, so its words never read as fields of
+    /// their own. JSON keeps it as the text it is.
+    #[tokio::test]
+    async fn the_text_log_quotes_the_request_id() {
+        const ID: &str = "abc status=500";
+        let app = || {
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(super::request_logging_middleware))
+                .layer(axum::middleware::from_fn(super::correlation_id_middleware))
+        };
+        let with_id = || {
+            axum::http::Request::builder()
+                .uri("/health")
+                .header("x-request-id", ID)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let (status, log) = served_log(app(), with_id(), false).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(
+            log.contains(r#"http_request{request_id="abc status=500"}"#),
+            "{log:?}"
+        );
+        assert!(
+            log.contains(r#" request_id="abc status=500" method=GET"#),
+            "{log:?}"
+        );
+        assert!(!log.contains("request_id=abc"), "{log:?}");
+        let (_, log) = served_log(app(), with_id(), true).await;
+        assert_eq!(the_request_line(&log)["request_id"], ID);
     }
 
     #[tokio::test]
@@ -14652,12 +14846,147 @@ prewarm_sweeps = 0
         assert_eq!(qt, "health");
     }
 
+    /// Without a template the path names the API and collection, but the
+    /// query type is the constant `unmatched`, never a segment of the path.
     #[test]
     fn classifies_unmatched_fallback() {
         let (api, coll, qt) = classify_route("/edr/collections/weather/position", None);
         assert_eq!(api, "edr");
         assert_eq!(coll, Some("weather"));
-        assert_eq!(qt, "position");
+        assert_eq!(qt, "unmatched");
+        assert_eq!(classify_route("/x7f3a9", None).2, "unmatched");
+        // The MCP endpoint's fallback keeps its name, only on its own path.
+        assert_eq!(classify_route("/mcp", None), ("", None, "mcp"));
+        assert_eq!(classify_route("/mcp/x7f3a9", None).2, "unmatched");
+    }
+
+    /// The `method` label is a standard method's name, else `OTHER`: a
+    /// request with an extension method adds no label value of its own.
+    #[tokio::test]
+    async fn metrics_label_an_extension_method_other() {
+        use prometheus::core::Collector;
+        use tower::ServiceExt;
+        const PATH: &str = "/method-label-test";
+        let app = axum::Router::new()
+            .route(PATH, axum::routing::any(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(super::metrics_middleware));
+        let other = super::HTTP_REQUESTS_TOTAL.with_label_values(&["OTHER", PATH, "200", ""]);
+        let delete = super::HTTP_REQUESTS_TOTAL.with_label_values(&["DELETE", PATH, "200", ""]);
+        let (other_before, delete_before) = (other.get(), delete.get());
+        for method in ["XLABELTEST", "DELETE"] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(PATH)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{method}");
+        }
+        assert_eq!(other.get(), other_before + 1);
+        assert_eq!(delete.get(), delete_before + 1);
+        let families = [
+            super::HTTP_REQUESTS_TOTAL.collect(),
+            super::HTTP_REQUEST_DURATION.collect(),
+            super::HTTP_RESPONSE_BYTES.collect(),
+        ];
+        for family in families.iter().flatten() {
+            for metric in family.get_metric() {
+                for label in metric.get_label() {
+                    assert!(
+                        !(label.name() == "method" && label.value() == "XLABELTEST"),
+                        "{} has a series for an extension method",
+                        family.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A WARN-level-and-up text log of what `f` writes, and its result.
+    fn logged_while<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let logs = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        (value, text)
+    }
+
+    /// An empty or whitespace-only admin token setting counts as unset,
+    /// with a WARN naming it: an empty `ADMIN_TOKEN` defers to the config's,
+    /// as an unset one does. A set token is trimmed, as the MCP token is.
+    #[test]
+    fn an_empty_admin_token_setting_counts_as_unset() {
+        use super::resolve_admin_token as resolve;
+        let (token, log) = logged_while(|| resolve(Some(""), None));
+        assert_eq!(token, None);
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("ADMIN_TOKEN is set but empty"), "{log}");
+        let (token, log) = logged_while(|| resolve(Some(" \n"), Some("from-config")));
+        assert_eq!(token.as_deref(), Some("from-config"));
+        assert!(log.contains("ADMIN_TOKEN is set but empty"), "{log}");
+        let (token, log) = logged_while(|| resolve(None, Some("\t ")));
+        assert_eq!(token, None);
+        assert!(
+            log.contains("[server] admin_token is set but empty"),
+            "{log}"
+        );
+        let (token, log) = logged_while(|| resolve(Some("s3cret\n"), Some("from-config")));
+        assert_eq!(token.as_deref(), Some("s3cret"));
+        assert!(log.is_empty(), "{log}");
+        assert_eq!(logged_while(|| resolve(None, None)), (None, String::new()));
+    }
+
+    /// The admin guard treats an empty or whitespace-only token as none,
+    /// whatever built the state: every request is a 403, as with no token,
+    /// and no `Authorization` value authenticates.
+    #[tokio::test]
+    async fn an_empty_admin_token_authenticates_nothing() {
+        use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n",
+        )
+        .unwrap();
+        let mut state = crate::watcher::tests::build_state(&config_path);
+        let refusal = |state: &super::ServerState, authorization: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = authorization {
+                headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            }
+            super::require_admin_token(state, &headers)
+                .err()
+                .map(|(status, _)| status)
+        };
+        for token in ["", "   "] {
+            Arc::get_mut(&mut state).unwrap().admin_token = Some(token.into());
+            for presented in [None, Some("Bearer "), Some("Bearer    "), Some("Bearer x")] {
+                assert_eq!(
+                    refusal(&state, presented),
+                    Some(StatusCode::FORBIDDEN),
+                    "token {token:?}, presented {presented:?}"
+                );
+            }
+        }
+        Arc::get_mut(&mut state).unwrap().admin_token = Some("s3cret".into());
+        assert_eq!(refusal(&state, Some("Bearer s3cret")), None);
+        for near in ["Bearer s3cre", "Bearer s3crett", "Bearer S3CRET"] {
+            assert_eq!(
+                refusal(&state, Some(near)),
+                Some(StatusCode::UNAUTHORIZED),
+                "{near}"
+            );
+        }
+        assert_eq!(
+            refusal(&state, Some("Bearer ")),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(refusal(&state, None), Some(StatusCode::UNAUTHORIZED));
     }
 
     /// Shared-root routes (#789) carry no API segment: metrics label them

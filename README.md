@@ -223,7 +223,7 @@ not re-scan the auto roots.
 | `CONFIG_PATH` | `./config.toml` | Path to the server configuration file (the `--config` flag takes priority) |
 | `LOG_FORMAT` | human-readable | Set to `json` for newline-delimited JSON logs (production / Loki ingestion) |
 | `RUST_LOG` | `info` | Log level filter, e.g. `server=debug,engine_geotiff=warn` |
-| `ADMIN_TOKEN` | _(none — admin endpoints off)_ | Bearer token required for the admin endpoints, `POST /admin/collections/reload` and `GET /admin/cache-plan`. When unset, they answer 403. |
+| `ADMIN_TOKEN` | _(none — admin endpoints off)_ | Bearer token required for the admin endpoints, `POST /admin/collections/reload` and `GET /admin/cache-plan`. When unset, they answer 403. Surrounding whitespace is trimmed; an empty or whitespace-only value, here or in `[server] admin_token`, counts as unset and logs a WARN naming it. |
 | `MC_RENDER_TIMEOUT_MS` | `3000` | Absolute queue + raster render deadline for WMS/Maps/Tiles (and MVT encoding), in milliseconds; 0 rejects uncached work, maximum one day. Timeout returns 503 + Retry-After. In-flight CPU work keeps its permits until completion; remote GeoTIFF reads stop at the same deadline. Restart to change. |
 | `MC_FEATURE_INFO_TIMEOUT_MS` | `10000` | Absolute deadline of a WMS GetFeatureInfo, in milliseconds, counted from admission: it covers the wait for a slot in the shared render queue and the engine's reads (a position query, or a pick of the features a layer draws), which run on the query runtime EDR queries also use. Its own, apart from `MC_RENDER_TIMEOUT_MS`, because a cold position query can take longer than a render, and apart from EDR's fixed 30 s query deadline. 0 turns every GetFeatureInfo that reads a value into a 503, maximum one day. Timeout returns 503 + Retry-After. Restart to change. |
 | `MC_RENDER_QUEUE_CAPACITY` | `3 × render slots` | Process-wide cap on requests waiting for raster memory or a shared render slot. A full queue returns immediate 503 + Retry-After; 0 allows only immediately available slots. Cached responses bypass admission. Restart to change. |
@@ -3441,7 +3441,7 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `http_requests_total` | counter | method, path, status, api | Total HTTP requests |
+| `http_requests_total` | counter | method, path, status, api | Total HTTP requests. `method` is a standard method's name, else `OTHER`; `path` is `unmatched` for a request no route serves |
 | `http_request_duration_seconds` | histogram | method, path, api | Request latency histogram |
 | `http_response_bytes_total` | counter | method, path, api | Response body bytes sent |
 | `wms_error_tiles_total` | counter | collection, reason | WMS GetMaps answered with the red error tile and HTTP 200, which no status code counts. `collection` is the bottom layer's; `reason`: `not_found` (the data the request named was gone), `invalid_request` (the engine refused the request, such as a source read over its pixel cap), `storage` (a source read failed), `internal` (any other); the `WmsErrorTiles` alert counts `storage` and `internal` only |
@@ -3619,7 +3619,7 @@ Replace `tile_` with `rendered_` or `grid_` for the other two caches. Drop the o
 
 ### Structured Logging
 
-The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`.
+The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`, and on an error response `error`. `query_type` comes from the matched route, and is `unmatched` for a path no route serves, `mcp` for the MCP endpoint. In the human-readable format, free-text fields such as `request_id`, `error`, `query` and `user_agent` are quoted with their control characters escaped.
 
 `user_agent` and `referer` identify where traffic comes from. Both are client-controlled, so each is cut to 256 bytes on a character boundary, and the referer is logged without its query string and fragment, which can carry tokens of the referring page. A request without the header logs an empty string, as `query` does. The client IP is not logged.
 

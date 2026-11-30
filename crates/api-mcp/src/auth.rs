@@ -106,31 +106,38 @@ impl McpAuth {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Constant-time token comparison.
-    ///
-    /// Length is compared first and leaks, which is acceptable — token length
-    /// is not the secret. The contents are compared with a fixed-cost fold so
-    /// the time taken does not depend on how many leading bytes matched.
+    /// Constant-time token comparison, by [`token_matches`].
     fn token_matches(&self, presented: &str) -> bool {
         // Defence in depth. ServerConfig::validate() already refuses to boot
         // an enabled endpoint without a token, but the boot path re-reads the
         // env var independently, and `unwrap_or_default()` on a var that
-        // vanished in between would leave an empty token here — which an
-        // empty `Bearer ` would then match.
-        if self.token.is_empty() {
-            return false;
-        }
-        let expected = self.token.as_bytes();
-        let got = presented.as_bytes();
-        if expected.len() != got.len() {
-            return false;
-        }
-        expected
-            .iter()
-            .zip(got)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+        // vanished in between would leave an empty token here, which
+        // `token_matches` refuses.
+        token_matches(&self.token, presented)
     }
+}
+
+/// Constant-time comparison of a presented bearer token with the expected
+/// one. An empty expected token matches nothing: an empty `Bearer ` would
+/// otherwise match it. The server's admin guard uses it too.
+///
+/// Length is compared first and leaks, which is acceptable — token length
+/// is not the secret. The contents are compared with a fixed-cost fold so
+/// the time taken does not depend on how many leading bytes matched.
+pub fn token_matches(expected: &str, presented: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let expected = expected.as_bytes();
+    let got = presented.as_bytes();
+    if expected.len() != got.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(got)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 fn unauthorized(msg: &str) -> Response {
