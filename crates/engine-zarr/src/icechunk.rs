@@ -248,9 +248,11 @@ where
 
 impl ReadableStorageTraits for Store {
     fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
-        let Some(encoded) = crate::encoded::current() else {
+        let encoded = crate::encoded::current();
+        let cap = crate::encoded::object_cap();
+        if encoded.is_none() && cap.is_none() {
             return storage_call(self.0.get(key));
-        };
+        }
         runtime::run(async {
             // Icechunk gets this length from the pinned chunk reference, not
             // an extra payload HEAD. Missing chunk references have size zero.
@@ -260,7 +262,10 @@ impl ReadableStorageTraits for Store {
                 .await
                 .map_err(storage_error)?
                 .unwrap_or(0);
-            encoded.object(key.as_str(), size)?;
+            crate::encoded::within_cap(cap, key.as_str(), size)?;
+            if let Some(encoded) = &encoded {
+                encoded.object(key.as_str(), size)?;
+            }
             let bytes = self.0.get(key).await.map_err(storage_error)?;
             if bytes
                 .as_ref()
@@ -279,16 +284,25 @@ impl ReadableStorageTraits for Store {
         ranges: ByteRangeIterator<'a>,
     ) -> Result<MaybeBytesIterator<'a>, StorageError> {
         let encoded = crate::encoded::current();
+        let cap = crate::encoded::object_cap();
         let ranges: Vec<_> = ranges.collect();
         // Creation and consumption of the stream share one absolute deadline.
         let bytes = runtime::run(async {
-            let admitted = if let Some(encoded) = encoded {
+            // The chunk's length in the manifest: checked against a cap and
+            // admitted before Icechunk reads any of it.
+            let size = if encoded.is_some() || cap.is_some() {
                 let size = self
                     .0
                     .size_key(key)
                     .await
                     .map_err(storage_error)?
                     .unwrap_or(0);
+                crate::encoded::within_cap(cap, key.as_str(), size)?;
+                size
+            } else {
+                0
+            };
+            let admitted = if let Some(encoded) = encoded {
                 // getsize reports zero for an absent chunk. The upstream
                 // multi-range stream otherwise turns absence into a per-item
                 // error; preserve the fill-chunk semantics of get().

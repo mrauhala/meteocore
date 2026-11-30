@@ -34,6 +34,8 @@ use crate::decoded::{DecodedArray, DecodedCache};
 use crate::read_budget::{self, Budget, Permit};
 use crate::store::EngineStore;
 
+#[cfg(test)]
+mod coordinate_tests;
 mod preload;
 pub(crate) use preload::BOUND as PRELOAD_BOUND;
 
@@ -786,17 +788,25 @@ pub fn build(
         collection_id,
         param_filter,
         decoded_cache,
+        read_budget::BUDGET.clone(),
         crate::codec_limits::bounded_array,
     )
 }
 
-fn build_with_codec_setup(
+/// [`build`], its catalog admitting reads from `read_budget`, with
+/// `configure_codecs` setting up each array's decoders. The build itself
+/// reserves nothing: its coordinate reads are bounded by caps instead, so a
+/// full budget never fails a load or a poll.
+pub(crate) fn build_with_codec_setup(
     store: Arc<Store>,
     collection_id: &str,
     param_filter: Option<&[String]>,
     decoded_cache: Arc<DecodedCache>,
+    read_budget: Arc<Budget>,
     configure_codecs: impl Fn(Array<Store>) -> Result<Array<Store>, DataServerError>,
 ) -> Result<Catalog, DataServerError> {
+    let coordinate =
+        |array: &Array<Store>, name: &str| read_coordinate(array, name, &configure_codecs);
     let revision = store.revision.clone();
     let content_version = revision.as_ref().map_or_else(
         || {
@@ -922,11 +932,11 @@ fn build_with_codec_setup(
     let lat_arr = by_name.get(&lat_dim).ok_or_else(|| {
         DataServerError::Engine(format!("missing latitude coordinate variable '{lat_dim}'"))
     })?;
-    let lats = read_coord_f64(lat_arr)?;
+    let lats = coordinate(lat_arr, &lat_dim)?;
     let lon_arr = by_name.get(&lon_dim).ok_or_else(|| {
         DataServerError::Engine(format!("missing longitude coordinate variable '{lon_dim}'"))
     })?;
-    let lons = read_coord_f64(lon_arr)?;
+    let lons = coordinate(lon_arr, &lon_dim)?;
 
     // `locate` (and bilinear sampling) assume monotonic axes; a non-monotonic
     // coordinate would yield silently wrong interpolation, so reject it here.
@@ -981,7 +991,7 @@ fn build_with_codec_setup(
             );
         }
         let decoded =
-            decode_times(&read_coord_f64(ref_arr)?, &units).map_err(DataServerError::Engine)?;
+            decode_times(&coordinate(ref_arr, rd)?, &units).map_err(DataServerError::Engine)?;
         for (i, rt) in decoded.iter().enumerate() {
             // A duplicated reference time keeps its LAST axis position.
             runs.insert(*rt, i);
@@ -1017,7 +1027,7 @@ fn build_with_codec_setup(
         let base = latest_ref_time.expect("forecast sets latest_ref_time");
         // Guard non-finite leads: `NaN as i64` is 0, which would silently yield
         // the run time (mirrors `decode_times`'s finite check).
-        leads = read_coord_f64(primary_arr)?
+        leads = coordinate(primary_arr, &primary_dim)?
             .iter()
             .map(|&v| {
                 if !v.is_finite() {
@@ -1042,7 +1052,8 @@ fn build_with_codec_setup(
                 str_attr(primary_arr, "calendar").unwrap_or_default()
             );
         }
-        decode_times(&read_coord_f64(primary_arr)?, &units).map_err(DataServerError::Engine)?
+        decode_times(&coordinate(primary_arr, &primary_dim)?, &units)
+            .map_err(DataServerError::Engine)?
     };
     let time_dim = primary_dim;
 
@@ -1223,7 +1234,7 @@ fn build_with_codec_setup(
     let descriptions = Arc::new(descriptions(&vars));
 
     Ok(Catalog {
-        read_budget: read_budget::BUDGET.clone(),
+        read_budget,
         revision,
         content_version,
         vars,
@@ -1515,10 +1526,69 @@ fn fill_value_as_f64(array: &Array<Store>) -> Option<f64> {
     }
 }
 
-/// Read an entire array as `Vec<f64>` (used for small coordinate arrays).
-fn read_coord_f64(array: &Array<Store>) -> Result<Vec<f64>, DataServerError> {
+/// The most values a coordinate variable may hold, and the most each of its
+/// stored chunks may decode to. Real axes are far shorter: a 0.25° global
+/// grid has 1440 longitudes, a forecast store a few thousand runs. This
+/// still takes an hourly axis since 1940, or a 0.01° global longitude axis,
+/// many times over. Checked from the array's metadata before it is read.
+pub(crate) const MAX_COORDINATE_VALUES: u64 = 1 << 22;
+
+/// The most bytes one stored chunk of a coordinate variable may hold, as
+/// its store states it before the read: eight per value of the widest type
+/// a coordinate is read as, at [`MAX_COORDINATE_VALUES`], and one more per
+/// value for codec framing, far more than a compressor adds to input it
+/// cannot compress. Real coordinate chunks hold kilobytes.
+pub(crate) const MAX_COORDINATE_CHUNK_BYTES: u64 = 9 * MAX_COORDINATE_VALUES;
+
+/// Read a coordinate variable whole, bounded by caps rather than the read
+/// budget, so a full budget never fails a catalog build: its size checked
+/// against [`MAX_COORDINATE_VALUES`] from its metadata, each stored chunk
+/// against [`MAX_COORDINATE_CHUNK_BYTES`] as its store states it before the
+/// read, and its chunks decoded through `configure_codecs`, which cap their
+/// output at the chunk's declared size. The values stay with the catalog.
+fn read_coordinate(
+    array: &Array<Store>,
+    name: &str,
+    configure_codecs: &impl Fn(Array<Store>) -> Result<Array<Store>, DataServerError>,
+) -> Result<Vec<f64>, DataServerError> {
+    let too_many = |what: &str| {
+        DataServerError::Engine(format!(
+            "coordinate variable '{name}' {what} more than the \
+             {MAX_COORDINATE_VALUES} values a coordinate may hold"
+        ))
+    };
+    let count = |shape: &[u64]| {
+        shape
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d))
+            .filter(|&n| n <= MAX_COORDINATE_VALUES)
+    };
+    let values = count(array.shape()).ok_or_else(|| too_many("has"))?;
     let subset = ArraySubset::new_with_shape(array.shape().to_vec());
-    retrieve_raw_f64(array, &subset, None, 1)
+    let grid_error = |e: &dyn std::fmt::Display| {
+        DataServerError::Engine(format!("coordinate variable '{name}': {e}"))
+    };
+    if values > 0 {
+        // A chunk decodes at its full stored shape, whatever part of it the
+        // array covers.
+        let chunks = array
+            .chunks_in_array_subset(&subset)
+            .map_err(|e| grid_error(&e))?
+            .ok_or_else(|| grid_error(&"chunk grid does not cover the array"))?;
+        for indices in chunks.indices() {
+            let shape = array.chunk_shape(&indices).map_err(|e| grid_error(&e))?;
+            let shape: Vec<u64> = shape.iter().map(|d| d.get()).collect();
+            count(&shape).ok_or_else(|| too_many("is stored in chunks of"))?;
+        }
+    }
+    // The same metadata and storage, with this engine's bounded decoders.
+    let copy = array
+        .builder()
+        .build(array.storage(), array.path().as_str())
+        .map_err(|e| grid_error(&e))?;
+    let array = configure_codecs(copy)?;
+    let _cap = crate::encoded::cap_objects(MAX_COORDINATE_CHUNK_BYTES);
+    retrieve_raw_f64(&array, &subset, None, 1)
 }
 
 pub(crate) fn chunk_read_error(error: ArrayError) -> DataServerError {
@@ -1614,7 +1684,8 @@ mod tests {
         );
         // Inject at codec setup: malformed metadata would fail earlier during
         // child-array discovery and would not exercise this failure boundary.
-        for reject_all in [false, true] {
+        let variables = ["/msl", "/mtpr", "/t2m", "/t2m_packed"];
+        for rejected in [&["/t2m"][..], &variables, &["/lat"]] {
             let result = build_with_codec_setup(
                 Arc::new(EngineStore::plain(
                     crate::build_store("codec-setup-test", &config).unwrap(),
@@ -1622,8 +1693,9 @@ mod tests {
                 "codec-setup-test",
                 None,
                 Arc::new(DecodedCache::new(0)),
+                read_budget::BUDGET.clone(),
                 |array| {
-                    if reject_all || array.path().as_str() == "/t2m" {
+                    if rejected.contains(&array.path().as_str()) {
                         Err(DataServerError::Engine(
                             "unsupported shard configuration".into(),
                         ))
@@ -1632,9 +1704,13 @@ mod tests {
                     }
                 },
             );
-            if reject_all {
+            if *rejected == variables {
                 assert!(matches!(result, Err(DataServerError::Engine(message))
                     if message == "Zarr store has no usable geographic data variables"));
+            } else if *rejected == ["/lat"] {
+                // A coordinate is never read with unbounded decoders instead.
+                assert!(matches!(result, Err(DataServerError::Engine(message))
+                    if message == "unsupported shard configuration"));
             } else {
                 let catalog = result.unwrap();
                 let names: Vec<&str> = catalog.vars.iter().map(|v| v.name.as_str()).collect();

@@ -103,6 +103,14 @@ pool: they do not use the Icechunk runtime bridge.
   skipped at build with a WARN. Bounded-codec setup failures likewise warn and
   skip only the affected variable; never expose it with unbounded decoders as
   a fallback. A catalog with no usable geographic variables still fails.
+  Coordinate variables (`read_coordinate`) are bounded by caps, never the
+  read budget: a fail-fast refusal there would fail a load or a poll. Sizes
+  are checked from metadata against `MAX_COORDINATE_VALUES` (4 Mi values,
+  the array and each stored chunk); each stored chunk against
+  `MAX_COORDINATE_CHUNK_BYTES` (36 MiB) as its store states it before the
+  read (`encoded::cap_objects`: the plain GET's advertised size, the
+  Icechunk manifest length); chunks decode through the same
+  `configure_codecs` (a coordinate whose setup fails fails the build).
 - **Rendering (Phase 3):** `get_raster_tile` reads a 2-D spatial window
   covering the bbox (`Catalog::read_window`, +1 cell margin), then samples
   per output pixel — per-pixel only for cheap `Wgs84`/`WebMercator`
@@ -157,7 +165,10 @@ pool: they do not use the Icechunk runtime bridge.
   Do not trust frame headers to increase codec output limits. Preserve typed
   allocation/admission failures and deadline errors through `chunk_read_error`.
   Blosc validates the encoded frame and block size before both full decoding
-  and getitem partial decoding. Keep getitem for partial reads: replacing it
+  and getitem partial decoding, including that a block of more than one
+  element is a whole number of typesize elements: c-blosc's encoder never
+  writes another, and its split decoder would leave the remainder unwritten
+  while counting it as decoded. Keep getitem for partial reads: replacing it
   with full decompression amplifies small reads.
   Admit the serial/getitem scratch allowance from the same budget
   (2/3 times block size plus 4 times typesize in the pinned c-blosc). Keep its
@@ -172,7 +183,8 @@ pool: they do not use the Icechunk runtime bridge.
   reaching a final partial element (frame length not a multiple of typesize)
   slice one full decode. Do not
   claim this covers compressor-private contexts or every native allocation.
-  Other codecs and coordinate discovery are not wrapped.
+  Other codecs are not wrapped; coordinate reads use the bounded codecs
+  with no scope, as above.
   Each chunk worker installs a fresh scope with the caller's budget. Never
   attach these permits to resident cache entries or HTTP waiters. Transport and
   Icechunk internal buffers beyond requested ranges remain outside the estimate.
@@ -363,9 +375,23 @@ errors clearly if the table is set without the feature.
   staging call and at each scrape (`Meter::staged_bytes`, the
   `zarr_icechunk_staged_bytes` gauge). A single cold range is left to its
   read. Never decode in the prefetch or wait on a decoded fill guard.
+- **Bounds in `MeteredStorage`.** A chunk payload range longer than
+  `MAX_CHUNK_RANGE_BYTES` (4 GiB) is refused before its buffer or request:
+  Icechunk takes the length from the manifest and preallocates it. Every
+  other object is metadata, read whole by `get_metadata` (and the repository
+  info by `get_object_conditional`) at most `MAX_METADATA_BYTES` (256 MiB),
+  and refused when its zstd frame may decode past
+  `MAX_METADATA_DECODED_BYTES` (1 GiB): the declared size, else the block
+  count bound (`Decompressor::upper_bound`), or no bound at all. Icechunk
+  decodes metadata itself, so this is checked before it has the bytes.
+  Real repositories' metadata is under 1 MB.
 - **Preload bound.** The engine runs `Catalog::preload` after
   `catalog::build` and before publishing, under a 30 s deadline
-  (`catalog::PRELOAD_BOUND`) that its storage requests observe. At the bound
+  (`catalog::PRELOAD_BOUND`) that its storage requests observe. Each load
+  runs in an encoded scope over the catalog's read budget, so a shard index
+  read reserves its length first, as a request's would; a refusal is a
+  preload failure, logged and skipped, and the index loads on its first
+  read. At the bound
   the catalog publishes with what has loaded and the engine counts
   `zarr_icechunk_preloads_stopped_total`; the previous catalog serves until
   then.

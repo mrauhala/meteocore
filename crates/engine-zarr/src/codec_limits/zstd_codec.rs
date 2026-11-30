@@ -10,8 +10,8 @@
 //! Decoding is the bounded zstd path in [`super`], the same one
 //! [`super::BoundedCodec`] runs: output is capped by the codec representation,
 //! intermediates are admitted to the read budget and the request deadline is
-//! checked. Arrays outside `bounded_array`, such as coordinate variables,
-//! therefore never run an unbounded zstd decode either.
+//! checked. Arrays outside `bounded_array` therefore never run an unbounded
+//! zstd decode either.
 use std::{borrow::Cow, sync::Arc};
 
 use zarrs::{

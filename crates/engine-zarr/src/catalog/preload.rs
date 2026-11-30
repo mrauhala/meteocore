@@ -105,6 +105,9 @@ fn run(catalog: &Catalog, collection_id: &str, bound: Duration) -> bool {
                 stopped.store(true, Ordering::Relaxed);
                 break;
             }
+            // Admitted to the read budget as a request's reads are: a shard
+            // index read first reserves the length its manifest gives it.
+            let _encoded = crate::encoded::enter(Some(catalog.read_budget.clone()));
             let result = match job {
                 Job::Shard(var, shard) => var
                     .decoded
