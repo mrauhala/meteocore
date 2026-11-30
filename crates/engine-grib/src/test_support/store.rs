@@ -38,6 +38,8 @@ pub struct TestStore {
     /// The bucket a throttled read reports its `SlowDown` to, as the last
     /// attempt's answer would through a store's transport (#1530).
     pub bucket: Option<ds_storage::test_util::ThrottledBucket>,
+    /// Every LIST fails, as during an outage of the store.
+    pub fail_lists: bool,
 }
 
 impl Default for TestStore {
@@ -53,6 +55,7 @@ impl Default for TestStore {
             delays: BTreeMap::new(),
             suffix: ".idx",
             bucket: None,
+            fail_lists: false,
         }
     }
 }
@@ -172,6 +175,14 @@ impl ObjectStore for TestStore {
             .unwrap()
             .lists
             .push(prefix.map(ToString::to_string).unwrap_or_default());
+        if self.fail_lists {
+            return Box::pin(futures::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "scan test",
+                    source: std::io::Error::other("the store is down").into(),
+                })
+            }));
+        }
         self.inner.list(prefix)
     }
 
@@ -190,4 +201,45 @@ impl ObjectStore for TestStore {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+/// Copy each file below `dir` into `store`, keyed by its path below `dir`,
+/// unless the store holds it as it is: an unchanged file keeps its version,
+/// as in a bucket.
+pub fn mirror(dir: &std::path::Path, store: &TestStore) {
+    use object_store::ObjectStoreExt;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let key = Path::from(path.strip_prefix(dir).unwrap().to_str().unwrap());
+            let bytes = std::fs::read(&path).unwrap();
+            crate::runtime::run_fetches(async {
+                let held = match store.inner.get(&key).await {
+                    Ok(held) => Some(held.bytes().await?),
+                    Err(_) => None,
+                };
+                if held.as_deref() != Some(&bytes[..]) {
+                    store.inner.put(&key, bytes.into()).await?;
+                }
+                Ok::<_, object_store::Error>(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// The prefixes `store` listed and the indexes it was asked for since the
+/// last call: one poll's.
+pub fn poll_reads(store: &TestStore) -> (Vec<String>, Vec<String>) {
+    let mut reads = store.reads.lock().unwrap();
+    let gets = std::mem::take(&mut reads.ranges)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    (std::mem::take(&mut reads.lists), gets)
 }

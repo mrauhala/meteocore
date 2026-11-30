@@ -1362,11 +1362,15 @@ port = 8000
                                  # .toml (ColormapDef), GMT .cpt, GRLevelX .pal,
                                  # GDAL color-relief .txt/.clr, SLD .sld (ColorMap). Re-read on reload;
                                  # missing dir = hard error; other extensions skipped.
-# state_dir = "/var/lib/meteocore"  # optional, engine state snapshots (#1000, #1002): a WIS2
-                                 # CAP collection keeps its alert set in <state_dir>/<id>.cap.state,
+# state_dir = "/var/lib/meteocore"  # optional, engine state snapshots (#1000, #1002, #1559): a
+                                 # WIS2 CAP collection keeps its alert set in <state_dir>/<id>.cap.state,
                                  # a WIS2 BUFR collection its report store in <id>.bufr.state
-                                 # (gzip JSON, ~8 MB global), across restarts. File-fed sources
-                                 # re-read their files instead. Relative = to the config file's dir;
+                                 # (gzip JSON, ~8 MB global), across restarts; a GRIB collection
+                                 # its catalog in <id>.grib.state (gzip JSON, ~1.2 MB for three
+                                 # IFS runs, flushed at shutdown too), so a restart fetches no
+                                 # index file it lists unchanged.
+                                 # Other file-fed sources re-read their files instead. Relative =
+                                 # to the config file's dir;
                                  # created at boot; needs a WRITABLE mount (a failed write is
                                  # a rate-limited WARN, never a load error). Unset = no
                                  # persistence. Fixed at boot (reload WARNs, restart to change).

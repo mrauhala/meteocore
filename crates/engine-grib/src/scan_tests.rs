@@ -385,8 +385,8 @@ async fn a_scan_reads_the_newest_run_first_and_a_refused_one_leaves_the_older() 
         "the newest run's chunk only"
     );
     let known = engine.source.known_indexes.lock().unwrap().clone();
-    assert!(known.contains("20260405/06z/f000.idx"));
-    assert!(known.contains("20260405/06z/f002.idx"));
+    assert!(known.contains_key("20260405/06z/f000.idx"));
+    assert!(known.contains_key("20260405/06z/f002.idx"));
     assert_eq!(known.len(), 7);
     let settled = engine.source.settled_prefixes.lock().unwrap().clone();
     assert!(!settled.contains("20260405/00z"), "{settled:?}");

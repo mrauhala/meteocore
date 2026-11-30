@@ -11,9 +11,9 @@
 
 use super::*;
 use crate::publication::PUBLISHING_GRACE;
-use crate::test_support::{message, store::TestStore, TestSource};
+use crate::test_support::store::{mirror, poll_reads, TestStore};
+use crate::test_support::{message, TestSource};
 use ds_core::map_engine::default_request_time;
-use ds_storage::object_store::{path::Path, ObjectStoreExt};
 
 fn t(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
@@ -21,46 +21,6 @@ fn t(text: &str) -> DateTime<Utc> {
 
 fn minutes(n: i64) -> chrono::Duration {
     chrono::Duration::minutes(n)
-}
-
-/// Copy each file below `dir` into `store`, keyed by its path below `dir`,
-/// unless the store holds it as it is: an unchanged file keeps its version,
-/// as in a bucket.
-fn mirror(dir: &std::path::Path, store: &TestStore) {
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(folder) = pending.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let key = Path::from(path.strip_prefix(dir).unwrap().to_str().unwrap());
-            let bytes = std::fs::read(&path).unwrap();
-            crate::runtime::run_fetches(async {
-                let held = match store.inner.get(&key).await {
-                    Ok(held) => Some(held.bytes().await?),
-                    Err(_) => None,
-                };
-                if held.as_deref() != Some(&bytes[..]) {
-                    store.inner.put(&key, bytes.into()).await?;
-                }
-                Ok::<_, ds_storage::object_store::Error>(())
-            })
-            .unwrap();
-        }
-    }
-}
-
-/// The prefixes `store` listed and the indexes it was asked for since the
-/// last call: one poll's.
-fn poll_reads(store: &TestStore) -> (Vec<String>, Vec<String>) {
-    let mut reads = store.reads.lock().unwrap();
-    let gets = std::mem::take(&mut reads.ranges)
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
-    (std::mem::take(&mut reads.lists), gets)
 }
 
 /// The three runs the issue saw, as ECMWF publishes them: 12Z to +48 h,
@@ -418,7 +378,7 @@ fn a_finished_run_rewritten_does_not_bring_back_the_evicted_run() {
     assert_eq!(runs.runs(), two, "12Z is not read back later");
     let known = runs.engine.source.known_indexes.lock().unwrap();
     assert!(
-        !known.iter().any(|path| path.starts_with("20260405/12")),
+        !known.keys().any(|path| path.starts_with("20260405/12")),
         "{known:?}"
     );
 }
@@ -574,7 +534,7 @@ fn indexes_a_throttle_left_unread_keep_the_newest_run_publishing() {
         .known_indexes
         .lock()
         .unwrap()
-        .contains(refused));
+        .contains_key(refused));
 
     bucket.quiet();
     store.reads.lock().unwrap().throttled.clear();
@@ -586,7 +546,7 @@ fn indexes_a_throttle_left_unread_keep_the_newest_run_publishing() {
         .known_indexes
         .lock()
         .unwrap()
-        .contains(refused));
+        .contains_key(refused));
     assert_eq!(
         runs.runs(),
         three,

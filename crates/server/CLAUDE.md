@@ -993,15 +993,18 @@ server's state store and restore it when the collection is built: the WIS2
 CAP accumulator under `<collection id>.cap` (see
 `crates/engine-cap/CLAUDE.md`) and the WIS2 BUFR report store under
 `<collection id>.bufr` (gzip-compressed JSON, ~7.7 MB for a global 270k-
-report store; see `crates/engine-bufr/CLAUDE.md`). File-fed collections
-re-read their source and ignore the store. The plumbing is
-`ds_core::state` (std only):
+report store; see `crates/engine-bufr/CLAUDE.md`). A GRIB source keeps its
+catalog's index files under `<collection id>.grib` (#1559, ~1.2 MB for
+three IFS runs), written by its poll loop and flushed at shutdown, so a
+restart fetches no index file it lists unchanged (see
+`crates/engine-grib/CLAUDE.md`). Other file-fed collections re-read their
+source and ignore the store. The plumbing is `ds_core::state` (std only):
 
 - `StateStore`, the object-safe backend trait: `load(key)`, `save(key,
   bytes)` (an atomic whole-blob replace), `describe(key)` for log lines.
   Engines receive an `Option<Arc<dyn StateStore>>` and form their key with
   `state::collection_key(id, kind)` = `<collection id>.<kind>` (`cap`,
-  `bufr`); they never see a path. **Snapshots are whole blobs per
+  `bufr`, `grib`); they never see a path. **Snapshots are whole blobs per
   collection key**: loaded once at build, rewritten whole, never appended
   to or patched — a backend needs nothing beyond get/set of one value.
 - `FileStateStore`, the only backend: `<state_dir>/<escaped key>.state`
@@ -1054,8 +1057,8 @@ Wiring:
   taken over. The new engine is a new broker session, so what is
   published between the shutdown and its subscription is missed, as on a
   restart. No state store is needed for any of this.
-- Graceful shutdown: at the end of `main`, `flush_state!` runs each CAP
-  and BUFR engine's `shutdown()` concurrently on the blocking pool (each
+- Graceful shutdown: at the end of `main`, `flush_state!` runs each CAP,
+  BUFR and GRIB engine's `shutdown()` concurrently on the blocking pool (each
   flushes its own key, so the slowest flush, not the sum, sets the stop
   time) while `signal_shutdown!` stops the other engines; then it waits
   for every flush, bounded only by the container's stop timeout. Each
@@ -1063,7 +1066,9 @@ Wiring:
   the snapshot records when the server went down; a crash, or a flush the
   stop timeout kills, loses at most the last five minutes (the previous
   snapshot stays). A large BUFR store takes seconds to encode: size
-  `stop_grace_period` / `docker stop -t` from that INFO line (#1043).
+  `stop_grace_period` / `docker stop -t` from that INFO line (#1043). A
+  GRIB catalog takes about 40 ms for three IFS runs, and its flush never
+  waits for a scan in progress: it writes the catalog last published.
 - Deployment: the directory needs a writable mount (the image's `/data` is
   the config mount, often read-only). The image creates
   `/var/lib/meteocore` owned by its non-root `dataserver` user, so a named
@@ -1073,8 +1078,9 @@ Wiring:
   persistence. A removed collection's snapshot stays on disk; delete it by
   hand. Never point two replicas at one `state_dir`.
 - In the server's unit tests the state store is process-global: a test
-  that needs it runs in a child process (`state_dir_reaches_wis2_engines`,
-  which covers both engines).
+  that needs it runs in a child process
+  (`state_dir_reaches_the_engines_that_snapshot`, which covers CAP, BUFR
+  and GRIB).
 
 ## Remote radar startup recovery (#190)
 

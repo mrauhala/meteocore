@@ -1,6 +1,7 @@
 mod area;
 pub mod cache;
 pub mod catalog;
+mod catalog_state;
 mod ccsds;
 mod complex;
 #[cfg(test)]
@@ -265,9 +266,18 @@ struct GribSource {
     shutdown: Shutdown,
     /// Allowed parameters (None = all).
     param_filter: Option<Vec<String>>,
-    /// Index files already downloaded and parsed (by S3 path). Avoids
-    /// re-downloading unchanged index files on every poll cycle.
-    known_indexes: Mutex<HashSet<String>>,
+    /// Index files already downloaded and parsed (by S3 path), each with
+    /// its version as listed when it was read. Avoids re-downloading
+    /// unchanged index files on every poll cycle; the catalog snapshot
+    /// records the versions (#1559).
+    known_indexes: Mutex<HashMap<String, publication::Version>>,
+    /// The catalog snapshot's index files no scan has taken yet (#1559):
+    /// one listed at the version the snapshot holds is taken instead of
+    /// read. Empty without a state store.
+    restored: Mutex<catalog_state::Restored>,
+    /// The catalog snapshot's key in the server's state store and its write
+    /// policy (#1559); `None` without `[server] state_dir`.
+    state: Option<Mutex<ds_core::state::StateWriter>>,
     /// Run prefixes that have been fully listed in a previous scan and are no
     /// longer the newest run. Listing a run prefix returns *all* its (often
     /// hundreds of) step files; once a newer run exists, an older run is
@@ -614,8 +624,43 @@ impl GribEngine {
         self.source.point_fetches.counts()
     }
 
-    /// Create a new GRIB engine from config.
+    /// Create a new GRIB engine from config, without a state store.
     pub fn new(collection_id: &str, config: &GribConfig) -> Result<Self, DataServerError> {
+        Self::new_with_state(collection_id, config, None)
+    }
+
+    /// [`Self::new`] with the server's state store (`[server] state_dir`,
+    /// #1559): the catalog snapshot under `<collection_id>.grib` is
+    /// restored first, so the initial scan reads only the index files it
+    /// lists changed or new, and the poll loop writes it back. A missing,
+    /// unreadable, corrupt or foreign snapshot is a scan that reads every
+    /// index file, as without a store, never an error.
+    pub fn new_with_state(
+        collection_id: &str,
+        config: &GribConfig,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
+    ) -> Result<Self, DataServerError> {
+        let engine = Self::build(collection_id, config, state)?;
+
+        // Do initial scan
+        if let Err(e) = engine.scan_once() {
+            tracing::warn!(
+                "Collection '{}': initial GRIB scan failed (will retry on poll): {}",
+                collection_id,
+                e
+            );
+        }
+
+        Ok(engine)
+    }
+
+    /// [`Self::new_with_state`] before its initial scan: the source built
+    /// and its catalog snapshot restored, nothing listed or read.
+    fn build(
+        collection_id: &str,
+        config: &GribConfig,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
+    ) -> Result<Self, DataServerError> {
         // Parsed once: an invalid window fails the load instead of silently
         // widening, and the poll reuses the parsed value.
         let time_window = config
@@ -692,7 +737,7 @@ impl GribEngine {
                 ))
             })?;
 
-        let engine = Self {
+        let mut engine = Self {
             collection_id: collection_id.to_string(),
             family: None,
             source: Arc::new(GribSource {
@@ -712,7 +757,9 @@ impl GribEngine {
                 shutdown: Shutdown::new(),
                 param_filter: config.parameters.clone(),
                 time_window,
-                known_indexes: Mutex::new(HashSet::new()),
+                known_indexes: Mutex::default(),
+                restored: Mutex::default(),
+                state: None,
                 settled_prefixes: Mutex::new(HashSet::new()),
                 last_full_scan: Mutex::new(None),
                 publication: Mutex::default(),
@@ -728,17 +775,14 @@ impl GribEngine {
             }),
         };
 
-        engine.refresh_discovery();
-
-        // Do initial scan
-        if let Err(e) = engine.scan_once() {
-            tracing::warn!(
-                "Collection '{}': initial GRIB scan failed (will retry on poll): {}",
-                collection_id,
-                e
-            );
+        if let Some(store) = state {
+            let writer = engine.restore_state(store);
+            Arc::get_mut(&mut engine.source)
+                .expect("the source is not shared before the build returns")
+                .state = Some(Mutex::new(writer));
         }
 
+        engine.refresh_discovery();
         Ok(engine)
     }
 
@@ -754,6 +798,9 @@ impl GribEngine {
                     e
                 );
             }
+            // The catalog snapshot (#1559), on this runtime, rate-limited by
+            // its write policy.
+            self.write_state(false);
         }
         tracing::info!(
             "Collection '{}': GRIB poll loop shutting down",
@@ -761,9 +808,14 @@ impl GribEngine {
         );
     }
 
-    /// Signal the poll loop to stop.
+    /// Signal the poll loop to stop and, with a state store, flush the
+    /// catalog snapshot (#1559), so a restart fetches none of the index
+    /// files read since the last periodic write. The flush is one encode
+    /// and save, about 40 ms for three IFS runs: it never waits for a scan
+    /// in progress, whose reads only the next restart then makes again.
     pub fn shutdown(&self) {
         self.source.shutdown.shutdown();
+        self.write_state(true);
     }
 
     /// Perform one scan cycle: list index files across multiple dates and
@@ -779,18 +831,7 @@ impl GribEngine {
         // request waits on them, so they hold at most half a bucket's
         // permits and leave requests room.
         let scan_store = self.source.store.clone().for_background();
-        let index_suffix = self
-            .source
-            .config
-            .index_suffix
-            .as_deref()
-            .unwrap_or(".index");
-        let data_suffix = self
-            .source
-            .config
-            .data_suffix
-            .as_deref()
-            .unwrap_or(".grib2");
+        let (index_suffix, data_suffix) = suffixes(&self.source.config);
         // Generate all prefixes to scan. Remote: expand over recent dates × run
         // hours, newest-first (skipping future runs). Local: a single literal
         // prefix (static data — no date/run templating).
@@ -846,6 +887,9 @@ impl GribEngine {
         // and each settled one skipped (#1567).
         let mut runs_counted = 0usize;
         let mut listed_prefixes = 0usize;
+        // The prefixes listed in full: a file the catalog snapshot holds
+        // below one, not listed, is gone from the store (#1559).
+        let mut listed_in_full: Vec<ds_storage::object_store::path::Path> = Vec::new();
         let mut skipped_settled = 0usize;
         // Run prefixes we've already fully scanned and that are no longer the
         // newest run are "settled": NWP runs publish sequentially, so an older
@@ -885,6 +929,7 @@ impl GribEngine {
             let mut versions = HashMap::new();
             match scan_store.list(&obj_prefix) {
                 Ok(objects) => {
+                    listed_in_full.push(obj_prefix.clone());
                     for obj in objects {
                         let loc = obj.location.as_ref();
                         // A publisher's in-progress `.name.index` is not an
@@ -980,13 +1025,16 @@ impl GribEngine {
         // known by their prefix here; a fixed-prefix source, local or a
         // remote `data_path`, has one, so its indexes go in path order
         // only: it is static data, whose runs are all there at once.
-        // Nor an evicted run's index listed unchanged (#1567).
+        // Nor an evicted run's index listed unchanged (#1567). One the
+        // catalog snapshot holds as listed is taken from it, not read
+        // (#1559), but merged in the same order.
         let mut new_paths = Vec::new();
         {
             let known = self.source.known_indexes.lock().unwrap();
             let mut evicted = self.source.evicted_indexes.lock().unwrap();
+            let mut restored = self.source.restored.lock().unwrap();
             for (rank, path, version) in &all_index_paths {
-                if known.contains(path.as_ref()) {
+                if known.contains_key(path.as_ref()) {
                     continue;
                 }
                 match evicted.get_mut(path.as_ref()) {
@@ -1000,17 +1048,29 @@ impl GribEngine {
                     }
                     None => {}
                 }
-                new_paths.push((*rank, path.clone()));
+                let snapshot = restored.take(path.as_ref(), *version);
+                new_paths.push((*rank, path.clone(), *version, snapshot));
             }
             evicted.retain(|_, (_, listed)| now - *listed < EVICTED_MEMORY);
+            restored.forget_below(&listed_in_full);
+            restored.expire(now);
         }
-        new_paths.sort_by(|(a_run, a), (b_run, b)| {
+        new_paths.sort_by(|(a_run, a, ..), (b_run, b, ..)| {
             a_run
                 .cmp(b_run)
                 .then_with(|| natural_order(a.as_ref(), b.as_ref()))
         });
-        let new_paths: Vec<ds_storage::object_store::path::Path> =
-            new_paths.into_iter().map(|(_, path)| path).collect();
+        // Each new index file, its version as listed and its entries: the
+        // snapshot's, or those read below.
+        let mut new_paths: Vec<(
+            ds_storage::object_store::path::Path,
+            publication::Version,
+            Option<index::IndexResult>,
+        )> = new_paths
+            .into_iter()
+            .map(|(_, path, version, snapshot)| (path, version, snapshot))
+            .collect();
+        let from_snapshot = new_paths.iter().filter(|(.., e)| e.is_some()).count();
 
         if new_paths.is_empty() {
             tracing::debug!(
@@ -1069,15 +1129,24 @@ impl GribEngine {
         // the next poll reads them.
         let mut refused = false;
         let mut unread: Vec<ds_storage::object_store::path::Path> = Vec::new();
-        for chunk in new_paths.chunks(INDEX_FETCH_CONCURRENCY) {
+        // The index files to read: not those taken from the snapshot.
+        let to_read: Vec<usize> = new_paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (.., entries))| entries.is_none().then_some(i))
+            .collect();
+        let mut read = 0usize;
+        for chunk in to_read.chunks(INDEX_FETCH_CONCURRENCY) {
+            let paths: Vec<ds_storage::object_store::path::Path> =
+                chunk.iter().map(|&i| new_paths[i].0.clone()).collect();
             if refused {
-                unread.extend_from_slice(chunk);
+                unread.extend(paths);
                 continue;
             }
             let mut failed: Vec<ds_storage::object_store::path::Path> = Vec::new();
             // No HEAD per sidecar: the indexes are already listed and only
             // their contents are needed. Each GET keeps its own timeout.
-            let results = match scan_store.get_many(chunk, INDEX_FETCH_CONCURRENCY, None) {
+            let results = match scan_store.get_many(&paths, INDEX_FETCH_CONCURRENCY, None) {
                 Ok(results) => results,
                 Err(e) => {
                     tracing::warn!(
@@ -1085,11 +1154,11 @@ impl GribEngine {
                         self.collection_id,
                         e
                     );
-                    failed.extend_from_slice(chunk);
+                    failed.extend_from_slice(&paths);
                     Vec::new()
                 }
             };
-            for (path, result) in chunk.iter().zip(results) {
+            for ((&i, path), result) in chunk.iter().zip(&paths).zip(results) {
                 let bytes = match result {
                     Ok(b) => b,
                     Err(e) => {
@@ -1109,31 +1178,54 @@ impl GribEngine {
                     Err(_) => continue,
                 };
 
-                // Derive GRIB file URL from index file path
-                let grib_url = path.as_ref().replace(index_suffix, data_suffix);
-
                 // Parse the sidecar; a wgrib2 tail length is resolved on fetch.
-                let Some(parsed) = Self::parse_and_resolve(self.source.index_format, content)
+                let Some(mut parsed) = Self::parse_and_resolve(self.source.index_format, content)
                 else {
                     continue;
                 };
 
-                let ref_time = parsed.reference_time;
-
                 // Filter messages if param_filter is set
-                let mut messages: Vec<_> = if let Some(filter) = &self.source.param_filter {
-                    parsed
-                        .messages
-                        .into_iter()
-                        .filter(|m| {
-                            filter
-                                .iter()
-                                .any(|p| *p == m.param || m.step_kind.parameter_name(p) == m.param)
-                        })
-                        .collect()
-                } else {
-                    parsed.messages
+                if let Some(filter) = &self.source.param_filter {
+                    parsed.messages.retain(|m| {
+                        filter
+                            .iter()
+                            .any(|p| *p == m.param || m.step_kind.parameter_name(p) == m.param)
+                    });
+                }
+                new_paths[i].2 = Some(parsed);
+                read += 1;
+            }
+            refused = !failed.is_empty() && self.source_backing_off();
+            if refused {
+                unread.extend(failed);
+            }
+        }
+        if from_snapshot > 0 {
+            tracing::info!(
+                "Collection '{}': {} index file(s) taken from the catalog snapshot, {} read",
+                self.collection_id,
+                from_snapshot,
+                read
+            );
+        }
+
+        // Merge what was read and what the snapshot held, in the sorted
+        // order, whatever was read when.
+        let candidates = new_paths.len();
+        {
+            let mut known = self.source.known_indexes.lock().unwrap();
+            for (path, version, entries) in new_paths {
+                let Some(index::IndexResult {
+                    reference_time: ref_time,
+                    step,
+                    mut messages,
+                }) = entries
+                else {
+                    continue;
                 };
+
+                // Derive GRIB file URL from index file path
+                let grib_url = path.as_ref().replace(index_suffix, data_suffix);
 
                 if self.source.index_format == index::IndexFormat::Wgrib2 {
                     ambiguities.record(
@@ -1159,7 +1251,7 @@ impl GribEngine {
                 // Providers may publish separate surface/pressure/model files,
                 // or one file per parameter, for the same valid time.
                 run.steps
-                    .entry(parsed.step)
+                    .entry(step)
                     .or_insert_with(|| StepFile {
                         grib_url,
                         messages: Vec::new(),
@@ -1167,16 +1259,8 @@ impl GribEngine {
                     .messages
                     .extend(messages);
 
-                // Mark as known
-                self.source
-                    .known_indexes
-                    .lock()
-                    .unwrap()
-                    .insert(path.as_ref().to_string());
-            }
-            refused = !failed.is_empty() && self.source_backing_off();
-            if refused {
-                unread.extend(failed);
+                // Mark as known, with its version as listed.
+                known.insert(path.as_ref().to_string(), version);
             }
         }
         if !unread.is_empty() {
@@ -1185,7 +1269,7 @@ impl GribEngine {
                  refused index reads; {} of {} new index files wait for the next poll",
                 self.collection_id,
                 unread.len(),
-                new_paths.len()
+                candidates
             );
         }
         settle(&unread);
@@ -1238,7 +1322,7 @@ impl GribEngine {
                     .collect()
             };
             let mut evicted = self.source.evicted_indexes.lock().unwrap();
-            known.retain(|path| {
+            known.retain(|path, _| {
                 // Keep if the corresponding grib URL is still in the catalog
                 let grib_path = path.replace(index_suffix, data_suffix);
                 if valid_prefixes.contains(grib_path.as_str()) {
@@ -1310,7 +1394,7 @@ impl GribEngine {
             newest.map(|run| run.reference_time),
             listed,
             publication::Reads {
-                read: |path: &str| known.contains(path),
+                read: |path: &str| known.contains_key(path),
                 deferred: |path: &str| deferred.contains(path),
                 in_newest,
             },
@@ -2713,6 +2797,15 @@ impl ds_core::wind::WindSource for GribEngine {
 /// Parse "POINT(lon lat)" or "lon,lat" coordinates.
 fn parse_coords(coords: &str) -> Result<(f64, f64), DataServerError> {
     ds_core::feature::parse_point_coords(coords).map(|(lat, lon)| (lon, lat))
+}
+
+/// The index and data file suffixes: `index_suffix` (`.index`) and
+/// `data_suffix` (`.grib2`) unless set.
+fn suffixes(config: &GribConfig) -> (&str, &str) {
+    (
+        config.index_suffix.as_deref().unwrap_or(".index"),
+        config.data_suffix.as_deref().unwrap_or(".grib2"),
+    )
 }
 
 /// The run hours substituted into a remote `prefix_pattern`'s `{run}`.
