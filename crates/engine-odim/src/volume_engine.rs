@@ -64,7 +64,7 @@ use ds_core::feature::{
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::geodetic_to_ecef;
-use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
+use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues};
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
     ParameterDescriptions, QueryResult, VerticalCoord,
@@ -6344,6 +6344,21 @@ static NO_SITE_INFO: std::sync::LazyLock<Arc<RasterInfo>> = std::sync::LazyLock:
     })
 });
 
+/// The map of a kept site (#1516): `width × height` of nodata, one byte a
+/// pixel, which every API serves as the empty image of a view without data.
+fn kept_site_tile(width: u32, height: u32) -> RasterTile {
+    RasterTile {
+        width,
+        height,
+        values: RasterValues::U8 {
+            data: vec![0; width as usize * height as usize],
+            nodata: Some(0),
+            gain: 1.0,
+            offset: 0.0,
+        },
+    }
+}
+
 /// The volume `get_raster_tile` renders for a requested time: nearest by
 /// absolute time difference, latest when `None`. The ONLY implementation of
 /// this selection — the render path and `MapEngine::resolve_time` (the
@@ -6360,7 +6375,34 @@ fn select_volume_entry(
     }
 }
 
+impl PolarVolumeSiteView {
+    /// The site's metadata and volumes, oldest first, while the catalog
+    /// lists the site: its `by_site_meta` entry, which `sites()`, `/health`
+    /// and the map metadata read. `None` for a kept site (#1516), whose
+    /// volumes left the catalog, or whose newest volume has no moments: its
+    /// collection stays until a reload.
+    fn listed<'c>(&self, catalog: &'c Catalog) -> Option<(&'c SiteMeta, &'c [VolumeEntry])> {
+        let meta = catalog.by_site_meta.get(&self.nod)?;
+        let volumes = catalog.by_site.get(&self.nod)?;
+        Some((meta, volumes))
+    }
+
+    /// The time of the volume a map of the site draws for `time`, through
+    /// [`select_volume_entry`]; `None` for a kept site.
+    fn drawn_time(&self, time: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let catalog = self.catalog.load();
+        let (_, volumes) = self.listed(&catalog)?;
+        select_volume_entry(volumes, time).map(|e| e.volume.time)
+    }
+}
+
 impl MapEngine for PolarVolumeSiteView {
+    /// The site's map at `time`, which must be what [`Self::resolve_time`]
+    /// returned (#1516): a volume's time while the catalog lists the site,
+    /// `None` for a kept site, whose map is empty. Each key draws one map
+    /// or fails, never another key's map, as the caches keep every map
+    /// under its key. A caller that wants the latest volume passes
+    /// `resolve_time(None, None)`: `None` itself never draws a volume.
     #[allow(clippy::too_many_arguments)]
     fn get_raster_tile(
         &self,
@@ -6373,16 +6415,44 @@ impl MapEngine for PolarVolumeSiteView {
         z: Option<f64>,
         _reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
+        let catalog = self.catalog.load();
+        let Some((meta, site_volumes)) = self.listed(&catalog) else {
+            // A kept site (#1516). `resolve_time` keys its maps on no time,
+            // which no volume draws under, and a map without one is empty
+            // in every layer, the CELLS overlay's included: the empty image
+            // in every API, cached only under that key, so a volume that
+            // returns, a backfilled one at a time already asked for
+            // included, draws. A time names the volume a request resolved
+            // against an earlier catalog, which listed the site: that
+            // render fails, and no cache keeps a failure.
+            return match time {
+                None => Ok(kept_site_tile(width, height)),
+                Some(_) => Err(DataServerError::LocationNotFound(format!(
+                    "[{}] radar site `{}` has no current volumes",
+                    self.collection_id, self.nod
+                ))),
+            };
+        };
+        // A listed site resolves every request to a volume's time, so no
+        // time is the kept site's key: the request resolved while the site
+        // was kept, and its volumes came back before this render. Drawing
+        // them would cache a real map under that key, served as current in
+        // the site's next outage. A transient error instead, never cached:
+        // the client's retry resolves a volume's time.
+        let Some(time) = time else {
+            return Err(DataServerError::ResourceExhausted);
+        };
+
         // Derived storm-cell overlay (#367): outlines + centroid markers +
         // track polylines painted in output pixel space. Intercepted before
         // quantity resolution — CELLS is a layer, not a moment. `z` doesn't
         // apply (cells are 3-D objects, not per-sweep slices) and is
         // deliberately ignored, like the COMP engine ignores it for 2-D data.
         if parameter == Some(crate::cells::CELLS_PARAMETER) {
-            return self.cells_raster_tile(bbox, width, height, time, output_crs);
+            drop(catalog);
+            return self.cells_raster_tile(bbox, width, height, Some(time), output_crs);
         }
 
-        let catalog = self.catalog.load();
         // A per-site PVOL collection is still multi-parameter — one layer per
         // radar quantity (the bare quantity, no `<site>:` prefix). When no
         // quantity is named (a bare `LAYERS={site}` WMS request, or a Maps /
@@ -6392,10 +6462,7 @@ impl MapEngine for PolarVolumeSiteView {
         // matching the GRIB engine's default-parameter behaviour.
         let quantity = match parameter {
             Some(q) => q,
-            None => catalog
-                .by_site_meta
-                .get(&self.nod)
-                .map(|m| m.volume_info.default_quantity.as_str())
+            None => Some(meta.volume_info.default_quantity.as_str())
                 .filter(|q| !q.is_empty())
                 .ok_or_else(|| {
                     DataServerError::InvalidParameter(format!(
@@ -6405,18 +6472,8 @@ impl MapEngine for PolarVolumeSiteView {
                 })?,
         };
 
-        let site_volumes = catalog.by_site.get(&self.nod).ok_or_else(|| {
-            // The site aged out of the catalog since this view was
-            // registered (source change / `max_files`). A reload would
-            // drop the collection; until then report no data, not a 500.
-            DataServerError::LocationNotFound(format!(
-                "[{}] radar site `{}` has no current volumes",
-                self.collection_id, self.nod
-            ))
-        })?;
-
-        // Select the volume nearest `time` (latest if `None`).
-        let entry = select_volume_entry(site_volumes, time).ok_or_else(|| {
+        // Select the volume nearest `time`.
+        let entry = select_volume_entry(site_volumes, Some(time)).ok_or_else(|| {
             DataServerError::LocationNotFound(format!(
                 "[{}] radar site `{}` has no volumes",
                 self.collection_id, self.nod
@@ -6468,16 +6525,11 @@ impl MapEngine for PolarVolumeSiteView {
     ) -> Option<DateTime<Utc>> {
         // The cache-key authority (#507): the exact volume timestamp
         // `get_raster_tile` will render, via the SAME `select_volume_entry`
-        // the render path uses. A missing site / empty volume list falls
-        // back to the requested time — the render will error and cache
-        // nothing, so the key value is moot.
-        let catalog = self.catalog.load();
-        catalog
-            .by_site
-            .get(&self.nod)
-            .and_then(|volumes| select_volume_entry(volumes, time))
-            .map(|e| e.volume.time)
-            .or(time)
+        // the render path uses. A kept site (#1516) resolves every time to
+        // `None`, the one key its empty map is drawn under: no volume draws
+        // under it, so a volume that returns at a time already asked for is
+        // drawn, and no API pins a response to a time it did not draw.
+        self.drawn_time(time)
     }
 
     /// The CELLS overlay (#367) draws tracked storm cells, not a moment: no
@@ -7149,16 +7201,16 @@ impl VolumeEngine for PolarVolumeSiteView {
     }
 
     /// The volume both reads select (`select_entry_and_quantity`), through
-    /// the SAME `select_volume_entry` as `MapEngine::resolve_time`, which
-    /// this is: the nearest volume, the latest for `None`, `time` itself
-    /// for a site without volumes (whose reads then fail). The 3D Tiles
-    /// content cache keys on it.
+    /// the SAME `select_volume_entry` as `MapEngine::resolve_time`: the
+    /// nearest volume, the latest for `None`. For a kept site, `time` itself,
+    /// as the trait asks: its reads fail, where its map is drawn empty under
+    /// `None` (#1516). The 3D Tiles content cache keys on it.
     fn resolve_volume_time(
         &self,
         time: Option<DateTime<Utc>>,
-        reference_time: Option<DateTime<Utc>>,
+        _reference_time: Option<DateTime<Utc>>,
     ) -> Option<DateTime<Utc>> {
-        MapEngine::resolve_time(self, time, reference_time)
+        self.drawn_time(time).or(time)
     }
 
     fn volume_info(&self) -> Arc<VolumeInfo> {
@@ -8586,13 +8638,14 @@ mod tests {
         let dlon =
             50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
         let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let latest = MapEngine::resolve_time(&view, None, None);
         let render = |parameter: Option<&str>| -> Vec<Option<f64>> {
             MapEngine::get_raster_tile(
                 &view,
                 bbox,
                 32,
                 4,
-                None,
+                latest,
                 &OutputCrs::Wgs84,
                 parameter,
                 None,
@@ -12761,12 +12814,13 @@ mod tests {
         let dlon =
             50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
         let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let latest = MapEngine::resolve_time(&view, None, None);
         let tile = MapEngine::get_raster_tile(
             &view,
             bbox,
             32,
             4,
-            None,
+            latest,
             &OutputCrs::Wgs84,
             Some("DBZH"),
             None,
@@ -12787,7 +12841,7 @@ mod tests {
                 bbox,
                 32,
                 4,
-                None,
+                latest,
                 &OutputCrs::Wgs84,
                 None,
                 None,
@@ -12797,8 +12851,9 @@ mod tests {
             "a bare (no-parameter) render must default to the primary quantity"
         );
 
-        // A view over a site absent from the catalog reports no data, not
-        // a 500.
+        // A view over a site absent from the catalog reports no data at a
+        // time, not a 500; without one it draws an empty map (#1516,
+        // `a_kept_site_draws_an_empty_map_under_no_time`).
         let ghost = site_view_for(HashMap::new(), "ghost");
         assert!(matches!(
             MapEngine::get_raster_tile(
@@ -12806,7 +12861,7 @@ mod tests {
                 bbox,
                 4,
                 4,
-                None,
+                Some("2026-06-17T12:00:00Z".parse().unwrap()),
                 &OutputCrs::Wgs84,
                 Some("DBZH"),
                 None,
@@ -12814,6 +12869,132 @@ mod tests {
             ),
             Err(DataServerError::LocationNotFound(_))
         ));
+    }
+
+    /// #1516: a kept site, whose volumes left the catalog, resolves every
+    /// time to `None` and draws an empty map for it in every layer: the
+    /// default quantity, a named one, the CELLS overlay, at any level. A
+    /// render at a time, which a request resolved against a catalog that
+    /// still listed the site, fails instead: an empty map cached under a
+    /// time would be served for the volume that comes back at it. Once the
+    /// volume is back, that time resolves to it and draws it.
+    #[test]
+    fn a_kept_site_draws_an_empty_map_under_no_time() {
+        let at: DateTime<Utc> = "2026-06-17T12:00:00Z".parse().unwrap();
+        let mut volume = synthetic_volume(25.0, 60.0);
+        volume.time = at;
+        let by_site = HashMap::from([("fivih".to_string(), vec![entry(volume, "kept-1516")])]);
+        let view = site_view_for(by_site.clone(), "fivih");
+        let dlon =
+            50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
+        let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let render = |time, parameter, z| {
+            MapEngine::get_raster_tile(
+                &view,
+                bbox,
+                32,
+                4,
+                time,
+                &OutputCrs::Wgs84,
+                parameter,
+                z,
+                None,
+            )
+        };
+        let layers = [None, Some("DBZH"), Some(crate::cells::CELLS_PARAMETER)];
+
+        view.catalog.store(Arc::new(derive_catalog(
+            HashMap::new(),
+            &ParseCache::default(),
+            None,
+        )));
+        for requested in [None, Some(at), Some(at + chrono::Duration::minutes(5))] {
+            assert_eq!(MapEngine::resolve_time(&view, requested, None), None);
+        }
+        for parameter in layers {
+            for z in [None, Some(0.5)] {
+                let tile = render(None, parameter, z).expect("an empty map");
+                assert_eq!((tile.width, tile.height), (32, 4));
+                assert_eq!(tile.values.len(), 32 * 4);
+                assert!(tile.is_empty(), "{parameter:?} at {z:?}");
+            }
+            let error = render(Some(at), parameter, None).err();
+            assert!(
+                matches!(error, Some(DataServerError::LocationNotFound(_))),
+                "{parameter:?}: {error:?}"
+            );
+        }
+
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site,
+            &ParseCache::default(),
+            None,
+        )));
+        assert_eq!(MapEngine::resolve_time(&view, Some(at), None), Some(at));
+        assert_eq!(MapEngine::resolve_time(&view, None, None), Some(at));
+        let tile = render(Some(at), Some("DBZH"), None).expect("the volume back");
+        assert!(!tile.is_empty(), "the volume at the time asked for draws");
+    }
+
+    /// #1516: a map keyed while the site was kept, whose volumes come back
+    /// before it renders, never draws them under the kept site's key, or
+    /// the next outage would serve them as current. A listed site resolves
+    /// every time to a volume's, before every volume and past them
+    /// included, so no time reaches its render only in that race, which
+    /// answers the transient `ResourceExhausted`, never cached. The retry
+    /// resolves the volume's time and draws it.
+    #[test]
+    fn a_map_keyed_while_the_site_was_kept_never_draws_its_returning_volumes() {
+        let at: DateTime<Utc> = "2026-06-17T12:00:00Z".parse().unwrap();
+        let mut volume = synthetic_volume(25.0, 60.0);
+        volume.time = at;
+        let by_site = HashMap::from([("fivih".to_string(), vec![entry(volume, "kept-race-1516")])]);
+        let view = site_view_for(HashMap::new(), "fivih");
+        let dlon =
+            50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
+        let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let render = |time, parameter| {
+            MapEngine::get_raster_tile(
+                &view,
+                bbox,
+                32,
+                4,
+                time,
+                &OutputCrs::Wgs84,
+                parameter,
+                None,
+                None,
+            )
+        };
+
+        // Resolved while the site is kept; its volume comes back.
+        let key = MapEngine::resolve_time(&view, Some(at), None);
+        assert_eq!(key, None);
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site,
+            &ParseCache::default(),
+            None,
+        )));
+        for parameter in [None, Some("DBZH"), Some(crate::cells::CELLS_PARAMETER)] {
+            let error = render(key, parameter).err();
+            assert!(
+                matches!(error, Some(DataServerError::ResourceExhausted)),
+                "{parameter:?}: {error:?}"
+            );
+        }
+        assert!(DataServerError::ResourceExhausted.class().is_transient());
+
+        let hour = chrono::Duration::hours(1);
+        for requested in [None, Some(at - hour), Some(at), Some(at + hour)] {
+            assert_eq!(
+                MapEngine::resolve_time(&view, requested, None),
+                Some(at),
+                "{requested:?}"
+            );
+        }
+        let retry = render(MapEngine::resolve_time(&view, Some(at), None), Some("DBZH"))
+            .expect("the retry draws");
+        assert!(!retry.is_empty());
     }
 
     /// The shared `time_window` filter: drops volumes outside the
@@ -13084,7 +13265,7 @@ mod tests {
             bbox,
             16,
             4,
-            None,
+            MapEngine::resolve_time(&view, None, None),
             &OutputCrs::Wgs84,
             Some("VRADH"),
             None,

@@ -96,7 +96,7 @@ async fn render(
             bbox,
             size,
             size,
-            None,
+            view.resolve_time(None, None),
             &OutputCrs::Wgs84,
             Some(parameter),
             None,

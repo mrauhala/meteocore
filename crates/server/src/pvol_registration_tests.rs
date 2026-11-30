@@ -407,17 +407,53 @@ async fn get(app: &axum::Router, uri: &str) -> (axum::http::StatusCode, Option<S
     (status, cache, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A map request's status and its `x-cache` and `cache-control` headers.
+async fn map_answer(
+    app: &axum::Router,
+    uri: &str,
+) -> (axum::http::StatusCode, Option<String>, Option<String>) {
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    (
+        response.status(),
+        header("x-cache"),
+        header("cache-control"),
+    )
+}
+
 /// What a kept site serves while its volumes are away, as
-/// `crates/server/CLAUDE.md` describes it (#1511): one WMS layer under the
-/// site's id with the default style only, no quantity children and no time
-/// dimension; the error tile in WMS GetMap and a 400 in Maps and Tiles; in
-/// EDR its metadata, no location and a 404 for its data. Its quantity
-/// layers, their time dimension and its data come back with its volumes,
-/// with no reload and no pass.
+/// `crates/server/CLAUDE.md` describes it (#1511, #1516): one WMS layer
+/// under the site's id with the default style only, no quantity children
+/// and no time dimension; an empty map in WMS GetMap, Maps and Tiles, of the
+/// site, a quantity and the CELLS overlay, at a time or without one, never
+/// `immutable`; in EDR its metadata, no location and a 404 for its data. Its
+/// quantity layers, their time dimension and its data come back with its
+/// volumes, with no reload and no pass, and a time asked for while it was
+/// away draws the volume that came back at it: no cache kept the empty map
+/// under that time, the meta-tiles of a projected GetMap included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_site_serves_one_layer_until_its_volumes_return() {
     use axum::http::StatusCode;
+    use ds_core::web_mercator::{lat_to_y, lon_to_x};
     const BASE: &str = "pvol-kept-served";
+    // The fixture volume's time.
+    const AT: &str = "2026-09-16T12:00:00Z";
+    const REVALIDATE: &str = "public, max-age=60, must-revalidate";
+    const PINNED: &str = "public, max-age=86400, immutable";
     let gone = format!("{BASE}-tes2");
     let title = "Radar volumes — tes2";
     let (root, volumes) = volumes_dir();
@@ -457,6 +493,19 @@ async fn a_kept_site_serves_one_layer_until_its_volumes_return() {
     };
     let map = format!("/collections/{gone}/map?bbox=24,60,25,61&width=64&height=32&f=image%2Fpng");
     let tile = format!("/collections/{gone}/map/tiles/WebMercatorQuad/8/145/73?f=image%2Fpng");
+    // A Maps map and a GetMap in EPSG:3857, drawn from cached meta-tiles,
+    // over echoes near the radar.
+    let near_map = format!(
+        "/collections/{gone}/map?bbox=24.4,60.25,24.6,60.35&width=32&height=32&f=image%2Fpng"
+    );
+    let projected = format!(
+        "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={gone}/DBZH&STYLES=&CRS=EPSG:3857\
+         &BBOX={},{},{},{}&WIDTH=64&HEIGHT=64&FORMAT=image/png&TRANSPARENT=TRUE&TIME={AT}",
+        lon_to_x(24.4),
+        lat_to_y(60.25),
+        lon_to_x(24.6),
+        lat_to_y(60.35),
+    );
     let position = format!("/collections/{gone}/position?coords=POINT(24.5%2060.3)");
     let location = format!("/collections/{gone}/locations/tes2");
     let serves_its_data = || async {
@@ -496,16 +545,29 @@ async fn a_kept_site_serves_one_layer_until_its_volumes_return() {
     assert!(!site.contains("<Dimension"), "{site}");
     assert_eq!(site.matches("<Style>").count(), 1, "{site}");
     assert!(site.contains("<Style><Name>default</Name>"), "{site}");
-    for layer in [gone.clone(), format!("{gone}/DBZH")] {
-        let (status, cache, _) = get(&wms, &get_map(&layer)).await;
-        assert_eq!(
-            (status, cache.as_deref()),
-            (StatusCode::OK, Some("ERROR")),
-            "{layer}"
-        );
+    // An empty map, never pinned, in every layer, at a time or without.
+    let empty = (
+        StatusCode::OK,
+        Some("EMPTY".to_string()),
+        Some(REVALIDATE.to_string()),
+    );
+    let mut maps = vec![projected.clone()];
+    for layer in [
+        gone.clone(),
+        format!("{gone}/DBZH"),
+        format!("{gone}/CELLS"),
+    ] {
+        maps.push(get_map(&layer));
+        maps.push(format!("{}&TIME={AT}", get_map(&layer)));
     }
-    for uri in [&map, &tile] {
-        assert_eq!(get(&shared, uri).await.0, StatusCode::BAD_REQUEST, "{uri}");
+    for uri in [&map, &tile, &near_map] {
+        maps.push(uri.to_string());
+        maps.push(format!("{uri}&datetime={AT}"));
+        maps.push(format!("{uri}&parameter-name=DBZH&datetime={AT}"));
+    }
+    for uri in &maps {
+        let app = if uri.starts_with("/?") { &wms } else { &shared };
+        assert_eq!(map_answer(app, uri).await, empty, "{uri}");
     }
     let (status, _, metadata) = get(&edr, &format!("/collections/{gone}")).await;
     assert_eq!(status, StatusCode::OK);
@@ -518,8 +580,24 @@ async fn a_kept_site_serves_one_layer_until_its_volumes_return() {
     }
     assert_eq!(recover_radar_once(&state).unwrap(), RecoveryOutcome::Idle);
 
+    // The volume comes back at the time asked for while the site was away,
+    // as a backfill does: that time draws it, pinned now.
     deliver(&volumes, "tes2");
     polled(&engine, &["tes2", "test"]).await;
+    let drawn = (
+        StatusCode::OK,
+        Some("MISS".to_string()),
+        Some(PINNED.to_string()),
+    );
+    for (app, uri) in [
+        (&wms, projected.clone()),
+        (
+            &shared,
+            format!("{near_map}&parameter-name=DBZH&datetime={AT}"),
+        ),
+    ] {
+        assert_eq!(map_answer(app, &uri).await, drawn, "{uri}");
+    }
     serves_its_data().await;
     assert_eq!(health_of(&state, &gone).await, Some(("ready".into(), None)));
     assert_eq!(recover_radar_once(&state).unwrap(), RecoveryOutcome::Idle);
