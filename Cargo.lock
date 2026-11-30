@@ -4832,6 +4832,8 @@ dependencies = [
  "engine-zarr",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonschema",
  "libc",
  "notify",

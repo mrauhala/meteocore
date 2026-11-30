@@ -6,6 +6,7 @@ mod delivery_delay;
 mod governor;
 #[cfg(not(target_env = "msvc"))]
 mod jemalloc;
+mod listener;
 mod memory_caches;
 mod memory_plan;
 mod preview;
@@ -71,9 +72,8 @@ pub(crate) fn poll_runtime() -> &'static tokio::runtime::Handle {
 }
 
 use arc_swap::ArcSwap;
-use axum::body::Body;
 use axum::routing::{get, post};
-use axum::{Router, ServiceExt};
+use axum::Router;
 use tokio::signal;
 use tower::Layer;
 use tower_http::normalize_path::NormalizePathLayer;
@@ -448,7 +448,7 @@ async fn serve(cli: CliArgs) {
     // Bind the listen socket before loading collections: engine
     // construction runs synchronous S3/disk scans that can take
     // minutes, so a port conflict must fail fast rather than after
-    // that whole load. The listener is held until `axum::serve`.
+    // that whole load. The listener is held until `listener::serve`.
     let host = config.server.host.clone();
     let (listener, addr) = if port_pinned {
         let addr = format!("{host}:{}", config.server.port);
@@ -946,13 +946,16 @@ async fn serve(cli: CliArgs) {
 
     info!("Serving HTTP on {addr}; {configured} collection(s) load behind it");
 
-    axum::serve(
+    // hyper's HTTP/1 and HTTP/2 server with a timer: header reads, idle
+    // keep-alive connections and unanswered HTTP/2 pings are bounded
+    // (`listener.rs`).
+    listener::serve(
         listener,
-        ServiceExt::<axum::http::Request<Body>>::into_make_service(app),
+        app,
+        listener::ConnectionLimits::default(),
+        shutdown_signal(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("Server error");
+    .await;
 
     server_state.recovery_shutdown.shutdown();
     // Each startup publish holds the lock: a collection still loading
@@ -1099,7 +1102,7 @@ mod tests {
             if let Some(accept) = accept {
                 request = request.header(axum::http::header::ACCEPT, accept);
             }
-            let request = request.body(Body::empty()).unwrap();
+            let request = request.body(axum::body::Body::empty()).unwrap();
             let app = app.clone();
             async move {
                 let response = app.oneshot(request).await.unwrap();

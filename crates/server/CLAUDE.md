@@ -436,6 +436,42 @@ span, which carries its request id. Outside them, a panic unwinds past both
 and the client's connection just closes (#1500 M5). A new layer that should
 see every answer goes outside the panic layer.
 
+## Listener (`src/listener.rs`)
+
+`main` serves the router through `listener::serve`, never `axum::serve`:
+axum builds hyper-util's connection builder without a timer, and hyper then
+runs none of its timeouts. `listener::serve` is axum's accept loop and
+graceful shutdown, HTTP/1 and h2c by prior knowledge side by side, with
+upgrades, plus a `TokioTimer` and these bounds (`ConnectionLimits`, whose
+`Default` is the constants):
+
+- `HEADER_READ_TIMEOUT` (130 s): an HTTP/1 request head, and the wait for
+  the next one on a keep-alive connection (hyper runs one timer for both,
+  so it is also the idle limit). `ProtocolDeadline` applies it to the first
+  bytes, which hyper-util reads before hyper's timers start to choose the
+  protocol. It is above the idle-upstream defaults of common proxies (60 s
+  nginx and cloud load balancers, 90 s Go-based proxies such as Traefik,
+  2 min Caddy), so a proxy closes its own idle connections first.
+- `HTTP2_KEEP_ALIVE_INTERVAL` (30 s) and `HTTP2_KEEP_ALIVE_TIMEOUT` (30 s):
+  a connection nothing has been read from for the interval is pinged, and
+  closed when the ping goes unanswered for the timeout, which also ends one
+  whose peer stopped reading the socket. Closing a connection drops the
+  responses it holds, and with them their EDR response budget.
+
+None runs while a response is computed or written, so a slow EDR query, a
+large map or MCP's SSE streams (`legacy_session_mode`, 15 s SSE pings) are
+never cut by them. Not bounded here: a response an HTTP/1 client stops
+reading (hyper has no write timeout), an HTTP/2 stream whose peer answers
+pings but grants it no flow-control window, and a slow request body. Closing
+the first needs a per-connection write-progress timeout around the
+connection's IO, failing a write that makes no progress for some time
+(Linux `TCP_USER_TIMEOUT` is the kernel's form). The second needs a
+per-stream send deadline, which hyper does not expose: it holds the body's
+chunk itself while it waits for window. Nothing reads `ConnectInfo`; a
+handler that needs the peer address gets an extension inserted in
+`serve_connection`. A reverse proxy in front keeps its own header, idle and
+response timeouts.
+
 ## Memory plan (#1306)
 
 - `cache_plan.rs` owns `/admin/cache-plan`, the INFO block and the plan
