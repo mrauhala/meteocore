@@ -244,6 +244,9 @@ struct GribSource {
     point_fields: point_index::PointFields,
     /// GETs and bytes the point path fetched, by mode (#1301).
     point_fetches: point_index::PointFetches,
+    /// The messages whose full decode failed, answered with that error
+    /// again rather than decoded on every read.
+    undecodable: reader::Undecodable,
     /// What position queries read, to pre-warm a new run's steps of it
     /// (#1335); `None` when `prewarm` is off or there is no message cache.
     prewarm: Option<prewarm::Prewarm>,
@@ -687,6 +690,7 @@ impl GribEngine {
                 point_index: point_index::PointIndex::new(config.effective_point_index_cache_mb()),
                 point_fields: point_index::PointFields::default(),
                 point_fetches: point_index::PointFetches::default(),
+                undecodable: reader::Undecodable::default(),
                 prewarm,
                 read_ahead,
                 background_gets: prewarm::BackgroundGets::default(),
@@ -1635,9 +1639,15 @@ impl GribEngine {
     ) -> Result<Arc<DecodedGrid>, DataServerError> {
         let load = || {
             let path = ds_storage::object_store::path::Path::from(grib_url);
+            let key = message_cache::MessageKey::new(path.as_ref(), entry);
+            let undecodable = &self.source.undecodable;
+            // A message that failed to decode answers that error again,
+            // neither fetched nor decoded.
+            undecodable.check(&key)?;
             match &self.source.message_cache {
-                Some(cache) => cache.read(&self.source.store, &path, entry),
-                None => reader::read_message(&self.source.store, &path, entry),
+                Some(cache) => cache.read_with(&self.source.store, &path, entry, undecodable),
+                None => reader::fetch_message_bytes(&self.source.store, &path, entry)
+                    .and_then(|bytes| undecodable.decode(&key, &bytes, &entry.param)),
             }
             .map(Arc::new)
         };

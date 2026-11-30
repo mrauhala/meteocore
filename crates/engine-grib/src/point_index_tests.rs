@@ -286,6 +286,40 @@ fn other_packings_are_read_once_then_decoded_directly() {
     assert_eq!(query(&engine, "TMP", 850.0, &points), expected);
 }
 
+/// A field whose message does not decode is decoded once within
+/// `UNDECODABLE_RETRY_AFTER`: the point path's full decode remembers it,
+/// and a later query answers the field as null, as the first did, neither
+/// fetching nor decoding it again.
+#[test]
+fn a_message_that_did_not_decode_is_not_decoded_again_within_the_retry_time() {
+    // 16-bit values in Section 7's 4 bytes (Section 5 starts at 143): two
+    // of the grid's 4 values.
+    let mut broken = message(0, 280.0, [0, 2, 4, 6], 100, 85000);
+    broken[143 + 19] = 16;
+    let source = source("UNDECODABLE_POINT", "850 mb", &[broken]);
+    let mut config = source.config();
+    config.point_index_cache_mb = Some(ds_core::config::CacheSize::Mib(16));
+    config.message_cache_mb = Some(ds_core::config::CacheSize::Mib(0));
+    config.grid_cache_mb = Some(ds_core::config::CacheSize::Mib(0));
+    config.level_types = Some(vec![GribLevelType::Pressure]);
+    let owner = GribEngine::new("points", &config).unwrap();
+    let engine = owner.level_collections().into_iter().next().unwrap();
+    let points = ["POINT(0.3 0.6)".to_owned()];
+
+    let runs = crate::reader::decoder_runs("UNDECODABLE_POINT");
+    let first = query(&engine, "UNDECODABLE_POINT", 850.0, &points);
+    assert_eq!(first[0].0, vec![None]);
+    assert_eq!(crate::reader::decoder_runs("UNDECODABLE_POINT"), runs + 1);
+    let read = engine.storage_bytes_read();
+    assert_eq!(query(&engine, "UNDECODABLE_POINT", 850.0, &points), first);
+    assert_eq!(
+        crate::reader::decoder_runs("UNDECODABLE_POINT"),
+        runs + 1,
+        "decoded again"
+    );
+    assert_eq!(engine.storage_bytes_read(), read, "fetched again");
+}
+
 /// The unreadable mark lasts until the catalog next publishes: a new step
 /// may pack the parameter differently, so it is tried again, and marked
 /// again on its next unreadable message.

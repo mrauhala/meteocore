@@ -850,11 +850,16 @@ fn only_an_unchecked_read_ahead_fill_leaves_when_a_reader_cannot_parse_it() {
         let bytes = Bytes::from_static(ECMWF);
         cache.read_ahead(&key(i), || Ok(bytes)).unwrap();
     }
-    cache.decoded(&key(0), &corrupt);
-    cache.decoded(&key(1), &corrupt);
-    cache.decoded(&key(2), &Ok(()));
-    cache.decoded(&key(2), &corrupt);
-    cache.decoded(&key(3), &Err::<(), _>(DataServerError::DeadlineExceeded));
+    // Whether a fill left, which the reader's memory of failed decodes
+    // then forgets: the read-ahead's bytes, not the message, failed.
+    let evicted = [
+        cache.decoded(&key(0), &corrupt),
+        cache.decoded(&key(1), &corrupt),
+        cache.decoded(&key(2), &Ok(())),
+        cache.decoded(&key(2), &corrupt),
+        cache.decoded(&key(3), &Err::<(), _>(DataServerError::DeadlineExceeded)),
+    ];
+    assert_eq!(evicted, [false, true, false, false, false]);
     let resident: Vec<_> = (0..4).map(|i| cache.is_resident(&key(i))).collect();
     assert_eq!(resident, [true, false, true, true]);
 }

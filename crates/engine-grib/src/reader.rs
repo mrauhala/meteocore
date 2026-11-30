@@ -3,15 +3,195 @@
 //! Uses the `grib` crate to decode GRIB2 messages fetched via byte-range
 //! reads from `ds_storage::DataStore`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ds_core::error::DataServerError;
 use ds_core::wind::VectorFrame;
 use ds_storage::DataStore;
+use grib::def::grib2::{template::Template5_200, DataRepresentationTemplate};
 use grib::{Grib2SubmessageDecoder, GridDefinitionTemplateValues, GridPointIndex};
 
 use crate::cache::{DecodedGrid, Lattice};
 use crate::catalog::MessageEntry;
+use crate::message_cache::MessageKey;
+
+/// The most nodes a grid may have, checked from Section 3 before anything
+/// is decoded or allocated for it (and before a point read indexes it):
+/// 64 million, the source pixels one GeoTIFF map read may cover. The
+/// largest grids this engine serves are global 0.1° fields, 3600 × 1801 =
+/// 6.5 million nodes ([`crate::cache::LARGEST_GRID_NODES`]); a global
+/// 0.05° grid, 7200 × 3601 = 25.9 million, fits as well. A field this large
+/// decodes to 256 MB of `f32`. A message over it is undecodable, as one on
+/// a grid template this engine does not read is.
+pub(crate) const MAX_GRID_NODES: u64 = 64_000_000;
+
+/// The most messages one source remembers as undecodable
+/// ([`Undecodable`]): their keys and errors, a few hundred kilobytes.
+const MAX_UNDECODABLE: usize = 4096;
+
+/// How long a message whose full decode failed answers that error again
+/// before the next read of it decodes it again ([`Undecodable`]): the
+/// default GRIB poll interval. A payload replaced in place, as a corrupt or
+/// partly written one may be, stays retryable, and one that never decodes
+/// is decoded at most once per this time.
+pub(crate) const UNDECODABLE_RETRY_AFTER: Duration = Duration::from_secs(600);
+
+/// Messages handed to `grib`'s decoder, by parameter, for tests that a
+/// message the checks refuse never reaches it. Each test names its own
+/// parameter, so tests running at once count apart, on any thread.
+#[cfg(test)]
+static DECODER_RUNS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// How many messages of `param` were handed to `grib`'s decoder.
+#[cfg(test)]
+pub(crate) fn decoder_runs(param: &str) -> usize {
+    DECODER_RUNS
+        .lock()
+        .unwrap()
+        .get(param)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The messages of one source whose full decode failed, and the error
+/// each gave: for [`UNDECODABLE_RETRY_AFTER`] after a failure, a read of one
+/// answers that error again without fetching or decoding the message. The
+/// first read after that decodes it again: a success forgets it, another
+/// failure renews the time.
+///
+/// `grib` 0.20.3 ends its libaec stream only after a successful decode, so
+/// each failed decode of a CCSDS payload keeps what libaec allocated for
+/// it. Remembered, a message that fails costs that once per retry time,
+/// not on every read of it.
+///
+/// Keyed as the message caches are ([`MessageKey`]: path, offset and
+/// indexed length): a new run's messages are new keys, and a rebuilt engine
+/// starts with none. Holds at most [`MAX_UNDECODABLE`]; past it, an
+/// arbitrary one is forgotten for each new one.
+#[derive(Default)]
+pub(crate) struct Undecodable {
+    failed: Mutex<HashMap<MessageKey, Failure>>,
+    /// How far tests have moved this set's clock on.
+    #[cfg(test)]
+    skew: Mutex<Duration>,
+}
+
+/// A failed decode: its error, and when it last failed.
+struct Failure {
+    reason: Arc<str>,
+    at: Instant,
+}
+
+impl Undecodable {
+    /// The error an earlier decode of the message at `key` gave, if one
+    /// failed within [`UNDECODABLE_RETRY_AFTER`].
+    pub(crate) fn check(&self, key: &MessageKey) -> Result<(), DataServerError> {
+        let now = self.now();
+        match self.failed.lock().unwrap().get(key) {
+            Some(failure)
+                if now.saturating_duration_since(failure.at) < UNDECODABLE_RETRY_AFTER =>
+            {
+                Err(DataServerError::Engine(failure.reason.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `bytes`, the whole message at `key`, decoded as [`decode_message`]
+    /// decodes it, unless an earlier decode of it failed within
+    /// [`UNDECODABLE_RETRY_AFTER`]: then that error, with no decode. A
+    /// decode that fails is remembered, and one that succeeds forgotten.
+    pub(crate) fn decode(
+        &self,
+        key: &MessageKey,
+        bytes: &[u8],
+        param: &str,
+    ) -> Result<DecodedGrid, DataServerError> {
+        self.check(key)?;
+        let decoded = decode_message(bytes, param);
+        match &decoded {
+            Ok(_) => self.forget(key),
+            Err(error) => self.remember(key, param, error),
+        }
+        decoded
+    }
+
+    /// Remember that `key` failed with `error`: a new failure logs a WARN,
+    /// a retry that failed again renews the time and logs at debug, so a
+    /// message that never decodes warns once.
+    fn remember(&self, key: &MessageKey, param: &str, error: &DataServerError) {
+        let reason: Arc<str> = match error {
+            DataServerError::Engine(reason) => reason.as_str().into(),
+            other => other.to_string().into(),
+        };
+        let at = self.now();
+        let mut failed = self.failed.lock().unwrap();
+        if let Some(failure) = failed.get_mut(key) {
+            *failure = Failure { reason, at };
+            drop(failed);
+            tracing::debug!(
+                parameter = %param,
+                error = %error,
+                retry_after_secs = UNDECODABLE_RETRY_AFTER.as_secs(),
+                "GRIB2 message still does not decode"
+            );
+            return;
+        }
+        if failed.len() >= MAX_UNDECODABLE {
+            if let Some(other) = failed.keys().next().cloned() {
+                failed.remove(&other);
+            }
+        }
+        failed.insert(key.clone(), Failure { reason, at });
+        drop(failed);
+        tracing::warn!(
+            parameter = %param,
+            error = %error,
+            retry_after_secs = UNDECODABLE_RETRY_AFTER.as_secs(),
+            "GRIB2 message did not decode; reads of it answer this error without decoding it until the retry time"
+        );
+    }
+
+    /// Forget a failure of `key`: it has now decoded, or the bytes that
+    /// failed were a map read-ahead's fill, which leaves the cache
+    /// ([`crate::message_cache::MessageCache::decoded`]) so that the next
+    /// read fetches the message itself.
+    pub(crate) fn forget(&self, key: &MessageKey) {
+        let mut failed = self.failed.lock().unwrap();
+        if !failed.is_empty() {
+            failed.remove(key);
+        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + self.skew()
+    }
+
+    #[cfg(not(test))]
+    fn skew(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    #[cfg(test)]
+    fn skew(&self) -> Duration {
+        *self.skew.lock().unwrap()
+    }
+
+    /// Move this set's clock on by `by`, for tests of the retry time.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, by: Duration) {
+        *self.skew.lock().unwrap() += by;
+    }
+
+    /// How many messages are remembered.
+    #[cfg(test)]
+    pub(crate) fn remembered(&self) -> usize {
+        self.failed.lock().unwrap().len()
+    }
+}
 
 /// Fetch and decode a single GRIB message from a data store.
 ///
@@ -148,11 +328,19 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     let metadata =
         crate::metadata::MessageMetadata::from_product(discipline, centre, submessage.prod_def())?;
     let uv_frame = layout.uv_frame;
-    check_data_section(&submessage, bytes).map_err(|reason| {
+    check_data_section(&submessage, bytes, expected).map_err(|reason| {
         DataServerError::Engine(format!("Invalid GRIB2 data section for {param}: {reason}"))
     })?;
 
     // Decode values using Grib2SubmessageDecoder
+    #[cfg(test)]
+    {
+        *DECODER_RUNS
+            .lock()
+            .unwrap()
+            .entry(param.to_owned())
+            .or_default() += 1;
+    }
     let decoder = Grib2SubmessageDecoder::from(submessage).map_err(|e| {
         DataServerError::Engine(format!("Failed to create decoder for {param}: {e}"))
     })?;
@@ -214,13 +402,51 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     })
 }
 
-/// What `grib`'s decoder takes on trust in Section 7, checked before it
-/// runs: complex packing (templates 5.2 and 5.3) slices its groups without a
-/// bounds check and panics on a section shorter than they say (#1325).
-/// Simple packing and CCSDS read through bounded iterators, and JPEG 2000
-/// and PNG are not built in.
-fn check_data_section<R>(submessage: &grib::SubMessage<'_, R>, bytes: &[u8]) -> Result<(), String> {
+/// What `grib`'s decoder takes on trust in Sections 5 to 7, checked before
+/// it runs on a grid of `nodes` nodes, so that what it allocates and hands
+/// libaec follows from the grid and the bytes:
+/// - Section 5's count of encoded values fills the grid, one per node or
+///   per bit the bitmap sets ([`crate::complex::check_encoded_count`]).
+///   Decoders size their output by it, and `grib` checks it against the
+///   bitmap only after decoding.
+/// - CCSDS (template 5.42) coding parameters are ones libaec's decoder
+///   takes ([`crate::ccsds::check_coding`]).
+/// - Run-length packing (template 5.200) expands to exactly the encoded
+///   values ([`check_run_lengths`]).
+/// - Complex packing (templates 5.2 and 5.3) has every group it slices in
+///   Section 7, which it slices without a bounds check (#1325,
+///   [`crate::complex::check_section7`]).
+///
+/// Simple packing reads through a bounded iterator, and JPEG 2000 and PNG
+/// are not built in.
+fn check_data_section<R>(
+    submessage: &grib::SubMessage<'_, R>,
+    bytes: &[u8],
+    nodes: usize,
+) -> Result<(), String> {
     let section5 = submessage.section5().map_err(|e| e.to_string())?;
+    let template = &section5.payload.template;
+    let values = section5.payload.num_encoded_points as usize;
+    let section6 = submessage.6.body;
+    match submessage
+        .section6()
+        .map_err(|e| e.to_string())?
+        .payload
+        .bitmap_indicator
+    {
+        255 => crate::complex::check_encoded_count(values, nodes, None)?,
+        0 => {
+            let bitmap = section6
+                .offset
+                .checked_add(6)
+                .zip(section6.offset.checked_add(section6.size))
+                .and_then(|(start, end)| bytes.get(start..end))
+                .unwrap_or_default();
+            crate::complex::check_encoded_count(values, nodes, Some(bitmap))?
+        }
+        // Another indicator, which `grib` refuses before it decodes.
+        _ => {}
+    }
     let section7 = submessage.7.body;
     let payload = section7
         .offset
@@ -228,11 +454,59 @@ fn check_data_section<R>(submessage: &grib::SubMessage<'_, R>, bytes: &[u8]) -> 
         .zip(section7.offset.checked_add(section7.size))
         .and_then(|(start, end)| bytes.get(start..end))
         .ok_or("Section 7 outside the message")?;
-    crate::complex::check_section7(
-        &section5.payload.template,
-        section5.payload.num_encoded_points as usize,
-        payload,
-    )
+    crate::ccsds::check_coding(template)?;
+    if let DataRepresentationTemplate::_5_200(template) = template {
+        check_run_lengths(template, values, payload)?;
+    }
+    crate::complex::check_section7(template, values, payload)
+}
+
+/// Check what `grib`'s run-length decoder (template 5.200) expands before
+/// it runs: it allocates each run whole, and compares the field's length
+/// with the encoded values only once every run is expanded. Each value of
+/// `bits` below `max_val + 1` is a level, one value; each above is a digit
+/// of the run length of the level before it, in base `2^bits - max_val -
+/// 1`, least significant first. The runs must expand to exactly `values`,
+/// counted without passing it. `grib` computes the base in `u16`, and its
+/// bit reader needs at least one bit per value: so 1 to 15 bits, and
+/// `max_val` below `2^bits`.
+fn check_run_lengths(
+    template: &Template5_200,
+    values: usize,
+    payload: &[u8],
+) -> Result<(), String> {
+    let bits = u32::from(template.num_bits);
+    if !(1..=15).contains(&bits) {
+        return Err("run-length values not of 1 to 15 bits".into());
+    }
+    let level_end = u32::from(template.max_val) + 1;
+    let digit_base = (1u32 << bits)
+        .checked_sub(level_end)
+        .ok_or("run-length maximum level past its bits")?;
+    let values = values as u64;
+    let (mut expanded, mut leveled, mut weight) = (0u64, false, 1u64);
+    for k in 0..8 * payload.len() as u64 / u64::from(bits) {
+        let Some(value) = crate::complex::read_bits(payload, k * u64::from(bits), bits) else {
+            break;
+        };
+        if value < level_end {
+            expanded += 1;
+            leveled = true;
+            weight = 1;
+        } else if leveled {
+            expanded = expanded.saturating_add(u64::from(value - level_end).saturating_mul(weight));
+            weight = weight.saturating_mul(u64::from(digit_base));
+        } else {
+            return Err("a run before any level".into());
+        }
+        if expanded > values {
+            return Err("runs longer than the field".into());
+        }
+    }
+    if expanded != values {
+        return Err("runs shorter than the field".into());
+    }
+    Ok(())
 }
 
 struct GridLayout {
@@ -308,6 +582,12 @@ fn extract_grid_params(grid_def: &grib::GridDefinition) -> Result<GridLayout, St
     let grid = &ll.grid;
     if grid.ni == 0 || grid.nj == 0 || grid.ni == u32::MAX || grid.nj == u32::MAX {
         return Err("missing or zero grid dimensions".into());
+    }
+    if u64::from(grid.ni) * u64::from(grid.nj) > MAX_GRID_NODES {
+        return Err(format!(
+            "{} × {} nodes, more than the {MAX_GRID_NODES} a grid may have",
+            grid.ni, grid.nj
+        ));
     }
     // Section 3 angles are whole multiples of `basic / subdivisions` degrees,
     // microdegrees without a basic angle. Convert each with one division by
@@ -421,6 +701,262 @@ mod tests {
             .to_string()
             .contains("panicked on the message for TMP"));
         assert_eq!(catching_panics("TMP", || Ok(7)).unwrap(), 7);
+    }
+
+    /// `bytes` decoded as `param`: the error's text, and whether `grib`'s
+    /// decoder ran.
+    fn refusal(bytes: &[u8], param: &str) -> (String, bool) {
+        let runs = decoder_runs(param);
+        let error = decode_message(bytes, param).unwrap_err().to_string();
+        (error, decoder_runs(param) > runs)
+    }
+
+    /// A grid of more than `MAX_GRID_NODES` is refused from Section 3,
+    /// before anything is decoded or allocated for it: by the full decode,
+    /// and by the lattice the point readers and header probes read. A global
+    /// 0.05° grid, four times the 0.1° grids served, is within it.
+    #[test]
+    fn grids_over_the_node_ceiling_are_refused_before_the_decoder() {
+        let size = |bytes: &[u8]| {
+            let grib2 = grib::from_reader(std::io::Cursor::new(bytes)).unwrap();
+            let (_, message) = grib2.iter().next().unwrap();
+            lattice(message.grid_def()).map(|(lattice, _)| (lattice.ni, lattice.nj))
+        };
+        let message = |ni, nj, step| {
+            crate::test_support::constant_message(ni, nj, 0, 90_000_000, step, 0, 0.0)
+        };
+        assert_eq!(size(&message(7200, 3601, 50_000)), Ok((7200, 3601)));
+
+        let over = message(8000, 8001, 10_000);
+        const { assert!(8000 * 8001 > MAX_GRID_NODES) };
+        let error = size(&over).unwrap_err();
+        assert!(error.contains("more than the 64000000"), "{error}");
+        let (error, decoded) = refusal(&over, "grid-ceiling");
+        assert!(
+            error.contains("Invalid or unsupported GRIB2 grid for grid-ceiling: 8000 × 8001 nodes"),
+            "{error}"
+        );
+        assert!(!decoded, "the decoder ran");
+    }
+
+    /// Section 5's count of encoded values, which the decoders size their
+    /// output by, must fill the grid before one runs: one value per node
+    /// without a bitmap, one per bit the bitmap sets with one.
+    #[test]
+    fn encoded_values_that_do_not_fill_the_grid_are_refused_before_the_decoder() {
+        use crate::test_support::{Complex, Value};
+
+        // `message`'s Section 5 starts at 143, its count at octets 6 to 9,
+        // and Section 6, the bitmap indicator at its octet 6, at 164.
+        let simple = crate::test_support::message(0, 280.0, [1, 2, 3, 4], 103, 2);
+        let (s5, s6) = (143, 164);
+        assert_eq!((simple[s5 + 4], simple[s6 + 4]), (5, 6));
+        let runs = decoder_runs("encoded-count");
+        assert_eq!(
+            decode_message(&simple, "encoded-count")
+                .unwrap()
+                .values
+                .len(),
+            4
+        );
+        assert_eq!(decoder_runs("encoded-count"), runs + 1);
+        for (case, count, indicator, reason) in [
+            (
+                "one value more than the nodes",
+                5u32,
+                255u8,
+                "differs from the grid",
+            ),
+            ("one value fewer", 3, 255, "differs from the grid"),
+            (
+                "the most a count states",
+                u32::MAX,
+                255,
+                "differs from the grid",
+            ),
+            (
+                "a bitmap Section 6 does not hold",
+                4,
+                0,
+                "bitmap shorter than the grid",
+            ),
+        ] {
+            let mut bytes = simple.clone();
+            bytes[s5 + 5..s5 + 9].copy_from_slice(&count.to_be_bytes());
+            bytes[s6 + 5] = indicator;
+            let (error, decoded) = refusal(&bytes, "encoded-count");
+            assert!(
+                error.contains("Invalid GRIB2 data section for encoded-count")
+                    && error.contains(reason),
+                "{case}: {error}"
+            );
+            assert!(!decoded, "{case}: the decoder ran");
+        }
+
+        // A bitmap setting every node but each third: one value more than
+        // the bits it sets. Template 5.3's Section 5 starts at 143 too.
+        let bitmap: Vec<bool> = (0..360 * 181).map(|node| node % 3 != 0).collect();
+        let set = bitmap.iter().filter(|&&set| set).count();
+        let values: Vec<_> = (0..set).map(|k| Value::Present((k % 50) as i64)).collect();
+        let masked = Complex {
+            bitmap: Some(bitmap),
+            ..Complex::global()
+        }
+        .message(&values);
+        assert_eq!(
+            decode_message(&masked, "bitmap-count")
+                .unwrap()
+                .values
+                .len(),
+            360 * 181
+        );
+        let mut bytes = masked.clone();
+        bytes[s5 + 5..s5 + 9].copy_from_slice(&(set as u32 + 1).to_be_bytes());
+        let (error, decoded) = refusal(&bytes, "bitmap-count");
+        assert!(
+            error.contains("bitmap does not count the encoded values"),
+            "{error}"
+        );
+        assert!(!decoded, "the decoder ran");
+    }
+
+    /// Run-length packing (template 5.200) must expand to exactly the
+    /// encoded values, its runs counted before `grib` allocates them, in
+    /// values of 1 to 15 bits whose levels fit them.
+    #[test]
+    fn run_lengths_that_do_not_fill_the_field_are_refused_before_the_decoder() {
+        use crate::test_support::run_length_message;
+
+        // 8-bit values, levels 1 to 3: a value of 4 or more is a run-length
+        // digit, 4 the base. Level 1, a run of two more, level 3.
+        let levels = [10, 20, 30];
+        let field = run_length_message(8, 3, &levels, &[1, 6, 3]);
+        let runs = decoder_runs("run-length");
+        let grid = decode_message(&field, "run-length").unwrap();
+        assert_eq!(*grid.values, vec![10.0, 10.0, 10.0, 30.0]);
+        assert_eq!(decoder_runs("run-length"), runs + 1);
+        for (case, bits, max_val, payload, reason) in [
+            (
+                "a run past the field",
+                8u8,
+                3u16,
+                &[1u8, 10][..],
+                "runs longer than the field",
+            ),
+            (
+                "runs short of the field",
+                8,
+                3,
+                &[1, 2],
+                "runs shorter than the field",
+            ),
+            (
+                "a run before any level",
+                8,
+                3,
+                &[6, 1, 2, 3],
+                "a run before any level",
+            ),
+            ("zero-bit values", 0, 0, &[1, 6, 3], "not of 1 to 15 bits"),
+            (
+                "16-bit values",
+                16,
+                3,
+                &[0, 1, 0, 1, 0, 1, 0, 1],
+                "not of 1 to 15 bits",
+            ),
+            (
+                "levels past the bits",
+                2,
+                4,
+                &[0b0101_0101],
+                "maximum level past its bits",
+            ),
+        ] {
+            let bytes = run_length_message(bits, max_val, &levels, payload);
+            let (error, decoded) = refusal(&bytes, "run-length");
+            assert!(
+                error.contains("Invalid GRIB2 data section for run-length")
+                    && error.contains(reason),
+                "{case}: {error}"
+            );
+            assert!(!decoded, "{case}: the decoder ran");
+        }
+    }
+
+    /// A message whose decode failed answers that error again without
+    /// being decoded, by its key, until `UNDECODABLE_RETRY_AFTER` has
+    /// passed: the same bytes at another offset are decoded. After it, the
+    /// next read decodes again; a failure renews the time, and a payload
+    /// fixed in place decodes and is forgotten. The set holds at most
+    /// `MAX_UNDECODABLE` messages.
+    #[test]
+    fn a_message_that_failed_to_decode_is_retried_after_the_retry_time() {
+        // 16-bit values in Section 7's 4 bytes: two of the grid's 4 values.
+        let fixed = crate::test_support::message(0, 280.0, [1, 2, 3, 4], 103, 2);
+        let mut bytes = fixed.clone();
+        bytes[143 + 19] = 16;
+        let entry = |offset| MessageEntry {
+            source_url: None,
+            param: "undecodable".into(),
+            levtype: "hag".into(),
+            level: Some(2),
+            offset,
+            length: Some(bytes.len() as u64),
+            step_kind: crate::wgrib2_index::StepKind::Instant,
+        };
+        let key = MessageKey::new("f000.grib2", &entry(0));
+        let undecodable = Undecodable::default();
+        let runs = decoder_runs("undecodable");
+        let first = undecodable
+            .decode(&key, &bytes, "undecodable")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            first.contains("GRIB2 grid size mismatch for undecodable"),
+            "{first}"
+        );
+        assert_eq!(decoder_runs("undecodable"), runs + 1);
+        // Within the retry time: the error, no decode, even of the bytes
+        // fixed in place.
+        undecodable.advance(UNDECODABLE_RETRY_AFTER - Duration::from_secs(1));
+        for message in [&bytes, &fixed] {
+            let again = undecodable.decode(&key, message, "undecodable");
+            assert_eq!(again.unwrap_err().to_string(), first);
+        }
+        assert_eq!(undecodable.check(&key).unwrap_err().to_string(), first);
+        assert_eq!(decoder_runs("undecodable"), runs + 1, "decoded again");
+
+        let elsewhere = MessageKey::new("f000.grib2", &entry(bytes.len() as u64));
+        assert!(undecodable.check(&elsewhere).is_ok());
+        assert!(undecodable
+            .decode(&elsewhere, &bytes, "undecodable")
+            .is_err());
+        assert_eq!(decoder_runs("undecodable"), runs + 2);
+
+        // After it: one more decode, which fails again and renews the time.
+        undecodable.advance(Duration::from_secs(1));
+        assert!(undecodable.check(&key).is_ok());
+        assert!(undecodable.decode(&key, &bytes, "undecodable").is_err());
+        assert_eq!(decoder_runs("undecodable"), runs + 3);
+        assert!(undecodable.check(&key).is_err());
+        assert!(undecodable.decode(&key, &fixed, "undecodable").is_err());
+        assert_eq!(decoder_runs("undecodable"), runs + 3, "decoded again");
+
+        // The payload fixed in place decodes after the time, and is
+        // forgotten.
+        undecodable.advance(UNDECODABLE_RETRY_AFTER);
+        let grid = undecodable.decode(&key, &fixed, "undecodable").unwrap();
+        assert_eq!(*grid.values, vec![281.0, 282.0, 283.0, 284.0]);
+        assert_eq!(decoder_runs("undecodable"), runs + 4);
+        assert!(undecodable.check(&key).is_ok());
+        assert_eq!(undecodable.remembered(), 1, "only the other offset");
+
+        let error = DataServerError::Engine("undecodable".into());
+        for offset in 0..MAX_UNDECODABLE as u64 + 10 {
+            undecodable.remember(&MessageKey::new("f001.grib2", &entry(offset)), "x", &error);
+        }
+        assert_eq!(undecodable.remembered(), MAX_UNDECODABLE);
     }
 
     #[test]

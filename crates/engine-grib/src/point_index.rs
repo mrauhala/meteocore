@@ -463,13 +463,16 @@ impl GribEngine {
         bytes: &[u8],
     ) -> Result<(), DataServerError> {
         let entry = field.entry;
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
         match self.point_index_for(entry, field.plan.fill) {
-            Some(index) => {
-                let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
-                self.points_from(index, &key, field, bytes, Reach::Full)
-                    .map(drop)
-            }
-            None => reader::decode_message(bytes, &entry.param).map(drop),
+            Some(index) => self
+                .points_from(index, &key, field, bytes, Reach::Full)
+                .map(drop),
+            None => self
+                .source
+                .undecodable
+                .decode(&key, bytes, &entry.param)
+                .map(drop),
         }
     }
 
@@ -560,7 +563,9 @@ impl GribEngine {
                 None => {
                     let read = sample(&bytes, Reach::Points);
                     if let Some(cache) = &self.source.message_cache {
-                        cache.decoded(&key, &read);
+                        if cache.decoded(&key, &read) {
+                            self.source.undecodable.forget(&key);
+                        }
                     }
                     read?
                 }
@@ -610,7 +615,9 @@ impl GribEngine {
         if let Some(cache) = &self.source.message_cache {
             if let Some(bytes) = cache.get_resident(key) {
                 let read = self.points_from(index, key, field, &bytes, Reach::Points);
-                cache.decoded(key, &read);
+                if cache.decoded(key, &read) {
+                    self.source.undecodable.forget(key);
+                }
                 return read.map(Some);
             }
         }
@@ -908,6 +915,10 @@ impl GribEngine {
                 GridFill::Bypass => cache.record_bypass(),
             }
         }
-        reader::decode_message(bytes, &entry.param).map(|grid| FieldRead::Grid(Arc::new(grid)))
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
+        self.source
+            .undecodable
+            .decode(&key, bytes, &entry.param)
+            .map(|grid| FieldRead::Grid(Arc::new(grid)))
     }
 }
