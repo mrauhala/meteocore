@@ -2,7 +2,8 @@
 //! of the newest `max_runs` runs that have finished, so its first steps add
 //! to the horizon instead of replacing the run that covers it, until no
 //! scan has seen a new index of it for [`PUBLISHING_GRACE`], by the
-//! engine's own clock.
+//! engine's own clock. A quiet poll reads no index of a run `max_runs`
+//! does not keep (#1567).
 //!
 //! The source is laid out as a remote one is, a `YYYYMMDD/HH/` folder per
 //! run, and scanned as remote run prefixes are; each file's modification
@@ -10,8 +11,9 @@
 
 use super::*;
 use crate::publication::PUBLISHING_GRACE;
-use crate::test_support::{message, TestSource};
+use crate::test_support::{message, store::TestStore, TestSource};
 use ds_core::map_engine::default_request_time;
+use ds_storage::object_store::{path::Path, ObjectStoreExt};
 
 fn t(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
@@ -19,6 +21,46 @@ fn t(text: &str) -> DateTime<Utc> {
 
 fn minutes(n: i64) -> chrono::Duration {
     chrono::Duration::minutes(n)
+}
+
+/// Copy each file below `dir` into `store`, keyed by its path below `dir`,
+/// unless the store holds it as it is: an unchanged file keeps its version,
+/// as in a bucket.
+fn mirror(dir: &std::path::Path, store: &TestStore) {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let key = Path::from(path.strip_prefix(dir).unwrap().to_str().unwrap());
+            let bytes = std::fs::read(&path).unwrap();
+            crate::runtime::run_fetches(async {
+                let held = match store.inner.get(&key).await {
+                    Ok(held) => Some(held.bytes().await?),
+                    Err(_) => None,
+                };
+                if held.as_deref() != Some(&bytes[..]) {
+                    store.inner.put(&key, bytes.into()).await?;
+                }
+                Ok::<_, ds_storage::object_store::Error>(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// The prefixes `store` listed and the indexes it was asked for since the
+/// last call: one poll's.
+fn poll_reads(store: &TestStore) -> (Vec<String>, Vec<String>) {
+    let mut reads = store.reads.lock().unwrap();
+    let gets = std::mem::take(&mut reads.ranges)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    (std::mem::take(&mut reads.lists), gets)
 }
 
 /// The three runs the issue saw, as ECMWF publishes them: 12Z to +48 h,
@@ -115,6 +157,17 @@ impl Runs {
 
     fn scan(&self, now: DateTime<Utc>) {
         self.engine.scan_at(now).unwrap();
+    }
+
+    /// Serve the source from a bucket that counts its LISTs and index
+    /// GETs, holding the files published so far; [`mirror`] copies later
+    /// ones.
+    fn counted(&mut self) -> Arc<TestStore> {
+        let store = Arc::new(TestStore::default());
+        mirror(&self.source.dir, &store);
+        Arc::get_mut(&mut self.engine.source).unwrap().store =
+            ds_storage::DataStore::new(store.clone());
+        store
     }
 
     /// The next scan lists every run prefix, as the hourly re-list does.
@@ -487,8 +540,6 @@ fn a_restart_lists_one_more_run_and_keeps_it_for_the_grace() {
 /// read, and goes the grace after the last scan that listed one unread.
 #[test]
 fn indexes_a_throttle_left_unread_keep_the_newest_run_publishing() {
-    use crate::test_support::store::TestStore;
-    use ds_storage::object_store::{path::Path, ObjectStoreExt};
     let mut runs = Runs::new(2);
     runs.finished_runs();
     runs.scan(t("2026-04-06T07:30:00Z"));
@@ -500,24 +551,7 @@ fn indexes_a_throttle_left_unread_keep_the_newest_run_publishing() {
         bucket: Some(bucket.clone()),
         ..Default::default()
     });
-    let mut pending = vec![runs.source.dir.clone()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let key = path.strip_prefix(&runs.source.dir).unwrap();
-            let bytes = std::fs::read(&path).unwrap();
-            crate::runtime::run_fetches(
-                store
-                    .inner
-                    .put(&Path::from(key.to_str().unwrap()), bytes.into()),
-            )
-            .unwrap();
-        }
-    }
+    mirror(&runs.source.dir, &store);
     let refused = "20260406/00/f006.idx";
     store.reads.lock().unwrap().throttled.insert(refused.into());
     let reads: Arc<dyn ds_storage::object_store::ObjectStore> = store.clone();
@@ -560,4 +594,131 @@ fn indexes_a_throttle_left_unread_keep_the_newest_run_publishing() {
     );
     runs.scan(last_unread + PUBLISHING_GRACE);
     assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
+}
+
+/// After a restart, a poll with no new data lists the kept runs' prefixes,
+/// and the newer ones still empty, and reads no index (#1567): the runs the
+/// first scan settled count toward the scan budget, so no poll walks back
+/// through the older runs of the window, reading and evicting one a poll.
+#[test]
+fn quiet_polls_after_a_restart_list_only_the_kept_runs() {
+    let mut runs = Runs::new(2);
+    for run in ["2026040500", "2026040506", R12, R18, R00] {
+        runs.publish_run(run, 0, 24, reference(run) + chrono::Duration::hours(7));
+    }
+    let store = runs.counted();
+    // The window's prefixes from 04-06 12Z down: 12Z and 06Z hold nothing.
+    let listed = |runs: &[&str]| {
+        ["20260406/12", "20260406/06"]
+            .iter()
+            .chain(runs)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let none = Vec::<String>::new;
+
+    let restart = t("2026-04-06T12:00:00Z");
+    runs.scan(restart);
+    let three = [reference(R12), reference(R18), reference(R00)];
+    assert_eq!(runs.runs(), three);
+    let (lists, gets) = poll_reads(&store);
+    assert_eq!(
+        lists,
+        listed(&["20260406/00", "20260405/18", "20260405/12"])
+    );
+    assert_eq!(gets.len(), 15, "three runs of five steps");
+
+    for at in [10, 20, 29] {
+        runs.scan(restart + minutes(at));
+        assert_eq!(runs.runs(), three, "{at} min");
+        let reads = poll_reads(&store);
+        assert_eq!(reads, (listed(&["20260406/00"]), none()), "{at} min");
+    }
+    // The grace has passed: 12Z goes, and no poll reads it back.
+    let two = [reference(R18), reference(R00)];
+    for at in [30, 40, 50] {
+        runs.scan(restart + minutes(at));
+        assert_eq!(runs.runs(), two, "{at} min");
+        let reads = poll_reads(&store);
+        assert_eq!(reads, (listed(&["20260406/00"]), none()), "{at} min");
+    }
+    // Nor the hourly re-list, which lists the kept runs.
+    runs.relist_all();
+    runs.scan(restart + minutes(60));
+    assert_eq!(runs.runs(), two);
+    let reads = poll_reads(&store);
+    assert_eq!(reads, (listed(&["20260406/00", "20260405/18"]), none()));
+
+    // A new run: its indexes are read, its prefix listed with the run
+    // below it, which then settles; while it publishes, the polls list it
+    // alone, the settled runs counted.
+    let r06 = "2026040606";
+    runs.publish_run(r06, 0, 24, restart + minutes(61));
+    mirror(&runs.source.dir, &store);
+    let published = restart + minutes(70);
+    runs.scan(published);
+    let three = [reference(R18), reference(R00), reference(r06)];
+    assert_eq!(runs.runs(), three);
+    let (lists, gets) = poll_reads(&store);
+    assert_eq!(lists, listed(&["20260406/00"]));
+    assert_eq!(gets.len(), 5, "{gets:?}");
+    assert!(gets.iter().all(|path| path.starts_with("20260406/06/")));
+    runs.scan(published + minutes(10));
+    assert_eq!(runs.runs(), three);
+    assert_eq!(poll_reads(&store), (listed(&[]), none()));
+    runs.scan(published + PUBLISHING_GRACE);
+    assert_eq!(runs.runs(), [reference(R00), reference(r06)]);
+    assert_eq!(poll_reads(&store), (listed(&[]), none()));
+}
+
+/// A directory holding more runs than `max_runs` reads none of them again
+/// on a quiet poll (#1567): an evicted run's index listed unchanged is not
+/// read, inside the grace or after it. One written again is read again, so
+/// a sync that reuses its file name for a newer run is seen.
+#[test]
+fn a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll() {
+    let source = TestSource::new();
+    let mut config = source.config();
+    config.max_runs = Some(1);
+    let mut engine = GribEngine::new("one-directory", &config).unwrap();
+    let store = Arc::new(TestStore::default());
+    Arc::get_mut(&mut engine.source).unwrap().store = ds_storage::DataStore::new(store.clone());
+    let write = |name: &str, run: &str| {
+        let record = (
+            "TMP",
+            "2 m above ground",
+            "anl",
+            message(0, 280.0, [0; 4], 103, 2),
+        );
+        source.write_run(name, run, &[record]);
+        mirror(&source.dir, &store);
+    };
+    for run in ["2026040606", "2026040607", "2026040608"] {
+        write(&format!("r{run}"), run);
+    }
+    let runs = || engine.catalog().runs.keys().copied().collect::<Vec<_>>();
+    let gets = || poll_reads(&store).1;
+
+    let start = t("2026-04-06T09:00:00Z");
+    engine.scan_at(start).unwrap();
+    assert_eq!(runs(), [reference("2026040607"), reference("2026040608")]);
+    assert_eq!(gets().len(), 3);
+    engine.scan_at(start + minutes(10)).unwrap();
+    assert_eq!(gets(), Vec::<String>::new(), "06Z is not read again");
+    engine.scan_at(start + PUBLISHING_GRACE).unwrap();
+    assert_eq!(runs(), [reference("2026040608")]);
+    assert_eq!(gets(), Vec::<String>::new());
+    engine
+        .scan_at(start + PUBLISHING_GRACE + minutes(10))
+        .unwrap();
+    assert_eq!(gets(), Vec::<String>::new(), "nor 07Z");
+
+    // A sync writes the newer 09Z run under 06Z's file name.
+    write("r2026040606", "2026040609");
+    let rewritten = start + PUBLISHING_GRACE + minutes(20);
+    engine.scan_at(rewritten).unwrap();
+    assert_eq!(gets(), ["r2026040606.idx"]);
+    assert_eq!(runs(), [reference("2026040608"), reference("2026040609")]);
+    engine.scan_at(rewritten + minutes(10)).unwrap();
+    assert_eq!(gets(), Vec::<String>::new());
 }

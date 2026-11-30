@@ -190,6 +190,12 @@ const INDEX_FETCH_CONCURRENCY: usize = 8;
 /// of the path-keyed `known_indexes` dedup, not addressed here.)
 const SETTLED_REVALIDATE_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// How long an index file of a run `max_runs` evicted is remembered after a
+/// scan last listed it (#1567): the [`SCAN_DAYS`] of run prefixes a scan
+/// lists. A remote run prefix leaves the scan window first, and a file a
+/// fixed-prefix source no longer lists is forgotten.
+const EVICTED_MEMORY: chrono::Duration = chrono::Duration::days(SCAN_DAYS as i64);
+
 /// How [`GribEngine::scan_once`] enumerates index files.
 enum ScanMode {
     /// Remote S3/HTTP: expand `prefix_pattern` over recent dates × run hours
@@ -279,6 +285,15 @@ struct GribSource {
     /// The index files the last scan left unread because its source backed
     /// off (#1530): a run listing one is still publishing until it is read.
     deferred_indexes: Mutex<HashSet<String>>,
+    /// The index files of runs `max_runs` evicted (#1567), by path, with
+    /// their version as the scan that evicted them listed them and when a
+    /// scan last listed them. One listed unchanged is not read again: a
+    /// fixed-prefix source, or a remote day's prefix holding several runs,
+    /// lists them on every poll. One written again is read again, since a
+    /// sync may reuse a file name for a newer run. Forgotten
+    /// [`EVICTED_MEMORY`] after a scan last listed it; memory only, so a
+    /// restart reads them once more.
+    evicted_indexes: Mutex<HashMap<String, (publication::Version, DateTime<Utc>)>>,
     /// Which index file format this collection uses.
     index_format: index::IndexFormat,
     /// Parameter metadata keyed by short name AND level identity. Populated
@@ -702,6 +717,7 @@ impl GribEngine {
                 last_full_scan: Mutex::new(None),
                 publication: Mutex::default(),
                 deferred_indexes: Mutex::default(),
+                evicted_indexes: Mutex::default(),
                 index_format,
                 param_meta: RwLock::new(ParamMetadataCache::default()),
                 probe_cursor: Mutex::new(None),
@@ -801,7 +817,10 @@ impl GribEngine {
         // that many runs, one more while the newest is still publishing, or
         // on a restart, which cannot tell whether it is: it is kept on top of
         // them (#1562), so a restart while a run publishes lists the run it is
-        // about to replace too.
+        // about to replace too. A settled run prefix the scan skips counts
+        // as one of them, as when it was listed (#1567): otherwise each poll
+        // after a restart would list, read and evict the run below the
+        // runs it settled, walking back through the scan window.
         //
         // Without `max_runs` set, we fall back to listing every prefix.
         let scan_budget = self.source.config.max_runs.map(|max_runs| {
@@ -813,11 +832,19 @@ impl GribEngine {
         // Collect all index files across all prefixes, iterating newest-first
         // and stopping once we have collected enough runs to satisfy
         // `max_runs`.
-        // Each with the rank of its run prefix, newest first.
-        let mut all_index_paths: Vec<(usize, ds_storage::object_store::path::Path)> = Vec::new();
+        // Each with the rank of its run prefix, newest first, and its version
+        // as listed.
+        let mut all_index_paths: Vec<(
+            usize,
+            ds_storage::object_store::path::Path,
+            publication::Version,
+        )> = Vec::new();
         // The newest run prefix's index files as listed (#1562).
         let mut newest_listed: Option<HashMap<String, publication::Version>> = None;
         let mut runs_with_hits = 0usize;
+        // The runs the scan budget counts: each prefix listed with files,
+        // and each settled one skipped (#1567).
+        let mut runs_counted = 0usize;
         let mut listed_prefixes = 0usize;
         let mut skipped_settled = 0usize;
         // Run prefixes we've already fully scanned and that are no longer the
@@ -843,12 +870,13 @@ impl GribEngine {
         let mut listed_with_hits: Vec<String> = Vec::new();
         for (rank, RunPrefix { prefix, .. }) in prefixes.iter().enumerate() {
             if let Some(budget) = scan_budget {
-                if runs_with_hits >= budget {
+                if runs_counted >= budget {
                     break;
                 }
             }
             if !force_full && settled_snapshot.contains(prefix) {
                 skipped_settled += 1;
+                runs_counted += 1;
                 continue;
             }
             listed_prefixes += 1;
@@ -875,10 +903,11 @@ impl GribEngine {
                                 continue;
                             }
                         }
+                        let version = (obj.size, obj.last_modified);
                         if listed_with_hits.is_empty() {
-                            versions.insert(loc.to_owned(), (obj.size, obj.last_modified));
+                            versions.insert(loc.to_owned(), version);
                         }
-                        all_index_paths.push((rank, obj.location));
+                        all_index_paths.push((rank, obj.location, version));
                         hits_in_this_prefix += 1;
                     }
                 }
@@ -897,6 +926,7 @@ impl GribEngine {
                     newest_listed = Some(versions);
                 }
                 runs_with_hits += 1;
+                runs_counted += 1;
                 listed_with_hits.push(prefix.clone());
             }
         }
@@ -950,14 +980,30 @@ impl GribEngine {
         // known by their prefix here; a fixed-prefix source, local or a
         // remote `data_path`, has one, so its indexes go in path order
         // only: it is static data, whose runs are all there at once.
-        let mut new_paths: Vec<_> = {
+        // Nor an evicted run's index listed unchanged (#1567).
+        let mut new_paths = Vec::new();
+        {
             let known = self.source.known_indexes.lock().unwrap();
-            all_index_paths
-                .iter()
-                .filter(|(_, p)| !known.contains(p.as_ref()))
-                .cloned()
-                .collect()
-        };
+            let mut evicted = self.source.evicted_indexes.lock().unwrap();
+            for (rank, path, version) in &all_index_paths {
+                if known.contains(path.as_ref()) {
+                    continue;
+                }
+                match evicted.get_mut(path.as_ref()) {
+                    Some((evicted_version, listed)) if evicted_version == version => {
+                        *listed = now;
+                        continue;
+                    }
+                    Some(_) => {
+                        // Written again: perhaps a newer run's.
+                        evicted.remove(path.as_ref());
+                    }
+                    None => {}
+                }
+                new_paths.push((*rank, path.clone()));
+            }
+            evicted.retain(|_, (_, listed)| now - *listed < EVICTED_MEMORY);
+        }
         new_paths.sort_by(|(a_run, a), (b_run, b)| {
             a_run
                 .cmp(b_run)
@@ -1163,6 +1209,7 @@ impl GribEngine {
 
         // Apply max_runs eviction: the newest run, while it publishes, is
         // kept on top of `max_runs` (#1562).
+        let mut evicted_runs = Vec::new();
         if let Some(max_runs) = self.source.config.max_runs {
             let publishing = self.observe_publication(
                 now,
@@ -1170,26 +1217,39 @@ impl GribEngine {
                 newest_listed.as_ref(),
                 (index_suffix, data_suffix),
             );
-            new_catalog.evict(max_runs, publishing);
+            evicted_runs = new_catalog.evict(max_runs, publishing);
         }
 
-        // Clean up known_indexes: remove entries for runs that were evicted
+        // Clean up known_indexes: remove entries for runs that were evicted.
+        // An index of a run `max_runs` evicted that this scan listed is
+        // remembered as listed, and not read again while listed unchanged
+        // (#1567). One the time window dropped is not: a step past the
+        // window's end comes into it later.
         {
             let mut known = self.source.known_indexes.lock().unwrap();
-            let valid_prefixes: HashSet<String> = new_catalog
-                .runs
-                .values()
-                .flat_map(|r| {
-                    r.steps.values().flat_map(|s| {
-                        std::iter::once(s.grib_url.clone())
-                            .chain(s.messages.iter().map(|m| s.message_url(m).to_owned()))
-                    })
-                })
-                .collect();
+            let valid_prefixes = data_files(new_catalog.runs.values());
+            let evicted_files = data_files(&evicted_runs);
+            let listed: HashMap<&str, publication::Version> = if evicted_files.is_empty() {
+                HashMap::new()
+            } else {
+                all_index_paths
+                    .iter()
+                    .map(|(_, path, version)| (path.as_ref(), *version))
+                    .collect()
+            };
+            let mut evicted = self.source.evicted_indexes.lock().unwrap();
             known.retain(|path| {
                 // Keep if the corresponding grib URL is still in the catalog
                 let grib_path = path.replace(index_suffix, data_suffix);
-                valid_prefixes.contains(&grib_path)
+                if valid_prefixes.contains(grib_path.as_str()) {
+                    return true;
+                }
+                if evicted_files.contains(grib_path.as_str()) {
+                    if let Some(&version) = listed.get(path.as_str()) {
+                        evicted.insert(path.clone(), (version, now));
+                    }
+                }
+                false
             });
         }
 
@@ -1240,17 +1300,8 @@ impl GribEngine {
         // Built only for a new or rewritten file.
         let urls = std::cell::OnceCell::new();
         let in_newest = |path: &str| {
-            urls.get_or_init(|| {
-                newest
-                    .into_iter()
-                    .flat_map(|run| run.steps.values())
-                    .flat_map(|file| {
-                        std::iter::once(file.grib_url.as_str())
-                            .chain(file.messages.iter().map(|entry| file.message_url(entry)))
-                    })
-                    .collect::<HashSet<&str>>()
-            })
-            .contains(path.replace(index_suffix, data_suffix).as_str())
+            urls.get_or_init(|| data_files(newest))
+                .contains(path.replace(index_suffix, data_suffix).as_str())
         };
         let known = self.source.known_indexes.lock().unwrap();
         let deferred = self.source.deferred_indexes.lock().unwrap();
@@ -2688,6 +2739,17 @@ fn build_scan_prefixes(
     let first_day = now.date_naive() - chrono::Days::new(u64::from(SCAN_DAYS - 1));
     let start = first_day.and_time(chrono::NaiveTime::MIN).and_utc();
     expand_run_prefixes(pattern, run_hours, start, now)
+}
+
+/// The data files `runs` hold: each step's file and its messages' origins.
+fn data_files<'a>(runs: impl IntoIterator<Item = &'a ForecastRun>) -> HashSet<&'a str> {
+    runs.into_iter()
+        .flat_map(|run| run.steps.values())
+        .flat_map(|file| {
+            std::iter::once(file.grib_url.as_str())
+                .chain(file.messages.iter().map(|entry| file.message_url(entry)))
+        })
+        .collect()
 }
 
 /// Update the set of "settled" run prefixes after a scan.

@@ -19,9 +19,12 @@ level type) exposes every parameter; each retained run is an EDR instance.
   sidecars: for a remote source, the runs of today and yesterday (UTC)
   from `prefix_pattern`, newest first, until `max_runs` runs have files,
   or one more while the newest run publishes and after a restart (see
-  `max_runs` below);
-  for `data_path`, one fixed prefix. Older runs are re-listed hourly to
-  catch late steps. Temporary names and hidden folders are skipped. New
+  `max_runs` below). The older runs a poll has listed count without being
+  listed again, so a poll with nothing new lists only the newest run and
+  the newer prefixes still empty; for `data_path`, one fixed prefix.
+  Older runs are re-listed hourly to catch late steps. The sidecars of a
+  run `max_runs` evicted are not read again while listed unchanged.
+  Temporary names and hidden folders are skipped. New
   sidecars are fetched eight at a time; the data file is the index path
   with `index_suffix` replaced by `data_suffix`, and files of one run and
   step are merged.
