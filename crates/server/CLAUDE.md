@@ -707,6 +707,9 @@ see every answer goes outside the panic layer.
   the first). `zarr_icechunk_staged_bytes` is one: ranges fetched ahead
   and held outside the payload cache.
 - Without `ADMIN_TOKEN` every admin route answers 403 (`require_admin_token`).
+  An empty or whitespace-only token, from the variable or `[server]
+  admin_token`, counts as none: `resolve_admin_token` warns and skips it,
+  and the guard refuses it again.
 - `metrics_handler` takes the budgets' high-water marks after
   `refresh_metrics` (`update_budget_peaks`); the plan endpoint and log block
   do not, or a burst would vanish before the next scrape (#1307).

@@ -233,7 +233,8 @@ pub struct ServerSettings {
     pub base_url: Option<String>,
     /// Bearer token for admin endpoints (e.g. /admin/collections/reload).
     /// Can also be set via `ADMIN_TOKEN` env var (takes priority).
-    /// If neither is set, admin endpoints are disabled (return 403).
+    /// If neither is set, admin endpoints are disabled (return 403). An
+    /// empty or whitespace-only value counts as unset.
     pub admin_token: Option<String>,
     /// Directory containing per-collection `.toml` config files.
     /// Resolved relative to the parent directory of the main config file.
