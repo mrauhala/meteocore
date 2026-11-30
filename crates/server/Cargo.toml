@@ -65,7 +65,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "normalize-path"] }
+# `timeout`: the listener's deadline on request bodies (`DeadlineBody`).
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "normalize-path", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
@@ -88,6 +89,8 @@ png = "0.18"
 robotstxt = "0.3"
 tempfile = "3"
 toml = "1.1"
+# `test-util`: the listener's tests run on paused time.
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
