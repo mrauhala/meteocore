@@ -102,6 +102,16 @@ apply here.
   starts after it, and the files left over, the oldest, wait for the next
   poll. A group of downloads that started runs to its end. Engine
   construction's initial scan is the same pass.
+- **Poll back-off (#1584):** only a failed poll backs `poll_loop` off
+  (`poll_delay`: 2×, 4×, 8×, then `MAX_POLL_BACKOFF`, 16× the interval):
+  a scan that errs, or one that catalogued nothing where the catalog held
+  files because a LIST or a metadata read failed (`PollScan::faulted`,
+  from `RemoteCatalogScan`'s failed prefixes and `unread` files). A
+  listing with no file in it keeps the catalog and the interval, so a
+  source that publishes late is caught up with on the next poll; never
+  count it as a failure. Its WARN is logged on the polls a backed-off run
+  makes (`empty_poll_line`), an ERROR from the 10th line, as before.
+  A partial failure that still catalogues files is a success, as before.
 
 ## STAC metadata loading (#90, #889, #1075)
 

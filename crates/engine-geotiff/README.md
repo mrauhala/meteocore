@@ -21,7 +21,10 @@ tiles a request touches, so a remote COG is not downloaded whole.
   steady over two more polls. A STAC source takes each item's `datetime`:
   the first poll runs at startup without holding it up and lists the last
   hour, later polls list newer items, and a request lists older windows on
-  demand.
+  demand. A poll that finds no file keeps the files it had. If a LIST or a
+  header read failed, each such poll doubles the wait for the next, up to
+  16 intervals; if the listing simply found nothing, the next poll comes at
+  the interval, so files a source publishes late are found at once.
 - **Metadata.** Each new file's header is read once: tiling, overviews,
   georeferencing, nodata (`GDAL_NODATA`) and scale/offset (GDAL metadata).
   A remote object is read again when the listing names another version of
@@ -170,7 +173,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `parameter`, `unit` | required | the collection's one parameter |
 | `band` | `1` | 1-based band to read |
 | `nodata`, `scale`, `offset` | from the file | override `GDAL_NODATA` and GDAL `SCALE`/`OFFSET` |
-| `poll_interval_secs` | `30` | must be > 0; failing polls back off up to 16× |
+| `poll_interval_secs` | `30` | must be > 0; failing polls back off up to 16×, polls that find nothing do not |
 | `exclude_patterns` | `["*.tmp", "*.part"]` | basenames to skip: `*.ext` or an exact name |
 | `max_files` | none | keep the newest N timesteps |
 | `tile_cache_mb` | `256` | compressed tile cache for remote sources, none for a local one; `0` disables it; `{ min, max }` leaves it to the memory plan within those bounds |

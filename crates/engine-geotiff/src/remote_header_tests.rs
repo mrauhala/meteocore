@@ -33,11 +33,15 @@ pub(crate) const KEY: &str = "d/radar_20260324T2315Z.tif";
 /// stalled S3 body does, counting range reads and whole-object GETs. Each
 /// GET takes `delay`, and the store records how many were in flight at
 /// most and which keys they read, in the order they started (#1042). Also
-/// the failing store of `tile_fetch_failure_tests` (#1051).
+/// the failing store of `tile_fetch_failure_tests` (#1051), and of
+/// `poll_backoff_tests`, whose LISTs it fails while `fail_lists` is set
+/// (#1584).
 #[derive(Debug, Default)]
 pub(crate) struct FlakyStore {
     inner: InMemory,
     pub(crate) fail_ranges: AtomicUsize,
+    /// Fail every LIST, as a store that cannot be reached does.
+    pub(crate) fail_lists: std::sync::atomic::AtomicBool,
     /// Answer every range read the way object_store does when an HTTP
     /// origin ignores `Range`.
     ignore_ranges: std::sync::atomic::AtomicBool,
@@ -77,6 +81,20 @@ impl FlakyStore {
             .unwrap();
         }
         Arc::new(store)
+    }
+
+    /// Store `bytes` under `key`.
+    pub(crate) fn put(&self, key: &str, bytes: Vec<u8>) {
+        futures::executor::block_on(
+            self.inner
+                .put(&ObjectPath::from(key), PutPayload::from(bytes)),
+        )
+        .unwrap();
+    }
+
+    /// Remove the object under `key`.
+    pub(crate) fn delete(&self, key: &str) {
+        futures::executor::block_on(self.inner.delete(&ObjectPath::from(key))).unwrap();
     }
 
     /// `(range reads, whole-object GETs)` so far.
@@ -177,6 +195,9 @@ impl ObjectStore for FlakyStore {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        if self.fail_lists.load(Ordering::SeqCst) {
+            return Box::pin(futures::stream::once(async { Err(list_failure()) }));
+        }
         self.inner.list(prefix)
     }
 
@@ -184,6 +205,9 @@ impl ObjectStore for FlakyStore {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> object_store::Result<object_store::ListResult> {
+        if self.fail_lists.load(Ordering::SeqCst) {
+            return Err(list_failure());
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -197,6 +221,14 @@ impl ObjectStore for FlakyStore {
     }
 }
 
+/// The error of a LIST [`FlakyStore`] fails.
+fn list_failure() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "S3",
+        source: "error sending request: connection refused".into(),
+    }
+}
+
 /// One poll's remote scan of prefix `d`, reusing `previous` the way
 /// `do_scan` does.
 fn poll(store: &DataStore, previous: &Catalog) -> Catalog {
@@ -206,15 +238,15 @@ fn poll(store: &DataStore, previous: &Catalog) -> Catalog {
         .values()
         .map(|e| (e.path.as_path(), e))
         .collect();
-    let (catalog, failed) = catalog::scan_remote(
+    let scan = catalog::scan_remote(
         store,
         &[ObjectPath::from("d")],
         &ScanSpec::new(&matcher, "radar"),
         &index,
     )
     .unwrap();
-    assert!(failed.is_empty());
-    catalog
+    assert!(scan.failed.is_empty());
+    scan.catalog
 }
 
 /// The single catalogued file's source, or `None` when nothing is.
@@ -544,7 +576,7 @@ fn a_spent_read_budget_defers_new_files_to_the_next_poll() {
             budget,
         )
         .unwrap()
-        .0
+        .catalog
     };
 
     let deferred = scan(&Catalog::empty(), std::time::Duration::ZERO);
@@ -631,7 +663,7 @@ fn a_spent_read_budget_leaves_the_oldest_files_to_the_next_poll() {
             budget,
         )
         .unwrap()
-        .0
+        .catalog
     };
 
     // Time for one round of four reads: the newest four finish at 600 ms,

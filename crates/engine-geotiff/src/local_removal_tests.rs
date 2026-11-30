@@ -30,9 +30,13 @@ struct TwoFrames(PathBuf);
 
 impl TwoFrames {
     fn new() -> Self {
+        // A counter, not only the clock: tests in one process run in
+        // parallel, and two may read the same timestamp.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "meteocore_local_removal_{}_{}",
+            "meteocore_local_removal_{}_{}_{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
