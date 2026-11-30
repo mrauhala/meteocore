@@ -40,13 +40,32 @@ around `ds-storage` calls (Critical Rules 6–7).
   poll, reusing the engine (#1462, `crates/server/CLAUDE.md`). A site whose
   volumes leave the catalog keeps its collection until an explicit reload,
   `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
-  entry, so it serves this until its volumes return:
+  entry (`PolarVolumeSiteView::listed`), so it serves this until its
+  volumes return:
   - WMS lists one layer under the site's id, with the default style, no
     quantity children and no dimensions.
-  - GetMap draws the error tile: `get_raster_tile` answers
-    `InvalidParameter` with no quantity named and `LocationNotFound` with
-    one.
-  - Maps and Tiles answer 400.
+  - Its maps are empty (#1516). `resolve_time` answers `None` for every
+    time, and `get_raster_tile` draws an all-nodata tile for `None` in
+    every layer, a named quantity and CELLS included. WMS GetMap, Maps and
+    Tiles serve it as the empty image of a view without data
+    (`x-cache: EMPTY`), never `immutable`, since no time is drawn exactly.
+  - Only the `None` key holds the empty map, which no volume draws under.
+    So a volume that comes back at a time already asked for, a backfill,
+    draws: neither the rendered and meta-tile caches nor an HTTP cache
+    keep the empty map under a time.
+  - A render at a time fails `LocationNotFound`: its request resolved
+    against a catalog that still listed the site, and no cache keeps a
+    failure. Never draw the empty map for a time.
+  - The reverse race: a listed site's render without a time fails
+    `ResourceExhausted` (503, never cached). `resolve_time` gives a listed
+    site a volume's time for every request, a time before or past every
+    volume included, so `None` reaches it only from a request keyed while
+    the site was kept. Drawing the returned volumes under that key would
+    serve them as current in the site's next outage. So a site view's
+    `get_raster_tile(None)` never means the latest volume: a caller that
+    wants it passes `resolve_time(None, None)`, as the tests do.
+  - 3D Tiles' `resolve_volume_time` still echoes the time, as the trait
+    asks, and its reads fail.
   - EDR answers 404 for `position` and the site's location, and lists no
     location.
 - **Map metadata is a snapshot (#1485).** Each site's `RasterInfo` is

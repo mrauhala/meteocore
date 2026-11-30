@@ -271,8 +271,11 @@ discovery), `radar-fi-volume-s3-h5` (polar volumes on public S3). The
   also when the source held no radar at load. A radar whose volumes leave
   the source keeps its collection until a reload, `degraded` in `/health`.
   Until its volumes return it has no data: WMS lists one layer with the
-  default style, no quantity layers and no time dimension, its maps are an
-  error, and EDR answers 404.
+  default style, no quantity layers and no time dimension, and EDR answers
+  404. Its maps are empty: WMS, Maps and Tiles answer with the empty image
+  of a view without data, at a time or without one, never `immutable`.
+  Nothing caches it under a time, so a volume that comes back at a time
+  asked for meanwhile is drawn.
 
 ## Testing
 

@@ -1134,10 +1134,24 @@ Until its volumes return, a kept site serves this, pinned by
 
 - WMS: one layer named after the site, with the default style only, no
   bounding box, no dimensions and no quantity children (`…/DBZH`,
-  `…/CELLS`). GetMap of it, or of a quantity child's name, draws the red
-  error tile (HTTP 200, `x-cache: ERROR`).
-- Maps and Tiles: 400 for its map and map tiles, since the view has no
-  quantity to render.
+  `…/CELLS`).
+- An empty map (#1516): WMS GetMap of the site or of a quantity child's
+  name, CELLS included, Maps maps and Tiles map tiles answer HTTP 200 with
+  the empty image of a view without data (`x-cache: EMPTY`), at a `TIME` or
+  `datetime` or without one. The response is never `immutable`:
+  `public, max-age=60, must-revalidate`.
+- How the caches stay safe: the site view resolves every time to `None`,
+  the one key its empty map is drawn under, and no volume draws under it.
+  So a volume that comes back at a time asked for meanwhile, a backfill,
+  draws, through the meta-tiles of a projected GetMap too. A request keyed
+  while the site was kept that renders after its volumes came back is a
+  503 with `Retry-After: 1`, never their map under the kept key, which the
+  next outage would serve as current; the retry draws them.
+- Known limitation: an `ELEVATION` or `elevation` is still refused, as on
+  any layer without that dimension. A Maps map without `bbox` is a 404,
+  the site having no extent to draw.
+- No alert fires: its maps draw no error tile, and only that race answers
+  a 5xx.
 - EDR: its metadata and an empty `/locations`; `position` and
   `/locations/{nod}` are 404.
 - `collection_has_data` 0.
