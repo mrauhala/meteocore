@@ -940,7 +940,13 @@ names. Run selection then prefers runs by the canonical names. Pinned by
     `decode_in_full` and the pre-warm's `index_message` answer that error
     again with no fetch or decode. The first read after it decodes again:
     a success forgets the message, another failure renews the time and
-    logs at debug, so a message that never decodes WARNs once.
+    logs at debug, so a message that never decodes WARNs once. A map
+    read-ahead's fill that does not decode is forgotten as it leaves the
+    cache (`MessageCache::decoded` returns `true`): those bytes were no
+    request's, and the next read fetches its own
+    (`a_read_ahead_message_that_does_not_decode_is_fetched_again`). That
+    costs one more decode per read-ahead fill at most, and the read-ahead
+    plans a frame once per 5 minutes.
     `grib` 0.20.3's libaec backend calls `aec_decode_end` only after a
     successful decode, so each failed decode of a CCSDS payload keeps what
     libaec allocated for it; with the checks above, only libaec's data

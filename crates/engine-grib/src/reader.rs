@@ -155,8 +155,11 @@ impl Undecodable {
         );
     }
 
-    /// Forget a failure of `key`, which has now decoded.
-    fn forget(&self, key: &MessageKey) {
+    /// Forget a failure of `key`: it has now decoded, or the bytes that
+    /// failed were a map read-ahead's fill, which leaves the cache
+    /// ([`crate::message_cache::MessageCache::decoded`]) so that the next
+    /// read fetches the message itself.
+    pub(crate) fn forget(&self, key: &MessageKey) {
         let mut failed = self.failed.lock().unwrap();
         if !failed.is_empty() {
             failed.remove(key);

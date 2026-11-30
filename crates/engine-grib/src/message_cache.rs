@@ -496,26 +496,31 @@ impl MessageCache {
     /// decodes or indexes, and evicted when one cannot, so the next read
     /// fetches it again. A message a reader admitted itself, already
     /// validated, stays whatever another path makes of it, and a deadline
-    /// says nothing about the bytes.
-    pub(crate) fn decoded<T>(&self, key: &MessageKey, result: &Result<T, DataServerError>) {
+    /// says nothing about the bytes. Returns whether it evicted a fill, so
+    /// the reader forgets that failure too ([`reader::Undecodable::forget`]):
+    /// those bytes were the read-ahead's, and the next read fetches its own.
+    pub(crate) fn decoded<T>(&self, key: &MessageKey, result: &Result<T, DataServerError>) -> bool {
         if !self.read_ahead.tracking() {
-            return;
+            return false;
         }
         let mut fills = self.read_ahead.fills.lock().unwrap();
         if !fills.contains_key(key) {
-            return;
+            return false;
         }
-        match result {
+        let evicted = match result {
             Ok(_) => {
                 fills.remove(key);
+                false
             }
-            Err(DataServerError::DeadlineExceeded) => {}
+            Err(DataServerError::DeadlineExceeded) => false,
             Err(_) => {
                 fills.remove(key);
                 self.cache.remove(key);
+                true
             }
-        }
+        };
         self.read_ahead.update(&fills);
+        evicted
     }
 
     /// The weight of what the read-ahead admitted since `since` that no
@@ -545,8 +550,7 @@ impl MessageCache {
         }
     }
 
-    /// [`Self::read_with`] decoding with [`reader::decode_message`], which
-    /// remembers no failure.
+    /// [`Self::read_with`] remembering failures in a set of its own.
     #[cfg(test)]
     pub fn read(
         &self,
@@ -554,28 +558,29 @@ impl MessageCache {
         path: &Path,
         entry: &MessageEntry,
     ) -> Result<DecodedGrid, DataServerError> {
-        self.read_with(store, path, entry, |bytes| {
-            reader::decode_message(bytes, &entry.param)
-        })
+        self.read_with(store, path, entry, &reader::Undecodable::default())
     }
 
     /// The message's decoded grid: its bytes through [`Self::get_with`],
-    /// decoded with `decode` (the source's
-    /// [`reader::Undecodable::decode`]), once on a cold fill.
+    /// decoded through `undecodable`, the source's memory of failed
+    /// decodes, once on a cold fill. A read-ahead's fill that does not
+    /// decode leaves the cache and the memory both ([`Self::decoded`]).
     pub(crate) fn read_with(
         &self,
         store: &DataStore,
         path: &Path,
         entry: &MessageEntry,
-        decode: impl Fn(&[u8]) -> Result<DecodedGrid, DataServerError>,
+        undecodable: &reader::Undecodable,
     ) -> Result<DecodedGrid, DataServerError> {
-        let (bytes, decoded) = self.get_with(store, path, entry, false, &decode)?;
+        let key = MessageKey::new(path.as_ref(), entry);
+        let decode = |bytes: &[u8]| undecodable.decode(&key, bytes, &entry.param);
+        let (bytes, decoded) = self.get_with(store, path, entry, false, decode)?;
         let grid = match decoded {
             Some(grid) => grid, // reuse the validating decode on a cold fill
             None => {
                 let grid = decode(&bytes);
-                if self.read_ahead.tracking() {
-                    self.decoded(&MessageKey::new(path.as_ref(), entry), &grid);
+                if self.decoded(&key, &grid) {
+                    undecodable.forget(&key);
                 }
                 grid?
             }

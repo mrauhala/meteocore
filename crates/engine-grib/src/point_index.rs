@@ -563,7 +563,9 @@ impl GribEngine {
                 None => {
                     let read = sample(&bytes, Reach::Points);
                     if let Some(cache) = &self.source.message_cache {
-                        cache.decoded(&key, &read);
+                        if cache.decoded(&key, &read) {
+                            self.source.undecodable.forget(&key);
+                        }
                     }
                     read?
                 }
@@ -613,7 +615,9 @@ impl GribEngine {
         if let Some(cache) = &self.source.message_cache {
             if let Some(bytes) = cache.get_resident(key) {
                 let read = self.points_from(index, key, field, &bytes, Reach::Points);
-                cache.decoded(key, &read);
+                if cache.decoded(key, &read) {
+                    self.source.undecodable.forget(key);
+                }
                 return read.map(Some);
             }
         }

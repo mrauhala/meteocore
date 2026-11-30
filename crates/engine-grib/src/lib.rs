@@ -1644,11 +1644,10 @@ impl GribEngine {
             // A message that failed to decode answers that error again,
             // neither fetched nor decoded.
             undecodable.check(&key)?;
-            let decode = |bytes: &[u8]| undecodable.decode(&key, bytes, &entry.param);
             match &self.source.message_cache {
-                Some(cache) => cache.read_with(&self.source.store, &path, entry, decode),
+                Some(cache) => cache.read_with(&self.source.store, &path, entry, undecodable),
                 None => reader::fetch_message_bytes(&self.source.store, &path, entry)
-                    .and_then(|bytes| decode(&bytes)),
+                    .and_then(|bytes| undecodable.decode(&key, &bytes, &entry.param)),
             }
             .map(Arc::new)
         };
