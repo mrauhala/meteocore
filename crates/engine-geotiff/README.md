@@ -209,7 +209,10 @@ All are in [`collections.d/`](../../collections.d/).
   horizontal predictor (2) byte by byte, which is exact only for
   single-band 8-bit data. Local files have neither restriction.
 - A full-resolution map read over 64 M source pixels is refused (400 in
-  Maps and Tiles, an error tile in WMS); overviews avoid it.
+  Maps and Tiles, an error tile in WMS); overviews avoid it. A COG that
+  loses its overviews is refused in every zoomed-out view, which the
+  `WmsRefusedTiles` alert reports once it is most of the collection's
+  GetMaps for an hour.
 - EDR area: at most 1 M values across all timesteps, and at most 20 M
   cell × polygon-vertex tests for a non-rectangular polygon; more is a 400.
   On a projected source the regular grid covers the part of the bbox the

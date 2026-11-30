@@ -158,8 +158,9 @@ impl DataServerError {
     ///
     /// WMS labels its error tiles with it (`wms_error_tiles_total`, #1375),
     /// and the `WmsErrorTiles` alert counts `storage` and `internal`
-    /// (#1476): a data fault an engine reports with a client class is a
-    /// tile the alert misses (#1506).
+    /// (#1476). A data fault an engine reports with a client class is a
+    /// tile only `WmsRefusedTiles` counts, once such tiles are most of a
+    /// collection's GetMaps for an hour (#1506).
     pub const fn failure_reason(&self) -> &'static str {
         match self.class() {
             ErrorClass::NotFound => "not_found",
