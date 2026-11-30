@@ -1865,6 +1865,114 @@ fn cells_are_ranked_by_significance_with_reasons() {
     }
 }
 
+/// A frame holding more cells than the tracking cap tracks the largest by
+/// exceedance volume and drops the rest before association, so association
+/// never sees more cells than the cap. A cap of 3 stands in for
+/// `MAX_TRACKED_CELLS`.
+#[test]
+fn a_frame_over_the_cell_cap_tracks_only_its_largest_cells() {
+    use ds_core::feature::{FeatureQuery, PropertyValue};
+    use ds_core::feature_engine::FeatureEngine;
+
+    /// Four discs of one intensity in separate corners, radii 12, 9, 6 and 3
+    /// px: the r = 3 disc has the smallest volume.
+    struct FourCellSource {
+        times: RwLock<Vec<DateTime<Utc>>>,
+    }
+
+    impl MapEngine for FourCellSource {
+        fn get_raster_tile(
+            &self,
+            _bbox: [f64; 4],
+            width: u32,
+            height: u32,
+            _time: Option<DateTime<Utc>>,
+            _output_crs: &OutputCrs,
+            _parameter: Option<&str>,
+            _z: Option<f64>,
+            _reference_time: Option<DateTime<Utc>>,
+        ) -> Result<RasterTile, DataServerError> {
+            let discs = [
+                (40.0, 40.0, 12.0),
+                (140.0, 40.0, 9.0),
+                (40.0, 140.0, 6.0),
+                (140.0, 140.0, 3.0),
+            ];
+            let mut data = vec![0u8; (width * height) as usize];
+            for (i, cell) in data.iter_mut().enumerate() {
+                let x = (i % width as usize) as f64 + 0.5;
+                let y = (i / width as usize) as f64 + 0.5;
+                if discs
+                    .iter()
+                    .any(|&(cx, cy, r)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r)
+                {
+                    *cell = ECHO_RAW;
+                }
+            }
+            Ok(RasterTile {
+                width,
+                height,
+                values: RasterValues::U8 {
+                    data,
+                    nodata: Some(NODATA),
+                    gain: 0.4,
+                    offset: -30.0,
+                },
+            })
+        }
+
+        fn raster_info(&self) -> RasterInfo {
+            RasterInfo {
+                native_crs: "CRS:84".into(),
+                spatial_extent: Some(EXTENT),
+                times: self.times.read().unwrap().clone(),
+                parameter: "reflectivity".into(),
+                unit: "dBZ".into(),
+                parameters: vec![],
+                vertical: None,
+                grid_size: Some([W, H]),
+                layer_subtitle: None,
+                reference_times: Vec::new(),
+                native_grid: None,
+            }
+        }
+    }
+
+    let source = Arc::new(FourCellSource {
+        times: RwLock::new(vec![t0(), t0() + Duration::minutes(5)]),
+    });
+    let engine = NowcastEngine::new("capped", "mock", source.clone(), &base_config())
+        .expect("engine builds")
+        .with_max_tracked_cells(3);
+    // Startup replay at t0, then generations at +5 and +10 minutes.
+    engine.poll_once();
+    source
+        .times
+        .write()
+        .unwrap()
+        .push(t0() + Duration::minutes(10));
+    engine.poll_once();
+
+    let page = engine.get_features(&FeatureQuery::default()).unwrap();
+    assert_eq!(page.number_matched, Some(3), "{:?}", page.features);
+    // The r = 3 disc covers about 600 km² of this grid, the r = 6 one
+    // about 2100 km².
+    for feature in &page.features {
+        match feature.properties.get("area_km2") {
+            Some(PropertyValue::Float(area)) => {
+                assert!(*area > 1000.0, "the smallest disc is tracked: {area} km²")
+            }
+            other => panic!("missing area_km2, got {other:?}"),
+        }
+        assert_eq!(
+            feature.properties.get("track_age"),
+            Some(&PropertyValue::Integer(3)),
+            "a kept cell keeps its track: {:?}",
+            feature.properties
+        );
+    }
+}
+
 /// A typo in a `[nowcast.significance]` weight name must fail the collection
 /// at load, not silently rank by defaults the operator never chose.
 /// Zeroing every graded term the tracker always emits leaves nothing for

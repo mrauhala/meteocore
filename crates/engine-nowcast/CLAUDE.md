@@ -815,6 +815,19 @@ member-pixel areas with each row's latitude. The old 10-pixel floor was about
 working resolution, never a universal 500 m. Small retained cells can therefore
 increase in number. Row areas are computed once before segmentation.
 
+Each frame contributes at most `MAX_TRACKED_CELLS` (1024) cells to tracking,
+live and in the startup replay alike: association pads a square cost matrix to
+the larger of the previous and current counts and solves it in O(n³), so its
+cost needs a ceiling. A frame holding more keeps the cells largest by
+`CellBlob::volume`, ties in scan order, still in scan order, so frames under
+the cap segment exactly as before; the rest are labelled 0 like sub-floor
+specks and never tracked, joined, ranked or served. Both paths segment through
+`NowcastEngine::segment_tracked_cells`; the first frame over the cap logs a
+WARN, later ones debug. The busiest fixture, the OPERA composite on its
+1900 × 1100 working grid, segments ~600 cells, about half single pixels;
+the Nordic and German composites 51 or fewer, the clutter-precision rain
+frame holds 274.
+
 `PixelScale::lonlat` uses row latitude for east-west distances; centroid
 matching, velocity, path length, lightning attribution and coverage bounds all
 share it. Severity, served area and flash density use the summed footprint area,

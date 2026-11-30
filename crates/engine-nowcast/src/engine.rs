@@ -54,6 +54,7 @@ use ds_core::significance::WeightedScorer;
 use crate::advect::TrajectoryIntegrator;
 use crate::cells2d::{
     advance_tracks_coasting, apply_lightning, CellTrack, CELL_MIN_AREA_KM2, CELL_THRESHOLD_DBZ,
+    MAX_TRACKED_CELLS,
 };
 use crate::impact::ImpactIndex;
 use crate::lead_skill::{
@@ -64,7 +65,7 @@ use crate::motion_grid::{
     self, param_spec, GridSpec, PARAM_QUALITY, PARAM_SPECS, PARAM_U, PARAM_V,
 };
 use crate::motion_pipeline::{estimate_production_motion, working_grid_size, MAX_HISTORY_FRAMES};
-use crate::objects::{segment_cells_physical, PixelScale};
+use crate::objects::{segment_cells_physical_capped, CellBlob, PixelScale};
 use crate::tendency::EFOLD_INTERVALS;
 use crate::Grid;
 
@@ -339,6 +340,12 @@ pub struct NowcastEngine {
     /// One-shot latch for the lead-cap warning (source-cadence default step
     /// only; an explicit step is validated at construction).
     lead_cap_warned: std::sync::atomic::AtomicBool,
+    /// Most cells one frame contributes to tracking: [`MAX_TRACKED_CELLS`],
+    /// lowered only by [`Self::with_max_tracked_cells`].
+    max_tracked_cells: usize,
+    /// One-shot latch for the warning that a frame held more cells than
+    /// `max_tracked_cells`; later frames log it at debug level.
+    cell_cap_warned: AtomicBool,
     /// Latest realized lead-1 skill (#542): CSI ×1000 of the previous
     /// generation's prediction for the newest analysis, and the persistence
     /// baseline. `u64::MAX` = not yet measured.
@@ -488,6 +495,8 @@ impl NowcastEngine {
             source_lag_secs: AtomicU64::new(0),
             frame_bytes: AtomicU64::new(0),
             lead_cap_warned: std::sync::atomic::AtomicBool::new(false),
+            max_tracked_cells: MAX_TRACKED_CELLS,
+            cell_cap_warned: AtomicBool::new(false),
             lead_csi_permille: AtomicU64::new(u64::MAX),
             lead_persistence_csi_permille: AtomicU64::new(u64::MAX),
             skill_ring: std::sync::Mutex::new(SkillRing::new()),
@@ -603,6 +612,41 @@ impl NowcastEngine {
     /// Signal the poll loop to exit (server reload/shutdown).
     pub fn shutdown(&self) {
         self.shutdown.shutdown();
+    }
+
+    /// Track at most `max` cells per frame instead of [`MAX_TRACKED_CELLS`],
+    /// so a test can cross the cap with a few cells; not part of the
+    /// engine's API.
+    #[doc(hidden)]
+    pub fn with_max_tracked_cells(mut self, max: usize) -> Self {
+        self.max_tracked_cells = max;
+        self
+    }
+
+    /// Segment one frame's tracked cells, at most `max_tracked_cells` of
+    /// them: the cap that bounds association's cost per generation. The
+    /// generation and the startup replay both segment here.
+    fn segment_tracked_cells(&self, grid: &Grid, scale: PixelScale) -> (Vec<CellBlob>, Vec<u32>) {
+        let (cells, labels, dropped) = segment_cells_physical_capped(
+            grid,
+            CELL_THRESHOLD_DBZ,
+            CELL_MIN_AREA_KM2,
+            scale,
+            self.max_tracked_cells,
+        );
+        if dropped > 0 {
+            let kept = cells.len();
+            if self.cell_cap_warned.swap(true, Ordering::Relaxed) {
+                tracing::debug!(collection = %self.collection_id, kept, dropped,
+                    "frame holds more cells than the tracking cap");
+            } else {
+                tracing::warn!(collection = %self.collection_id, kept, dropped,
+                    "frame holds more cells than the tracking cap of {}: tracking the \
+                     largest by exceedance volume, dropping the rest; logged once, \
+                     later frames at debug level", self.max_tracked_cells);
+            }
+        }
+        (cells, labels)
     }
 
     /// Attach a point-event source whose strikes are joined onto tracked
@@ -1111,8 +1155,7 @@ impl NowcastEngine {
             geom.width,
             geom.height,
         );
-        let (blobs, labels) =
-            segment_cells_physical(analysis_f32, CELL_THRESHOLD_DBZ, CELL_MIN_AREA_KM2, scale);
+        let (blobs, labels) = self.segment_tracked_cells(analysis_f32, scale);
         let prev_state = self.state.load();
         let prev_latest = prev_state.generations.iter().next_back();
         // On first generation reconstruct association history without producing
@@ -1437,8 +1480,7 @@ impl NowcastEngine {
                 }
             };
             let grid = frame_to_grid(&frame, geom.width as usize, geom.height as usize);
-            let (blobs, _) =
-                segment_cells_physical(&grid, CELL_THRESHOLD_DBZ, CELL_MIN_AREA_KM2, scale);
+            let (blobs, _) = self.segment_tracked_cells(&grid, scale);
             let dt = (time - at).num_seconds().max(1) as f32;
             let (next, next_coasts, _) = advance_tracks_coasting(
                 &tracks,
