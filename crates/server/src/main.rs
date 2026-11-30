@@ -966,10 +966,11 @@ async fn serve(cli: CliArgs) {
     // Each startup publish holds the lock: a collection still loading
     // publishes nothing after this.
     let _reload_guard = server_state.reload_lock.lock().await;
-    // The engines holding push-fed state (WIS2 CAP and BUFR) flush a state
-    // snapshot in `shutdown()`: a blocking encode and save each, under
-    // their own key through their own writer, sharing nothing but the
-    // store, whose saves are atomic per key. They run side by side on the
+    // The engines holding push-fed state (WIS2 CAP and BUFR) and the GRIB
+    // sources' catalogs (#1559) flush a state snapshot in `shutdown()`: a
+    // blocking encode and save each, under their own key through their own
+    // writer, sharing nothing but the store, whose saves are atomic per
+    // key. They run side by side on the
     // blocking pool, so the slowest flush, not the sum of them, is what the
     // container's stop timeout must cover (#1043). As before, nothing bounds
     // the wait but that timeout: a flush cut short keeps the previous
@@ -983,7 +984,7 @@ async fn serve(cli: CliArgs) {
             }
         )*};
     }
-    flush_state!(cap_engines, bufr_engines);
+    flush_state!(cap_engines, bufr_engines, grib_engines);
     // Signal every other polling loop to stop.
     macro_rules! signal_shutdown {
         ($($field:ident),* $(,)?) => {$(
@@ -995,7 +996,6 @@ async fn serve(cli: CliArgs) {
     signal_shutdown!(
         geotiff_engines,
         querydata_engines,
-        grib_engines,
         zarr_engines,
         satellite_engines,
         netcdf_engines,

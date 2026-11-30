@@ -4688,7 +4688,11 @@ fn load_collections_scoped(
                         }));
                         e
                     }
-                    None => match engine_grib::GribEngine::new(&collection.id, grib_config) {
+                    None => match engine_grib::GribEngine::new_with_state(
+                        &collection.id,
+                        grib_config,
+                        state_store(),
+                    ) {
                         Ok(e) => Arc::new(e),
                         Err(e) => {
                             tracing::error!(
@@ -16983,14 +16987,14 @@ colormap = "no_such_map"
         assert!(super::init_render_concurrency(Some(4)).is_err());
     }
 
-    /// #1000, #1002: `[server] state_dir` reaches the CAP and BUFR engines
-    /// `load_collections` builds — a WIS2 collection snapshots into it.
-    /// Runs in a child process: the state directory is process-global and
-    /// fixed at boot.
+    /// #1000, #1002, #1559: `[server] state_dir` reaches the CAP, BUFR and
+    /// GRIB engines `load_collections` builds — a WIS2 collection and a
+    /// GRIB catalog snapshot into it. Runs in a child process: the state
+    /// directory is process-global and fixed at boot.
     #[test]
-    fn state_dir_reaches_wis2_engines() {
+    fn state_dir_reaches_the_engines_that_snapshot() {
         const CHILD: &str = "MC_TEST_SERVER_STATE_DIR_CHILD";
-        const NAME: &str = "admin::tests::state_dir_reaches_wis2_engines";
+        const NAME: &str = "admin::tests::state_dir_reaches_the_engines_that_snapshot";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
@@ -17002,17 +17006,23 @@ colormap = "no_such_map"
         }
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("config.toml");
+        let grib_local = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/grib-local");
         std::fs::write(
             &config_path,
-            "[server]\nhost = \"127.0.0.1\"\nport = 8000\nstate_dir = \"var/state\"\n\
-             [[collections]]\nid = \"cap-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
-             engine_type = \"cap\"\napis = [\"features\"]\n\
-             [collections.cap]\n[collections.cap.wis2]\n\
-             topics = [\"cache/a/wis2/test/data/core/weather/advisories-warnings\"]\n\
-             [[collections]]\nid = \"obs-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
-             engine_type = \"bufr\"\napis = [\"edr\", \"features\"]\n\
-             [collections.bufr]\nretention = \"P36500D\"\n[collections.bufr.wis2]\n\
-             topics = [\"cache/a/wis2/test/data/core/weather/surface-based-observations/synop\"]\n",
+            format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\nstate_dir = \"var/state\"\n\
+                 [[collections]]\nid = \"cap-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"cap\"\napis = [\"features\"]\n\
+                 [collections.cap]\n[collections.cap.wis2]\n\
+                 topics = [\"cache/a/wis2/test/data/core/weather/advisories-warnings\"]\n\
+                 [[collections]]\nid = \"obs-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"bufr\"\napis = [\"edr\", \"features\"]\n\
+                 [collections.bufr]\nretention = \"P36500D\"\n[collections.bufr.wis2]\n\
+                 topics = [\"cache/a/wis2/test/data/core/weather/surface-based-observations/synop\"]\n\
+                 [[collections]]\nid = \"nwp\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"grib\"\napis = [\"edr\"]\n\
+                 [collections.grib]\ndata_path = \"{grib_local}\"\n",
+            ),
         )
         .unwrap();
         let (config, _) =
@@ -17076,6 +17086,25 @@ colormap = "no_such_map"
         let restored = load();
         assert_eq!(restored.bufr_engines[0].gauges(), (1, ingested));
         restored.bufr_engines[0].shutdown();
+
+        // A GRIB source's catalog, under `<state_dir>/nwp.grib.state`
+        // (gzip-compressed): its poll loop writes it after a scan, and its
+        // shutdown flushes it (#1559).
+        assert_eq!(result.grib_engines.len(), 1);
+        let file = dir.join("nwp.grib.state");
+        assert!(!file.exists(), "no poll has run");
+        result.grib_engines[0].shutdown();
+        assert!(std::fs::read(&file).unwrap().starts_with(&[0x1f, 0x8b]));
+        // The next build restores it and catalogues the same runs.
+        let extent = |engine: &engine_grib::GribEngine| {
+            ds_core::edr_engine::EdrEngine::get_temporal_extent(engine)
+        };
+        let again = load();
+        assert!(extent(&again.grib_engines[0]).is_some());
+        assert_eq!(
+            extent(&again.grib_engines[0]),
+            extent(&result.grib_engines[0])
+        );
     }
 
     /// #1036: a reload that rebuilds a WIS2 CAP or BUFR collection hands

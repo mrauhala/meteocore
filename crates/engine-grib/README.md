@@ -28,6 +28,22 @@ level type) exposes every parameter; each retained run is an EDR instance.
   sidecars are fetched eight at a time; the data file is the index path
   with `index_suffix` replaced by `data_suffix`, and files of one run and
   step are merged.
+- **Restarts.** With `[server] state_dir`, the catalog's index files are
+  kept in `<state_dir>/<collection id>.grib.state`: gzip-compressed JSON
+  of each file's listed size and last-modified time, run, step and
+  messages, about 1.2 MB for three runs of 290 ECMWF IFS index files. The
+  poll writes it at most every five minutes when the catalog changed, at
+  least hourly when it did not, and a graceful shutdown writes it once
+  more, so a redeploy keeps every index file read before it. After a
+  restart the first scan lists as
+  before and reads only the index files it lists new or with another size
+  or last-modified time: no GET for a file the snapshot holds, so a store
+  refusing GETs while a run publishes no longer leaves the collection
+  without runs. A file the store no longer lists is dropped. A missing,
+  corrupt or older-format snapshot, or one written under another store,
+  index format or `parameters` list, is logged at INFO and the scan reads
+  every index file, as without `state_dir`. The boot log gives the
+  snapshot's size and age and how long it took to decode.
 - **Metadata.** Each scan reads the headers of up to 32 messages, eight at
   a time, without unpacking values: the WMO triple, grid geometry and u/v
   frame give labels, units and the spatial extent.
@@ -195,7 +211,7 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). |
 | `level_types` | – | Non-empty list of `"single"`, `"pressure"`, `"model"`. |
 | `poll_interval_secs` | `600` | Poll cadence, > 0. |
-| `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a restart one more run is read and kept for 30 minutes, since a restart cannot tell whether the newest run still publishes. Unset keeps every run found. |
+| `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a restart one more run is listed and kept for 30 minutes, since a restart cannot tell whether the newest run still publishes; its index files are read unless the catalog snapshot holds them. Unset keeps every run found. |
 | `time_window` | none | ISO 8601 duration relative to the current time: `-PT12H` keeps steps valid in the last 12 h, `P5D` in the next 5 days. |
 | `grid_cache_mb` | `256` | Decoded-grid cache per source; `0` disables it. An EDR query over more fields than it holds reads around it; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `message_cache_mb` | `0` | Compressed-message cache per source; `0` disables it; `{ min, max }` leaves it to the memory plan within those bounds. |

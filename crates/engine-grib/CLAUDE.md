@@ -294,6 +294,56 @@ parameter and level type until the exact level is decoded. Keep this fallback
 indexed alongside the exact cache under one lock; never scan all cached levels
 on the request path. Single-level and legacy views require exact metadata.
 
+## Catalog snapshot (#1559)
+
+With `[server] state_dir`, a source keeps its catalog's index files in the
+server's state store under `<collection id>.grib` (`catalog_state.rs`),
+through `ds_core::state` only: the `Arc<dyn StateStore>` the server hands
+`GribEngine::new_with_state`, `collection_key`, and a `StateWriter` with
+`WRITE_POLICY` (a changed catalog at most every 5 min, an unchanged one
+hourly, failures warned every 15 min). Never a path, never a writer of its
+own. The poll loop writes it after each scan, on the poll runtime, and
+`shutdown()` flushes it whatever the policy says (the server runs it in
+`flush_state!`, beside CAP and BUFR); nothing on a request path writes.
+The flush takes the catalog last published and `known_indexes` under its
+lock for the encode only, never waiting for a scan in progress, so it is
+one encode and save (about 40 ms for three IFS runs). A crash reads again
+at most the index files of the polls since the last write.
+The revision is the catalog's `content_version` with the restored
+entries' generation, so a quiet catalog is not rewritten every poll.
+
+- **Restore replaces reads, never listings.** `build` decodes the snapshot
+  into `GribSource::restored` before the first scan; the scan lists as a
+  cold start does, and an index file listed at the size and last-modified
+  time the snapshot holds (`known_indexes` keeps each file's listed
+  version) is taken from it instead of read (`Restored::take`). One
+  listed with another version is read; one a full listing of its prefix
+  lacks is dropped (`forget_below`). Taken and read files merge in the
+  cold start's sorted order, so the catalog is the cold start's (pinned
+  by `a_restart_reads_no_index_file_the_snapshot_holds`, which compares
+  `content_version`). Entries below a prefix no scan listed stay for
+  `RESTORED_MEMORY` (two days) after the first scan and are written back,
+  so a restart during a store outage keeps the snapshot.
+- **What a snapshot holds**: per index file its path, listed size and
+  last-modified time, run, step and messages after the `parameters`
+  filter, derived from the catalog and `known_indexes` at write time; no
+  copy of the entries is kept in memory. A snapshot is rejected whole,
+  logged at INFO, never a load error, when its format, version,
+  collection or source settings (`SourceRepr`: store, index format and
+  suffixes, `parameters`) differ, or it is malformed: the first scan then
+  reads every index file. Bump `VERSION` on any non-additive change.
+- **Not in it**: `evicted_indexes` (#1567), the publication state (#1562),
+  the settled prefixes and the deferred reads (#1530). A restart rebuilds
+  them as a cold start does: it still lists, reads and keeps one run more
+  than `max_runs` for the grace when the snapshot lacks that run, and a
+  fixed-prefix source reads its evicted runs' index files once more
+  (`a_restart_reads_the_runs_max_runs_evicted_once`). Persisting the
+  evicted memory would make a restart skip older runs even when the runs
+  kept have left the store.
+- Size: three runs of 290 ECMWF index files of 164 messages are 1.2 MB
+  gzipped (the format notes in `catalog_state.rs`;
+  `snapshot_size_of_an_ecmwf_run`, `--ignored --nocapture`).
+
 ## v1 limitations (GFS)
 
 - Only regular lat/lon grids (Template 0) — gaussian-grid products
