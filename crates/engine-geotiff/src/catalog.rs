@@ -530,6 +530,21 @@ const SCAN_READ_BATCH: usize = 32;
 /// A prefix whose LIST failed during [`scan_remote`], with the error.
 pub type FailedPrefix = (ObjectPath, DataServerError);
 
+/// What [`scan_remote`] found.
+#[derive(Debug)]
+pub struct RemoteCatalogScan {
+    /// The files it catalogued.
+    pub catalog: Catalog,
+    /// The prefixes whose LIST failed. Whether that fails the scan is the
+    /// caller's call.
+    pub failed: Vec<FailedPrefix>,
+    /// Files the listing kept that `catalog` leaves out: their metadata read
+    /// failed, did not finish within the read budget, or did not parse. A
+    /// poll that catalogued nothing because of them failed, rather than
+    /// found the source empty (#1584).
+    pub unread: usize,
+}
+
 /// Scan a remote object store's prefixes for GeoTIFF files matching a
 /// filename pattern.
 ///
@@ -553,14 +568,14 @@ pub type FailedPrefix = (ObjectPath, DataServerError);
 /// or, without one, the same `Last-Modified`, where the store lists them.
 /// Any other version is a new object and is read again (#1055).
 ///
-/// Returns the catalog and the prefixes whose LIST failed; whether a
-/// failure fails the scan is the caller's call.
+/// Returns the catalog, the prefixes whose LIST failed and how many listed
+/// files it could not catalogue ([`RemoteCatalogScan`]).
 pub fn scan_remote(
     store: &ds_storage::DataStore,
     prefixes: &[ObjectPath],
     spec: &ScanSpec<'_>,
     existing: &HashMap<&Path, &FileEntry>,
-) -> Result<(Catalog, Vec<FailedPrefix>), DataServerError> {
+) -> Result<RemoteCatalogScan, DataServerError> {
     scan_remote_within(
         store,
         prefixes,
@@ -583,7 +598,7 @@ pub(crate) fn scan_remote_within(
     spec: &ScanSpec<'_>,
     existing: &HashMap<&Path, &FileEntry>,
     read_budget: std::time::Duration,
-) -> Result<(Catalog, Vec<FailedPrefix>), DataServerError> {
+) -> Result<RemoteCatalogScan, DataServerError> {
     let collection_id = spec.label;
     let spec = ScanSpec {
         max_size: Some(MAX_REMOTE_FILE_SIZE),
@@ -622,10 +637,13 @@ pub(crate) fn scan_remote_within(
         }
     }
 
-    Ok((
-        load_remote(store, files, existing, collection_id, read_budget),
+    let kept = files.len();
+    let catalog = load_remote(store, files, existing, collection_id, read_budget);
+    Ok(RemoteCatalogScan {
+        unread: kept.saturating_sub(catalog.entries.len()),
+        catalog,
         failed,
-    ))
+    })
 }
 
 /// Build the catalog of the files a remote scan kept, reading each new

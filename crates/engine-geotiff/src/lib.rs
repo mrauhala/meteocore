@@ -20,6 +20,8 @@ mod map_read;
 #[cfg(test)]
 mod map_read_tests;
 mod parse;
+#[cfg(test)]
+mod poll_backoff_tests;
 mod prewarm;
 #[cfg(test)]
 mod prewarm_tests;
@@ -264,8 +266,18 @@ pub struct GeoTiffEngine {
     override_offset: Option<f64>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
-    /// Consecutive poll failures/empty results (for escalating warnings).
+    /// Consecutive failed polls: a scan that failed, or that found no file
+    /// where the catalog held some because a LIST or a metadata read failed
+    /// ([`PollScan::faulted`]). Each backs the next poll off
+    /// ([`poll_delay`]). A poll that stores a catalog, or lists no file
+    /// without a failure, ends the run.
     consecutive_poll_failures: AtomicU32,
+    /// Polls that listed no file where the catalog held some, since a poll
+    /// last stored a catalog. Each keeps the catalog and the interval: a
+    /// source that publishes late is caught up with on the next poll
+    /// (#1584). The run is logged as often as a backed-off one
+    /// ([`empty_poll_line`]).
+    consecutive_empty_polls: AtomicU32,
     /// Tracks STAC entries currently being loaded to prevent concurrent loads.
     loading_in_flight: InFlightLoads,
     /// Circuit breaker: consecutive STAC API failures.
@@ -452,6 +464,52 @@ const PREWARM_MAX_FRAMES: usize = 4;
 /// delays the next catalog poll by at most this. Unfinished reads are left
 /// to the request path.
 const PREWARM_BUDGET: Duration = Duration::from_secs(60);
+
+/// The most a run of failed polls stretches the poll interval: each failure
+/// doubles the wait, 2×, 4×, 8×, then this.
+const MAX_POLL_BACKOFF: u32 = 16;
+
+/// From this line of a run of failed or empty polls on, a poll logs an
+/// ERROR rather than a WARN.
+const POLL_LINES_BEFORE_ERROR: u32 = 10;
+
+/// The wait before the next poll after `failures` consecutive failed polls:
+/// `interval`, doubled per failure up to [`MAX_POLL_BACKOFF`] times. A poll
+/// that lists no file is no failure (#1584).
+fn poll_delay(interval: Duration, failures: u32) -> Duration {
+    interval * (1 << failures.min(MAX_POLL_BACKOFF.ilog2()))
+}
+
+/// The line of a run of empty polls that its `n`th poll logs, if any
+/// (#1584). Empty polls keep the interval, so the run logs on the polls a
+/// backed-off run makes, as often as before: the 1st, 3rd, 7th and 15th,
+/// then every [`MAX_POLL_BACKOFF`]th. The 10th line is the 111th poll, as
+/// the 10th backed-off poll came 110 intervals after the first.
+fn empty_poll_line(n: u32) -> Option<u32> {
+    if n == 0 {
+        return None;
+    }
+    let next = n.checked_add(1)?;
+    if next <= MAX_POLL_BACKOFF {
+        return next.is_power_of_two().then(|| next.ilog2());
+    }
+    (next % MAX_POLL_BACKOFF == 0)
+        .then(|| MAX_POLL_BACKOFF.ilog2() + (next - MAX_POLL_BACKOFF) / MAX_POLL_BACKOFF)
+}
+
+/// A poll's scan: the catalog it built, and whether a LIST or a metadata
+/// read failed on the way.
+struct PollScan {
+    catalog: Catalog,
+    /// A prefix LIST failed, or the listing kept a file the catalog leaves
+    /// out because its metadata read failed, ran out of time or did not
+    /// parse ([`catalog::RemoteCatalogScan`]). A scan that then catalogued
+    /// nothing where the catalog held files failed, rather than found the
+    /// source empty (#1584). A local directory's scan fails when the
+    /// directory cannot be read and is never faulted, nor is a STAC poll,
+    /// which only adds to the catalog.
+    faulted: bool,
+}
 
 /// Circuit breaker threshold: number of consecutive failures before opening.
 ///
@@ -1112,6 +1170,7 @@ impl GeoTiffEngine {
             override_offset: config.offset,
             shutdown: Shutdown::new(),
             consecutive_poll_failures: AtomicU32::new(0),
+            consecutive_empty_polls: AtomicU32::new(0),
             loading_in_flight: InFlightLoads::new(),
             stac_consecutive_failures: AtomicU32::new(0),
             stac_last_attempt: Mutex::new(None),
@@ -1172,7 +1231,7 @@ impl GeoTiffEngine {
             }
         } else {
             let empty = Catalog::empty();
-            let initial_catalog = engine.do_scan(&empty)?;
+            let initial_catalog = engine.do_scan(&empty)?.catalog;
             let file_count = initial_catalog.entries.len();
             let total_bytes: u64 = initial_catalog.entries.values().map(|e| e.file_size).sum();
             engine.catalog.store(Arc::new(initial_catalog));
@@ -1265,7 +1324,7 @@ impl GeoTiffEngine {
     /// Perform a scan appropriate to the store mode.
     /// Applies max_files limit if configured.
     /// `current` is the previous catalog, used to reuse metadata for unchanged files.
-    fn do_scan(&self, current: &Catalog) -> Result<Catalog, DataServerError> {
+    fn do_scan(&self, current: &Catalog) -> Result<PollScan, DataServerError> {
         // Build path-based index from current catalog (references only, no
         // cloning), and the entries removed as gone: a key still listed as
         // the same version reuses one rather than reading its header, and the
@@ -1279,6 +1338,8 @@ impl GeoTiffEngine {
         // Whether the scan listed the whole source window, so that a gone
         // object it did not list again is no longer named by the listing.
         let mut complete = true;
+        // Whether a LIST or a metadata read failed on the way (#1584).
+        let mut faulted = false;
 
         let mut catalog = match &self.store_mode {
             StoreMode::Local { directory, pending } => {
@@ -1305,13 +1366,14 @@ impl GeoTiffEngine {
                     max_files: self.max_files,
                     ..self.scan_spec()?
                 };
-                let (catalog, mut failed) =
+                let mut scan =
                     scan_remote(store, std::slice::from_ref(prefix), &spec, &path_index)?;
                 // The one prefix failing to list is the scan failing.
-                if let Some((_, e)) = failed.pop() {
+                if let Some((_, e)) = scan.failed.pop() {
                     return Err(e);
                 }
-                catalog
+                faulted = scan.unread > 0;
+                scan.catalog
             }
             StoreMode::RemoteDynamic {
                 store,
@@ -1339,8 +1401,13 @@ impl GeoTiffEngine {
                     time_filter,
                     ..self.scan_spec()?
                 };
-                let (catalog, failed) = scan_remote(store, &prefixes, &spec, &path_index)?;
+                let catalog::RemoteCatalogScan {
+                    catalog,
+                    failed,
+                    unread,
+                } = scan_remote(store, &prefixes, &spec, &path_index)?;
                 complete = failed.is_empty();
+                faulted = !complete || unread > 0;
                 if !failed.is_empty() {
                     tracing::warn!(
                         "[{}] {}/{} prefix scan(s) failed: {}",
@@ -1386,7 +1453,7 @@ impl GeoTiffEngine {
             catalog.trim_to_latest(max);
         }
 
-        Ok(catalog)
+        Ok(PollScan { catalog, faulted })
     }
 
     /// Fetch GeoTIFF metadata for a STAC asset: the one loader behind the
@@ -2076,14 +2143,29 @@ impl GeoTiffEngine {
     ///
     /// On consecutive failures, the poll interval backs off exponentially
     /// (2×, 4×, 8×, up to 16× the base interval) to avoid hammering a
-    /// failing remote. Resets to base interval on first success.
+    /// failing remote. Resets to base interval on first success. A failure
+    /// is a LIST or a read that failed ([`PollScan::faulted`]): a listing
+    /// with no file in it keeps the interval, so a source that publishes
+    /// late is caught up with on the next poll (#1584).
     ///
     /// A STAC engine's constructor read only the collection extent, so this
     /// loop's first poll is its startup scan (#1409): it runs before the
     /// first sleep, as other sources scan at construction, and nothing waits
     /// on it. A failure counts like any poll's.
     pub async fn poll_loop(&self) {
-        let base = self.poll_interval;
+        let shutdown = &self.shutdown;
+        self.poll_loop_with(move |delay| shutdown.sleep(delay))
+            .await;
+    }
+
+    /// [`poll_loop`](Self::poll_loop), waiting each delay out with `sleep`,
+    /// whose `false` ends the loop: the shutdown's interruptible sleep, or a
+    /// test's that records the delays.
+    async fn poll_loop_with<F, S>(&self, mut sleep: F)
+    where
+        F: FnMut(Duration) -> S,
+        S: std::future::Future<Output = bool>,
+    {
         if matches!(self.store_mode, StoreMode::RemoteStac { .. }) {
             if !self.shutdown.is_shutdown() {
                 self.poll_cycle().await;
@@ -2096,14 +2178,9 @@ impl GeoTiffEngine {
 
         loop {
             let failures = self.consecutive_poll_failures.load(Ordering::Relaxed);
-            let backoff_multiplier = if failures == 0 {
-                1
-            } else {
-                (1u32 << failures.min(4)).min(16) // 2, 4, 8, 16 cap
-            };
             // Per-iteration delay (backoff), so an interruptible sleep rather
             // than the fixed-cadence ticker the other engines use.
-            if !self.shutdown.sleep(base * backoff_multiplier).await {
+            if !sleep(poll_delay(self.poll_interval, failures)).await {
                 break;
             }
             self.poll_cycle().await;
@@ -2266,13 +2343,13 @@ impl GeoTiffEngine {
     fn poll_once(&self) {
         let current = self.catalog.load();
         match self.do_scan(&current) {
-            Ok(new_catalog) => self.install_scan(&current, new_catalog),
+            Ok(scan) => self.install_scan(&current, scan),
             Err(e) => {
                 let failures = self
                     .consecutive_poll_failures
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                if failures >= 10 {
+                if failures >= POLL_LINES_BEFORE_ERROR {
                     tracing::error!(
                         "[{}] Scan failed for {} consecutive cycles: {e}. Serving stale data.",
                         self.collection_id,
@@ -2289,11 +2366,18 @@ impl GeoTiffEngine {
         }
     }
 
-    /// Store `new_catalog`, the catalog a poll's scan built over `current`:
-    /// unless it found no file where `current` held some, which keeps
-    /// `current` and counts a failure. Moves `content_version` for the
-    /// timesteps it finds republished (#1055) after the store.
-    fn install_scan(&self, current: &Catalog, mut new_catalog: Catalog) {
+    /// Store the catalog a poll's scan built over `current`: unless it found
+    /// no file where `current` held some, which keeps `current`. That counts
+    /// a failure, which backs the next poll off, only when a LIST or a read
+    /// failed on the way; a listing with no file in it is an empty poll,
+    /// after which the next comes at the interval (#1584). Moves
+    /// `content_version` for the timesteps it finds republished (#1055)
+    /// after the store.
+    fn install_scan(&self, current: &Catalog, scan: PollScan) {
+        let PollScan {
+            catalog: mut new_catalog,
+            faulted,
+        } = scan;
         let old_count = current.entries.len();
 
         // A load that finished during the scan stays loaded, for the same
@@ -2304,31 +2388,25 @@ impl GeoTiffEngine {
         let total_bytes: u64 = new_catalog.entries.values().map(|e| e.file_size).sum();
 
         if count == 0 && old_count > 0 {
-            let failures = self
-                .consecutive_poll_failures
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-            if failures >= 10 {
-                tracing::error!(
-                    "[{}] Poll returned 0 files for {} consecutive cycles (was {}). \
-                     Data source may be permanently unavailable. Serving stale data.",
-                    self.collection_id,
-                    failures,
-                    old_count
-                );
+            if faulted {
+                let failures = self
+                    .consecutive_poll_failures
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.log_kept_catalog(old_count, failures, failures, true);
             } else {
-                tracing::warn!(
-                    "[{}] Poll returned 0 files (was {}, {} consecutive). \
-                     Keeping old catalog. Check data source connectivity and filename pattern.",
-                    self.collection_id,
-                    old_count,
-                    failures
-                );
+                // The source answered: no back-off.
+                self.consecutive_poll_failures.store(0, Ordering::Relaxed);
+                let empty = self.consecutive_empty_polls.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(line) = empty_poll_line(empty) {
+                    self.log_kept_catalog(old_count, empty, line, false);
+                }
             }
             return;
         }
 
         self.consecutive_poll_failures.store(0, Ordering::Relaxed);
+        self.consecutive_empty_polls.store(0, Ordering::Relaxed);
         let republished = new_catalog.republished_since(current);
         self.catalog.store(Arc::new(new_catalog));
         self.note_republished(&republished);
@@ -2352,6 +2430,35 @@ impl GeoTiffEngine {
             hits,
             misses
         );
+    }
+
+    /// Log a poll that found no file and kept the catalog's `old_count`
+    /// files: the `consecutive`th of its run, logged as the run's `line`th
+    /// line, an ERROR from the [`POLL_LINES_BEFORE_ERROR`]th.
+    fn log_kept_catalog(&self, old_count: usize, consecutive: u32, line: u32, faulted: bool) {
+        // A clean listing that found nothing is a source that has not
+        // published, not a connection fault.
+        let hint = if faulted {
+            "Check data source connectivity and filename pattern."
+        } else {
+            "The listing succeeded: the source has published nothing in the time window."
+        };
+        if line >= POLL_LINES_BEFORE_ERROR {
+            tracing::error!(
+                "[{}] Poll returned 0 files for {} consecutive cycles (was {}). \
+                 Data source may be permanently unavailable. Serving stale data.",
+                self.collection_id,
+                consecutive,
+                old_count
+            );
+        } else {
+            tracing::warn!(
+                "[{}] Poll returned 0 files (was {}, {} consecutive). Keeping old catalog. {hint}",
+                self.collection_id,
+                old_count,
+                consecutive
+            );
+        }
     }
 }
 
@@ -4068,7 +4175,9 @@ mod tests {
         let prefixes = ["2026/03/24", "2026/03/25"].map(ds_storage::object_store::path::Path::from);
 
         let matcher = template_matcher("radar_%Y%m%dT%H%MZ.tif");
-        let (catalog, failed) = catalog::scan_remote(
+        let catalog::RemoteCatalogScan {
+            catalog, failed, ..
+        } = catalog::scan_remote(
             &store,
             &prefixes,
             &ScanSpec::new(&matcher, "radar"),
@@ -4180,8 +4289,9 @@ mod tests {
             ..ScanSpec::new(&matcher, "radar")
         };
         let prefixes = [ds_storage::object_store::path::Path::from("d")];
-        let (catalog, failed) =
-            catalog::scan_remote(&store, &prefixes, &spec, &HashMap::new()).unwrap();
+        let catalog::RemoteCatalogScan {
+            catalog, failed, ..
+        } = catalog::scan_remote(&store, &prefixes, &spec, &HashMap::new()).unwrap();
         assert!(failed.is_empty());
         assert_eq!(finished_files(&catalog), expected_finished_files());
     }

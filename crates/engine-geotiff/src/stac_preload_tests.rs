@@ -2011,7 +2011,13 @@ async fn a_stac_item_republished_under_its_timestep_loads_afresh() {
     let current = republished.catalog.load_full();
     let mut scanned = (*current).clone();
     scanned.entries.insert(time, stub("new.tif", &new_file));
-    republished.install_scan(&current, scanned);
+    republished.install_scan(
+        &current,
+        PollScan {
+            catalog: scanned,
+            faulted: false,
+        },
+    );
     assert!(
         !republished.is_metadata_loaded(&time),
         "the new item is not given the old item's header"
