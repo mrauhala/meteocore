@@ -288,6 +288,12 @@ declaration and licence files.
   crate's declared licence covers only its Rust code. blosc-src ships no
   licence files, so `third-party/c-blosc.txt` holds C-Blosc's, copied from
   the release blosc-src bundles; the script fails when that release changes.
+- `third-party/libaec-sys` is crates.io's libaec-sys kept in the repository
+  to build libaec 1.1.8, put in its place by the root `[patch.crates-io]`;
+  not a workspace member, it keeps its own licence. A path crate has no
+  `source`, so cargo-about's lists and `bundled_licences` leave it out: the
+  script's section 4 names its licences and libaec's, as for ds-bufr. Its
+  README holds the provenance and the update steps.
 
 ### CodeQL scanning
 

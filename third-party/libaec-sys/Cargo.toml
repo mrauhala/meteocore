@@ -1,0 +1,23 @@
+[package]
+name = "libaec-sys"
+# crates.io's libaec-sys 0.1.3, building libaec 1.1.8 in place of the 1.1.4
+# it bundles; README.md says where each part comes from and how to update
+# it. The root manifest's `[patch.crates-io]` puts this crate in place of
+# crates.io's, so engine-grib and `grib` link the same libaec. The build
+# metadata names the libaec it builds; version requirements ignore it.
+version = "0.1.3+libaec-1.1.8"
+authors = ["Noritada Kobayashi <noritada.kobayashi@gmail.com>"]
+edition = "2021"
+# The crate's own licence as upstream declares it, kept like crates/ds-bufr's.
+# libaec's own is libaec-1.1.8/LICENSE.txt.
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/noritada/aecoder-rs"
+homepage = "https://github.com/noritada/aecoder-rs"
+description = "Low-level bindings to Adaptive Entropy Coding library (libaec)."
+categories = ["compression", "external-ffi-bindings", "science"]
+keywords = ["libaec", "aec", "ccsds"]
+
+[build-dependencies]
+bindgen = "0.70.1"
+cmake = "0.1.51"

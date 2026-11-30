@@ -71,6 +71,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `cook` and `build` so the cooked dep cache matches the final build.
 ARG CARGO_FEATURES="icechunk"
 COPY --from=planner /build/recipe.json recipe.json
+# The root manifest's `[patch.crates-io]` puts third-party/libaec-sys, which
+# builds libaec from the sources it holds, in place of crates.io's
+# libaec-sys. The recipe holds no sources, and `grib`, cooked here, compiles
+# against that crate, so it is copied in whole first.
+COPY third-party/libaec-sys third-party/libaec-sys
 # `--locked`: build strictly against the committed Cargo.lock (matches the
 # release build) — important now that the default feature set pulls rev-pinned
 # `[patch.crates-io]` git forks; no silent re-resolution in the shipped image.
@@ -106,8 +111,10 @@ RUN cargo build --release --locked -p server \
 # each image platform: the stage runs once, natively, on the build platform
 # rather than under emulation, in parallel with the builder.
 #
-# Only the last two lines see the sources. The pinned tool installs cache
-# until their lines or the base image change. The crates of every release
+# Only the last two lines see the sources, and before them
+# third-party/libaec-sys, the `[patch.crates-io]` crate that `cargo fetch`
+# reads (see the builder). The pinned tool installs cache until their lines
+# or the base image change. The crates of every release
 # target are fetched into the image from the planner's recipe.json, the
 # manifests and Cargo.lock that `cargo chef cook --no-build` lays out as a
 # skeleton without compiling, so that layer caches like the builder's cook
@@ -118,6 +125,7 @@ WORKDIR /build
 RUN cargo install cargo-chef --locked --version 0.1.71
 RUN cargo install cargo-about --locked --version 0.9.2 --features cli
 COPY --from=planner /build/recipe.json recipe.json
+COPY third-party/libaec-sys third-party/libaec-sys
 RUN cargo chef cook --no-build --recipe-path recipe.json && cargo fetch --locked
 COPY . .
 RUN scripts/third_party_notices.sh THIRD-PARTY-NOTICES.txt

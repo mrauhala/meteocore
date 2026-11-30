@@ -1,18 +1,19 @@
 //! The crate's only `unsafe`: a safe wrapper over the libaec decoder that
-//! the `grib` crate links (`libaec-sys` 0.1.3, vendoring libaec 1.1.4), for
-//! the two things `grib` does not expose (#1300): the bit offset at which
-//! each reference sample interval (RSI) starts, recorded during a decode,
-//! and a decode that starts at one of them.
+//! the `grib` crate links (`libaec-sys`, building libaec 1.1.8 from
+//! `third-party/libaec-sys`), for the two things `grib` does not expose
+//! (#1300): the bit offset at which each reference sample interval (RSI)
+//! starts, recorded during a decode, and a decode that starts at one of
+//! them.
 //!
 //! Every parameter, length and offset is checked here before libaec sees
 //! it, and `avail_in` / `avail_out` bound libaec to the input and output
 //! slices. Failures are [`AecError`] values, never panics.
 //!
-//! libaec's own `aec_decode_range` is not used: when the input ends before
-//! the requested samples it copies them from an uninitialized buffer
-//! without reporting it, and it leaks that buffer on errors. [`decode_rsi`]
-//! does the same seek and decode on a caller-owned buffer and checks that
-//! every requested byte was written.
+//! libaec's own `aec_decode_range` is not used: it allocates a buffer per
+//! call, and before libaec 1.1.8 it copied samples the input did not reach
+//! from that buffer uninitialized, without reporting it, and leaked the
+//! buffer on errors. [`decode_rsi`] does the same seek and decode on a
+//! caller-owned buffer and checks that every requested byte was written.
 
 use std::marker::PhantomData;
 
