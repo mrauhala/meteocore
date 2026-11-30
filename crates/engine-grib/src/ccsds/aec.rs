@@ -45,11 +45,23 @@ pub(crate) enum AecError {
 
 impl Params {
     /// Whether libaec can decode these parameters, and an RSI's start can be
-    /// sought: a block size of 8, 16, 32 or 64 samples (libaec's decoder does
-    /// not check it, and a zero would loop), an RSI of 1 to 4096 blocks,
-    /// 1 to 32 bits, and no `AEC_PAD_RSI`, whose recorded offsets point
-    /// before the padding rather than at the next RSI.
+    /// sought: [`Self::check_coding`], and no `AEC_PAD_RSI`, whose recorded
+    /// offsets point before the padding rather than at the next RSI.
     pub(crate) fn check(&self) -> Result<(), AecError> {
+        self.check_coding()?;
+        if self.flags & sys::AEC_PAD_RSI != 0 {
+            return Err(AecError::Params("padded RSIs"));
+        }
+        Ok(())
+    }
+
+    /// Whether these are parameters libaec's encoder produces, which its
+    /// decoder takes on trust: 1 to 32 bits, a block size of 8, 16, 32 or
+    /// 64 samples (the decoder does not check it, and a zero would loop),
+    /// an RSI of 1 to 4096 blocks, and `AEC_RESTRICTED` only up to 4 bits,
+    /// as the decoder requires. The full decode checks these too
+    /// ([`crate::ccsds::check_coding`]).
+    pub(crate) fn check_coding(&self) -> Result<(), AecError> {
         if !(1..=32).contains(&self.bits_per_sample) {
             return Err(AecError::Params("bits per sample outside 1..=32"));
         }
@@ -61,10 +73,17 @@ impl Params {
                 "reference sample interval outside 1..=4096",
             ));
         }
-        if self.flags & sys::AEC_PAD_RSI != 0 {
-            return Err(AecError::Params("padded RSIs"));
+        if self.flags & sys::AEC_RESTRICTED != 0 && (5..=8).contains(&self.bits_per_sample) {
+            return Err(AecError::Params("restricted coding of 5 to 8 bits"));
         }
         Ok(())
+    }
+
+    /// Whether libaec writes each sample in as many bytes as `grib` reads
+    /// it from, `ceil(bits / 8)`: not 17 to 24 bits without
+    /// `AEC_DATA_3BYTE`, which libaec writes in 4.
+    pub(crate) fn writes_grib_width(&self) -> bool {
+        self.bytes_per_sample() == (self.bits_per_sample as usize).div_ceil(8)
     }
 
     /// Bytes libaec writes per sample: 1, 2, 3 (up to 24 bits with

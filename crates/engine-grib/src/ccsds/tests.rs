@@ -453,12 +453,96 @@ fn invalid_coding_parameters_are_errors() {
             rsi: 4097,
             flags: 14,
         },
+        Params {
+            bits_per_sample: 6,
+            block_size: 32,
+            rsi: 128,
+            flags: 16 | 8,
+        },
     ] {
         assert!(matches!(params.check(), Err(AecError::Params(_))));
         let mut out = [0; 8];
         assert!(aec::decode_rsi(&params, &[0; 64], 0, &mut out).is_err());
         let indexed = aec::decode_indexed(&params, &[0; 64], 4, 4, |_, _| Ok::<_, AecError>(()));
         assert!(indexed.is_err());
+    }
+}
+
+/// The full decode checks the coding `grib` hands libaec as the point
+/// reads do (`Params::check_coding`), and that libaec writes samples as
+/// wide as `grib` reads them: Section 5 edited to a block size, RSI or
+/// restricted coding libaec's encoder never writes, or to 20-bit samples
+/// libaec would write in 4 bytes, is refused before `grib`'s decoder runs.
+#[test]
+fn the_full_decode_checks_the_coding_before_libaec() {
+    let raw: Vec<u32> = (0..360 * 181).map(|n| n % 1000).collect();
+    let message = Ccsds::global().message(&raw);
+    // Section 5 starts at 143: bits at octet 20, flags 22, block 23, RSI
+    // 24-25. The fixture's flags are 14: MSB, preprocessed, 3-byte samples.
+    let s5 = 143;
+    assert_eq!(message[s5 + 4], 5);
+    let param = "ccsds-coding";
+    let runs = crate::reader::decoder_runs(param);
+    assert_eq!(
+        decode_message(&message, param).unwrap().values.len(),
+        360 * 181
+    );
+    assert_eq!(crate::reader::decoder_runs(param), runs + 1);
+    for (case, edits, reason) in [
+        (
+            "block size 0",
+            &[(22, 0)][..],
+            "block size not 8, 16, 32 or 64",
+        ),
+        (
+            "an odd block size",
+            &[(22, 7)],
+            "block size not 8, 16, 32 or 64",
+        ),
+        (
+            "block size 128",
+            &[(22, 128)],
+            "block size not 8, 16, 32 or 64",
+        ),
+        ("RSI 0", &[(23, 0), (24, 0)], "reference sample interval"),
+        (
+            "RSI 4097",
+            &[(23, 0x10), (24, 0x01)],
+            "reference sample interval",
+        ),
+        (
+            "RSI 65535",
+            &[(23, 0xff), (24, 0xff)],
+            "reference sample interval",
+        ),
+        (
+            "restricted 6-bit coding",
+            &[(19, 6), (21, 14 | 16)],
+            "restricted coding",
+        ),
+        (
+            "20 bits in 4 bytes",
+            &[(19, 20), (21, 14 & !2)],
+            "wider than grib reads",
+        ),
+    ] {
+        let mut bytes = message.clone();
+        for &(octet, value) in edits {
+            bytes[s5 + octet] = value;
+        }
+        let runs = crate::reader::decoder_runs(param);
+        let error = decode_message(&bytes, param).unwrap_err().to_string();
+        assert!(
+            error.contains("Invalid GRIB2 data section for ccsds-coding") && error.contains(reason),
+            "{case}: {error}"
+        );
+        assert_eq!(
+            crate::reader::decoder_runs(param),
+            runs,
+            "{case}: the decoder ran"
+        );
+        // The point reads refuse it as well.
+        assert!(Header::parse(&bytes).is_err(), "{case}");
     }
 }
 

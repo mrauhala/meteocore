@@ -283,6 +283,36 @@ pub fn constant_message(
     bytes
 }
 
+/// [`message`]'s 2 × 2 grid in run-length packing (data representation
+/// template 5.200): `bits` per packed value, levels up to `max_val` in use,
+/// `levels` the representative value of each level from 1 on (decimal
+/// scale 0), and Section 7 holding `payload`.
+pub fn run_length_message(bits: u8, max_val: u16, levels: &[u16], payload: &[u8]) -> Vec<u8> {
+    let mut bytes = message(0, 0.0, [0; 4], 103, 2);
+    // Sections 0 to 4 end where Section 5 starts, at 143.
+    bytes.truncate(143);
+    let mut s5 = section(5, 17 + 2 * levels.len());
+    u32_at(&mut s5, 5, 4);
+    s5[9..11].copy_from_slice(&200u16.to_be_bytes());
+    s5[11] = bits;
+    s5[12..14].copy_from_slice(&max_val.to_be_bytes());
+    s5[14..16].copy_from_slice(&(levels.len() as u16).to_be_bytes());
+    for (i, level) in levels.iter().enumerate() {
+        s5[17 + 2 * i..19 + 2 * i].copy_from_slice(&level.to_be_bytes());
+    }
+    let mut s6 = section(6, 6);
+    s6[5] = 255; // no bitmap
+    let mut s7 = section(7, 5 + payload.len());
+    s7[5..].copy_from_slice(payload);
+    for part in [s5, s6, s7] {
+        bytes.extend(part);
+    }
+    bytes.extend(b"7777");
+    let length = bytes.len() as u64;
+    bytes[8..16].copy_from_slice(&length.to_be_bytes());
+    bytes
+}
+
 /// A GRIB2 2-byte sign-and-magnitude integer.
 fn signed(v: i16) -> [u8; 2] {
     let magnitude = v.unsigned_abs();

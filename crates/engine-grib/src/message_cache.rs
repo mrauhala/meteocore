@@ -545,19 +545,35 @@ impl MessageCache {
         }
     }
 
+    /// [`Self::read_with`] decoding with [`reader::decode_message`], which
+    /// remembers no failure.
+    #[cfg(test)]
     pub fn read(
         &self,
         store: &DataStore,
         path: &Path,
         entry: &MessageEntry,
     ) -> Result<DecodedGrid, DataServerError> {
-        let (bytes, decoded) = self.get_with(store, path, entry, false, |bytes| {
+        self.read_with(store, path, entry, |bytes| {
             reader::decode_message(bytes, &entry.param)
-        })?;
+        })
+    }
+
+    /// The message's decoded grid: its bytes through [`Self::get_with`],
+    /// decoded with `decode` (the source's
+    /// [`reader::Undecodable::decode`]), once on a cold fill.
+    pub(crate) fn read_with(
+        &self,
+        store: &DataStore,
+        path: &Path,
+        entry: &MessageEntry,
+        decode: impl Fn(&[u8]) -> Result<DecodedGrid, DataServerError>,
+    ) -> Result<DecodedGrid, DataServerError> {
+        let (bytes, decoded) = self.get_with(store, path, entry, false, &decode)?;
         let grid = match decoded {
             Some(grid) => grid, // reuse the validating decode on a cold fill
             None => {
-                let grid = reader::decode_message(&bytes, &entry.param);
+                let grid = decode(&bytes);
                 if self.read_ahead.tracking() {
                     self.decoded(&MessageKey::new(path.as_ref(), entry), &grid);
                 }

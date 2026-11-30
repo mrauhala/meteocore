@@ -382,7 +382,12 @@ on the request path. Single-level and legacy views require exact metadata.
   admit bytes only after decoding succeeds, or, for a CCSDS point read, after
   the index build (through the query's points, #1337) or RSI decode succeeds
   (#1300). Reuse that cold decode;
-  failed reads, invalid payloads and expired fills must remain retryable.
+  failed reads, invalid payloads and expired fills must remain retryable
+  (#749, #757: a payload replaced in place, corrupt or cut short at first,
+  decodes on a later read). A payload whose full decode failed is retried
+  after `reader::UNDECODABLE_RETRY_AFTER` (10 minutes, the default poll
+  interval): until then `reader::Undecodable` (see "What `grib` takes on
+  trust" below) answers its error again with no fetch or decode.
 - The cache is one shard (`new_single_shard_with_hot_allocation`): a
   position query plans residency with `holds(messages, bytes)` (#1301),
   which counts each message's key and node overhead, not only its indexed
@@ -769,7 +774,9 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   fields of that run take `fetch_grid_by_entry` directly. `Invalid` (libaec
   error, short payload, offsets that do not match) also decodes in full from
   the same bytes, without marking: the full path's outcome, which may
-  succeed (`grib` zero-fills a short payload). Deadlines stay fatal.
+  succeed (`grib` zero-fills a short payload). Deadlines stay fatal. Both
+  fallbacks decode through the source's `reader::Undecodable`, as the full
+  path does.
 - Skipped when the plan would `Insert` into a grid cache and there is no
   message cache: the kept grid serves repeats with no request.
 - Bytes come from `MessageCache::get_with` (admitted once the index build,
@@ -899,14 +906,58 @@ names. Run selection then prefers runs by the canonical names. Pinned by
     through the group holding the last value, in full, none longer than
     the field. It also rejects order 255 and a group reference over 31
     bits.
+  - Grid size: `reader::MAX_GRID_NODES` (64 M nodes, ten times a global
+    0.1° grid) in `extract_grid_params`, so the full decode, the point
+    readers' `lattice` and the header probes refuse a larger Section 3
+    before anything is allocated for it. A decoded field of it is 256 MB.
+    `catch_unwind` cannot catch an allocation failure: a size `grib`
+    allocates from the message must be bounded before it runs.
+  - Value count: `reader::check_data_section` runs
+    `complex::check_encoded_count` on every template: Section 5's count
+    fills the grid, one value per node, or per bit the bitmap sets (`grib`
+    checks the bitmap only after decoding, and sizes CCSDS and run-length
+    output by the count). The 5.3 point header shares it.
+  - CCSDS coding: `ccsds::check_coding`, the point reads' own
+    `Params::check_coding` (1 to 32 bits, block size 8, 16, 32 or 64, RSI
+    1 to 4096, `AEC_RESTRICTED` only up to 4 bits) plus samples libaec
+    writes as wide as `grib` reads them (`Params::writes_grib_width`).
+    `grib` hands Section 5's coding to libaec unchecked, and libaec's
+    decoder checks only the bits, taking the rest to be what its encoder
+    writes. Never hand libaec other parameters, in a test either.
+  - Run-length packing (5.200): `reader::check_run_lengths` walks the runs
+    as `grib` expands them, before it allocates each whole, and refuses
+    runs past or short of the field, widths outside 1 to 15 bits (what
+    `grib`'s `u16` arithmetic and bit reader handle) and a maximum level
+    past the width.
   - Any other panic in the full decode is caught (`catching_panics`) as an
     `Engine` error for that field, never a failed worker failing the whole
     query. The catch needs unwinding: a `panic = "abort"` profile would
     turn it off.
-  - Not covered: template 5.200's run lengths allocate unchecked.
+  - A failed decode is remembered: `reader::Undecodable`, per source, keyed
+    by `MessageKey` like the message caches, holds each message whose full
+    decode failed with its error and time (at most `MAX_UNDECODABLE`, 4096),
+    and for `UNDECODABLE_RETRY_AFTER` `fetch_grid_by_entry`,
+    `decode_in_full` and the pre-warm's `index_message` answer that error
+    again with no fetch or decode. The first read after it decodes again:
+    a success forgets the message, another failure renews the time and
+    logs at debug, so a message that never decodes WARNs once.
+    `grib` 0.20.3's libaec backend calls `aec_decode_end` only after a
+    successful decode, so each failed decode of a CCSDS payload keeps what
+    libaec allocated for it; with the checks above, only libaec's data
+    errors on a corrupt stream still end that way. A new
+    full-decode call site goes through `Undecodable::decode`, never
+    `decode_message` directly.
   - Tests: `a_section_7_shorter_than_its_groups_fails_the_full_decode` and
     `sections_shorter_than_grib_parses_are_invalid` assert the checks'
-    errors, not the catch's.
+    errors, not the catch's. `the_full_decode_checks_the_coding_before_libaec`
+    and `reader::tests::*_refused_before_the_decoder` assert each refusal
+    and that `grib`'s decoder never ran (`reader::decoder_runs`, counted per
+    parameter name: give each test its own);
+    `a_message_that_did_not_decode_is_retried_after_the_retry_time` (maps,
+    a payload fixed in place), its position twin and
+    `a_message_that_failed_to_decode_is_retried_after_the_retry_time` the
+    memory of failures, on the set's test clock (`Undecodable::advance`),
+    never a sleep.
 - Whole message: the first read of a message the message cache keeps
   decodes through the row after the last needed one (#1337); one read for
   a single field decodes every value once (about 5 ms against 16 ms for the

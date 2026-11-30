@@ -141,3 +141,47 @@ fn an_advertised_parameter_missing_from_the_run_drawn_is_a_server_error() {
     assert!(matches!(missing, DataServerError::Engine(_)), "{missing:?}");
     assert_eq!(missing.class(), ErrorClass::Internal);
 }
+
+/// A message that does not decode is decoded once per retry time: every
+/// map of it within `UNDECODABLE_RETRY_AFTER` answers the same server
+/// error, neither fetched nor decoded again. Fixed in place, it draws once
+/// the time has passed.
+#[test]
+fn a_message_that_did_not_decode_is_retried_after_the_retry_time() {
+    use crate::reader::{decoder_runs, UNDECODABLE_RETRY_AFTER};
+
+    // 16-bit values in Section 7's 4 bytes (Section 5 starts at 143): two
+    // of the grid's 4 values.
+    let fixed = message(0, 280.0, [0; 4], 103, 2);
+    let mut broken = fixed.clone();
+    broken[143 + 19] = 16;
+    let source = TestSource::new();
+    source.write(
+        "f000",
+        &[("UNDECODABLE_MAP", "2 m above ground", broken)],
+        0,
+    );
+    let engine = GribEngine::new("faults", &source.config()).unwrap();
+
+    let runs = decoder_runs("UNDECODABLE_MAP");
+    let (class, first) = failure(map(&engine, None, Some(at(0)), None, None));
+    assert_eq!(class, ErrorClass::Internal, "{first}");
+    assert!(first.contains("GRIB2 grid size mismatch"), "{first}");
+    assert_eq!(decoder_runs("UNDECODABLE_MAP"), runs + 1);
+
+    // Fixed in place, same offset and length: still the error within the
+    // retry time.
+    source.write("f000", &[("UNDECODABLE_MAP", "2 m above ground", fixed)], 0);
+    let read = engine.storage_bytes_read();
+    for _ in 0..3 {
+        let again = failure(map(&engine, None, Some(at(0)), None, None));
+        assert_eq!(again, (class, first.clone()));
+    }
+    assert_eq!(decoder_runs("UNDECODABLE_MAP"), runs + 1, "decoded again");
+    assert_eq!(engine.storage_bytes_read(), read, "fetched again");
+
+    engine.source.undecodable.advance(UNDECODABLE_RETRY_AFTER);
+    assert!(map(&engine, None, Some(at(0)), None, None).is_ok());
+    assert_eq!(decoder_runs("UNDECODABLE_MAP"), runs + 2);
+    assert_eq!(engine.source.undecodable.remembered(), 0);
+}

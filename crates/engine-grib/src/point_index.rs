@@ -463,13 +463,16 @@ impl GribEngine {
         bytes: &[u8],
     ) -> Result<(), DataServerError> {
         let entry = field.entry;
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
         match self.point_index_for(entry, field.plan.fill) {
-            Some(index) => {
-                let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
-                self.points_from(index, &key, field, bytes, Reach::Full)
-                    .map(drop)
-            }
-            None => reader::decode_message(bytes, &entry.param).map(drop),
+            Some(index) => self
+                .points_from(index, &key, field, bytes, Reach::Full)
+                .map(drop),
+            None => self
+                .source
+                .undecodable
+                .decode(&key, bytes, &entry.param)
+                .map(drop),
         }
     }
 
@@ -908,6 +911,10 @@ impl GribEngine {
                 GridFill::Bypass => cache.record_bypass(),
             }
         }
-        reader::decode_message(bytes, &entry.param).map(|grid| FieldRead::Grid(Arc::new(grid)))
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
+        self.source
+            .undecodable
+            .decode(&key, bytes, &entry.param)
+            .map(|grid| FieldRead::Grid(Arc::new(grid)))
     }
 }
