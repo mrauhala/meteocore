@@ -309,7 +309,9 @@ api-tiles vector-tile cache key.
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and
   `likely_clutter`, plus lightning, impact and radar fields when those
   sources are wired. It keeps the last 48 generations (4 hours at a 5-minute
-  cadence). `/items/{featureId}` returns the cell as it is in the latest
+  cadence). A generation tracks at most 1024 cells: a frame holding more
+  keeps the largest by exceedance volume, and the weaker ones are not
+  served. `/items/{featureId}` returns the cell as it is in the latest
   generation.
 - PostGIS events (#503): a feature's properties are `time` (RFC 3339), each
   configured parameter, filtered by `valid_range` and `missing_values` as in

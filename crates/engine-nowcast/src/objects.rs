@@ -54,7 +54,7 @@ pub fn segment_cells_labeled(
     threshold: f32,
     min_area: usize,
 ) -> (Vec<CellBlob>, Vec<u32>) {
-    segment_cells_impl(grid, threshold, min_area as f64, None)
+    segment_cells_impl(grid, threshold, min_area as f64, None, usize::MAX).0
 }
 
 /// Segment using the summed physical area of the component, in km².
@@ -66,7 +66,24 @@ pub fn segment_cells_physical(
     min_area_km2: f64,
     scale: PixelScale,
 ) -> (Vec<CellBlob>, Vec<u32>) {
-    segment_cells_impl(grid, threshold, min_area_km2, Some(scale))
+    segment_cells_impl(grid, threshold, min_area_km2, Some(scale), usize::MAX).0
+}
+
+/// [`segment_cells_physical`] keeping at most `max_cells` cells: the largest
+/// by [`CellBlob::volume`], ties in scan order. The kept cells stay in scan
+/// order, so a frame with no more than `max_cells` cells segments exactly as
+/// [`segment_cells_physical`] does. A dropped component is labelled 0, like
+/// one under the area floor. Also returns how many components were dropped.
+pub fn segment_cells_physical_capped(
+    grid: &Grid,
+    threshold: f32,
+    min_area_km2: f64,
+    scale: PixelScale,
+    max_cells: usize,
+) -> (Vec<CellBlob>, Vec<u32>, usize) {
+    let ((cells, labels), dropped) =
+        segment_cells_impl(grid, threshold, min_area_km2, Some(scale), max_cells);
+    (cells, labels, dropped)
 }
 
 fn segment_cells_impl(
@@ -74,7 +91,8 @@ fn segment_cells_impl(
     threshold: f32,
     min_area: f64,
     scale: Option<PixelScale>,
-) -> (Vec<CellBlob>, Vec<u32>) {
+    max_cells: usize,
+) -> ((Vec<CellBlob>, Vec<u32>), usize) {
     let (w, h) = (grid.width, grid.height);
     let row_area: Vec<f64> = (0..h)
         .map(|y| scale.map_or(1.0, |s| s.pixel_area(y as f32 + 0.5)))
@@ -137,6 +155,25 @@ fn segment_cells_impl(
             retained.push(next_label);
         }
     }
+    let dropped = cells.len().saturating_sub(max_cells);
+    if dropped > 0 {
+        // Keep the `max_cells` largest by volume, ties in scan order, and
+        // leave them in scan order.
+        let mut order: Vec<usize> = (0..cells.len()).collect();
+        order.select_nth_unstable_by(max_cells, |&a, &b| {
+            cells[b].volume.total_cmp(&cells[a].volume).then(a.cmp(&b))
+        });
+        let mut keep = vec![false; cells.len()];
+        for &i in &order[..max_cells] {
+            keep[i] = true;
+        }
+        (cells, retained) = cells
+            .into_iter()
+            .zip(retained)
+            .zip(keep)
+            .filter_map(|(cell, kept)| kept.then_some(cell))
+            .unzip();
+    }
     // Compact retained raw labels to 1-based blob indices; drop the rest.
     let mut remap = vec![0u32; next_label as usize + 1];
     for (i, &raw) in retained.iter().enumerate() {
@@ -145,7 +182,7 @@ fn segment_cells_impl(
     for l in labels.iter_mut() {
         *l = remap[*l as usize];
     }
-    (cells, labels)
+    ((cells, labels), dropped)
 }
 
 /// Local ground scale for a regular grid. Geographic grids use the latitude
@@ -298,7 +335,9 @@ pub fn match_cells(
 }
 
 /// [`match_cells`] with an explicit [`MatchCost`] (similarity-aware
-/// matching for the tracker).
+/// matching for the tracker). Memory is quadratic and time cubic in the
+/// larger of the two sets, so callers bound them: the tracker segments
+/// through [`segment_cells_physical_capped`].
 pub fn match_cells_with(
     a: &[CellBlob],
     b: &[CellBlob],
@@ -333,8 +372,9 @@ pub fn match_cells_with(
 }
 
 /// Classic O(n³) Hungarian algorithm (Kuhn–Munkres, potentials + augmenting
-/// paths). Returns `assignment[row] = col`. Small n (cells per frame), so
-/// clarity beats cleverness.
+/// paths). Returns `assignment[row] = col`. Small n (cells per frame; the
+/// tracker caps it at `cells2d::MAX_TRACKED_CELLS`), so clarity beats
+/// cleverness.
 fn hungarian(cost: &[f32], n: usize) -> Vec<usize> {
     // 1-indexed potentials formulation (standard competitive-programming
     // form, adapted from e2e-verified references).
@@ -572,6 +612,71 @@ mod tests {
         assert_eq!(labels[1], 0);
         assert_eq!(labels[1828 * 1240 + 1], 1);
         assert!(cells[0].centroid.1 > 1828.0);
+    }
+
+    #[test]
+    fn capped_segmentation_keeps_the_largest_cells_in_scan_order() {
+        let scale = PixelScale::UNIT;
+        // Scan order A, B, C, D; B has the smallest volume.
+        let grid = grid_with_discs(
+            120,
+            120,
+            &[
+                (25.0, 25.0, 6.0, 45.0),
+                (90.0, 25.0, 3.0, 40.0),
+                (25.0, 90.0, 5.0, 50.0),
+                (90.0, 90.0, 4.0, 45.0),
+            ],
+        );
+        let (all, all_labels) = segment_cells_physical(&grid, 35.0, 2.5, scale);
+        assert_eq!(all.len(), 4);
+        let smallest = (0..4)
+            .min_by(|&a, &b| all[a].volume.total_cmp(&all[b].volume))
+            .unwrap();
+        assert_eq!(smallest, 1, "B is the weakest disc");
+
+        let (kept, labels, dropped) = segment_cells_physical_capped(&grid, 35.0, 2.5, scale, 3);
+        assert_eq!((kept.len(), dropped), (3, 1));
+        let survivors = [0, 2, 3];
+        for (cell, &i) in kept.iter().zip(&survivors) {
+            assert_eq!(cell.centroid, all[i].centroid);
+            assert_eq!(cell.volume, all[i].volume);
+        }
+        // The dropped component is background; the rest are renumbered in
+        // scan order, compact from 1.
+        for (&capped, &full) in labels.iter().zip(&all_labels) {
+            let expected = match full {
+                0 | 2 => 0,
+                1 => 1,
+                3 => 2,
+                4 => 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(capped, expected);
+        }
+
+        // At or above the cell count, the cap changes nothing.
+        for cap in [4, usize::MAX] {
+            let (same, same_labels, none) =
+                segment_cells_physical_capped(&grid, 35.0, 2.5, scale, cap);
+            assert_eq!(none, 0);
+            assert_eq!(same_labels, all_labels);
+            assert_eq!(
+                same.iter().map(|c| c.centroid).collect::<Vec<_>>(),
+                all.iter().map(|c| c.centroid).collect::<Vec<_>>()
+            );
+        }
+
+        // Equal volumes keep the first in scan order; a cap of 0 keeps none.
+        let twins = grid_with_discs(60, 20, &[(10.0, 10.0, 4.0, 45.0), (45.0, 10.0, 4.0, 45.0)]);
+        let (one, one_labels, dropped) = segment_cells_physical_capped(&twins, 35.0, 2.5, scale, 1);
+        assert_eq!((one.len(), dropped), (1, 1));
+        assert!(one[0].centroid.0 < 30.0);
+        assert!(one_labels.iter().all(|&l| l <= 1));
+        let (none, none_labels, dropped) =
+            segment_cells_physical_capped(&twins, 35.0, 2.5, scale, 0);
+        assert_eq!((none.len(), dropped), (0, 2));
+        assert!(none_labels.iter().all(|&l| l == 0));
     }
 
     #[test]

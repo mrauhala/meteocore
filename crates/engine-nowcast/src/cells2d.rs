@@ -29,6 +29,23 @@ pub const CELL_THRESHOLD_DBZ: f32 = 35.0;
 /// coarsening. This is the intended 2.5 km² floor; the old 10-pixel floor
 /// accidentally required ~14 km² on the coarsened FMI composite.
 pub const CELL_MIN_AREA_KM2: f64 = 2.5;
+/// Most cells one frame contributes to tracking: the analysis frame of each
+/// generation, and each frame the startup replay reads. Association pads a
+/// square cost matrix to the larger of the previous and current cell counts
+/// and solves it with the O(n³) Hungarian method, so this bounds its memory
+/// and time per generation. A frame segmenting more keeps the cells largest
+/// by exceedance volume (`CellBlob::volume`, ties in scan order); the rest
+/// are dropped before association, labelled 0 like specks under
+/// [`CELL_MIN_AREA_KM2`], and never tracked or served. They are the weakest
+/// echoes of the frame, at the bottom of any significance ranking.
+///
+/// Sized from the composites in the repository's test data, segmented on
+/// their working grids: the pan-European OPERA composite (1900 × 1100) gives
+/// 581–597 cells per frame on a May evening, about half of them single
+/// pixels; the German, Swedish, Danish, Norwegian and Finnish composites give
+/// 51 or fewer; the clutter-precision fixture's widespread-rain frame holds
+/// 274. 1024 leaves room above the busiest of them.
+pub const MAX_TRACKED_CELLS: usize = 1024;
 /// Speed-based matching gates (like `ds_core::cells::track_cells`):
 /// `gate_km = speed × elapsed + BASE_GATE_KM`, so the implied velocity of
 /// ANY accepted match is physically bounded. The old flat 20 km / 5 min
@@ -738,9 +755,9 @@ pub fn advance_tracks_with_stats(
 /// The radius fallback is a deliberate brute-force O(unmatched strikes ×
 /// tracks) scan: the worst real Nordic window (~10⁴ strikes × ~150 cells)
 /// is ~10⁶ distance checks once per generation on the background runtime
-/// — milliseconds. Even the MAX_JOIN_STRIKES cap × the 255-track label
-/// ceiling stays in the tens of ms. A spatial index earns its complexity
-/// only if either bound grows by orders of magnitude.
+/// — milliseconds. The worst case is bounded by the MAX_JOIN_STRIKES cap ×
+/// [`MAX_TRACKED_CELLS`]. A spatial index earns its complexity only if
+/// either bound grows by orders of magnitude.
 /// Per-track attribute tallies accumulated over one lightning join.
 ///
 /// Every field is PER TRACK, including the two "was this ever reported"
