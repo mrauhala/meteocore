@@ -457,20 +457,44 @@ upgrades, plus a `TokioTimer` and these bounds (`ConnectionLimits`, whose
   closed when the ping goes unanswered for the timeout, which also ends one
   whose peer stopped reading the socket. Closing a connection drops the
   responses it holds, and with them their EDR response budget.
+- `WRITE_STALL_TIMEOUT` (60 s, nginx's `send_timeout`): `WriteStall`, an
+  IO wrapper around `ProtocolDeadline`, fails a write still pending with no
+  byte of it taken after that long, and hyper closes the connection: a
+  response its client stopped reading, over HTTP/1 or HTTP/2 (hyper has no
+  write timeout). A write is pending only once the socket's send buffer is
+  full; any byte written stops the timer, so a slow download that keeps
+  progressing is never cut, however long it takes.
+- `HTTP2_MAX_CONCURRENT_STREAMS` (100, hyper's default 200): an HTTP/2
+  stream whose peer answers pings but grants it no flow-control window
+  holds its response until the connection closes, since hyper has no
+  per-stream send deadline (it holds the body's chunk while it waits for
+  window). The cap bounds how many such responses one connection holds.
+  100 is the least RFC 9113 recommends; browsers reach this h2c listener
+  only through a proxy, which opens another connection when it needs more.
+- `BODY_READ_TIMEOUT` (60 s): `request_body` wraps a non-empty request
+  body in tower-http's `DeadlineBody`, counted from the head, so a handler
+  reads its body first. A read past it fails: axum's extractors answer 400,
+  rmcp 500. Only `/mcp` reads bodies (behind its bearer guard; rmcp caps
+  them at 4 MiB); `/admin/collections/reload` and every GET answer without
+  reading one, and hyper then closes a connection whose body it cannot
+  drain at once. axum's `DefaultBodyLimit` (2 MB) bounds its extractors'
+  bodies; no route uses one today.
+- `MAX_CONNECTIONS` (4096, half `fd_limit::MIN_OPEN_FILES`): one semaphore
+  permit per connection task; at the cap the accept loop waits for one to
+  close, new connections queue in the kernel's accept queue, and a WARN
+  says so at most once a minute. A proxy pools tens of connections, so the
+  cap is reached only by a flood or a leak; at the open-file floor it
+  leaves the engines' files half the descriptors.
 
-None runs while a response is computed or written, so a slow EDR query, a
-large map or MCP's SSE streams (`legacy_session_mode`, 15 s SSE pings) are
-never cut by them. Not bounded here: a response an HTTP/1 client stops
-reading (hyper has no write timeout), an HTTP/2 stream whose peer answers
-pings but grants it no flow-control window, and a slow request body. Closing
-the first needs a per-connection write-progress timeout around the
-connection's IO, failing a write that makes no progress for some time
-(Linux `TCP_USER_TIMEOUT` is the kernel's form). The second needs a
-per-stream send deadline, which hyper does not expose: it holds the body's
-chunk itself while it waits for window. Nothing reads `ConnectInfo`; a
-handler that needs the peer address gets an extension inserted in
-`serve_connection`. A reverse proxy in front keeps its own header, idle and
-response timeouts.
+No timer runs while a response is computed, nor while it is written and its
+client takes it, so a slow EDR query, a large map or MCP's SSE streams
+(`legacy_session_mode`, 15 s SSE pings) are never cut by them. The tests
+drive `serve_connection` over `tokio::io::duplex` on paused time, so they
+run the production limits: a pipe small enough that a response fills it,
+and a client that stops reading, or reads just inside the timeout. Nothing
+reads `ConnectInfo`; a handler that needs the peer address gets an
+extension inserted in `serve_connection`. A reverse proxy in front keeps
+its own header, idle and response timeouts.
 
 ## Memory plan (#1306)
 

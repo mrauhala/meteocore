@@ -145,10 +145,23 @@ without doing anything:
   proxy closes its own idle connections first.
 - An HTTP/2 connection nothing has been read from for 30 s is pinged, and
   closed when the ping is not answered within 30 s.
+- A connection is closed when the client takes no byte of a response for
+  60 s while the server has more to send, as nginx's default `send_timeout`
+  does. A client that keeps reading, however slowly, gets the whole
+  response.
+- A client has 60 s from a request's head to send its body. Only `/mcp`
+  reads request bodies.
+- An HTTP/2 connection may have 100 requests open at once, the least
+  RFC 9113 recommends; a client or proxy that needs more opens another
+  connection.
+- The server keeps at most 4096 connections open. At that many it accepts
+  no more until one closes, logging a warning at most once a minute; new
+  connections wait in the kernel's accept queue meanwhile.
 
-Neither limits how long a request takes or how long its response takes to
-download. They are fixed; a reverse proxy in front keeps its own header,
-idle and response timeouts, which apply first to its clients.
+None limits how long a request takes, or how long a response that the
+client keeps reading takes to download. They are fixed; a reverse proxy in
+front keeps its own header, idle and response timeouts, which apply first
+to its clients.
 
 ### Command-Line Options
 

@@ -952,7 +952,8 @@ async fn serve(cli: CliArgs) {
     info!("Serving HTTP on {addr}; {configured} collection(s) load behind it");
 
     // hyper's HTTP/1 and HTTP/2 server with a timer: header reads, idle
-    // keep-alive connections and unanswered HTTP/2 pings are bounded
+    // keep-alive connections, unanswered HTTP/2 pings, stalled writes,
+    // request bodies, HTTP/2 streams and open connections are bounded
     // (`listener.rs`).
     listener::serve(
         listener,
