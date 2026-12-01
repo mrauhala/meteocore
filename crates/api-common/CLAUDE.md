@@ -116,7 +116,7 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   `{base}/workbench/{fnv-hash}/{file}`, immutable with a weak ETag of the
   same hash (gzipped by the server's compression layer, #1500). Pages
   link them via `assets::href(base, name)` from the base URL, never a mount;
-  never inline them. Only `theme.js` and the request-bar fold stay inline.
+  never inline them. Only `theme.js` stays inline.
 - The map's look (#1220): every map colour is a `--map-*` token in
   style.css's `:root`/`[data-theme=dark]` blocks; `map.js` reads them with
   `getComputedStyle`, holds no hex colour (map.test.cjs checks) and re-reads

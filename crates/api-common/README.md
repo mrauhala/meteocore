@@ -357,10 +357,10 @@ resource as currently filtered and paged.
   in both themes; the accent marks actions and the active state.
 - **Workspaces.** The switcher offers the shared root and EDR. The per-API
   Maps, Tiles and Features services appear in it only on their own pages.
-- **Request bar.** Below the breadcrumbs: the method and the request from
-  the server's root, then Copy URL, Copy cURL and a link that opens the
-  representation. One line on a wide screen; folded into its summary on the
-  catalog, items and landing pages and below 800 px.
+- **Request bar.** Below the breadcrumbs on every page, one line: the
+  method and the request from the server's root, as sent, then Copy URL
+  and Copy cURL, which hold the whole address. The masthead's JSON link
+  opens the representation. It wraps on a narrow screen and never folds.
 - **Landing page.** Centred, at most 1160 px wide. The title, a collection search and the developer's
   entry points (API reference, OpenAPI definition, conformance and each
   related service), then every link of the JSON document as a table. The

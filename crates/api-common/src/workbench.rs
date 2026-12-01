@@ -414,27 +414,17 @@ impl Page<'_> {
         let items = current_path
             .strip_prefix(&format!("{root}/collections/"))
             .is_some_and(|tail| tail.split('/').nth(1) == Some("items"));
-        let (json_label, json_type) = representation(json_url, items);
+        let (_, json_type) = representation(json_url, items);
         let curl = format!("curl --get '{}'", json_url.replace('\'', "'\"'\"'"));
         let catalog = current_path.trim_end_matches('/') == format!("{root}/collections");
-        let request_content = format!(
-            r#"<div class="request-identity"><span class="method">GET</span><code id="request-url">{shown}</code></div><div class="request-tools"><span class="request-note">Applied request · {json_label} representation</span><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button><a class="btn small" href="{json_url}">Open {json_label} ↗</a></div>"#,
+        // One line on every page: the request from the server's root, as it
+        // is sent, `f` included. Copy URL and Copy cURL hold the whole
+        // address; the masthead's JSON link opens it.
+        let request_context = format!(
+            r#"<div id="request-context" role="group" aria-label="Current API request"><div class="request-identity"><span class="method">GET</span><code id="request-url">{shown}</code></div><div class="request-tools"><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button></div></div>"#,
             json_url = escape(safe_href(json_url)),
-            // The bar shows the request from the server's root; Copy URL
-            // and Copy cURL hold the whole address.
             shown = escape(json_url.strip_prefix(base).unwrap_or(json_url)),
             curl = escape(&curl)
-        );
-        // The request folds into its summary on catalog and items pages,
-        // and on every page below 800 px: there the script right after it
-        // closes it before the page paints (without JavaScript it stays
-        // open, as on a wide screen, where its summary is hidden: the
-        // `aria-label` names the bar then).
-        let request_context = format!(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\"{}><summary>Current API request <code>GET {}</code></summary><div class=\"request-content\">{request_content}</div></details>{}",
-            if catalog || items || landing { "" } else { " open" },
-            escape(&request_summary(json_url.strip_prefix(base).unwrap_or(json_url))),
-            if catalog || items || landing { "" } else { REQUEST_FOLD }
         );
         format!(
             r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{document_title}</title><link rel="icon" href="{FAVICON}"><link rel="alternate" type="{json_type}" href="{json_url}"><link rel="stylesheet" href="{stylesheet}"><script>{THEME}</script>{head}</head>
@@ -460,10 +450,6 @@ impl Page<'_> {
         )
     }
 }
-
-/// Keeps a resource page's request bar open on a wide screen and folded
-/// below 800 px, also when the window is resized across that width.
-const REQUEST_FOLD: &str = "<script>(()=>{const d=document.getElementById('request-context'),m=matchMedia('(max-width: 800px)'),s=()=>{d.open=!m.matches};s();m.addEventListener('change',s)})()</script>";
 
 /// The name and media type of the representation the page's JSON switch
 /// opens, from the `f` of its URL: CoverageJSON for an EDR data query,
@@ -5220,7 +5206,8 @@ mod tests {
             assert!(!html.contains("function installRasterPreview"));
             assert!(!html.contains("Progressive enhancement only"));
             assert!(!html.contains(".js .map-stage{"));
-            assert_eq!(html.matches("<script>").count(), 2, "{html}");
+            // The theme script is the one inline script.
+            assert_eq!(html.matches("<script>").count(), 1, "{html}");
         }
         assert!(assets::href(base, "map.js").starts_with("https://example.test/prefix/workbench/"));
     }
@@ -6416,11 +6403,12 @@ mod tests {
         );
     }
 
-    /// #1131: the shell declares an icon, names the page once, summarises
-    /// the request with its query, names the representation in use, folds
-    /// the request bar below 800 px and links no page to itself.
+    /// #1131: the shell declares an icon, names the page once and links no
+    /// page to itself. Its request bar is one line on every page: the
+    /// request as sent, from the server's root, with the representation in
+    /// its `f`, and the whole address behind Copy URL.
     #[test]
-    fn shell_summarises_the_request_and_names_its_representation() {
+    fn shell_shows_the_request_as_sent_and_names_its_representation() {
         let edr = Surface {
             base: "https://x",
             root: "https://x/edr",
@@ -6435,18 +6423,19 @@ mod tests {
         .render("", "");
         assert!(page.contains("<title>Position query · Forecast · MeteoCore</title>"));
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml,"));
-        assert!(page.contains("Applied request · CoverageJSON representation"));
         assert!(page.contains("type=\"application/vnd.cov+json\""));
         assert!(page.contains(
-            "<summary>Current API request <code>GET /edr/collections/c/position?coords=POINT(24 60)</code></summary>"
-        ));
-        // The bar keeps its name where its summary is hidden.
+            "<div id=\"request-context\" role=\"group\" aria-label=\"Current API request\"><div class=\"request-identity\"><span class=\"method\">GET</span><code id=\"request-url\">/edr/collections/c/position?coords=POINT%2824%2060%29&amp;f=CoverageJSON</code></div>"
+        ), "{page}");
         assert!(page.contains(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\" open>"
+            "data-copy=\"https://x/edr/collections/c/position?coords=POINT%2824%2060%29&amp;f=CoverageJSON\">Copy URL</button>"
         ));
-        assert!(page.contains(REQUEST_FOLD));
+        // Nothing folds the bar, and the masthead's JSON link is the one
+        // way to open the representation.
+        assert!(!page.contains("<details id=\"request-context\""));
+        assert!(!page.contains("Open CoverageJSON"));
         assert!(!page.contains("Explore all APIs"));
-        // Catalog and items pages fold the request at every width.
+        // Catalog and items pages show the same line.
         let items = Page {
             surface: edr,
             title: "Items 1–10 · Forecast",
@@ -6454,11 +6443,9 @@ mod tests {
         }
         .render("", "");
         assert!(items.contains(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\"><summary>"
+            "<code id=\"request-url\">/edr/collections/c/items?limit=10&amp;f=json</code>"
         ));
-        assert!(!items.contains(REQUEST_FOLD));
-        assert!(items.contains("Applied request · GeoJSON representation"));
-        assert!(items.contains("<code>GET /edr/collections/c/items?limit=10</code>"));
+        assert!(items.contains("type=\"application/geo+json\""));
         // A feature id shows decoded; `+` and `&` stay themselves, as in a
         // path, and a bad escape stays as it is.
         assert_eq!(
