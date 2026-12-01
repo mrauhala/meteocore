@@ -14,6 +14,7 @@ use crate::{mounts, rel};
 
 pub mod assets;
 mod conformance;
+pub mod landing;
 mod metadata;
 pub use metadata::{i18n_text, unit_text};
 
@@ -282,13 +283,13 @@ impl Page<'_> {
         labels: &[(&str, &str)],
     ) -> String {
         let document_title = format!("{} · MeteoCore", self.title);
-        self.render_shell(body, head, labels, &document_title)
+        self.render_shell(body, head, labels, &document_title, false)
     }
 
     /// A landing page: its title already names the server, so the tab
     /// shows it as it is (#1131).
     fn render_landing(&self, body: &str) -> String {
-        self.render_shell(body, "", &[], self.title)
+        self.render_shell(body, "", &[], self.title, true)
     }
 
     fn render_shell(
@@ -297,6 +298,7 @@ impl Page<'_> {
         head: &str,
         labels: &[(&str, &str)],
         document_title: &str,
+        landing: bool,
     ) -> String {
         let Self {
             surface: Surface { base, root, api },
@@ -340,54 +342,33 @@ impl Page<'_> {
                 )
             })
             .collect::<String>();
-        let mut nav = String::from("<div class=\"nav-label\">EXPLORE</div>");
-        {
-            for (suffix, label) in [
-                ("/", "Overview"),
-                ("/collections", "Collections"),
-                ("/api/docs", "API reference"),
-                ("/conformance", "Conformance"),
-            ] {
-                let path = format!("{workspace_root}{suffix}");
-                if suffix == "/api/docs" {
-                    nav.push_str(
-                        "<div class=\"nav-divider\"></div><div class=\"nav-label\">RESOURCES</div>",
-                    );
-                }
-                nav.push_str(
-                    &anchor(
-                        &if suffix.ends_with("docs") {
-                            path.clone()
-                        } else {
-                            with_format(&path, "html")
-                        },
-                        label,
-                        if current_path.trim_end_matches('/') == path.trim_end_matches('/')
-                            || suffix == "/collections"
-                                && current_path.starts_with(&format!("{path}/"))
-                        {
-                            "nav-link active"
-                        } else {
-                            "nav-link"
-                        },
-                    )
-                    .replacen(
-                        &format!(">{label}</a>"),
-                        &format!(
-                            ">{}{label}</a>",
-                            icon(match suffix {
-                                "/" => "home",
-                                "/api/docs" => "code",
-                                "/conformance" => "book",
-                                _ => "layers",
-                            })
-                        ),
-                        1,
-                    ),
-                );
-            }
+        let mut nav = String::new();
+        for (suffix, label) in [
+            ("/", "Overview"),
+            ("/collections", "Collections"),
+            ("/api/docs", "API reference"),
+            ("/conformance", "Conformance"),
+        ] {
+            let path = format!("{workspace_root}{suffix}");
+            let active = current_path.trim_end_matches('/') == path.trim_end_matches('/')
+                || suffix == "/collections" && current_path.starts_with(&format!("{path}/"));
+            nav.push_str(&anchor(
+                &if suffix.ends_with("docs") {
+                    path.clone()
+                } else {
+                    with_format(&path, "html")
+                },
+                label,
+                if active {
+                    "nav-link active"
+                } else {
+                    "nav-link"
+                },
+            ));
         }
         let mut crumbs = anchor(&format!("{base}/?f=html"), "MeteoCore", "");
+        // The brand already links the server's own landing page.
+        let home = root == base && landing;
         {
             // An API mounted at the server root is already the first crumb.
             if root != base {
@@ -424,6 +405,11 @@ impl Page<'_> {
                 }
             }
         }
+        let breadcrumbs = if home {
+            String::new()
+        } else {
+            format!("<nav id=\"breadcrumbs\" aria-label=\"Breadcrumb\">{crumbs}</nav>")
+        };
         // Feature items (`…/collections/{id}/items[/{featureId}]`) are GeoJSON.
         let items = current_path
             .strip_prefix(&format!("{root}/collections/"))
@@ -443,14 +429,14 @@ impl Page<'_> {
         // `aria-label` names the bar then).
         let request_context = format!(
             "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\"{}><summary>Current API request <code>GET {}</code></summary><div class=\"request-content\">{request_content}</div></details>{}",
-            if catalog || items { "" } else { " open" },
+            if catalog || items || landing { "" } else { " open" },
             escape(&request_summary(json_url.strip_prefix(base).unwrap_or(json_url))),
-            if catalog || items { "" } else { REQUEST_FOLD }
+            if catalog || items || landing { "" } else { REQUEST_FOLD }
         );
         format!(
             r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{document_title}</title><link rel="icon" href="{FAVICON}"><link rel="alternate" type="{json_type}" href="{json_url}"><link rel="stylesheet" href="{stylesheet}"><script>{THEME}</script>{head}</head>
-<body class="{page_class}"><a class="skip" href="#main">Skip to content</a><div class="shell"><aside class="sidebar" aria-label="API navigation"><a class="brand" href="{base}/?f=html"><span class="brand-mark"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="6"/><path d="M16 16 27 5M16 3v3M3 16h3M16 26v3M26 16h3"/></svg></span><span>MeteoCore<small>API WORKBENCH</small></span></a><div class="api-switch enhanced"><label for="api-select">API workspace</label><select id="api-select">{options}</select></div><noscript><nav aria-label="APIs">{api_nav}</nav></noscript><nav id="primary-nav" aria-label="Workspace">{nav}</nav><div class="sidebar-note"><span class="eyebrow">OPEN STANDARDS</span><p>One data platform.<br>Different ways to explore.</p></div><div class="sidebar-footer">MeteoCore<small>OGC API · Developer workspace</small></div></aside>
-<div class="workspace"><header class="topbar"><nav id="breadcrumbs" aria-label="Breadcrumb">{crumbs}</nav><div class="topbar-actions"><button class="quiet enhanced" id="help-button">Help</button><label class="theme-label enhanced" for="theme">Theme<select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><nav class="representation-switch" aria-label="Representation"><a aria-current="page" href="{html_url}">HTML</a><a rel="alternate" id="json-link" href="{json_url}">JSON</a></nav></div></header>
+<body class="{page_class}"><a class="skip" href="#main">Skip to content</a><div class="shell"><header class="masthead"><a class="brand" href="{base}/?f=html"><span class="brand-mark"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="5.5"/><path d="M16 16 25 7"/></svg></span><span>MeteoCore</span></a><nav id="primary-nav" aria-label="Workspace">{nav}</nav><div class="masthead-actions"><div class="api-switch enhanced"><label for="api-select">API</label><select id="api-select">{options}</select></div><noscript><nav aria-label="APIs">{api_nav}</nav></noscript><button class="quiet enhanced" id="help-button">Help</button><label class="theme-label enhanced" for="theme">Theme<select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><nav class="representation-switch" aria-label="Representation"><a aria-current="page" href="{html_url}">HTML</a><a rel="alternate" id="json-link" href="{json_url}">JSON</a></nav></div></header>
+<div class="workspace">{breadcrumbs}
 {request_context}
 <main id="main" tabindex="-1">{body}</main><footer class="page-footer"><span>MeteoCore · Open weather data</span><span>HTML representation · Times in UTC</span></footer></div></div><dialog id="help-dialog"><div class="dialog-head"><h2>Find a collection, then request data</h2><button class="icon-button" id="close-help" aria-label="Close help">×</button></div><div class="panel-body"><p><strong>1. Find a collection.</strong> Collection search matches titles, descriptions, keywords and WIS2 topics. Commas separate alternatives; words form a phrase.</p><p>Advanced search adds required (+) and excluded (-) terms. Area and time narrow coverage; unknown extents remain eligible.</p><p><strong>2. Request data.</strong> Open a collection to see its data operations. Feature filters select items within that collection; discovery filters are not copied into the data request. The JSON switch always opens the current resource with its applied filters and paging.</p></div></dialog><div id="toast" role="status" aria-live="polite"></div><script src="{script}"></script></body></html>"##,
             document_title = escape(document_title),
@@ -459,7 +445,9 @@ impl Page<'_> {
             base = escape(base),
             stylesheet = escape(&assets::href(base, "style.css")),
             script = escape(&assets::href(base, "app.js")),
-            page_class = if items {
+            page_class = if landing {
+                "landing-page"
+            } else if items {
                 "items-page"
             } else if catalog {
                 "catalog-page"
@@ -663,8 +651,20 @@ pub fn landing_html(
     description: &str,
     links: &[LinkView],
 ) -> String {
+    landing_catalog_html(surface, title, description, links, None)
+}
+
+/// [`landing_html`] over the catalog the API serves: its collections
+/// grouped by WIS2 topic, a card per group.
+pub fn landing_catalog_html(
+    surface: Surface<'_>,
+    title: &str,
+    description: &str,
+    links: &[LinkView],
+    catalog: Option<&landing::Catalog>,
+) -> String {
     let doc = json!({"links":links.iter().map(|l|json!({"href":l.href,"rel":l.rel,"type":l.media_type,"title":l.title})).collect::<Vec<_>>()});
-    landing_document(surface, title, description, &doc)
+    landing_page(surface, title, description, &doc, catalog)
 }
 
 pub fn landing_document(
@@ -673,66 +673,91 @@ pub fn landing_document(
     description: &str,
     doc: &Value,
 ) -> String {
-    let Surface { base, root, api } = surface;
-    let url = format!("{root}/?f=json");
-    let discovery = root;
-    let mut body = page_heading(title, description);
-    body.push_str("<section class=\"panel\"><div class=\"panel-head\"><h2>Resources</h2></div><div class=\"resource-table\">");
-    let links = doc["links"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    // The API definition opens as its reference page: the raw OpenAPI
-    // document is up to a megabyte of JSON. It stays a secondary link.
-    let service_doc = links
-        .iter()
-        .find(|l| l["rel"] == "service-doc")
-        .and_then(|l| l["href"].as_str());
-    let mut definition = None;
+    landing_page(surface, title, description, doc, None)
+}
+
+/// The developer's entry points among a landing document's links, as
+/// `(href, label)`: the API reference in place of the megabyte of OpenAPI
+/// JSON it documents, the definition itself, conformance, then every related
+/// service, each once.
+fn developer_links(links: &[Value]) -> Vec<(String, String)> {
+    let href_of = |rel: &str| {
+        links
+            .iter()
+            .find(|l| l["rel"] == rel)
+            .and_then(|l| l["href"].as_str())
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Some(href) = href_of("service-doc") {
+        entries.push((href.to_owned(), "API reference".to_owned()));
+    }
+    if let Some(href) = href_of("service-desc") {
+        entries.push((href.to_owned(), "OpenAPI definition".to_owned()));
+    }
+    if let Some(href) = href_of("conformance") {
+        entries.push((with_format(href, "html"), "Conformance classes".to_owned()));
+    }
     for link in links {
         let rel = link["rel"].as_str().unwrap_or_default();
-        let href = link["href"].as_str().unwrap_or_default();
-        if !matches!(rel, "data" | "conformance" | "service-desc") {
+        let (Some(href), Some(label)) = (link["href"].as_str(), link["title"].as_str()) else {
+            continue;
+        };
+        if matches!(
+            rel,
+            "self" | "alternate" | "data" | "conformance" | "service-doc" | "service-desc"
+        ) || rel == crate::rel::DATA
+            || rel == crate::rel::CONFORMANCE
+            || entries
+                .iter()
+                .any(|(seen, _)| seen.split('?').next() == href.split('?').next())
+        {
             continue;
         }
-        let (target, shown, label) = match (rel, service_doc) {
-            ("service-desc", Some(reference)) => {
-                definition = Some(href);
-                (reference.to_owned(), reference, "API reference")
-            }
-            ("service-desc", None) => (href.to_owned(), href, "API definition"),
-            _ => (
-                with_format(href, "html"),
-                href,
-                link["title"].as_str().unwrap_or(rel),
-            ),
-        };
-        let badge = if rel == "service-desc" && service_doc.is_none() {
-            media_badge("application/vnd.oai.openapi+json")
-        } else {
-            String::new()
-        };
-        body.push_str(&format!("<a class=\"resource-row\" href=\"{}\"><span class=\"method\">GET</span><code>{}</code><span>{}{badge}</span>{}</a>",escape(safe_href(&target)),escape(shown.strip_prefix(base).unwrap_or(shown)),escape(label),icon("arrow")));
+        entries.push((href.to_owned(), label.to_owned()));
     }
-    body.push_str("</div>");
-    if let Some(definition) = definition {
+    entries
+}
+
+fn landing_page(
+    surface: Surface<'_>,
+    title: &str,
+    description: &str,
+    doc: &Value,
+    catalog: Option<&landing::Catalog>,
+) -> String {
+    let Surface { base, root, api: _ } = surface;
+    let url = format!("{root}/?f=json");
+    let links = doc["links"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let summary = catalog.map_or_else(String::new, |catalog| {
+        format!(
+            "<p class=\"eyebrow\">{}</p>",
+            escape(&landing::summary(catalog))
+        )
+    });
+    let mut body = format!(
+        r#"<section class="landing-hero">{summary}<h1>{title}</h1><p>{description}</p><form method="get" action="{root}/collections"><input type="hidden" name="f" value="html"><div class="search-row"><input id="q" name="q" type="search" aria-label="Search collections" placeholder="e.g. radar or GFS"><button class="btn primary">Find collections {arrow}</button></div></form></section>"#,
+        title = escape(title),
+        description = escape(description),
+        root = escape(root),
+        arrow = icon("arrow")
+    );
+    if let Some(catalog) = catalog {
+        body.push_str(&landing::cards(root, catalog));
+    }
+    body.push_str(&format!(
+        "<section class=\"section-space\"><div class=\"section-header\"><h2>For developers</h2></div><div class=\"panel developer-panel\"><div class=\"request-identity\"><span class=\"method\">GET</span><code>{}</code><button class=\"btn small enhanced\" data-copy=\"{}\">Copy URL</button></div><ul class=\"developer-links\">",
+        escape(url.strip_prefix(base).unwrap_or(&url)),
+        escape(safe_href(&url))
+    ));
+    for (href, label) in developer_links(links) {
         body.push_str(&format!(
-            "<p class=\"panel-body field-help resource-alt\">Raw OpenAPI definition: {}{}</p>",
-            anchor(
-                definition,
-                definition.strip_prefix(base).unwrap_or(definition),
-                ""
-            ),
-            media_badge("application/vnd.oai.openapi+json")
+            "<li><a href=\"{}\"><span>{}</span><code>{}</code></a></li>",
+            escape(safe_href(&href)),
+            escape(&label),
+            escape(request_summary(href.strip_prefix(base).unwrap_or(&href)).as_str())
         ));
     }
-    body.push_str("</section>");
-    let data_guidance = match api {
-        "features" => "Open a collection, then use Request data to filter its features by the supported properties, area and time. Inspect the results or copy the GeoJSON request.",
-        "edr" => "Open a collection to see its supported data queries and parameters. Choose a location, position or area query, then use the linked API reference to supply the required inputs.",
-        "maps" => "Open a collection to see its map resources. Use the map preview to inspect the data, or the API reference to request an image for an area, time and style.",
-        "tiles" => "Open a collection and follow its tileset links. Select a tile matrix set and tile coordinates to request map or vector tiles.",
-        crate::shared::WORKSPACE => "Open a collection to see every way to access it: map images, map tiles and vector tiles, as the collection offers them. Related services are linked below.",
-        _ => "Choose an API and a collection first. Then request features, environmental values, map images or tiles using that collection's supported operations.",
-    };
-    body.push_str(&format!(r#"<div class="developer-start"><section class="panel panel-body"><span class="eyebrow">COLLECTION DISCOVERY</span><h2>1. Find a collection</h2><form method="get" action="{discovery}/collections"><input type="hidden" name="f" value="html"><label for="q">Search collections <span class="parameter-type">q · optional</span></label><div class="search-row"><input id="q" name="q" placeholder="e.g. radar or GFS"><button class="btn primary">Find collections {arrow}</button></div><p class="field-help">Search dataset titles, descriptions, keywords and WIS2 topics. Area and time filters in the catalog narrow the collection coverage.</p></form></section><section class="panel panel-body"><span class="eyebrow">DATA ACCESS</span><h2>2. Request data</h2><p class="section-note">{data_guidance}</p><p class="field-help">Select a collection to see the available data requests. Discovery filters are not carried over as data filters.</p></section></div>"#,discovery=escape(discovery),arrow=icon("arrow")));
+    body.push_str("</ul></div></section>");
     body.push_str("<section class=\"section-space\"><div class=\"section-header\"><h2>API definitions &amp; resource links</h2></div>");
     body.push_str(&link_table(&doc["links"]));
     body.push_str("</section>");
@@ -3581,29 +3606,70 @@ mod tests {
         assert!(resources.contains("<strong>Styles</strong><span class=\"chip media-type\""));
     }
 
-    /// The landing page's API definition row opens the API reference; the
-    /// raw OpenAPI document stays a secondary link (#1132).
+    /// The landing page's developer links open the API reference; the raw
+    /// OpenAPI document is a link of its own (#1132). Related services
+    /// follow, each once, and never the page's own representations.
     #[test]
-    fn landing_resources_open_the_api_reference() {
+    fn landing_developer_links_open_the_api_reference() {
         let doc = json!({"links": [
+            {"href": "https://example.test/proxy/maps/", "rel": "self", "type": "application/json", "title": "This document"},
             {"href": "https://example.test/proxy/maps/api", "rel": "service-desc", "type": "application/vnd.oai.openapi+json;version=3.0", "title": "API definition"},
             {"href": "https://example.test/proxy/maps/api/docs", "rel": "service-doc", "type": "text/html", "title": "API documentation"},
+            {"href": "https://example.test/proxy/maps/conformance", "rel": "conformance", "type": "application/json", "title": "Conformance classes"},
+            {"href": "https://example.test/proxy/maps/conformance", "rel": rel::CONFORMANCE, "type": "application/json", "title": "Conformance classes"},
             {"href": "https://example.test/proxy/maps/collections", "rel": "data", "type": "application/json", "title": "Collections"},
+            {"href": "https://example.test/proxy/edr/", "rel": "related", "type": "application/json", "title": "EDR"},
+            {"href": "https://example.test/proxy/edr/?f=html", "rel": "related", "type": "text/html", "title": "EDR"},
         ]});
+        let links = developer_links(doc["links"].as_array().unwrap());
+        let labels: Vec<_> = links.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "API reference",
+                "OpenAPI definition",
+                "Conformance classes",
+                "EDR"
+            ]
+        );
         let html = landing_document(MAPS_PROXY, "Maps", "", &doc);
         assert!(html.contains(
-            "<a class=\"resource-row\" href=\"https://example.test/proxy/maps/api/docs\"><span class=\"method\">GET</span><code>/maps/api/docs</code><span>API reference</span>"
+            "<li><a href=\"https://example.test/proxy/maps/api/docs\"><span>API reference</span><code>/maps/api/docs</code></a></li>"
         ), "{html}");
-        assert!(html.contains("Raw OpenAPI definition: <a"));
-        assert!(html.contains("href=\"https://example.test/proxy/maps/api\""));
-        assert!(!html.contains("<span>API definition"));
-        // Without a reference page the row keeps the definition, badged.
-        let doc = json!({"links": [doc["links"][0].clone()]});
-        let html = landing_document(MAPS_PROXY, "Maps", "", &doc);
-        assert!(
-            html.contains("<span>API definition<span class=\"chip media-type\""),
-            "{html}"
+        assert!(html.contains(
+            "<a href=\"https://example.test/proxy/maps/conformance?f=html\"><span>Conformance classes</span>"
+        ), "{html}");
+        // An API with no catalog overview has no group cards.
+        assert!(!html.contains("group-cards"));
+        assert!(html.contains("<body class=\"landing-page\">"));
+    }
+
+    /// The landing page of the shared root: a card per group of the
+    /// catalog, and no breadcrumb row, since the brand links the page.
+    #[test]
+    fn the_landing_page_shows_the_catalog_by_group() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 20, 0, 0).unwrap();
+        let entry = landing::CatalogEntry::from_metadata(
+            &json!({"themes": [{"concepts": [{"id": "weather/surface-based-observations/weather-radar"}]}]}),
+            Some((
+                now - chrono::Duration::hours(3),
+                now - chrono::Duration::hours(1),
+            )),
         );
+        let catalog = landing::catalog(&[entry], now);
+        let root = Surface {
+            base: "https://example.test",
+            root: "https://example.test",
+            api: crate::shared::WORKSPACE,
+        };
+        let html = landing_catalog_html(root, "MeteoCore", "", &[], Some(&catalog));
+        assert!(html.contains("1 collection in 1 group · newest data 2026-12-01 19:00 UTC"));
+        assert!(html.contains("<h2>Weather radar</h2><span class=\"group-count\">1</span>"));
+        assert!(!html.contains("id=\"breadcrumbs\""));
+        // Another API's landing page says where it is.
+        let html = landing_document(MAPS_PROXY, "Maps", "", &json!({"links": []}));
+        assert!(html.contains("id=\"breadcrumbs\""));
     }
 
     #[test]

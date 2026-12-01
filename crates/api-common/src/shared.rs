@@ -350,7 +350,12 @@ async fn landing_page(
                 )
                 .with_type(json),
             );
-            Html(workbench::landing_html(
+            let entries: Vec<_> = merged_collections(&api, root)
+                .iter()
+                .map(|m| workbench::landing::CatalogEntry::from_metadata(&m.metadata, m.time))
+                .collect();
+            let catalog = workbench::landing::catalog(&entries, Utc::now());
+            Html(workbench::landing_catalog_html(
                 Surface {
                     base,
                     root,
@@ -359,6 +364,7 @@ async fn landing_page(
                 title,
                 description,
                 &views,
+                Some(&catalog),
             ))
             .into_response()
         }
@@ -689,14 +695,9 @@ fn merge_styles(existing: &mut Value, incoming: Value) {
     }
 }
 
-/// GET {mount}/collections — every collection any block serves
-async fn collections(
-    State(api): State<AppState>,
-    request: CollectionRequest,
-    headers: HeaderMap,
-) -> Response {
-    let base = &api.base(&headers);
-    let root = &Mount(api.mount).root(base);
+/// Every collection any block serves, its blocks' contributions merged, in
+/// id order.
+fn merged_collections(api: &SharedApi, root: &str) -> Vec<Merged> {
     let discovery = &api.discovery();
     let mut by_id: BTreeMap<String, Vec<Contribution>> = BTreeMap::new();
     for block in &api.blocks {
@@ -707,9 +708,22 @@ async fn collections(
                 .push(contribution);
         }
     }
-    let (configs, parts): (Vec<_>, Vec<_>) = by_id
+    by_id
         .into_values()
         .filter_map(|contributions| merge(contributions, root, discovery))
+        .collect()
+}
+
+/// GET {mount}/collections — every collection any block serves
+async fn collections(
+    State(api): State<AppState>,
+    request: CollectionRequest,
+    headers: HeaderMap,
+) -> Response {
+    let base = &api.base(&headers);
+    let root = &Mount(api.mount).root(base);
+    let (configs, parts): (Vec<_>, Vec<_>) = merged_collections(&api, root)
+        .into_iter()
         .map(|m| (m.config, (m.metadata, m.bbox, m.time)))
         .unzip();
     let entries = configs
