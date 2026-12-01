@@ -22,8 +22,9 @@ ordinary URLs, not a separate client-side application.
   the last filtered list when returning from a collection or item.
 - Light/dark/system themes share a 16px body/control scale and 14px minimum for
   supporting text and code. Theme choice persists locally.
-- The sidebar, typography, grouped search controls, chips and result rows use the
-  approved mockup's HTML structure and styles. Collection views restore overview,
+- Navigation is one bar across the top (it replaced the mockup's sidebar).
+  Typography, grouped search controls, chips and result rows use the approved
+  mockup's HTML structure and styles. Collection views restore overview,
   request-data and metadata tabs; item details restore summary metrics and source
   quality callouts when the corresponding properties exist.
 - Collection details retain full API metadata, keywords and license labels,

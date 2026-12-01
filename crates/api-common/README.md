@@ -350,8 +350,27 @@ api-features wrap their data and item pages in the same shell (`Page`).
 Every page has a JSON link and a copyable URL and cURL command for the
 resource as currently filtered and paged.
 
+- **Shell.** One bar across the top holds the brand, the workspace's four
+  pages (Overview, Collections, API reference, Conformance), the API
+  switcher, the theme and the HTML/JSON switch. A breadcrumb row follows on
+  every page but the server's own landing page. Surfaces are neutral greys
+  in both themes; the accent marks actions and the active state.
 - **Workspaces.** The switcher offers the shared root and EDR. The per-API
   Maps, Tiles and Features services appear in it only on their own pages.
+- **Landing page.** The title, a collection search and the developer's
+  entry points (API reference, OpenAPI definition, conformance and each
+  related service), then every link of the JSON document as a table. The
+  shared root also shows its catalog as one card per group
+  (`workbench::landing`): collections grouped by WIS2 topic, cut at the
+  second level (`weather/prediction`), and at the third below
+  `weather/surface-based-observations`, so radar and station reports are
+  groups of their own. A card has the group's count, the levels below it
+  that tell its collections apart, its newest data (or how far it reaches
+  past now) and the topic, and opens the catalog searched for that topic.
+  Titles come from the hierarchy's descriptions, with plain words for
+  three of them (Forecasts, Satellite, Warnings). Collections without a
+  topic are the last card, "Other". A per-site collection counts like any
+  other until collections have parents (#301).
 - **Catalog.** 24 collections per page, sorted by title, unless the request
   says otherwise. Each row has fixed slots for advertised time, cadence,
   area, vertical range, and parameters or styles. Feature collections also
