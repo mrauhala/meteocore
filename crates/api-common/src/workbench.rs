@@ -735,7 +735,7 @@ fn landing_page(
         )
     });
     let mut body = format!(
-        r#"<section class="landing-hero">{summary}<h1>{title}</h1><p>{description}</p><form method="get" action="{root}/collections"><input type="hidden" name="f" value="html"><div class="search-row"><input id="q" name="q" type="search" aria-label="Search collections" placeholder="e.g. radar or GFS"><button class="btn primary">Find collections {arrow}</button></div></form></section>"#,
+        r#"<section class="landing-hero">{summary}<h1>{title}</h1><p>{description}</p><form method="get" action="{root}/collections"><input type="hidden" name="f" value="html"><div class="search-row"><input id="q" name="q" type="search" aria-label="Search collections" placeholder="Search titles, keywords and WIS2 topics"><button class="btn primary">Find collections {arrow}</button></div></form></section>"#,
         title = escape(title),
         description = escape(description),
         root = escape(root),
@@ -3900,7 +3900,9 @@ mod tests {
             .is_ok());
         assert_eq!(comma_alternatives(&words(MAX_SEARCH_TERMS + 1)), None);
         let landing = landing_document(MAPS_PROXY, "Maps", "", &json!({"links": []}));
-        assert!(landing.contains("placeholder=\"e.g. radar or GFS\""));
+        // The landing page's one field says what it searches; it has no
+        // room for the catalog's hint line.
+        assert!(landing.contains("placeholder=\"Search titles, keywords and WIS2 topics\""));
     }
 
     /// The order controls (#1141): the select offers title and id, either
