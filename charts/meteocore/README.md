@@ -232,7 +232,34 @@ it.
 `parentRefs` to your Gateway. Behind either, set `[server] base_url`, or
 `trust_proxy_headers = true` when the proxy sends `Forwarded` or
 `X-Forwarded-Proto` and `X-Forwarded-Host`,
-so that links in responses point at the public address. A route that strips a
+so that links in responses point at the public address.
+
+With `trust_proxy_headers`, the server takes `Forwarded` before the
+`X-Forwarded-*` headers. Many proxies, Traefik and ingress-nginx among them,
+overwrite `X-Forwarded-*` but pass a client's own `Forwarded` through, and a
+client could then choose the links in its responses. Unless the proxy itself
+sets `Forwarded`, remove it on every route: on an HTTPRoute, a
+`RequestHeaderModifier` filter in each of `httpRoute.rules`:
+
+```yaml
+httpRoute:
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: ["Forwarded"]
+```
+
+In Traefik, a `headers` middleware with `customRequestHeaders` setting
+`Forwarded` to an empty value removes it. Check the result by sending a request
+with `Forwarded: host=example.invalid`: the links in the response must not
+change.
+
+A route that strips a
 path prefix must also send it as `X-Forwarded-Prefix`. Neither a Gateway API
 `URLRewrite` filter nor ingress-nginx's `rewrite-target` does that on its own:
 add it with a `RequestHeaderModifier` filter (`set`, name
