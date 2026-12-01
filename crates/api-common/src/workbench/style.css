@@ -2482,8 +2482,21 @@ a.api-chip:hover{text-decoration-color:currentColor}
   #breadcrumbs{padding:8px 16px 0}
 }
 
+/* The request bar is one line on a wide screen: the method, the request
+   from the server's root, then its actions. The Open button names the
+   representation, so the note above the buttons is left to narrow screens. */
+@media(min-width:801px){
+  .resource-page #request-context{padding:8px 32px}
+  #request-context .request-content{display:flex;align-items:center;gap:8px 16px}
+  #request-context .request-identity{flex:1;min-width:0;align-items:center}
+  #request-context .request-identity code{color:var(--muted)}
+  #request-context .request-tools{flex:none;flex-wrap:nowrap;margin:0}
+  #request-context .request-note{display:none}
+}
+
 /* Landing page: search, the catalog's groups by WIS2 topic, then the
    developer's entry points. */
+.landing-page main{max-width:1224px}
 .landing-hero{display:flex;flex-direction:column;gap:14px;max-width:780px;padding:20px 0 4px}
 .landing-hero .eyebrow{margin:0;color:var(--muted);font-weight:400;letter-spacing:0}
 .landing-hero h1{font-size:clamp(2rem,4vw,2.75rem);line-height:1.1;letter-spacing:-.02em}
@@ -2502,7 +2515,7 @@ a.group-card:hover{border-color:var(--teal);color:var(--ink)}
 .developer-panel{display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px 32px;padding:20px}
 .developer-panel .request-identity{flex:1 1 18rem;align-items:center;gap:10px;min-width:0;padding:6px 6px 6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--code-bg)}
 .developer-panel .request-identity code{flex:1}
-.developer-links{flex:999 1 30rem;min-width:0;margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,14.5rem),1fr));gap:0 32px}
+.developer-links{flex:999 1 30rem;min-width:0;margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr));gap:0 32px}
 .developer-links a{display:flex;justify-content:space-between;align-items:baseline;gap:12px;min-height:44px;padding:10px 0;border-bottom:1px solid var(--line);color:var(--ink)}
 .developer-links a:hover{color:var(--teal)}
 .developer-links code{color:var(--muted);font-size:var(--text-small);overflow-wrap:anywhere;text-align:right}

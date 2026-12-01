@@ -418,8 +418,11 @@ impl Page<'_> {
         let curl = format!("curl --get '{}'", json_url.replace('\'', "'\"'\"'"));
         let catalog = current_path.trim_end_matches('/') == format!("{root}/collections");
         let request_content = format!(
-            r#"<div class="request-identity"><span class="method">GET</span><code id="request-url">{json_url}</code></div><div class="request-tools"><span class="request-note">Applied request · {json_label} representation</span><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button><a class="btn small" href="{json_url}">Open {json_label} ↗</a></div>"#,
+            r#"<div class="request-identity"><span class="method">GET</span><code id="request-url">{shown}</code></div><div class="request-tools"><span class="request-note">Applied request · {json_label} representation</span><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button><a class="btn small" href="{json_url}">Open {json_label} ↗</a></div>"#,
             json_url = escape(safe_href(json_url)),
+            // The bar shows the request from the server's root; Copy URL
+            // and Copy cURL hold the whole address.
+            shown = escape(json_url.strip_prefix(base).unwrap_or(json_url)),
             curl = escape(&curl)
         );
         // The request folds into its summary on catalog and items pages,
