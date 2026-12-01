@@ -1563,7 +1563,7 @@ main {
   --placeholder: #66707a;
   --teal: #095c49;
   --teal-dark: #064536;
-  --mint: #e6eaed;
+  --mint: #dfe4e8;
   --line: #d3d8dd;
   --control-border: #6b757e;
   --paper: #f5f6f7;
@@ -2552,6 +2552,10 @@ a.api-chip:hover{text-decoration-color:currentColor}
 .api-switch label{margin:0;font-weight:500;font-size:var(--text-small);color:var(--muted)}
 .api-switch select{width:auto;font-weight:600;background:var(--white)}
 .masthead .representation-switch{display:flex;gap:0;padding:3px;border:1px solid var(--control-border);border-radius:6px}
+/* The chosen side of a two-way switch stands out from the switch's own
+   ground: the surface in light, the raised grey in dark. */
+.representation-switch a[aria-current=page],.view-switch button.selected{background:var(--white);box-shadow:0 0 0 1px var(--control-border)}
+[data-theme=dark] .representation-switch a[aria-current=page],[data-theme=dark] .view-switch button.selected{background:var(--mint);box-shadow:none}
 .workspace{flex:1;min-width:0;display:flex;flex-direction:column}
 .workspace>main{flex:1;width:100%}
 #breadcrumbs{display:flex;flex-wrap:wrap;gap:2px 10px;padding:10px 32px 0;font-size:var(--text-small);color:var(--muted)}
