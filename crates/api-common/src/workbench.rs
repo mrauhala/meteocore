@@ -37,6 +37,10 @@ const APIS: &[(&str, &str, &str)] = &[
 /// offered by the switcher only on their own pages.
 const SUPERSEDED: &[&str] = &["features", "maps", "tiles"];
 
+/// Where MeteoCore's source and issue tracker live, for the page footer. The
+/// tracker is the software's: a deployment's data belongs to its operator.
+const REPOSITORY: &str = "https://github.com/mrauhala/meteocore";
+
 /// Collections on an HTML catalog page whose request gives no `limit`
 /// (#1141): a screenful of compact rows. JSON keeps listing every one.
 pub const HTML_PAGE_SIZE: usize = 24;
@@ -431,7 +435,7 @@ impl Page<'_> {
 <body class="{page_class}"><a class="skip" href="#main">Skip to content</a><div class="shell"><header class="masthead"><a class="brand" href="{base}/?f=html"><span class="brand-mark"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="5.5"/><path d="M16 16 25 7"/></svg></span><span>MeteoCore</span></a><nav id="primary-nav" aria-label="Workspace">{nav}</nav><div class="masthead-actions"><div class="api-switch enhanced"><label for="api-select">API</label><select id="api-select">{options}</select></div><noscript><nav aria-label="APIs">{api_nav}</nav></noscript><button class="quiet enhanced" id="help-button">Help</button><label class="theme-label enhanced" for="theme">Theme<select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><nav class="representation-switch" aria-label="Representation"><a aria-current="page" href="{html_url}">HTML</a><a rel="alternate" id="json-link" href="{json_url}">JSON</a></nav></div></header>
 <div class="workspace">{breadcrumbs}
 {request_context}
-<main id="main" tabindex="-1">{body}</main><footer class="page-footer"><span>MeteoCore · Open weather data</span><span>HTML representation · Times in UTC</span></footer></div></div><dialog id="help-dialog"><div class="dialog-head"><h2>Find a collection, then request data</h2><button class="icon-button" id="close-help" aria-label="Close help">×</button></div><div class="panel-body"><p><strong>1. Find a collection.</strong> Collection search matches titles, descriptions, keywords and WIS2 topics. Commas separate alternatives; words form a phrase.</p><p>Advanced search adds required (+) and excluded (-) terms. Area and time narrow coverage; unknown extents remain eligible.</p><p><strong>2. Request data.</strong> Open a collection to see its data operations. Feature filters select items within that collection; discovery filters are not copied into the data request. The JSON switch always opens the current resource with its applied filters and paging.</p></div></dialog><div id="toast" role="status" aria-live="polite"></div><script src="{script}"></script></body></html>"##,
+<main id="main" tabindex="-1">{body}</main><footer class="page-footer"><span><strong>MeteoCore</strong> · open-source OGC API server for weather data</span><nav aria-label="About MeteoCore"><a href="{REPOSITORY}">Source on GitHub</a><a href="{REPOSITORY}/issues">Report a software issue</a></nav><span>Times in UTC</span></footer></div></div><dialog id="help-dialog"><div class="dialog-head"><h2>Find a collection, then request data</h2><button class="icon-button" id="close-help" aria-label="Close help">×</button></div><div class="panel-body"><p><strong>1. Find a collection.</strong> Collection search matches titles, descriptions, keywords and WIS2 topics. Commas separate alternatives; words form a phrase.</p><p>Advanced search adds required (+) and excluded (-) terms. Area and time narrow coverage; unknown extents remain eligible.</p><p><strong>2. Request data.</strong> Open a collection to see its data operations. Feature filters select items within that collection; discovery filters are not copied into the data request. The JSON switch always opens the current resource with its applied filters and paging.</p></div></dialog><div id="toast" role="status" aria-live="polite"></div><script src="{script}"></script></body></html>"##,
             document_title = escape(document_title),
             json_url = escape(safe_href(json_url)),
             html_url = escape(safe_href(&html_url)),
@@ -733,11 +737,8 @@ fn landing_page(
     if let Some(catalog) = catalog {
         body.push_str(&landing::cards(root, catalog));
     }
-    body.push_str(&format!(
-        "<section class=\"section-space\"><div class=\"section-header\"><h2>For developers</h2></div><div class=\"panel developer-panel\"><div class=\"request-identity\"><span class=\"method\">GET</span><code>{}</code><button class=\"btn small enhanced\" data-copy=\"{}\">Copy URL</button></div><ul class=\"developer-links\">",
-        escape(url.strip_prefix(base).unwrap_or(&url)),
-        escape(safe_href(&url))
-    ));
+    // The request bar above already holds this page's own request.
+    body.push_str("<section class=\"section-space\"><div class=\"section-header\"><h2>For developers</h2></div><div class=\"panel developer-panel\"><ul class=\"developer-links\">");
     for (href, label) in developer_links(links) {
         body.push_str(&format!(
             "<li><a href=\"{}\"><span>{}</span><code>{}</code></a></li>",
@@ -6435,6 +6436,10 @@ mod tests {
         assert!(!page.contains("<details id=\"request-context\""));
         assert!(!page.contains("Open CoverageJSON"));
         assert!(!page.contains("Explore all APIs"));
+        // The footer names the software and where its source and issues are.
+        assert!(page.contains(
+            "<a href=\"https://github.com/mrauhala/meteocore\">Source on GitHub</a><a href=\"https://github.com/mrauhala/meteocore/issues\">Report a software issue</a>"
+        ));
         // Catalog and items pages show the same line.
         let items = Page {
             surface: edr,

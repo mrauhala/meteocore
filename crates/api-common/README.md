@@ -361,6 +361,9 @@ resource as currently filtered and paged.
   method and the request from the server's root, as sent, then Copy URL
   and Copy cURL, which hold the whole address. The masthead's JSON link
   opens the representation. It wraps on a narrow screen and never folds.
+- **Footer.** On every page: the software's name and what it is, links to
+  its source and its issue tracker on GitHub, and "Times in UTC". The
+  issue link is for the software; a deployment's data is its operator's.
 - **Landing page.** Centred, at most 1160 px wide. The title, a collection search and the developer's
   entry points (API reference, OpenAPI definition, conformance and each
   related service), then every link of the JSON document as a table. The

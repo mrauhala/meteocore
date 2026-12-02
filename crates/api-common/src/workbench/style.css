@@ -2441,6 +2441,17 @@ a.api-chip:hover{text-decoration-color:currentColor}
   #request-context{padding:8px 16px}
 }
 
+/* Footer: what the software is, where its source and issues are, and the
+   one convention every page shares. */
+.page-footer{flex-wrap:wrap;align-items:center;gap:6px 24px;padding:16px 32px}
+.page-footer strong{color:var(--ink);font-weight:600}
+.page-footer nav{display:flex;flex-wrap:wrap;gap:4px 20px;margin-right:auto}
+.page-footer a{display:inline-flex;align-items:center;min-height:44px;color:var(--muted);text-decoration:underline;text-underline-offset:3px}
+.page-footer a:hover{color:var(--teal)}
+@media(max-width:800px){
+  .page-footer{flex-direction:row;padding:12px 16px}
+}
+
 /* Landing page: search, the catalog's groups by WIS2 topic, then the
    developer's entry points. */
 .landing-page main{max-width:1224px}
@@ -2459,10 +2470,8 @@ a.group-card:hover{border-color:var(--teal);color:var(--ink)}
 .group-kids,.group-topic{color:var(--muted);font-size:var(--text-small)}
 .group-when{color:var(--ink);font-size:var(--text-small)}
 .group-topic{margin-top:auto;padding-top:10px;border-top:1px solid var(--line);font-family:var(--font-code);overflow-wrap:anywhere}
-.developer-panel{display:flex;flex-wrap:wrap;align-items:flex-start;gap:16px 32px;padding:20px}
-.developer-panel .request-identity{flex:1 1 18rem;align-items:center;gap:10px;min-width:0;padding:6px 6px 6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--code-bg)}
-.developer-panel .request-identity code{flex:1}
-.developer-links{flex:999 1 30rem;min-width:0;margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr));gap:0 32px}
+.developer-panel{padding:8px 20px 20px}
+.developer-links{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr));gap:0 32px}
 .developer-links a{display:flex;justify-content:space-between;align-items:baseline;gap:12px;min-height:44px;padding:10px 0;border-bottom:1px solid var(--line);color:var(--ink)}
 .developer-links a:hover{color:var(--teal)}
 .developer-links code{color:var(--muted);font-size:var(--text-small);overflow-wrap:anywhere;text-align:right}
