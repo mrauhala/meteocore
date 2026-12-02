@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.0](https://github.com/mrauhala/meteocore/compare/v0.16.0...v0.17.0) (2026-12-02)
+
+
+### Features
+
+* **workbench:** top bar in place of the sidebar, neutral colours, landing page by WIS2 topic ([#1620](https://github.com/mrauhala/meteocore/issues/1620)) ([358f38f](https://github.com/mrauhala/meteocore/commit/358f38f4c4f811e8b6a8075059c2619fb80772d4))
+* **workbench:** one-line request bar, new footer, centred landing page ([#1622](https://github.com/mrauhala/meteocore/issues/1622)) ([689e949](https://github.com/mrauhala/meteocore/commit/689e9494cc1d61b75584effc3979dadb0e374454))
+
 ## [0.16.0](https://github.com/mrauhala/meteocore/compare/v0.15.0...v0.16.0) (2026-11-30)
 
 
