@@ -37,6 +37,10 @@ const APIS: &[(&str, &str, &str)] = &[
 /// offered by the switcher only on their own pages.
 const SUPERSEDED: &[&str] = &["features", "maps", "tiles"];
 
+/// Where MeteoCore's source and issue tracker live, for the page footer. The
+/// tracker is the software's: a deployment's data belongs to its operator.
+const REPOSITORY: &str = "https://github.com/mrauhala/meteocore";
+
 /// Collections on an HTML catalog page whose request gives no `limit`
 /// (#1141): a screenful of compact rows. JSON keeps listing every one.
 pub const HTML_PAGE_SIZE: usize = 24;
@@ -414,31 +418,24 @@ impl Page<'_> {
         let items = current_path
             .strip_prefix(&format!("{root}/collections/"))
             .is_some_and(|tail| tail.split('/').nth(1) == Some("items"));
-        let (json_label, json_type) = representation(json_url, items);
+        let (_, json_type) = representation(json_url, items);
         let curl = format!("curl --get '{}'", json_url.replace('\'', "'\"'\"'"));
         let catalog = current_path.trim_end_matches('/') == format!("{root}/collections");
-        let request_content = format!(
-            r#"<div class="request-identity"><span class="method">GET</span><code id="request-url">{json_url}</code></div><div class="request-tools"><span class="request-note">Applied request · {json_label} representation</span><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button><a class="btn small" href="{json_url}">Open {json_label} ↗</a></div>"#,
-            json_url = escape(safe_href(json_url)),
-            curl = escape(&curl)
-        );
-        // The request folds into its summary on catalog and items pages,
-        // and on every page below 800 px: there the script right after it
-        // closes it before the page paints (without JavaScript it stays
-        // open, as on a wide screen, where its summary is hidden: the
-        // `aria-label` names the bar then).
+        // One line on every page: the request from the server's root, as it
+        // is sent, `f` included. Copy URL and Copy cURL hold the whole
+        // address; the masthead's JSON link opens it.
         let request_context = format!(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\"{}><summary>Current API request <code>GET {}</code></summary><div class=\"request-content\">{request_content}</div></details>{}",
-            if catalog || items || landing { "" } else { " open" },
-            escape(&request_summary(json_url.strip_prefix(base).unwrap_or(json_url))),
-            if catalog || items || landing { "" } else { REQUEST_FOLD }
+            r#"<div id="request-context" role="group" aria-label="Current API request"><div class="request-identity"><span class="method">GET</span><code id="request-url">{shown}</code></div><div class="request-tools"><button class="btn small enhanced" data-copy="{json_url}">Copy URL</button><button class="btn small enhanced" data-copy="{curl}">Copy cURL</button></div></div>"#,
+            json_url = escape(safe_href(json_url)),
+            shown = escape(json_url.strip_prefix(base).unwrap_or(json_url)),
+            curl = escape(&curl)
         );
         format!(
             r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{document_title}</title><link rel="icon" href="{FAVICON}"><link rel="alternate" type="{json_type}" href="{json_url}"><link rel="stylesheet" href="{stylesheet}"><script>{THEME}</script>{head}</head>
 <body class="{page_class}"><a class="skip" href="#main">Skip to content</a><div class="shell"><header class="masthead"><a class="brand" href="{base}/?f=html"><span class="brand-mark"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="5.5"/><path d="M16 16 25 7"/></svg></span><span>MeteoCore</span></a><nav id="primary-nav" aria-label="Workspace">{nav}</nav><div class="masthead-actions"><div class="api-switch enhanced"><label for="api-select">API</label><select id="api-select">{options}</select></div><noscript><nav aria-label="APIs">{api_nav}</nav></noscript><button class="quiet enhanced" id="help-button">Help</button><label class="theme-label enhanced" for="theme">Theme<select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><nav class="representation-switch" aria-label="Representation"><a aria-current="page" href="{html_url}">HTML</a><a rel="alternate" id="json-link" href="{json_url}">JSON</a></nav></div></header>
 <div class="workspace">{breadcrumbs}
 {request_context}
-<main id="main" tabindex="-1">{body}</main><footer class="page-footer"><span>MeteoCore · Open weather data</span><span>HTML representation · Times in UTC</span></footer></div></div><dialog id="help-dialog"><div class="dialog-head"><h2>Find a collection, then request data</h2><button class="icon-button" id="close-help" aria-label="Close help">×</button></div><div class="panel-body"><p><strong>1. Find a collection.</strong> Collection search matches titles, descriptions, keywords and WIS2 topics. Commas separate alternatives; words form a phrase.</p><p>Advanced search adds required (+) and excluded (-) terms. Area and time narrow coverage; unknown extents remain eligible.</p><p><strong>2. Request data.</strong> Open a collection to see its data operations. Feature filters select items within that collection; discovery filters are not copied into the data request. The JSON switch always opens the current resource with its applied filters and paging.</p></div></dialog><div id="toast" role="status" aria-live="polite"></div><script src="{script}"></script></body></html>"##,
+<main id="main" tabindex="-1">{body}</main><footer class="page-footer"><span><strong>MeteoCore</strong> · open-source OGC API server for weather data</span><nav aria-label="About MeteoCore"><a href="{REPOSITORY}">Source on GitHub</a><a href="{REPOSITORY}/issues">Report a software issue</a></nav><span>Times in UTC</span></footer></div></div><dialog id="help-dialog"><div class="dialog-head"><h2>Find a collection, then request data</h2><button class="icon-button" id="close-help" aria-label="Close help">×</button></div><div class="panel-body"><p><strong>1. Find a collection.</strong> Collection search matches titles, descriptions, keywords and WIS2 topics. Commas separate alternatives; words form a phrase.</p><p>Advanced search adds required (+) and excluded (-) terms. Area and time narrow coverage; unknown extents remain eligible.</p><p><strong>2. Request data.</strong> Open a collection to see its data operations. Feature filters select items within that collection; discovery filters are not copied into the data request. The JSON switch always opens the current resource with its applied filters and paging.</p></div></dialog><div id="toast" role="status" aria-live="polite"></div><script src="{script}"></script></body></html>"##,
             document_title = escape(document_title),
             json_url = escape(safe_href(json_url)),
             html_url = escape(safe_href(&html_url)),
@@ -457,10 +454,6 @@ impl Page<'_> {
         )
     }
 }
-
-/// Keeps a resource page's request bar open on a wide screen and folded
-/// below 800 px, also when the window is resized across that width.
-const REQUEST_FOLD: &str = "<script>(()=>{const d=document.getElementById('request-context'),m=matchMedia('(max-width: 800px)'),s=()=>{d.open=!m.matches};s();m.addEventListener('change',s)})()</script>";
 
 /// The name and media type of the representation the page's JSON switch
 /// opens, from the `f` of its URL: CoverageJSON for an EDR data query,
@@ -735,7 +728,7 @@ fn landing_page(
         )
     });
     let mut body = format!(
-        r#"<section class="landing-hero">{summary}<h1>{title}</h1><p>{description}</p><form method="get" action="{root}/collections"><input type="hidden" name="f" value="html"><div class="search-row"><input id="q" name="q" type="search" aria-label="Search collections" placeholder="e.g. radar or GFS"><button class="btn primary">Find collections {arrow}</button></div></form></section>"#,
+        r#"<section class="landing-hero">{summary}<h1>{title}</h1><p>{description}</p><form method="get" action="{root}/collections"><input type="hidden" name="f" value="html"><div class="search-row"><input id="q" name="q" type="search" aria-label="Search collections" placeholder="Search titles, keywords and WIS2 topics"><button class="btn primary">Find collections {arrow}</button></div></form></section>"#,
         title = escape(title),
         description = escape(description),
         root = escape(root),
@@ -744,11 +737,8 @@ fn landing_page(
     if let Some(catalog) = catalog {
         body.push_str(&landing::cards(root, catalog));
     }
-    body.push_str(&format!(
-        "<section class=\"section-space\"><div class=\"section-header\"><h2>For developers</h2></div><div class=\"panel developer-panel\"><div class=\"request-identity\"><span class=\"method\">GET</span><code>{}</code><button class=\"btn small enhanced\" data-copy=\"{}\">Copy URL</button></div><ul class=\"developer-links\">",
-        escape(url.strip_prefix(base).unwrap_or(&url)),
-        escape(safe_href(&url))
-    ));
+    // The request bar above already holds this page's own request.
+    body.push_str("<section class=\"section-space\"><div class=\"section-header\"><h2>For developers</h2></div><div class=\"panel developer-panel\"><ul class=\"developer-links\">");
     for (href, label) in developer_links(links) {
         body.push_str(&format!(
             "<li><a href=\"{}\"><span>{}</span><code>{}</code></a></li>",
@@ -3900,7 +3890,9 @@ mod tests {
             .is_ok());
         assert_eq!(comma_alternatives(&words(MAX_SEARCH_TERMS + 1)), None);
         let landing = landing_document(MAPS_PROXY, "Maps", "", &json!({"links": []}));
-        assert!(landing.contains("placeholder=\"e.g. radar or GFS\""));
+        // The landing page's one field says what it searches; it has no
+        // room for the catalog's hint line.
+        assert!(landing.contains("placeholder=\"Search titles, keywords and WIS2 topics\""));
     }
 
     /// The order controls (#1141): the select offers title and id, either
@@ -5215,7 +5207,8 @@ mod tests {
             assert!(!html.contains("function installRasterPreview"));
             assert!(!html.contains("Progressive enhancement only"));
             assert!(!html.contains(".js .map-stage{"));
-            assert_eq!(html.matches("<script>").count(), 2, "{html}");
+            // The theme script is the one inline script.
+            assert_eq!(html.matches("<script>").count(), 1, "{html}");
         }
         assert!(assets::href(base, "map.js").starts_with("https://example.test/prefix/workbench/"));
     }
@@ -6411,11 +6404,12 @@ mod tests {
         );
     }
 
-    /// #1131: the shell declares an icon, names the page once, summarises
-    /// the request with its query, names the representation in use, folds
-    /// the request bar below 800 px and links no page to itself.
+    /// #1131: the shell declares an icon, names the page once and links no
+    /// page to itself. Its request bar is one line on every page: the
+    /// request as sent, from the server's root, with the representation in
+    /// its `f`, and the whole address behind Copy URL.
     #[test]
-    fn shell_summarises_the_request_and_names_its_representation() {
+    fn shell_shows_the_request_as_sent_and_names_its_representation() {
         let edr = Surface {
             base: "https://x",
             root: "https://x/edr",
@@ -6430,18 +6424,23 @@ mod tests {
         .render("", "");
         assert!(page.contains("<title>Position query · Forecast · MeteoCore</title>"));
         assert!(page.contains("<link rel=\"icon\" href=\"data:image/svg+xml,"));
-        assert!(page.contains("Applied request · CoverageJSON representation"));
         assert!(page.contains("type=\"application/vnd.cov+json\""));
         assert!(page.contains(
-            "<summary>Current API request <code>GET /edr/collections/c/position?coords=POINT(24 60)</code></summary>"
-        ));
-        // The bar keeps its name where its summary is hidden.
+            "<div id=\"request-context\" role=\"group\" aria-label=\"Current API request\"><div class=\"request-identity\"><span class=\"method\">GET</span><code id=\"request-url\">/edr/collections/c/position?coords=POINT%2824%2060%29&amp;f=CoverageJSON</code></div>"
+        ), "{page}");
         assert!(page.contains(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\" open>"
+            "data-copy=\"https://x/edr/collections/c/position?coords=POINT%2824%2060%29&amp;f=CoverageJSON\">Copy URL</button>"
         ));
-        assert!(page.contains(REQUEST_FOLD));
+        // Nothing folds the bar, and the masthead's JSON link is the one
+        // way to open the representation.
+        assert!(!page.contains("<details id=\"request-context\""));
+        assert!(!page.contains("Open CoverageJSON"));
         assert!(!page.contains("Explore all APIs"));
-        // Catalog and items pages fold the request at every width.
+        // The footer names the software and where its source and issues are.
+        assert!(page.contains(
+            "<a href=\"https://github.com/mrauhala/meteocore\">Source on GitHub</a><a href=\"https://github.com/mrauhala/meteocore/issues\">Report a software issue</a>"
+        ));
+        // Catalog and items pages show the same line.
         let items = Page {
             surface: edr,
             title: "Items 1–10 · Forecast",
@@ -6449,11 +6448,9 @@ mod tests {
         }
         .render("", "");
         assert!(items.contains(
-            "<details id=\"request-context\" class=\"catalog-request\" aria-label=\"Current API request\"><summary>"
+            "<code id=\"request-url\">/edr/collections/c/items?limit=10&amp;f=json</code>"
         ));
-        assert!(!items.contains(REQUEST_FOLD));
-        assert!(items.contains("Applied request · GeoJSON representation"));
-        assert!(items.contains("<code>GET /edr/collections/c/items?limit=10</code>"));
+        assert!(items.contains("type=\"application/geo+json\""));
         // A feature id shows decoded; `+` and `&` stay themselves, as in a
         // path, and a bad escape stays as it is.
         assert_eq!(
