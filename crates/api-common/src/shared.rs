@@ -736,7 +736,27 @@ async fn collections(
             time,
         })
         .collect();
-    crate::collections_response(
+    // Maps, Tiles and Features are read from a row's links; the rest from
+    // the server's registries, else from the collection's `apis`.
+    let served = |config: &CollectionConfig| match &api.services {
+        Some(services) => services
+            .served_by(&config.id)
+            .map(|served| workbench::ServedFlags {
+                edr: served.edr.is_some(),
+                wms: served.wms,
+                tiles_3d: served.tiles_3d,
+            })
+            .unwrap_or_default(),
+        None => {
+            let lists = |name: &str| config.apis.iter().any(|api| api == name);
+            workbench::ServedFlags {
+                edr: lists("edr"),
+                wms: lists("wms"),
+                tiles_3d: lists("3dtiles"),
+            }
+        }
+    };
+    crate::collections_response_served(
         Surface {
             base,
             root,
@@ -744,6 +764,7 @@ async fn collections(
         },
         request,
         entries,
+        Some(&served),
     )
 }
 
