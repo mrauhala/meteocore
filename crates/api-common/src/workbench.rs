@@ -2453,18 +2453,30 @@ pub fn input(name: &str, value: &str, help: &str, kind: &str, enhanced: bool) ->
 pub struct CollectionView<'a> {
     pub metadata: &'a Value,
     pub license: Option<&'a LicenseConfig>,
+    /// The services outside the page's own API that serve the collection,
+    /// when the page knows them: the shared root's catalog names every API
+    /// serving a row.
+    pub served: Option<ServedFlags>,
 }
 
-// A free-text license may have no JSON link, but must remain visible in HTML.
-/// A collection's WIS2 topics (#1356) as a row of chips, each a catalog
-/// search at `catalog` for the topic, then the WCMP2 records describing it
-/// as a row of links; each row has `class`. Empty without either.
-fn discovery_rows(doc: &Value, catalog: &str, class: &str) -> String {
-    let topics: String = crate::theme_ids(doc)
-        .into_iter()
-        .map(|id| anchor(&query_edit(catalog, "q", Some(id)), id, "chip"))
-        .collect();
-    let records: Vec<String> = doc["links"]
+/// Which services outside the shared root serve a collection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServedFlags {
+    pub edr: bool,
+    pub wms: bool,
+    pub tiles_3d: bool,
+}
+
+/// What a catalog page shows beyond its own page of collections.
+pub struct Listing<'a> {
+    /// The whole catalog by group, for the group chips and the row topics.
+    pub catalog: Option<&'a landing::Catalog>,
+    pub now: chrono::DateTime<chrono::Utc>,
+}
+
+/// The WCMP2 records describing a collection (#1356), each a link.
+fn record_links(doc: &Value) -> Vec<String> {
+    doc["links"]
         .as_array()
         .into_iter()
         .flatten()
@@ -2477,7 +2489,27 @@ fn discovery_rows(doc: &Value, catalog: &str, class: &str) -> String {
                 .unwrap_or(title);
             Some(anchor(href, record, "record-link"))
         })
+        .collect()
+}
+
+/// A WIS2-fed collection can learn several records (#1356).
+fn records_label(records: &[String]) -> &'static str {
+    if records.len() > 1 {
+        "Discovery records"
+    } else {
+        "Discovery record"
+    }
+}
+
+/// A collection's WIS2 topics (#1356) as a row of chips, each a catalog
+/// search at `catalog` for the topic, then the WCMP2 records describing it
+/// as a row of links; each row has `class`. Empty without either.
+fn discovery_rows(doc: &Value, catalog: &str, class: &str) -> String {
+    let topics: String = crate::theme_ids(doc)
+        .into_iter()
+        .map(|id| anchor(&query_edit(catalog, "q", Some(id)), id, "chip"))
         .collect();
+    let records = record_links(doc);
     let row = |label: &str, content: &str| {
         if content.is_empty() {
             String::new()
@@ -2493,15 +2525,10 @@ fn discovery_rows(doc: &Value, catalog: &str, class: &str) -> String {
     } else {
         format!("<span class=\"chip-row\">{topics}</span>")
     };
-    // A WIS2-fed collection can learn several records (#1356).
-    let records_label = if records.len() > 1 {
-        "Discovery records"
-    } else {
-        "Discovery record"
-    };
-    row("WIS2 topic", &topics) + &row(records_label, &records.concat())
+    row("WIS2 topic", &topics) + &row(records_label(&records), &records.concat())
 }
 
+// A free-text license may have no JSON link, but must remain visible in HTML.
 fn license_html(license: Option<&LicenseConfig>) -> String {
     license
         .map(|license| {
@@ -2763,13 +2790,41 @@ fn label_list(entries: &[(&str, &str)]) -> String {
     )
 }
 
+/// A catalog row's Time slot: where the data ends, "to" for data reaching
+/// past `now` and "newest" otherwise, then the cadence; the exact interval
+/// in the tooltip. An interval without a closed end is shown as given.
+fn row_time(temporal: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let interval = &temporal["interval"][0];
+    if !interval.is_array() {
+        return None;
+    }
+    let end = interval[1]
+        .as_str()
+        .and_then(|end| chrono::DateTime::parse_from_rfc3339(end).ok())
+        .map(|end| end.with_timezone(&chrono::Utc));
+    let mut html = match end {
+        Some(end) => format!(
+            "<span title=\"{}\">{}</span>",
+            escape(&interval.to_string()),
+            escape(&landing::when(end, now))
+        ),
+        None => collection_time_html(temporal),
+    };
+    if let Some(cadence) = cadence(temporal) {
+        // Mid-line, so "Every 5 min" starts in lower case.
+        let cadence = cadence.replacen("Every", "every", 1);
+        html.push_str(&format!(" <span class=\"fact-more\">· {cadence}</span>"));
+    }
+    Some(html)
+}
+
 /// A catalog row's facts, in fixed slots so they line up from row to row
-/// (#1141): Time, Cadence, Area, Vertical, and Parameters (or Styles), each
-/// a dash when the collection does not advertise it; Items follows for a
-/// feature collection. The data queries come after, as their own line of
-/// action chips.
-fn collection_facts(doc: &Value) -> String {
-    let mut facts = String::from("<dl class=\"collection-facts\">");
+/// (#1141): the extents first, Area, Time and Levels, then Parameters (or
+/// Styles), each a dash when the collection does not advertise it; Items
+/// follows for a feature collection. The data queries come after, as their
+/// own line of action chips.
+fn collection_facts(doc: &Value, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut facts = String::from("<dl class=\"card-facts\">");
     let mut slot = |label: &str, value: Option<String>| {
         facts.push_str(&format!(
             "<div><dt>{}</dt><dd>{}</dd></div>",
@@ -2778,15 +2833,9 @@ fn collection_facts(doc: &Value) -> String {
         ))
     };
     let temporal = &doc["extent"]["temporal"];
-    slot(
-        "Time · UTC",
-        temporal["interval"][0]
-            .is_array()
-            .then(|| collection_time_html(temporal)),
-    );
-    slot("Cadence", cadence(temporal));
-    slot("Area · CRS84", area(&doc["extent"]["spatial"]["bbox"][0]));
-    slot("Vertical", vertical_summary(&doc["extent"]["vertical"]));
+    slot("Area", area(&doc["extent"]["spatial"]["bbox"][0]));
+    slot("Time", row_time(temporal, now));
+    slot("Levels", vertical_summary(&doc["extent"]["vertical"]));
     let parameters: Vec<(&str, &str)> = doc["parameter_names"]
         .as_object()
         .into_iter()
@@ -2927,10 +2976,113 @@ fn comma_alternatives(q: &str) -> Option<String> {
     (words.len() <= MAX_SEARCH_TERMS).then(|| words.join(","))
 }
 
-/// The catalog search form over the request's decoded `pairs`; `invalid`
-/// is the parameter a rejected request failed on and the message, marked
-/// on its field. `page_url` is the request as HTML, which the applied-filter
+/// The filters a catalog search narrows by besides its page and order, as
+/// the page names them.
+const FILTER_LABELS: [(&str, &str); 4] = [
+    ("q", "text"),
+    ("query", "query"),
+    ("bbox", "area"),
+    ("datetime", "time"),
+];
+
+/// The request's filters named in `names`, each a chip that removes it from
+/// `page_url`.
+fn filter_chips(page_url: &str, pairs: &[(String, String)], names: &[&str]) -> String {
+    pairs
+        .iter()
+        .filter(|(k, v)| names.contains(&k.as_str()) && !v.trim().is_empty())
+        .filter_map(|(k, v)| {
+            let (_, label) = FILTER_LABELS.iter().find(|(name, _)| name == k)?;
+            Some(anchor(
+                &query_edit(page_url, k, None),
+                &format!("{label}: {v} ×"),
+                "filter-chip",
+            ))
+        })
+        .collect()
+}
+
+/// The catalog's groups as chips (see [`landing`]): every collection, then
+/// each group, searching the catalog for its topic with the page's other
+/// filters kept; the narrower topics of the group `q` is in follow. Empty
+/// without a catalog or a group.
+fn group_chips(page_url: &str, q: &str, catalog: Option<&landing::Catalog>) -> String {
+    let Some(catalog) = catalog.filter(|catalog| !catalog.groups.is_empty()) else {
+        return String::new();
+    };
+    let q = q.trim();
+    let current = landing::group_of(catalog, q);
+    let chip = |href: Option<String>, title: &str, count: usize, selected: bool| {
+        let body = format!("{} <span>{count}</span>", escape(title));
+        match href {
+            Some(href) => format!(
+                "<a class=\"group-chip\" href=\"{}\"{}>{body}</a>",
+                escape(&href),
+                if selected {
+                    " aria-current=\"true\""
+                } else {
+                    ""
+                }
+            ),
+            // Nothing searches for collections without a topic.
+            None => format!(
+                "<span class=\"group-chip\" title=\"Collections with no WIS2 topic\">{body}</span>"
+            ),
+        }
+    };
+    let mut html = String::from("<nav class=\"group-chips\" aria-label=\"Groups\">");
+    html.push_str(&chip(
+        Some(query_edit(page_url, "q", None)),
+        "All",
+        catalog.total,
+        q.is_empty(),
+    ));
+    for group in &catalog.groups {
+        html.push_str(&chip(
+            group
+                .topic
+                .as_deref()
+                .map(|topic| query_edit(page_url, "q", Some(topic))),
+            &group.title,
+            group.count,
+            current.is_some_and(|current| current.topic == group.topic),
+        ));
+    }
+    html.push_str("</nav>");
+    if let Some(group) = current.filter(|group| !group.children.is_empty()) {
+        html.push_str(&format!(
+            "<nav class=\"topic-kids\" aria-label=\"Within {title}\"><span>Within {title}</span>",
+            title = escape(&group.title)
+        ));
+        for child in &group.children {
+            let selected = q == child.topic
+                || q.strip_prefix(child.topic.as_str())
+                    .is_some_and(|below| below.starts_with('/'));
+            html.push_str(&format!(
+                "<a href=\"{}\"{}>{} {}</a>",
+                escape(&query_edit(page_url, "q", Some(&child.topic))),
+                if selected {
+                    " aria-current=\"true\""
+                } else {
+                    ""
+                },
+                escape(&child.label),
+                child.count
+            ));
+        }
+        html.push_str(&format!("<code>{}</code></nav>", escape(q)));
+    }
+    html
+}
+
+/// The catalog's head and search form over the request's decoded `pairs`:
+/// the title with `summary`, the search box, the `groups` chips, and the
+/// tools row holding the other filters folded, the applied ones as chips
+/// and `results`, the trusted markup of the results' heading. `invalid` is
+/// the parameter a rejected request failed on and the message, marked on
+/// its field. `page_url` is the request as HTML, which the applied-filter
 /// chips edit; `sortby` is the order the page uses.
+#[allow(clippy::too_many_arguments)]
 fn catalog_form(
     url: &str,
     page_url: &str,
@@ -2939,6 +3091,9 @@ fn catalog_form(
     offset: &str,
     sortby: &str,
     invalid: Option<(Option<&str>, &str)>,
+    summary: &str,
+    groups: &str,
+    results: &str,
 ) -> String {
     let value = |name: &str| {
         pairs
@@ -2963,7 +3118,7 @@ fn catalog_form(
         let current = value(name);
         match parameter {
             CollectionParameter::Format=>{},
-            CollectionParameter::Q=>primary=format!("<div class=\"search-row\"><div class=\"search-main\"><label for=\"collection-search\">Search text <code>q</code></label><div class=\"search-input-wrap\">{}{}</div></div><button class=\"btn primary\">Find collections {}</button></div><p id=\"collection-search-help\" class=\"search-hint\">Searches titles, descriptions, keywords and WIS2 topics for whole words, not ids. Words match as an exact phrase; separate alternatives with commas.</p>",icon("search"),mark(format!("<input id=\"collection-search\" name=\"q\" value=\"{}\" placeholder=\"e.g. radar or GFS\" aria-describedby=\"collection-search-help\">",escape(current)),name),icon("arrow")),
+            CollectionParameter::Q=>primary=format!("<div class=\"catalog-search\"><label class=\"visually-hidden\" for=\"collection-search\">Search collections</label><div class=\"catalog-search-field\">{}</div><button class=\"btn primary\">Find collections {}</button></div>",mark(format!("<input id=\"collection-search\" name=\"q\" type=\"search\" value=\"{}\" placeholder=\"Search titles, keywords and WIS2 topics\">",escape(current)),name),icon("arrow")),
             CollectionParameter::Limit|CollectionParameter::Offset=>paging.push_str(&mark(input(name,if name=="limit"{limit}else{offset},"integer","number",false),name)),
             // A rejected order is shown as typed, to be corrected in place.
             CollectionParameter::Sortby if rejected(name).is_some()=>paging.push_str(&mark(input(name,current,"title or id; - descends","text",false).replace("<span>sortby</span>","<span>Order <code>sortby</code></span>"),name)),
@@ -2971,11 +3126,11 @@ fn catalog_form(
             CollectionParameter::Bbox=>{
                 let bounds:Vec<_>=current.split(',').collect();
                 if rejected(name).is_none() && (current.is_empty()||bounds.len()==4) {
-                    advanced.push_str(&format!("<div class=\"enhanced\"><label>bbox <span class=\"parameter-type\">number[4] · CRS84</span></label><input type=\"hidden\" data-param=\"bbox\" value=\"{}\"><div class=\"bbox-fields\">",escape(current)));
+                    advanced.push_str(&format!("<div class=\"enhanced\"><label>Area <code>bbox</code> <span class=\"parameter-type\">CRS84</span></label><input type=\"hidden\" data-param=\"bbox\" value=\"{}\"><div class=\"bbox-fields\">",escape(current)));
                     for (i,(label,hint)) in [("West","e.g. 18"),("South","e.g. 58"),("East","e.g. 32"),("North","e.g. 71")].iter().enumerate(){
                         advanced.push_str(&format!("<label>{label}<input data-bbox=\"{i}\" type=\"number\" step=\"any\" value=\"{}\" placeholder=\"{hint}\"></label>",escape(bounds.get(i).copied().unwrap_or_default())));
                     }
-                    advanced.push_str("</div><p class=\"field-help\">CRS84 · leave blank for any area</p></div>");
+                    advanced.push_str("</div><p class=\"field-help\">Leave blank for any area. Collections with no stated extent stay in the results.</p></div>");
                 } else if bounds.len()==6 && rejected(name).is_none() {advanced.push_str(&input(name,current,"Six-dimensional bounds · CRS84","text",true));}
                 // A rejected box is shown as typed, to be corrected in place.
                 else {advanced.push_str(&mark(input(name,current,"CRS84 · west,south,east,north","text",true),name));}
@@ -2987,7 +3142,7 @@ fn catalog_form(
                 if matches!(parameter,CollectionParameter::Query) {field=field.replace("<span>query</span>","<span>Advanced expression <code>query</code></span>");}
                 if matches!(parameter,CollectionParameter::Datetime) {field=field.replace("<span>datetime</span>","<span>Time coverage <code>datetime</code></span>");}
                 field=mark(field,name);
-                if matches!(parameter,CollectionParameter::Query){advanced.insert_str(0,&format!("<div>{field}<p class=\"field-help\">+ requires a term · − excludes it · commas mean OR</p></div>"));}
+                if matches!(parameter,CollectionParameter::Query){advanced.push_str(&format!("<div>{field}<p class=\"field-help\">+ requires a term · − excludes it · commas mean OR</p></div>"));}
                 else {advanced.push_str(&field);}
             }
         }
@@ -3006,24 +3161,25 @@ fn catalog_form(
             ));
         }
     }
-    let chips = pairs
+    // The search box shows `q`; the folded filters are named beside them.
+    let folded = ["query", "bbox", "datetime"];
+    let chips = filter_chips(page_url, pairs, &folded);
+    let set = folded
         .iter()
-        .filter(|(k, v)| ["q", "query", "bbox", "datetime"].contains(&k.as_str()) && !v.is_empty())
-        .map(|(k, v)| {
-            anchor(
-                &query_edit(page_url, k, None),
-                &format!("{k}: {v} ×"),
-                "filter-chip",
-            )
-        })
-        .collect::<String>();
+        .filter(|name| !value(name).trim().is_empty())
+        .count();
+    let set = if set == 0 {
+        String::new()
+    } else {
+        format!(" <span class=\"filters-set\">· {set} set</span>")
+    };
     // A rejected field below the search box opens the filters it is in;
     // a parameter with no field of its own is named above them.
     let open = match invalid {
         Some((Some(parameter), _)) if parameter != "q" => " open",
         _ => "",
     };
-    let summary = match invalid {
+    let error = match invalid {
         Some((parameter, message))
             if parameter.is_none_or(|p| {
                 !CollectionParameter::ALL.iter().any(|c| c.name() == p) || p == "f"
@@ -3036,7 +3192,12 @@ fn catalog_form(
         }
         _ => String::new(),
     };
-    format!("<form aria-label=\"Collection search\" class=\"search-panel query-form\" method=\"get\" action=\"{}\"><input type=\"hidden\" name=\"f\" value=\"html\">{primary}{summary}<details class=\"filters\" data-disclosure=\"collection-search\"{open}><summary>Advanced search, area and time</summary><div class=\"filters-grid\">{advanced}</div><div class=\"paging-fields\">{paging}</div><div class=\"filter-controls\"><span class=\"field-help\">Collections with unknown extents remain eligible.</span>{}</div></details><div class=\"active-filters\">{chips}</div><details class=\"draft-request enhanced\" data-draft-disclosure><summary>Preview search request</summary><small>Draft · submit to update matches</small><code data-draft></code></details><noscript><p>Enable JavaScript to edit advanced parameters.</p></noscript></form>",escape(url),anchor(&with_format(url,"html"),"Clear filters","quiet"))
+    let summary = if summary.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"catalog-summary\">{}</span>", escape(summary))
+    };
+    format!("<form aria-label=\"Collection search\" class=\"query-form catalog-form\" method=\"get\" action=\"{}\"><input type=\"hidden\" name=\"f\" value=\"html\"><div class=\"catalog-head\"><h1>Collections</h1>{summary}</div>{primary}{error}{groups}<div class=\"catalog-tools\"><details class=\"filters catalog-filters\" data-disclosure=\"collection-search\"{open}><summary>Area, time and more filters{set}</summary><div class=\"catalog-filter-panel\"><div class=\"filters-grid\">{advanced}</div><div class=\"paging-fields\">{paging}</div><div class=\"filter-controls\"><span class=\"draft-request enhanced\"><span>Draft</span> <code data-draft></code></span>{}<button class=\"btn primary\">Apply filters</button></div><noscript><p>Enable JavaScript to edit the area, time and advanced expression.</p></noscript></div></details><div class=\"active-filters\">{chips}</div>{results}</div></form>",escape(url),anchor(&with_format(url,"html"),"Clear all","quiet"))
 }
 
 /// The catalog page of an HTML search whose parameters were rejected
@@ -3074,7 +3235,8 @@ pub fn rejected_collections_html(
         .map(|v| v.trim().trim_start_matches('+').trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| HTML_DEFAULT_SORT.to_string());
-    let form = catalog_form(
+    let mut body = format!("<div data-results-scope=\"{}\"></div>", escape(url));
+    body.push_str(&catalog_form(
         url,
         &page_url,
         pairs,
@@ -3082,19 +3244,14 @@ pub fn rejected_collections_html(
         offset,
         &sortby,
         Some((parameter, message)),
-    );
-    let mut body = page_heading(
-        "Collections",
-        "Find a dataset, then open it to request data.",
-    )
-    .replace(
-        "OGC API · HTML REPRESENTATION",
-        &format!("{} · DATA CATALOG", surface.api.to_uppercase()),
-    );
+        "",
+        "",
+        "",
+    ));
     let field = parameter
         .map(|p| format!("<p>Check <code>{}</code> and search again.</p>", escape(p)))
         .unwrap_or_default();
-    body.push_str(&format!("<div data-results-scope=\"{}\"></div><div class=\"query-workspace\"><aside class=\"query-builder\">{form}</aside><section class=\"query-results\" aria-label=\"Matching collections\"><div class=\"empty-state\" role=\"alert\"><h2>This search could not run.</h2><p>{}</p>{field}{}</div></section></div>",escape(url),escape(message),anchor(&with_format(url,"html"),"Clear filters","btn primary")));
+    body.push_str(&format!("<section class=\"catalog-results\" aria-label=\"Matching collections\"><div class=\"empty-state\" role=\"alert\"><h2>This search could not run.</h2><p>{}</p>{field}{}</div></section>",escape(message),anchor(&with_format(url,"html"),"Clear filters","btn primary")));
     Page {
         surface,
         title: "Collections",
@@ -3103,11 +3260,7 @@ pub fn rejected_collections_html(
     .render(&body, "")
 }
 
-/// The HTML catalog page: the search form, one compact row per collection
-/// on the page with every member and link of its description (OGC API -
-/// EDR `/req/html/content`), paging, and the page's links. `search.sortby`
-/// is the order the page lists (title when empty), and the page's JSON
-/// switch spells it out with the page size (#1141).
+/// [`catalog_html`] without the catalog's groups, as of now.
 pub fn collections_html(
     surface: Surface<'_>,
     query: &SearchQueryParams,
@@ -3117,7 +3270,116 @@ pub fn collections_html(
     nav: &[LinkView],
     links: &Value,
 ) -> String {
-    let api = surface.api;
+    let listing = Listing {
+        catalog: None,
+        now: chrono::Utc::now(),
+    };
+    catalog_html(surface, query, search, matched, docs, nav, links, &listing)
+}
+
+/// The APIs serving a catalog row, in the order a collection page's chips
+/// name them: Maps, Tiles and Features as the document's links advertise
+/// them, then the services `served` names.
+fn served_labels(doc: &Value, served: ServedFlags) -> Vec<&'static str> {
+    let links = doc["links"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let items = links.iter().any(|link| link["rel"] == "items");
+    [
+        (map_link(links).is_some(), "Maps"),
+        (
+            map_tilesets_link(links).is_some() || vector_tilesets_link(links).is_some(),
+            "Tiles",
+        ),
+        (items, "Features"),
+        (served.edr, "EDR"),
+        (served.wms, "WMS"),
+        (served.tiles_3d, "3D Tiles"),
+    ]
+    .into_iter()
+    .filter_map(|(serves, label)| serves.then_some(label))
+    .collect()
+}
+
+/// One catalog row as a card: the title, the row's only link to the
+/// collection page, with the id and the collection's topics from their
+/// group down; the APIs serving it; the description; the facts; and a foot
+/// with the licence, the discovery records and every member and link.
+fn collection_card(
+    url: &str,
+    page_url: &str,
+    view: &CollectionView<'_>,
+    listing: &Listing<'_>,
+) -> String {
+    let doc = view.metadata;
+    let id = doc["id"].as_str().unwrap_or_default();
+    let href = format!("{url}/{}?f=html", path_segment(id));
+    let title = doc["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(id);
+    let topics: String = crate::theme_ids(doc)
+        .into_iter()
+        .map(|topic| {
+            format!(
+                "<a class=\"topic-chip\" href=\"{}\" title=\"WIS2 topic {}\">{}</a>",
+                escape(&query_edit(page_url, "q", Some(topic))),
+                escape(topic),
+                escape(&landing::topic_path(topic).join(" › "))
+            )
+        })
+        .collect();
+    let badges: String = view
+        .served
+        .map(|served| served_labels(doc, served))
+        .unwrap_or_default()
+        .iter()
+        .map(|label| format!("<li>{label}</li>"))
+        .collect();
+    let badges = if badges.is_empty() {
+        badges
+    } else {
+        format!("<ul class=\"api-badges\" aria-label=\"Served by\">{badges}</ul>")
+    };
+    let description = doc["description"]
+        .as_str()
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| format!("<p class=\"card-description\">{}</p>", escape(d)))
+        .unwrap_or_default();
+    let records = record_links(doc);
+    let records = if records.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<span class=\"card-records\">{}: {}</span>",
+            records_label(&records),
+            records.join(", ")
+        )
+    };
+    format!(
+        "<article class=\"collection-card\"><div class=\"card-head\"><div class=\"card-title\"><h3>{}</h3><div class=\"card-ids\"><span class=\"mono\">{}</span>{topics}</div></div>{badges}</div>{description}{}<div class=\"card-foot\">{}{records}{}</div></article>",
+        anchor(&href, title, ""),
+        escape(id),
+        collection_facts(doc, listing.now),
+        license_html(view.license),
+        entry_details(doc)
+    )
+}
+
+/// The HTML catalog page: the search form with the catalog's groups, one
+/// card per collection on the page with every member and link of its
+/// description (OGC API - EDR `/req/html/content`), paging, and the page's
+/// links. `search.sortby` is the order the page lists (title when empty),
+/// and the page's JSON switch spells it out with the page size (#1141).
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_html(
+    surface: Surface<'_>,
+    query: &SearchQueryParams,
+    search: &SearchParams,
+    matched: usize,
+    docs: &[CollectionView<'_>],
+    nav: &[LinkView],
+    links: &Value,
+    listing: &Listing<'_>,
+) -> String {
     let url = &format!("{}/collections", surface.root);
     let sort = if search.sortby.is_empty() {
         vec![HTML_DEFAULT_SORT]
@@ -3137,23 +3399,6 @@ pub fn collections_html(
             .into_owned()
             .collect();
     let sort_value = sortby_value(&sort);
-    let form = catalog_form(
-        url,
-        &page_url,
-        &pairs,
-        &search.limit.to_string(),
-        &search.offset.to_string(),
-        &sort_value,
-        None,
-    );
-    let mut body = page_heading(
-        "Collections",
-        "Find a dataset, then open it to request data.",
-    );
-    body = body.replace(
-        "OGC API · HTML REPRESENTATION",
-        &format!("{} · DATA CATALOG", api.to_uppercase()),
-    );
     let first = if docs.is_empty() {
         0
     } else {
@@ -3165,7 +3410,7 @@ pub fn collections_html(
         search.offset + docs.len()
     };
     let range = if docs.is_empty() {
-        "No collections on this page".to_owned()
+        "none on this page".to_owned()
     } else {
         format!("{first}–{last} shown")
     };
@@ -3174,7 +3419,33 @@ pub fn collections_html(
     } else {
         "collections"
     };
-    body.push_str(&format!("<div data-results-scope=\"{}\"></div><div class=\"query-workspace\"><aside class=\"query-builder\">{form}</aside><section class=\"query-results\" aria-labelledby=\"results-count\"><div class=\"results-bar\"><div><h2 id=\"results-count\">{matched} matching {collection_noun}</h2><small>{range} · {}</small></div><div class=\"results-tools\"><label class=\"sort-select enhanced\">Sort<select data-sort>{}</select></label><div class=\"view-switch enhanced\" aria-label=\"Result presentation\"><button data-view=\"list\" class=\"selected\" aria-pressed=\"true\">{}List</button><button data-view=\"cards\" aria-pressed=\"false\">{}Cards</button></div></div></div><div class=\"collection-list\">",escape(url),escape(&sort_label(&sort)),sort_options(&sort_value),icon("list"),icon("grid")));
+    let results = format!(
+        "<h2 id=\"results-count\">{matched} matching {collection_noun} <small>· {range} · {}</small></h2><label class=\"sort-select enhanced\">Sort<select data-sort>{}</select></label>",
+        escape(&sort_label(&sort)),
+        sort_options(&sort_value)
+    );
+    let summary = listing.catalog.map(landing::summary).unwrap_or_default();
+    let groups = group_chips(
+        &page_url,
+        query.q.as_deref().unwrap_or_default(),
+        listing.catalog,
+    );
+    let mut body = format!("<div data-results-scope=\"{}\"></div>", escape(url));
+    body.push_str(&catalog_form(
+        url,
+        &page_url,
+        &pairs,
+        &search.limit.to_string(),
+        &search.offset.to_string(),
+        &sort_value,
+        None,
+        &summary,
+        &groups,
+        &results,
+    ));
+    body.push_str(
+        "<section class=\"catalog-results\" aria-labelledby=\"results-count\"><div class=\"collection-cards\">",
+    );
     if docs.is_empty() {
         let clear = |class| anchor(&with_format(url, "html"), "Clear filters", class);
         if matched > 0 {
@@ -3192,10 +3463,10 @@ pub fn collections_html(
         } else {
             // Advice for the filters the request gave: words only when it
             // searched for some (#1141).
-            let given = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
-            let advice = if given(&query.q) || given(&query.query) {
-                Some("The search matches whole words in titles, descriptions, keywords and WIS2 topics, not ids. Remove a word or a filter, or clear them all.")
-            } else if given(&query.bbox) || given(&query.datetime) {
+            let has = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+            let advice = if has(&query.q) || has(&query.query) {
+                Some("The search matches whole words in titles, descriptions, keywords and WIS2 topics, not ids. Words match as an exact phrase; separate alternatives with commas. Remove a word or a filter, or clear them all.")
+            } else if has(&query.bbox) || has(&query.datetime) {
                 Some("Widen the area or the time, or clear the filters.")
             } else {
                 None
@@ -3207,42 +3478,7 @@ pub fn collections_html(
         }
     }
     for view in docs {
-        let doc = view.metadata;
-        let id = doc["id"].as_str().unwrap_or_default();
-        let href = format!("{url}/{}?f=html", path_segment(id));
-        let keywords = doc["keywords"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|k| anchor(&query_edit(&page_url, "q", Some(k)), k, "chip"))
-            .collect::<String>();
-        let keywords = if keywords.is_empty() {
-            keywords
-        } else {
-            format!("<div class=\"row-line\"><span class=\"row-label\">Keywords</span><span class=\"chip-row\">{keywords}</span></div>")
-        };
-        let symbol = if doc["keywords"]
-            .as_array()
-            .is_some_and(|ks| ks.iter().any(|k| k == "radar"))
-        {
-            "radar"
-        } else {
-            "layers"
-        };
-        let title = doc["title"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(id);
-        let description = doc["description"]
-            .as_str()
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| format!("<p>{}</p>", escape(d)))
-            .unwrap_or_default();
-        // The title is the row's only link to the collection page: the
-        // arrow repeats it for pointers and is skipped by the keyboard.
-        let discovery = discovery_rows(doc, &page_url, "row-line");
-        body.push_str(&format!("<article class=\"collection-row\"><div class=\"collection-icon\">{}</div><div class=\"collection-main\"><h3>{}</h3><span class=\"mono\">{}</span>{description}{}{keywords}{discovery}<div class=\"row-foot\">{}{}</div></div><a class=\"row-arrow\" href=\"{}\" tabindex=\"-1\" aria-hidden=\"true\">{}</a></article>",icon(symbol),anchor(&href,title,""),escape(id),collection_facts(doc),license_html(view.license),entry_details(doc),escape(&href),icon("arrow")));
+        body.push_str(&collection_card(url, &page_url, view, listing));
     }
     body.push_str("</div><div class=\"pagination\">");
     body.push_str("<label class=\"per-page enhanced\">Per page<select data-page-size>");
@@ -3276,7 +3512,7 @@ pub fn collections_html(
         "</div><section class=\"panel spaced\"><div class=\"panel-head\"><h2>Links</h2></div>",
     );
     body.push_str(&link_table(links));
-    body.push_str("</section></section></div>");
+    body.push_str("</section></section>");
     Page {
         surface,
         title: "Collections",
@@ -3739,12 +3975,11 @@ mod tests {
         assert_eq!(none, "<h2>No collections are published here.</h2>");
     }
 
-    /// A catalog row (#1141): the facts in fixed slots, a dash where the
-    /// collection advertises nothing; parameter labels, with the full list
-    /// under a disclosure rather than a tooltip; data queries as action
-    /// chips of their own; a labelled keyword row; the title as the row's
-    /// only keyboard link to the collection page; the count as the results'
-    /// heading.
+    /// A catalog row (#1141): the facts in fixed slots, the extents first,
+    /// a dash where the collection advertises nothing; parameter labels,
+    /// with the full list under a disclosure rather than a tooltip; data
+    /// queries as action chips of their own; the title as the row's only
+    /// link to the collection page; the count as the results' heading.
     #[test]
     fn catalog_rows_have_fixed_fact_slots_and_one_collection_link() {
         let observed = |label: &str| json!({"observedProperty": {"label": {"en": label}}});
@@ -3768,15 +4003,40 @@ mod tests {
             CollectionView {
                 metadata: &rich,
                 license: None,
+                served: Some(ServedFlags {
+                    edr: true,
+                    wms: true,
+                    tiles_3d: false,
+                }),
             },
             CollectionView {
                 metadata: &bare,
                 license: None,
+                served: None,
             },
         ];
-        let html = collections_html(MAPS_PROXY, &query, &search, 2, &views, &[], &json!([]));
-        assert!(html.contains("<h2 id=\"results-count\">2 matching collections</h2>"));
-        assert!(html.contains("<small>1–2 shown · Title A–Z</small>"));
+        // The data ends before `now` in one page and after it in the other.
+        let at = |day| Listing {
+            catalog: None,
+            now: chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 10, day, 0, 30, 0).unwrap(),
+        };
+        let page = |listing: &Listing| {
+            catalog_html(
+                MAPS_PROXY,
+                &query,
+                &search,
+                2,
+                &views,
+                &[],
+                &json!([]),
+                listing,
+            )
+        };
+        let html = page(&at(18));
+        assert!(page(&at(17)).contains(
+            "<span title=\"[&quot;2026-10-17T00:00:00Z&quot;,&quot;2026-10-17T01:00:00Z&quot;]\">to 2026-10-17 01:00 UTC</span>"
+        ));
+        assert!(html.contains("<h2 id=\"results-count\">2 matching collections <small>· 1–2 shown · Title A–Z</small></h2>"));
         assert!(
             html.contains("<select data-sort><option value=\"title\" selected>Title A–Z</option>")
         );
@@ -3786,8 +4046,9 @@ mod tests {
             "https://example.test/proxy/maps/collections?limit=1000&amp;f=json&amp;sortby=title\""
         ));
         let rows: Vec<&str> = html
-            .split("<article class=\"collection-row\">")
+            .split("<article class=\"collection-card\">")
             .skip(1)
+            .map(|row| row.split("</article>").next().unwrap())
             .collect();
         assert_eq!(rows.len(), 2);
         for row in &rows {
@@ -3796,28 +4057,17 @@ mod tests {
                 .skip(1)
                 .map(|dt| dt.split("</dt>").next().unwrap())
                 .collect();
-            assert_eq!(
-                slots,
-                [
-                    "Time · UTC",
-                    "Cadence",
-                    "Area · CRS84",
-                    "Vertical",
-                    "Parameters"
-                ]
-            );
-            // The arrow repeats the title's link for pointers, out of the
-            // tab order.
-            assert_eq!(
-                row.matches("tabindex=\"-1\" aria-hidden=\"true\"").count(),
-                1
-            );
-            assert!(!row.contains("aria-label=\"Open"));
+            assert_eq!(slots, ["Area", "Time", "Levels", "Parameters"]);
         }
         let (rich, bare) = (rows[0], rows[1]);
-        assert!(rich.contains("<dd>Every 5 min · 13 time steps</dd>"));
+        assert!(rich.contains("newest 2026-10-17 01:00 UTC</span> <span class=\"fact-more\">· every 5 min · 13 time steps</span></dd>"), "{rich}");
         assert!(rich.contains("20.00, 60.00 → 30.00, 70.00"));
-        assert!(rich.contains(&format!("<dt>Vertical</dt><dd>{EMPTY_SLOT}</dd>")));
+        assert!(rich.contains(&format!("<dt>Levels</dt><dd>{EMPTY_SLOT}</dd>")));
+        // The APIs serving a row, where the page knows them.
+        assert!(rich.contains(
+            "<ul class=\"api-badges\" aria-label=\"Served by\"><li>EDR</li><li>WMS</li></ul>"
+        ));
+        assert!(!bare.contains("api-badges"));
         let parameters = rich.split("<dt>Parameters</dt><dd>").nth(1).unwrap();
         let parameters = parameters.split("</dd>").next().unwrap();
         assert!(parameters.starts_with("<details class=\"slot-list\"><summary>Pressure, Temperature, Wind u <span class=\"slot-more\">+2 more</span></summary>"), "{parameters}");
@@ -3827,23 +4077,104 @@ mod tests {
         assert!(!parameters.contains("title="));
         // The query chip opens the query's HTML view, its form (#1138).
         assert!(rich.contains("<div class=\"row-line query-chips\"><span class=\"row-label\">Data queries</span><span class=\"chip-row\"><a class=\"chip\" href=\"https://example.test/proxy/edr/collections/rich/position?f=html\">position</a>"));
-        assert!(rich.contains("<span class=\"row-label\">Keywords</span>"));
-        // Nothing advertised: five dashes, and the id stands in for a title.
-        assert_eq!(bare.matches(EMPTY_SLOT).count(), 5);
+        // Keywords are listed with the row's other members.
+        assert!(!rich.contains("Keywords"));
+        assert!(rich.contains("<th scope=\"row\"><code>keywords</code></th>"));
+        // Nothing advertised: four dashes, and the id stands in for a title.
+        assert_eq!(bare.matches(EMPTY_SLOT).count(), 4);
         assert!(bare.contains("<h3><a class=\"\" href=\"https://example.test/proxy/maps/collections/bare?f=html\">bare</a></h3>"));
         assert!(!bare.contains("row-label"));
         // Up to three labels need no disclosure.
         let few = json!({"parameter_names": {"a": {"label": "Alpha"}, "b": {}}});
-        assert!(collection_facts(&few).contains("<dt>Parameters</dt><dd>Alpha, b</dd>"));
+        assert!(collection_facts(&few, chrono::Utc::now())
+            .contains("<dt>Parameters</dt><dd>Alpha, b</dd>"));
         // Styles fill the slot when there are no parameters.
         let styled = json!({"styles": [{"id": "default", "title": "Default"}, {"id": "dbz"}]});
-        assert!(collection_facts(&styled).contains("<dt>Styles</dt><dd>Default, dbz</dd>"));
+        assert!(collection_facts(&styled, chrono::Utc::now())
+            .contains("<dt>Styles</dt><dd>Default, dbz</dd>"));
     }
 
-    /// The search says what `q` does (#1141): the fields it reads, words as
-    /// one phrase, commas between alternatives. A multi-word search that
-    /// found nothing offers the same search for any of its words, the other
-    /// filters kept; placeholders read as examples.
+    /// The catalog's groups as chips: every collection first, the group a
+    /// search is in marked, with its narrower topics; a chip keeps the
+    /// page's other filters and drops the offset.
+    #[test]
+    fn catalog_groups_are_chips_that_search_for_their_topic() {
+        let global = "weather/prediction/forecast/medium-range/deterministic/global";
+        let entry = |topics: &[&str]| landing::CatalogEntry {
+            topics: topics.iter().map(|t| (*t).to_owned()).collect(),
+            time: None,
+        };
+        let now = chrono::Utc::now();
+        let catalog = landing::catalog(
+            &[
+                entry(&[global]),
+                entry(&["weather/prediction/forecast/short-range/deterministic/limited-area"]),
+                entry(&["weather/surface-based-observations/weather-radar"]),
+                entry(&[]),
+            ],
+            now,
+        );
+        let page = |pairs: Vec<(&str, &str)>| {
+            let query = SearchQueryParams::from_pairs(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            )
+            .unwrap();
+            catalog_html(
+                MAPS_PROXY,
+                &query,
+                &query.parse().unwrap(),
+                0,
+                &[],
+                &[],
+                &json!([]),
+                &Listing {
+                    catalog: Some(&catalog),
+                    now,
+                },
+            )
+        };
+        let url = "https://example.test/proxy/maps/collections";
+        let all = page(vec![]);
+        assert!(all.contains("<span class=\"catalog-summary\">4 collections in 3 groups</span>"));
+        assert!(all.contains(&format!(
+            "<a class=\"group-chip\" href=\"{url}?f=html\" aria-current=\"true\">All <span>4</span></a>\
+             <a class=\"group-chip\" href=\"{url}?q=weather%2Fprediction&amp;f=html\">Forecasts <span>2</span></a>"
+        )), "{all}");
+        // Nothing searches for the collections without a topic.
+        assert!(all.contains("<span class=\"group-chip\" title=\"Collections with no WIS2 topic\">Other <span>1</span></span>"));
+        assert!(!all.contains("topic-kids"));
+
+        let within = page(vec![
+            ("q", "weather/prediction/forecast/medium-range"),
+            ("bbox", "1,2,3,4"),
+            ("offset", "24"),
+        ]);
+        assert!(within.contains(&format!(
+            "<a class=\"group-chip\" href=\"{url}?bbox=1%2C2%2C3%2C4&amp;f=html\">All <span>4</span></a>\
+             <a class=\"group-chip\" href=\"{url}?bbox=1%2C2%2C3%2C4&amp;q=weather%2Fprediction&amp;f=html\" aria-current=\"true\">Forecasts"
+        )), "{within}");
+        assert!(within.contains(&format!(
+            "<nav class=\"topic-kids\" aria-label=\"Within Forecasts\"><span>Within Forecasts</span>\
+             <a href=\"{url}?bbox=1%2C2%2C3%2C4&amp;q=weather%2Fprediction%2Fforecast%2Fmedium-range&amp;f=html\" aria-current=\"true\">Medium-range 1</a>"
+        )), "{within}");
+        // The folded filters in force are named beside their button.
+        assert!(within
+            .contains("Area, time and more filters <span class=\"filters-set\">· 1 set</span>"));
+        assert!(within.contains(&format!(
+            "<div class=\"active-filters\"><a class=\"filter-chip\" href=\"{url}?q=weather%2Fprediction%2Fforecast%2Fmedium-range&amp;f=html\">area: 1,2,3,4 ×</a></div>"
+        )), "{within}");
+        // A search for words is in no group.
+        assert!(!page(vec![("q", "radar")]).contains("aria-current=\"true\">"));
+    }
+
+    /// The search says what `q` does (#1141): the fields it reads in its
+    /// placeholder, and, when nothing matched, words as one phrase and
+    /// commas between alternatives. A multi-word search that found nothing
+    /// offers the same search for any of its words, the other filters kept;
+    /// placeholders read as examples.
     #[test]
     fn catalog_search_hints_say_what_q_does() {
         let query = SearchQueryParams::from_pairs(vec![
@@ -3853,7 +4184,8 @@ mod tests {
         .unwrap();
         let search = query.parse().unwrap();
         let html = collections_html(MAPS_PROXY, &query, &search, 0, &[], &[], &json!([]));
-        assert!(html.contains("Searches titles, descriptions, keywords and WIS2 topics for whole words, not ids. Words match as an exact phrase; separate alternatives with commas."));
+        assert!(html.contains("placeholder=\"Search titles, keywords and WIS2 topics\""));
+        assert!(html.contains("The words of a search match together, as one exact phrase."));
         assert!(html.contains("<a class=\"btn primary\" href=\"https://example.test/proxy/maps/collections?bbox=1%2C2%2C3%2C4&amp;q=radar%2Ccomposite%2Cgfs&amp;f=html\">Search any of: radar, composite, gfs</a>"), "{html}");
         assert!(!html.contains("Try a broader search"));
         for (i, hint) in ["e.g. 18", "e.g. 58", "e.g. 32", "e.g. 71"]
@@ -3874,7 +4206,7 @@ mod tests {
             &json!([]),
         );
         assert!(!html.contains("Search any of"));
-        assert!(html.contains("not ids"));
+        assert!(html.contains("whole words in titles, descriptions, keywords and WIS2 topics, not ids. Words match as an exact phrase; separate alternatives with commas."));
         assert_eq!(
             comma_alternatives(" radar  composite ,gfs"),
             Some("radar,composite,gfs".into())
@@ -3890,8 +4222,7 @@ mod tests {
             .is_ok());
         assert_eq!(comma_alternatives(&words(MAX_SEARCH_TERMS + 1)), None);
         let landing = landing_document(MAPS_PROXY, "Maps", "", &json!({"links": []}));
-        // The landing page's one field says what it searches; it has no
-        // room for the catalog's hint line.
+        // The landing page's field says what it searches, as the catalog's.
         assert!(landing.contains("placeholder=\"Search titles, keywords and WIS2 topics\""));
     }
 
@@ -3943,12 +4274,19 @@ mod tests {
         assert!(time.contains("2026-03-24"));
         assert!(time.contains("23:15:05–23:35:05 UTC"));
         let mut doc = json!({"extent":{"temporal":temporal},"parameter_names":{"rain & snow":{}}});
-        let facts = collection_facts(&doc);
+        let facts = collection_facts(&doc, chrono::Utc::now());
         assert!(!facts.contains("Time resolution"));
         assert!(!facts.contains("Time steps"));
         assert!(facts.contains("rain &amp; snow"));
         doc["extent"]["temporal"]["grid"] = json!({"resolution":"PT5M","cellsCount":5});
-        assert!(collection_facts(&doc).contains("Every 5 min"));
+        let facts = collection_facts(&doc, chrono::Utc::now());
+        assert!(
+            facts.contains("newest 2026-03-24 23:35 UTC</span> <span class=\"fact-more\">· every 5 min · 5 time steps</span>"),
+            "{facts}"
+        );
+        // Without a closed end the interval is shown as given.
+        doc["extent"]["temporal"]["interval"] = json!([["2026-03-25T00:00:00Z", null]]);
+        assert!(collection_facts(&doc, chrono::Utc::now()).contains("Open end"));
         let open = json!({"interval":[[null,"2026-03-25T00:00:00Z"]]});
         assert!(collection_time_html(&open).contains("Open start"));
         assert_eq!(collection_time_html(&Value::Null), "Not advertised");
@@ -4040,8 +4378,8 @@ mod tests {
             let doc = json!({"id":"levels","extent":{"vertical":vertical},"links":[
                 {"rel":"self","href":"https://example.test/maps/collections/levels"},
                 {"rel":rel::MAP,"href":"https://example.test/maps/collections/levels/map"}]});
-            let facts = collection_facts(&doc);
-            let slot = facts.split("<dt>Vertical</dt><dd>").nth(1).unwrap();
+            let facts = collection_facts(&doc, chrono::Utc::now());
+            let slot = facts.split("<dt>Levels</dt><dd>").nth(1).unwrap();
             let slot = slot.split("</dd>").next().unwrap();
             assert!(
                 slot.contains("100–1000 hPa") || slot.contains("Model level: 1–137"),
@@ -4068,7 +4406,8 @@ mod tests {
         }
         let doc =
             json!({"id":"single","links":[{"rel":rel::MAP,"href":"/maps/collections/single/map"}]});
-        assert!(collection_facts(&doc).contains(&format!("<dt>Vertical</dt><dd>{EMPTY_SLOT}</dd>")));
+        assert!(collection_facts(&doc, chrono::Utc::now())
+            .contains(&format!("<dt>Levels</dt><dd>{EMPTY_SLOT}</dd>")));
         // The script contains the selector name, so assert the actual element.
         assert!(!collection("", "maps", &doc, None).contains("id=\"map-level\""));
         let malicious = json!({"interval":[[0,1]],"values":[0,"<script>","NaN",1],"unit":"<img onerror=alert(1)>"});
@@ -4163,19 +4502,29 @@ mod tests {
         let views = [CollectionView {
             metadata: &doc,
             license: None,
+            served: None,
         }];
         let html = collections_html(MAPS_PROXY, &query, &search, 1, &views, &[], &json!([]));
         let row = html
-            .split("<article class=\"collection-row\">")
+            .split("<article class=\"collection-card\">")
             .nth(1)
             .unwrap();
+        // A row names a topic from its group down, the topic itself in the
+        // tooltip; one the hierarchy does not hold by its levels.
         let catalog = "https://example.test/proxy/maps/collections";
         assert!(
-            row.contains(&format!("<div class=\"row-line\">{}", topics(catalog))),
+            row.contains(&format!(
+                "<a class=\"topic-chip\" href=\"{catalog}?q=weather%2Fprediction&amp;f=html\" title=\"WIS2 topic weather/prediction\">Forecasts</a>\
+                 <a class=\"topic-chip\" href=\"{catalog}?q=a%26%3Cb%3E&amp;f=html\" title=\"WIS2 topic a&amp;&lt;b&gt;\">A&amp;&lt;b&gt;</a>"
+            )),
             "{row}"
         );
         assert!(
-            row.contains(&format!("<div class=\"row-line\">{record}")),
+            row.contains(
+                "<span class=\"card-records\">Discovery record: <a class=\"record-link\" \
+                 href=\"https://gdc.example.org/collections/wis2-discovery-metadata/items/urn:wmo:md:x:y\">\
+                 urn:wmo:md:x:&lt;y&gt;</a></span>"
+            ),
             "{row}"
         );
         // Several learned records share one row, each its own link.
@@ -5532,7 +5881,10 @@ mod tests {
             "https://x/edr/collections/c/locations?f=html\"",
             "https://x/edr/collections/c/instances?f=html\"",
         ];
-        for html in [collection_html(edr, &doc, None), collection_facts(&doc)] {
+        for html in [
+            collection_html(edr, &doc, None),
+            collection_facts(&doc, chrono::Utc::now()),
+        ] {
             for href in hrefs {
                 assert!(html.contains(&format!("href=\"{href}")), "{href}: {html}");
             }
@@ -5611,6 +5963,7 @@ mod tests {
             &[CollectionView {
                 metadata: &doc,
                 license: None,
+                served: None,
             }],
             &[],
             &page_links,
@@ -5988,7 +6341,8 @@ mod tests {
         );
         assert!(vertical.contains("<summary>Vertical reference system</summary>"));
         // The catalog row shows the same bounds text.
-        assert!(collection_facts(&doc).contains(">0.42, 54.57 → 37.99, 74.81</span>"));
+        assert!(collection_facts(&doc, chrono::Utc::now())
+            .contains(">0.42, 54.57 → 37.99, 74.81</span>"));
         // A CRS84 grid is in degrees, with its size in km at the extent's
         // middle latitude, approximately and said so.
         let degrees = json!({"crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",

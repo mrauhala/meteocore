@@ -175,23 +175,6 @@
     form.addEventListener('submit', update);
     update();
   });
-  const collectionList = document.querySelector('.collection-list');
-  const viewButtons = document.querySelectorAll('[data-view]');
-  if (collectionList && viewButtons.length) {
-    const viewKey = 'meteocore-collection-view:' + location.pathname;
-    const applyView = view => {
-      collectionList.classList.toggle('collection-grid',view === 'cards');
-      viewButtons.forEach(button => {
-        button.setAttribute('aria-pressed',String(button.dataset.view === view));
-        button.classList.toggle('selected',button.dataset.view === view);
-      });
-    };
-    try { applyView(sessionStorage.getItem(viewKey) === 'cards' ? 'cards' : 'list'); } catch (_) {}
-    viewButtons.forEach(button => button.addEventListener('click',() => {
-      applyView(button.dataset.view);
-      try { sessionStorage.setItem(viewKey,button.dataset.view); } catch (_) {}
-    }));
-  }
   // Column choices affect this HTML view only, never the API request.
   const itemProperties = document.getElementById('item-properties');
   if (itemProperties) {

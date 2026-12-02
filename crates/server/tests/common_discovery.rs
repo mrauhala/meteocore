@@ -1183,7 +1183,7 @@ async fn accept_negotiated_html_has_explicit_format_navigation() {
 
 /// The ids of an HTML catalog page's rows, in order.
 fn row_ids(html: &str) -> Vec<String> {
-    html.split("<article class=\"collection-row\">")
+    html.split("<article class=\"collection-card\">")
         .skip(1)
         .map(|row| {
             row.split("<span class=\"mono\">")
@@ -1211,7 +1211,7 @@ async fn html_catalog_pages_24_by_title_while_json_lists_all_by_id() {
         // Titles run opposite to ids: "Collection 00" is c-29.
         let by_title: Vec<String> = (6..30).rev().map(|i| format!("c-{i:02}")).collect();
         assert_eq!(rows, by_title, "{surface}");
-        assert!(html.contains("<h2 id=\"results-count\">30 matching collections</h2>"));
+        assert!(html.contains("<h2 id=\"results-count\">30 matching collections <small>"));
         let next = html
             .split("rel=\"next\" href=\"")
             .nth(1)
