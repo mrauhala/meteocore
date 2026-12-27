@@ -286,8 +286,11 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   length. A key repeated in one index serves its first record and logs one
   summary warning per scan.
 - No EDR `locations` query. An area is answered at native resolution, up
-  to 1 000 000 values (steps × levels × cells × parameters), else a 400. A
-  cube bbox crossing the antimeridian (west > east) is a 400.
+  to 1 000 000 values (steps × levels × cells × parameters), else a 400. An
+  area or cube bbox crossing the antimeridian (west > east) is a 400: query
+  each side of 180° separately. A regional grid stored across it answers
+  both sides, east of 180° by western longitudes, and a trajectory reads
+  through it.
 
 ## Testing
 

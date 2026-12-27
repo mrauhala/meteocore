@@ -48,6 +48,8 @@ mod runtime;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]
+mod seam_tests;
+#[cfg(test)]
 mod test_support;
 mod trajectory;
 pub mod units;

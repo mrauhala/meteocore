@@ -840,6 +840,12 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   op (`(R + raw as f32 × 2^E) × 10^-D`; zero bits `R × 10^-D`), and one
   interpolation, `Lattice::bilinear_at` + `Bilinear::interpolate`, which
   `DecodedGrid` uses too. Change sampling there, never in one path.
+- `Lattice::bilinear` is the one lookup of an EDR longitude: it moves it
+  into the grid's frame (`Lattice::lon_in_frame`, which the CRS:84 and
+  EPSG:3857 map sampler shares), so a regional grid stored across the
+  antimeridian (160..200°E) answers 170°W on every read path and in
+  trajectories. Never call `lonlat_to_src_px` with a requester's raw
+  longitude. `seam_tests.rs` pins positions, trajectories, areas and cubes.
 - Readable: 5.42, bitmap indicator 255, template 3.0 scan mode 0, original
   field type 0, a byte layout `grib` reads alike (MSB, 24-bit samples in 3
   bytes, unsigned, no `AEC_PAD_RSI`), |E| ≤ 126. Template 5.3 goes to its
@@ -1169,6 +1175,13 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   `node_coordinate` (the f64 nearest the whole microdegree: `19.9`, never
   `19.900000000000006`). `cache::tests::bbox_edges_on_nodes_keep_exactly_those_nodes`
   and `seam_box_columns_are_pinned_on_global_grids` pin both.
+- On a regional grid with a node at or past 180° `bbox_subset` also takes the
+  columns one turn past the bbox, each column once: a bbox wholly east of
+  the antimeridian finds its cells, and −180..180 both sides, western
+  longitudes first, the `x` axis then stepping over the part of the world
+  the grid lacks (`GridSubset::x_runs`; a rectangle masks each run alone,
+  since footprints reach halfway to a neighbour). A bbox that itself crosses
+  (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always
   a `t` axis, one step included (`[t, z, y, x]` like cube, `[t, y, x]`
