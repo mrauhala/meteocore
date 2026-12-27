@@ -42,6 +42,10 @@ const MAX_RASTER_DIMENSION: u32 = 100_000;
 const MAX_DECODED_TILE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 const MAX_IFD_LEVELS: usize = 256;
 
+/// The NewSubfileType bit (TIFF 6.0, tag 254) of an IFD that holds a
+/// transparency mask for another image of the file.
+const SUBFILE_MASK: u32 = 4;
+
 /// Compute tile index with overflow protection.
 fn safe_tile_index(
     tile_row: u32,
@@ -837,8 +841,13 @@ impl TiffMetadata {
                 break;
             }
             if let Ok((ov_width, ov_height)) = decoder.dimensions() {
+                // A transparency mask (bit 4 of NewSubfileType) is no image:
+                // a COG with an internal mask holds one per overview, of the
+                // same size, after the image's.
+                let is_mask =
+                    read_tag_u32(decoder, Tag::NewSubfileType).unwrap_or(0) & SUBFILE_MASK != 0;
                 // Overview must be smaller than full resolution
-                if ov_width < width && ov_height < height {
+                if !is_mask && ov_width < width && ov_height < height {
                     if let (Some(ov_tw), Some(ov_th)) = (
                         read_tag_u32(decoder, Tag::TileWidth),
                         read_tag_u32(decoder, Tag::TileLength),
@@ -5785,6 +5794,64 @@ mod tests {
         let (lon, lat) = gt.pixel_to_world(0, 0);
         assert!((lon - 13.463229343).abs() < 1e-6, "lon {lon}");
         assert!((lat - 63.966371701).abs() < 1e-6, "lat {lat}");
+    }
+
+    /// A COG with an internal mask renders zoomed out from its image
+    /// overviews, locally and by range reads. GDAL appends the mask's
+    /// overviews (NewSubfileType 5) after the image's (1), at the same
+    /// sizes, so the last of each size used to be a 1-bit mask, which no
+    /// read decodes. The fixture is 256 × 256 bytes of 7 at 20..36°E,
+    /// 54..70°N, its west quarter masked out, written by GDAL 3.13's COG
+    /// driver with `GDAL_TIFF_INTERNAL_MASK=YES`, `COMPRESS=DEFLATE`,
+    /// `BLOCKSIZE=128`, `OVERVIEW_COUNT=2`.
+    #[test]
+    fn a_mask_ifd_is_not_an_overview() {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mask-cog");
+        let name = "mask_20260101T0000Z.tif";
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let config: ds_core::config::GeoTiffConfig = serde_json::from_value(serde_json::json!({
+            "filename_template": "mask_%Y%m%dT%H%MZ.tif", "parameter": "p", "unit": "1"
+        }))
+        .unwrap();
+        let store = Arc::new(ds_storage::object_store::memory::InMemory::new());
+        futures::executor::block_on(ds_storage::object_store::ObjectStoreExt::put(
+            &*store,
+            &format!("cog/{name}").into(),
+            bytes.clone().into(),
+        ))
+        .unwrap();
+        let store = ds_storage::DataStore::new(store);
+        let engines = [
+            crate::GeoTiffEngine::new("mask-local", dir.to_str(), &config).unwrap(),
+            crate::GeoTiffEngine::remote_for_test("mask-remote", &config, store, "cog").unwrap(),
+        ];
+        for engine in &engines {
+            for size in [256, 128, 100, 64, 32] {
+                let tile = engine
+                    .get_raster_tile(
+                        [20.0, 54.0, 36.0, 70.0],
+                        size,
+                        size,
+                        None,
+                        &OutputCrs::Wgs84,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("{size} px: {e}"));
+                let centre = (size * size / 2 + size / 2) as usize;
+                assert_eq!(tile.values.value_at(centre), Some(7.0), "{size} px");
+            }
+        }
+
+        let meta = TiffMetadata::from_source(&DataSource::from_bytes(bytes)).unwrap();
+        let levels: Vec<_> = meta
+            .overviews
+            .iter()
+            .map(|o| (o.ifd_index, o.width))
+            .collect();
+        assert_eq!(levels, [(2, 128), (3, 64)]);
     }
 
     /// A polar azimuthal equal-area GeoTIFF on the original EASE-Grid's
