@@ -3670,7 +3670,7 @@ impl AzureSourceConfig {
 
 /// A second source of the files a remote GRIB source serves, under the same
 /// keys, `[grib.fallback]` (#1560): S3 `endpoint`+`bucket` or an Azure
-/// container. It is read while the first is unavailable or throttles.
+/// container. It is read while the first throttles or cannot be reached.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GribFallbackConfig {
@@ -3757,7 +3757,7 @@ pub struct GribConfig {
     #[serde(default)]
     pub azure: Option<AzureSourceConfig>,
     /// A second remote source of the same files (#1560), read while the
-    /// first, `endpoint`+`bucket` or `azure`, is unavailable or throttles.
+    /// first, `endpoint`+`bucket` or `azure`, throttles or cannot be reached.
     #[serde(default)]
     pub fallback: Option<GribFallbackConfig>,
     /// Prefix pattern with strftime templates, e.g. "%Y%m%d/00z/ifs/0p25/oper/".

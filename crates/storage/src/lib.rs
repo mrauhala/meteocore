@@ -321,9 +321,9 @@ impl DataStore {
     }
 
     /// This store, with `fallback` holding the same objects under the same
-    /// keys (#1560): an operation this one cannot serve for now, since it
-    /// kept answering that it is unavailable or its host or bucket backs
-    /// off, goes to `fallback`. `fallback.rs` has the rules.
+    /// keys (#1560): an operation this one cannot serve for now, since its
+    /// host or bucket throttles or cannot be reached, goes to `fallback`.
+    /// `fallback.rs` has the rules.
     ///
     /// Each source keeps its span, limits and back-off, and the methods
     /// that change a store ([`Self::for_collection`],
@@ -361,13 +361,18 @@ impl DataStore {
     /// throttling answers, shared by every store on it (#1530): `None` for
     /// a local or in-memory store, or one built elsewhere. O(1): a counter
     /// and the host's back-off state, no I/O. A store with a fallback backs
-    /// off while both its sources do: until then one of them serves.
+    /// off while each of its sources does or cools down after an outage:
+    /// until then one of them serves.
     pub fn back_off(&self) -> Option<HostBackOff> {
         if let Some(sources) = &self.sources {
             let (primary, fallback) = (sources.primary.back_off()?, sources.fallback.back_off()?);
             return Some(HostBackOff {
                 throttled: primary.throttled + fallback.throttled,
-                backing_off: primary.backing_off && fallback.backing_off,
+                backing_off: [(&sources.primary, primary), (&sources.fallback, fallback)]
+                    .iter()
+                    .all(|(store, host)| {
+                        host.backing_off || store.throttle().is_some_and(|host| host.cooling_down())
+                    }),
             });
         }
         let throttle = self.throttle()?;

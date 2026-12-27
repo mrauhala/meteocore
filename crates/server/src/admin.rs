@@ -1190,15 +1190,16 @@ static STORAGE_RETRYABLE_RESPONSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap();
     per_collection(counter)
 });
-// One series per collection and pair of sources that has had one.
+// One series per collection, pair of sources and reason, of two, that has
+// had one.
 static STORAGE_FAILOVERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let counter = IntCounterVec::new(
         Opts::new(
             "storage_failovers_total",
             "Storage operations a collection's fallback source served, its first source \
-             being unavailable or backing off (#1560)",
+             being throttled or unreachable, by reason (#1560)",
         ),
-        &["collection", "store", "fallback"],
+        &["collection", "store", "fallback", "reason"],
     )
     .unwrap();
     per_collection(counter)
@@ -10554,6 +10555,7 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             collection.unwrap_or_default(),
             &failovers.store,
             &failovers.fallback,
+            failovers.reason,
         ]);
         series.inc_by(failovers.count.saturating_sub(series.get()));
     }
@@ -15827,7 +15829,8 @@ prewarm_sweeps = 0
         let line = |id: &str| {
             format!(
                 "storage_failovers_total{{collection=\"{id}\",\
-                 fallback=\"second.test/forecasts\",store=\"first.test/forecasts\"}}"
+                 fallback=\"second.test/forecasts\",reason=\"throttled\",\
+                 store=\"first.test/forecasts\"}}"
             )
         };
         read(kept);

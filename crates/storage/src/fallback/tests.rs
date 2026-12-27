@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::test_store::JsonLog;
 use crate::test_util::{quick_container_backoff, BlobServer, ThrottledBucket, TOKEN_SECRET};
+use crate::throttle::{Timing, COOL_DOWN, TRIAL_PATIENCE};
 use crate::{build_azure_store, RangeRefusal, ReadAnswer};
 use ds_core::error::DataServerError;
 
@@ -194,7 +195,7 @@ async fn a_read_under_way_moves_over_when_the_back_off_starts() {
     };
     let warned = said("WARN");
     assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains("primary.test/slow is unavailable"));
+    assert!(warned[0].contains("primary.test/slow throttles"));
     assert!(warned[0].contains("fallback.test/slow"));
     assert_eq!(said("INFO").len(), 1);
 }
@@ -214,4 +215,181 @@ async fn a_changed_pair_keeps_its_sources_and_byte_count() {
     let limited = background.with_request_limit(1);
     assert_eq!(limited.get(&"a/1".into()).unwrap(), &b"fallback"[..]);
     assert_eq!(store.bytes_read(), 8);
+}
+
+fn reasons(collection: &str) -> Vec<&'static str> {
+    failovers()
+        .into_iter()
+        .filter(|failover| failover.collection.as_deref() == Some(collection))
+        .map(|failover| failover.reason)
+        .collect()
+}
+
+/// A primary refusing connections is read from the fallback within a
+/// request's deadline, and once it is down reads do not ask it: they take
+/// no time. A plain store on it fails as it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_refusing_connections_fails_over_within_the_deadline() {
+    let (tokens, fallback) = (BlobServer::new(), BlobServer::new());
+    fallback.put("a/1", "fallback");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut source = tokens.source();
+    source.endpoint = Some(format!("http://{}", closed.local_addr().unwrap()));
+    drop(closed);
+    let primary = build_azure_store(&source).unwrap();
+    let store = primary
+        .with_fallback(build_azure_store(&fallback.source()).unwrap())
+        .for_collection("refusing");
+    let path = Path::from("a/1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let read = {
+        let _deadline = ds_core::deadline::enter(Some(deadline));
+        store.get(&path)
+    };
+    assert_eq!(read.unwrap(), &b"fallback"[..]);
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        assert_eq!(store.get(&path).unwrap(), &b"fallback"[..]);
+    }
+    // One attempt on the primary would wait half a second for its retry.
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(count("refusing"), 11);
+    assert_eq!(reasons("refusing"), ["unreachable"]);
+}
+
+/// Dropped connections and repeated 500s make the primary down: no read
+/// asks it during the cool-down. The read after it does, and once that is
+/// answered every read is the primary's again. A 404 stands throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_that_is_down_is_left_alone_and_returned_to() {
+    let (primary, fallback, store) = pair("down");
+    let cool_down = Duration::from_secs(3);
+    let quick = quick_container_backoff(&primary.source());
+    quick.0.set_timing(Timing {
+        cool_down,
+        ..Timing::DEFAULT
+    });
+    primary.put("a/1", "primary");
+    fallback.put("a/1", "fallback");
+    fallback.put("a/2", "fallback");
+    let path = Path::from("a/1");
+    let missing = |store: &DataStore| {
+        let read = store.get_or_refusal(&"a/2".into(), None).unwrap();
+        matches!(read, ReadAnswer::Refused(RangeRefusal::NotFound))
+    };
+    for outage in ["dropped", "500"] {
+        assert_eq!(store.get(&path).unwrap(), &b"primary"[..]);
+        assert!(missing(&store), "a 404 is the primary's answer");
+        primary.take_requests();
+        match outage {
+            "dropped" => primary.drop_connections(true),
+            _ => primary.fail_blobs(Some("500 Internal Server Error")),
+        }
+        assert_eq!(store.get(&path).unwrap(), &b"fallback"[..], "{outage}");
+        let asked = primary.take_requests().len();
+        assert_eq!(asked, 3, "{outage}: moved over at the third failure");
+        for _ in 0..5 {
+            assert_eq!(store.get(&path).unwrap(), &b"fallback"[..]);
+            assert_eq!(store.list(&"a".into()).unwrap().len(), 2);
+        }
+        assert_eq!(primary.take_requests(), Vec::<String>::new());
+
+        primary.drop_connections(false);
+        primary.fail_blobs(None);
+        tokio::time::sleep(cool_down).await;
+        assert_eq!(store.get(&path).unwrap(), &b"primary"[..]);
+        assert!(missing(&store));
+    }
+    assert_eq!(reasons("down"), ["unreachable"]);
+}
+
+/// On the real times: a primary that is down is tried by one read after
+/// 30 s, which moves to the fallback after 1.5 s without an answer, and by
+/// none for the next 30 s. A trial that is answered brings the reads back.
+#[tokio::test(start_paused = true)]
+async fn one_read_tries_the_primary_after_each_cool_down() {
+    let log = JsonLog::default();
+    let _default = tracing::subscriber::set_default(log.subscriber());
+    let objects = InMemory::new();
+    objects.put(&"a/1".into(), "primary".into()).await.unwrap();
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let slow = Arc::new(ThrottledStore::new(objects, config));
+    let first = ThrottledBucket::new("primary.test/trial");
+    let (_second, fallback) = bucket("fallback.test/trial", "fallback").await;
+    let store = first
+        .store(slow.clone())
+        .with_fallback(fallback)
+        .for_collection("trial");
+    let read = || async {
+        let start = Instant::now();
+        let read = store.inner().get(&"a/1".into()).await.unwrap();
+        (read.bytes().await.unwrap(), start.elapsed())
+    };
+    let fallbacks = (bytes::Bytes::from("fallback"), Duration::ZERO);
+    first.go_down();
+    for _ in 0..2 {
+        assert_eq!(read().await, fallbacks);
+        tokio::time::sleep(COOL_DOWN - Duration::from_millis(1)).await;
+        assert_eq!(read().await, fallbacks);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (trial, other) = futures::join!(read(), read());
+        assert_eq!(trial, (fallbacks.0.clone(), TRIAL_PATIENCE));
+        assert_eq!(other, fallbacks, "one trial at a time");
+    }
+    slow.config_mut(|config| config.wait_get_per_call = Duration::from_secs(1));
+    tokio::time::sleep(COOL_DOWN).await;
+    for _ in 0..2 {
+        let (body, took) = read().await;
+        assert_eq!((&body[..], took), (&b"primary"[..], Duration::from_secs(1)));
+    }
+    let said: Vec<_> = log
+        .lines()
+        .iter()
+        .filter(|line| line["collection"] == "trial")
+        .map(|line| line["message"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("primary.test/trial is unreachable"));
+    assert!(said[1].contains("reading primary.test/trial again"));
+}
+
+/// A primary that never answers fails no attempt before a request's
+/// deadline: three requests that ran into theirs make it down. Reads
+/// dropped early say nothing.
+#[tokio::test(start_paused = true)]
+async fn requests_timing_out_on_a_silent_primary_make_it_down() {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let silent = ThrottledStore::new(InMemory::new(), config);
+    let first = ThrottledBucket::new("primary.test/silent");
+    let (_second, fallback) = bucket("fallback.test/silent", "fallback").await;
+    let store = first.store(Arc::new(silent)).with_fallback(fallback);
+    let path = Path::from("a/1");
+    let read = |time| tokio::time::timeout(Duration::from_millis(time), store.inner().get(&path));
+    for time in [500, 500, 500, 500, 3000, 3000, 3000] {
+        assert!(read(time).await.is_err(), "{time}");
+    }
+    assert!(read(1).await.unwrap().is_ok());
+}
+
+/// With the primary down, an object the fallback lacks is `Unavailable`,
+/// not a 404, and the primary is not waited for. A fallback that throttles
+/// is still read; with both in trouble the pair backs off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_that_is_down_leaves_what_the_fallback_lacks_unavailable() {
+    let (first, primary) = bucket("primary.test/lacks", "primary").await;
+    let (second, fallback) = bucket("fallback.test/lacks", "fallback").await;
+    let store = primary.with_fallback(fallback);
+    first.go_down();
+    let read = store.get_or_refusal(&"a/2".into(), None);
+    assert!(matches!(read, Err(DataServerError::Unavailable(_))));
+    assert!(!store.back_off().unwrap().backing_off);
+    second.slow_down();
+    assert_eq!(store.get(&"a/1".into()).unwrap(), &b"fallback"[..]);
+    assert!(store.back_off().unwrap().backing_off);
 }

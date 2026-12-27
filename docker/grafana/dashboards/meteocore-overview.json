@@ -26071,7 +26071,7 @@
         "spec": {
           "id": 233,
           "title": "Operations served by a fallback source",
-          "description": "Storage operations, per second, that a collection's fallback source served because its first source kept answering that it is unavailable, or its host or bucket was backing off from throttling. Zero while the first source serves. A rate that stays up means the first source has been throttling or down since it began; each source's own answers and limits are in the panels above. No series: no collection with a fallback has used it.",
+          "description": "Storage operations, per second, that a collection's fallback source served in place of its first source. Reason throttled: the first source's host or bucket was backing off or refused the read through every retry. Reason unreachable: it gave no usable answer, a failed or timed-out connection, a 5xx or no access token. Zero while the first source serves. A rate that stays up means the first source has been in trouble since it began; each source's own answers and limits are in the panels above. No series: no collection with a fallback has used it.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -26090,8 +26090,8 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum by (collection, store, fallback) (rate(storage_failovers_total{job=~\"$job\", collection=~\"$collection\"}[$__rate_interval]))",
-                        "legendFormat": "{{collection}} {{store}} to {{fallback}}",
+                        "expr": "sum by (collection, store, fallback, reason) (rate(storage_failovers_total{job=~\"$job\", collection=~\"$collection\"}[$__rate_interval]))",
+                        "legendFormat": "{{collection}} {{store}} to {{fallback}} {{reason}}",
                         "range": true,
                         "instant": false,
                         "editorMode": "code"

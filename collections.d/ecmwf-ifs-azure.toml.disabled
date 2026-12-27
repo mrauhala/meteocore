@@ -24,7 +24,7 @@ account = "ai4edataeuwest"
 container = "ecmwf"
 token_url = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
 
-# The same files on AWS, read while Azure throttles or is unavailable.
+# The same files on AWS, read while Azure throttles or cannot be reached.
 [grib.fallback]
 endpoint = "https://s3.eu-central-1.amazonaws.com"
 bucket = "ecmwf-forecasts"

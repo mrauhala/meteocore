@@ -5,16 +5,26 @@
 //! goes to the primary, and to the fallback when
 //!
 //! - the primary's host or bucket backs off (`throttle.rs`), unless the
-//!   fallback's does too: at once, and for an operation still waiting for
-//!   the primary's first answer, as soon as the back-off starts, so a
-//!   request does not spend its deadline on the primary's retries;
-//! - the primary failed it as [`crate::StorageError::Unavailable`]: it kept
-//!   answering 429, 502, 503 or 504, or its SAS token could not be had.
+//!   fallback is in trouble too;
+//! - the primary is down, three attempts in a row having had no usable
+//!   answer (`throttle/outage.rs`), unless the fallback is down too. One
+//!   read tries it after each cool-down;
+//! - the primary failed the operation for good, through every retry, by
+//!   throttling it or without a usable answer: a connection refused, reset
+//!   or timed out, no DNS, a 5xx, no SAS token (`error::trouble`).
 //!
-//! Any other answer of the primary, a missing object included, is the
-//! answer. A fallback that fails too, or lacks an object its mirroring has
-//! not reached, changes nothing: the operation has the primary's answer,
-//! asked for then if it was not yet.
+//! The first two hold at once, and for an operation still waiting for the
+//! primary's first answer as soon as the trouble starts, so a request does
+//! not spend its deadline on the primary's retries. An operation dropped at
+//! its deadline after [`UNANSWERED`] with no answer from the primary to
+//! anyone counts as a failed attempt: a host that swallows packets fails
+//! none sooner.
+//!
+//! Any other answer of the primary, a missing object or another 4xx, is the
+//! answer. When the fallback fails too, or lacks an object its mirroring has
+//! not reached, the operation has the primary's failure, asked for then if a
+//! throttling primary was not asked yet; for one that is down the operation
+//! is [`BothDown`], unavailable, without waiting for it.
 //!
 //! Each source keeps its own `storage` span, throttle, limits and gauges:
 //! this layer has none. It covers an operation up to its answer: a GET body
@@ -23,12 +33,13 @@
 //! compares versions ([`crate::DataStore::get_range_if_unmodified`]) must
 //! not read through one.
 //!
-//! Every operation the fallback served is counted by collection and source
-//! ([`failovers`]). The switch to the fallback logs a WARN, at most one a
+//! Every operation the fallback served is counted by collection, source and
+//! reason ([`failovers`]). The switch to the fallback logs a WARN, at most one a
 //! minute per store, and the return an INFO.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
@@ -40,18 +51,33 @@ use object_store::{
 };
 use tokio::time::Instant;
 
-use crate::throttle::WARN_INTERVAL;
+use crate::throttle::{HostThrottle, Trouble, WARN_INTERVAL};
 use crate::DataStore;
+
+/// How long an operation the primary did not answer must have waited, when
+/// it is dropped, to count as a failure of the primary: less than a
+/// request's deadline, more than a healthy source's first answer.
+const UNANSWERED: Duration = Duration::from_secs(2);
 
 /// The collection, the primary and the fallback, as their `storage` spans
 /// name them.
 type Key = (Option<Arc<str>>, Arc<str>, Arc<str>);
 
+/// The primary is down and the fallback failed an operation as well.
+#[derive(Debug, thiserror::Error)]
+#[error("{primary} is unreachable, and its fallback {fallback} failed: {error}")]
+pub(crate) struct BothDown {
+    primary: Arc<str>,
+    fallback: Arc<str>,
+    /// The fallback's failure, as text: its status is not this error's.
+    error: String,
+}
+
 /// The operations a fallback served, since the process started or their
 /// collection was last forgotten ([`forget_failovers`]).
-static FAILOVERS: LazyLock<Mutex<BTreeMap<Key, u64>>> = LazyLock::new(Default::default);
+static FAILOVERS: LazyLock<Mutex<BTreeMap<(Key, Trouble), u64>>> = LazyLock::new(Default::default);
 
-fn counts() -> MutexGuard<'static, BTreeMap<Key, u64>> {
+fn counts() -> MutexGuard<'static, BTreeMap<(Key, Trouble), u64>> {
     FAILOVERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -65,27 +91,32 @@ pub struct Failovers {
     pub store: String,
     /// The fallback, named alike.
     pub fallback: String,
+    /// `throttled`, or `unreachable` when the primary gave no usable answer.
+    pub reason: &'static str,
     pub count: u64,
 }
 
-/// The operations served by a fallback, one entry per collection and pair
-/// of sources that has had one.
+/// The operations served by a fallback, one entry per collection, pair of
+/// sources and reason that has had one.
 pub fn failovers() -> Vec<Failovers> {
     counts()
         .iter()
-        .map(|((collection, store, fallback), count)| Failovers {
-            collection: collection.as_deref().map(str::to_string),
-            store: store.to_string(),
-            fallback: fallback.to_string(),
-            count: *count,
-        })
+        .map(
+            |(((collection, store, fallback), reason), count)| Failovers {
+                collection: collection.as_deref().map(str::to_string),
+                store: store.to_string(),
+                fallback: fallback.to_string(),
+                reason: reason.name(),
+                count: *count,
+            },
+        )
         .collect()
 }
 
 /// Drop the counts of `collections`, which a reload removed.
 pub fn forget_failovers<'a>(collections: impl IntoIterator<Item = &'a str>) {
     let removed: HashSet<&str> = collections.into_iter().collect();
-    counts().retain(|(collection, _, _), _| {
+    counts().retain(|((collection, _, _), _), _| {
         collection
             .as_deref()
             .is_none_or(|collection| !removed.contains(collection))
@@ -101,8 +132,48 @@ struct Switch {
     warned_at: Option<Instant>,
 }
 
-fn backing_off(store: &DataStore) -> bool {
-    store.back_off().is_some_and(|host| host.backing_off)
+/// Whether a source with `primary`'s trouble leaves its operation to a
+/// fallback with `fallback`'s: one that throttles to a healthy one, one
+/// that is down to any that is not.
+fn yields(primary: Trouble, fallback: Option<Trouble>) -> bool {
+    match primary {
+        Trouble::Throttled => fallback.is_none(),
+        Trouble::Unreachable => fallback != Some(Trouble::Unreachable),
+    }
+}
+
+/// An operation the primary has not answered: dropped with its caller after
+/// [`UNANSWERED`], and the host silent to every other one too, it is a
+/// failure of the host.
+struct Unanswered<'a> {
+    host: Option<&'a Arc<HostThrottle>>,
+    since: Instant,
+    answers: u64,
+}
+
+impl<'a> Unanswered<'a> {
+    fn new(host: Option<&'a Arc<HostThrottle>>) -> Self {
+        Self {
+            host,
+            since: Instant::now(),
+            answers: host.map_or(0, |host| host.usable_answers()),
+        }
+    }
+
+    /// The operation ended, or moved over.
+    fn settled(mut self) {
+        self.host = None;
+    }
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if let Some(host) = self.host {
+            if self.since.elapsed() >= UNANSWERED && host.usable_answers() == self.answers {
+                host.failed();
+            }
+        }
+    }
 }
 
 /// The two sources of a [`DataStore`].
@@ -140,40 +211,85 @@ impl Sources {
         &'a self,
         operation: impl Fn(&'a Arc<dyn ObjectStore>) -> BoxFuture<'a, Result<T>> + Send + Sync,
     ) -> Result<T> {
+        let host = self.primary.throttle();
+        let spare = || self.fallback.throttle().and_then(|host| host.trouble());
+        let mut trouble = host.and_then(|host| host.trouble());
+        let trial = match trouble {
+            Some(Trouble::Unreachable) => host.and_then(|host| host.trial()),
+            _ => None,
+        };
         let mut refused = None;
-        if !backing_off(&self.primary) || backing_off(&self.fallback) {
-            let started = async {
-                match self.primary.throttle() {
-                    // Not one that began before: both back off then.
-                    Some(throttle) if !throttle.backing_off() => throttle.back_off_begins().await,
+        if trial.is_some() || !trouble.is_some_and(|trouble| yields(trouble, spare())) {
+            let begins = async {
+                match (&trial, host) {
+                    (Some(trial), _) => {
+                        trial.fails().await;
+                        Trouble::Unreachable
+                    }
+                    (None, Some(host)) if trouble.is_none() => {
+                        let begun = host.trouble_begins().await;
+                        if !yields(begun, spare()) {
+                            std::future::pending::<()>().await;
+                        }
+                        begun
+                    }
+                    // Both were in trouble before.
                     _ => std::future::pending().await,
                 }
-                if backing_off(&self.fallback) {
-                    std::future::pending().await
-                }
             };
-            tokio::select! {
+            let unanswered = Unanswered::new(host);
+            let begun = tokio::select! {
                 biased;
-                answer = operation(self.primary.inner()) => match answer {
-                    Err(e) if crate::error::unavailable(&e) => refused = Some(e),
-                    answer => {
-                        self.primary_answered();
-                        return answer;
+                answer = operation(self.primary.inner()) => {
+                    let why = answer.as_ref().err().and_then(crate::error::trouble);
+                    match (answer, why) {
+                        (Err(e), Some(why)) => {
+                            // Attempts are counted where they are sent; a
+                            // read without a token sends none.
+                            if let Some(host) = host.filter(|_| crate::error::lacks_sas_token(&e)) {
+                                host.failed();
+                            }
+                            refused = Some(e);
+                            why
+                        }
+                        (answer, _) => {
+                            unanswered.settled();
+                            if let Some(host) = host {
+                                host.answered();
+                            }
+                            self.primary_answered();
+                            return answer;
+                        }
                     }
-                },
-                () = started => {}
-            }
+                }
+                begun = begins => begun,
+            };
+            unanswered.settled();
+            trouble = Some(begun);
         }
+        drop(trial);
+        let why = trouble.unwrap_or(Trouble::Throttled);
         match operation(self.fallback.inner()).await {
             Ok(answer) => {
-                self.failed_over(refused.as_ref());
+                self.failed_over(why, refused.as_ref());
                 Ok(answer)
             }
             Err(e) => {
                 tracing::debug!("the fallback source failed as well: {e}");
-                match refused {
-                    Some(refused) => Err(refused),
-                    None => operation(self.primary.inner()).await,
+                match (refused, why) {
+                    (Some(refused), _) => Err(refused),
+                    (None, Trouble::Throttled) => operation(self.primary.inner()).await,
+                    (None, Trouble::Unreachable) => {
+                        let (_, primary, fallback) = self.key();
+                        Err(object_store::Error::Generic {
+                            store: "fallback",
+                            source: Box::new(BothDown {
+                                primary,
+                                fallback,
+                                error: e.to_string(),
+                            }),
+                        })
+                    }
                 }
             }
         }
@@ -191,9 +307,9 @@ impl Sources {
         }
     }
 
-    /// The fallback served an operation, the primary having `refused` it or
-    /// backing off.
-    fn failed_over(&self, refused: Option<&object_store::Error>) {
+    /// The fallback served an operation for the primary's `trouble`, which
+    /// may have `refused` it.
+    fn failed_over(&self, trouble: Trouble, refused: Option<&object_store::Error>) {
         let key = self.key();
         {
             let now = Instant::now();
@@ -202,16 +318,21 @@ impl Sources {
                 switch.warned = true;
                 switch.warned_at = Some(now);
                 let (collection, store, fallback) = &key;
-                let why = refused.map_or("it backs off".to_string(), ToString::to_string);
+                let why = refused.map(|e| format!(": {e}")).unwrap_or_default();
+                let state = match trouble {
+                    Trouble::Throttled => "throttles",
+                    Trouble::Unreachable => "is unreachable",
+                };
                 tracing::warn!(
                     collection = collection.as_deref(),
                     store = &**store,
                     fallback = &**fallback,
-                    "{store} is unavailable, reading its fallback {fallback}: {why}"
+                    reason = trouble.name(),
+                    "{store} {state}, reading its fallback {fallback}{why}"
                 );
             }
         }
-        *counts().entry(key).or_default() += 1;
+        *counts().entry((key, trouble)).or_default() += 1;
     }
 
     fn key(&self) -> Key {

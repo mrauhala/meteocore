@@ -27,6 +27,7 @@ struct Served {
     blob_status: Option<&'static str>,
     requests: Vec<String>,
     refusals: usize,
+    dropping: bool,
 }
 
 /// An HTTP server on 127.0.0.1 serving one container, `ecmwf`: GET, ranged
@@ -122,6 +123,12 @@ impl BlobServer {
         lock(&self.served).blob_status = status;
     }
 
+    /// Close every connection without an answer, the token endpoint's too,
+    /// its request noted as `DROPPED`.
+    pub fn drop_connections(&self, dropping: bool) {
+        lock(&self.served).dropping = dropping;
+    }
+
     /// Tokens issued so far.
     pub fn tokens_issued(&self) -> usize {
         lock(&self.served).tokens.len()
@@ -163,7 +170,14 @@ fn answer(mut stream: TcpStream, served: &Mutex<Served>) -> std::io::Result<()> 
         request.extend_from_slice(&buf[..read]);
     }
     let request = String::from_utf8_lossy(&request).into_owned();
-    let response = respond(&mut lock(served), &request);
+    let response = {
+        let mut served = lock(served);
+        if served.dropping {
+            served.requests.push("DROPPED".into());
+            return Ok(());
+        }
+        respond(&mut served, &request)
+    };
     stream.write_all(&response)
 }
 
