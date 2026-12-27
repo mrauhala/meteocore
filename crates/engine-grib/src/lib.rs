@@ -3254,6 +3254,43 @@ mod tests {
         assert_eq!(parsed.step, 384);
         assert!(parsed.messages.len() > 300);
         assert_eq!(catalog::duplicate_message_keys(&parsed.messages).count(), 0);
+        // The run totals (`0-16 day acc fcst`) beside the 6 h windows.
+        for param in ["APCP", "ACPCP"] {
+            for (window, start) in [("384h", 0), ("6h", 378)] {
+                let name = format!("{param}_acc_{window}");
+                let entry = parsed.messages.iter().find(|m| m.param == name);
+                assert_eq!(
+                    entry.map(|m| m.step_kind),
+                    Some(wgrib2_index::StepKind::Accumulation { start, end: 384 }),
+                    "{name}"
+                );
+            }
+        }
+        // Reading days only adds entries: the others are those the file
+        // gives when its day records are in a unit the parser refuses.
+        let hours_only = fixture.replace(" day acc fcst", " month acc fcst");
+        let hours_only =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &hours_only).unwrap();
+        let (days, others): (Vec<_>, Vec<_>) = parsed
+            .messages
+            .iter()
+            .partition(|m| m.param.ends_with("_acc_384h"));
+        assert_eq!(days.len(), 2);
+        assert_eq!(
+            format!("{others:?}"),
+            format!("{:?}", hours_only.messages.iter().collect::<Vec<_>>())
+        );
+        // A day window ending at another step rejects the file, and a
+        // repeated one is ambiguous, as for hour windows.
+        let mixed = fixture.replace("0-16 day acc fcst", "0-15 day acc fcst");
+        assert!(GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &mixed).is_none());
+        let repeated = fixture.replace("378-384 hour acc fcst", "0-16 day acc fcst");
+        let repeated =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &repeated).unwrap();
+        let ambiguous: Vec<_> = catalog::duplicate_message_keys(&repeated.messages)
+            .map(|(first, _)| first.param.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["APCP_acc_384h", "ACPCP_acc_384h"]);
         for message in parsed.messages.iter().filter(|m| m.level.is_none()) {
             assert_eq!(message.level_type(), Some(GribLevelType::Single));
         }

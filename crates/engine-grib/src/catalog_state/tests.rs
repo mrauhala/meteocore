@@ -368,9 +368,9 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         ),
         (
             "another version",
-            Some(gzip(json.replacen("\"version\":1,", "\"version\":2,", 1))),
+            Some(gzip(json.replacen("\"version\":2,", "\"version\":1,", 1))),
             &bucket.config,
-            "snapshot version 2",
+            "snapshot version 1",
         ),
         (
             "another collection's",
