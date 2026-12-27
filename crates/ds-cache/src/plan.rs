@@ -500,7 +500,7 @@ impl Activity {
 
     pub fn hit_ratio(&self) -> Option<f64> {
         let lookups = self.lookups();
-        (lookups > 0).then(|| self.hits as f64 / lookups as f64)
+        (lookups > 0).then_some(self.hits as f64 / lookups as f64)
     }
 
     /// Capacities admitted per hour; `None` for a disabled cache.
