@@ -1036,24 +1036,21 @@ impl TiffMetadata {
 
     /// Check if a raw value is nodata (before scale/offset).
     ///
-    /// Uses bitwise comparison for integer-representable nodata values (exact match)
-    /// and ULP-aware comparison for float nodata to handle f32→f64 promotion.
+    /// GDAL_NODATA is text, parsed to f64, and need not be the exact value of
+    /// the sample it names. Float32 samples compare with it rounded to
+    /// float32, whatever its magnitude: `-3.4028235e+38`, the lowest float32,
+    /// is a whole number as an f64 but not that float32's value. Other
+    /// samples compare exactly with a whole number and within float32
+    /// precision with a fraction.
     fn is_nodata_raw(&self, raw: f64) -> bool {
-        if let Some(nd) = self.nodata {
-            // If nodata is an exact integer (common: 255, 0, 65535, -9999, etc.),
-            // use exact comparison — integer-to-f64 conversion is lossless for
-            // all integers up to 2^53.
-            if nd == nd.trunc() && nd.is_finite() {
-                return raw == nd;
-            }
-            // For non-integer nodata (e.g., -3.4028235e+38 from GDAL float32 max),
-            // compare via f32 roundtrip to handle f32→f64 promotion mismatch.
-            // The GDAL_NODATA tag is stored as ASCII text and parsed to f64,
-            // but the actual pixel values may have been f32 promoted to f64.
-            (raw as f32) == (nd as f32)
-        } else {
-            false
+        let Some(nd) = self.nodata else {
+            return false;
+        };
+        let exact = nd == nd.trunc() && nd.is_finite();
+        if exact && self.sample_type != Some(SampleType::F32) {
+            return raw == nd;
         }
+        (raw as f32) == (nd as f32)
     }
 
     /// Select the overview level to read for the given bbox and output size.
@@ -5325,6 +5322,40 @@ mod tests {
             meta.is_nodata_raw(pixel_promoted),
             "f32-promoted nodata should match tag value"
         );
+    }
+
+    /// GDAL_NODATA `-3.4028235e+38`, the shortest text of the lowest float32,
+    /// parses to a float64 that is not that float32 but is a whole number,
+    /// as every float64 from 2^53 on is. It is nodata all the same.
+    #[test]
+    fn nodata_lowest_float32_by_its_shortest_text() {
+        let nodata: f64 = "-3.4028235e+38".parse().unwrap();
+        let pixel = f64::from(f32::MIN);
+        assert_eq!(pixel, -3.402_823_466_385_288_6e38);
+        assert_ne!(nodata, pixel);
+
+        let mut meta = meta_with_nodata(nodata);
+        meta.sample_type = Some(SampleType::F32);
+        assert!(meta.is_nodata_raw(pixel));
+        assert_eq!(raw_sample_to_value(pixel, &meta), None);
+        // The next float32 is data.
+        let next = f64::from(f32::from_bits(f32::MIN.to_bits() - 1));
+        assert!(!meta.is_nodata_raw(next));
+        assert_eq!(raw_sample_to_value(-12.5, &meta), Some(-12.5));
+    }
+
+    /// A small whole nodata value still matches only itself in float32
+    /// samples, and integer samples keep the exact comparison.
+    #[test]
+    fn nodata_whole_number_stays_exact() {
+        let mut meta = meta_with_nodata(-9999.0);
+        for sample_type in [SampleType::F32, SampleType::F64, SampleType::I16] {
+            meta.sample_type = Some(sample_type);
+            assert!(meta.is_nodata_raw(-9999.0));
+            assert!(!meta.is_nodata_raw(-9998.0));
+        }
+        meta.sample_type = Some(SampleType::F32);
+        assert!(!meta.is_nodata_raw(f64::from(-9998.999_f32)));
     }
 
     #[test]
