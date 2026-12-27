@@ -112,7 +112,7 @@ impl Churn {
     /// The mean time of a fill, in seconds: what a miss costs. `None`
     /// without a fill.
     pub fn mean_fill_seconds(&self) -> Option<f64> {
-        (self.fills > 0).then(|| self.fill_nanos as f64 / 1e9 / self.fills as f64)
+        (self.fills > 0).then_some(self.fill_nanos as f64 / 1e9 / self.fills as f64)
     }
 
     /// The counters of `self` less those of `earlier`, the same cache read
