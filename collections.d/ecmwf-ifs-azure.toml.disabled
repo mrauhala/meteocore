@@ -1,0 +1,58 @@
+# ECMWF IFS from Azure, with AWS as the fallback (#1560). Rename to .toml to
+# enable it, in place of ecmwf-ifs.toml: both serve the same forecast.
+id = "ecmwf-ifs-azure"
+title = "ECMWF IFS Global Forecast (Azure)"
+description = "IFS deterministic forecast (0.25 deg) from ECMWF open data"
+engine_type = "grib"
+apis = ["edr", "wms", "maps", "tiles"]
+
+[grib]
+prefix_pattern = "%Y%m%d/{run}z/ifs/0p25/oper/"
+poll_interval_secs = 300
+max_runs = 1
+run_hours = [0, 6, 12, 18]
+level_types = ["single", "pressure"]
+parameters = [
+    "2t", "2d", "10u", "10v", "10fg", "10fg3", "msl", "sp", "tp", "tcc", "tcwv", "mucape", "sf", "sd",
+    "t", "u", "v", "w", "q", "r", "z", "gh", "vo", "d",
+]
+
+# ECMWF's mirror on Azure, read with a SAS token anyone can get: AWS
+# throttles its bucket heavily around the publication times (#1560).
+[grib.azure]
+account = "ai4edataeuwest"
+container = "ecmwf"
+token_url = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
+
+# The same files on AWS, read while Azure throttles or is unavailable.
+[grib.fallback]
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+bucket = "ecmwf-forecasts"
+
+[wms]
+colormap = "temperature"
+# A WebP request without a quality of its own is lossy at 80: continuous
+# palettes exceed PNG8's 256 colours (README, "Choosing an image format").
+webp_quality = 80
+
+[[wms.parameters]]
+name = "tcwv"
+colormap = "viridis"
+min = 0.0
+max = 70.0
+
+[[wms.parameters]]
+name = "sf"
+colormap = "precipitation"
+
+[[wms.parameters]]
+name = "sd"
+colormap = "viridis"
+min = 0.0
+max = 1000.0
+
+# Discovery (#1356): the WIS2 topic is served as the collection's themes,
+# the WCMP2 record as a describedby link.
+[discovery]
+wis2_topic = "weather/prediction/forecast/medium-range/deterministic/global"
+wcmp2_record = "urn:wmo:md:int-ecmwf:ifs:oper:forecast"

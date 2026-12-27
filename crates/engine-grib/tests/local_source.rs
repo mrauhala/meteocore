@@ -18,6 +18,7 @@ fn local_config() -> GribConfig {
         endpoint: None,
         bucket: None,
         azure: None,
+        fallback: None,
         prefix_pattern: None,
         index_suffix: None,
         data_suffix: None,

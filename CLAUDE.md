@@ -22,6 +22,9 @@ bucket for every store on it; `DataStore::back_off` tells an engine its
 source is backing off, #1530); `azure.rs` is the one home for Azure Blob
 containers read with a SAS token, fetched, renewed and shared per container,
 which back off as an S3 bucket does, #1560: never log or format a token;
+`fallback.rs` makes one store of a primary and a fallback source
+(`DataStore::with_fallback`, #1560): failover belongs there, never in an
+engine;
 THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with

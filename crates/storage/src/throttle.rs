@@ -265,6 +265,9 @@ pub(crate) struct HostThrottle {
     /// Told when the first waiter for a turn under the pace may have
     /// changed: one took its turn or gave up.
     turns: Notify,
+    /// Told of every answer that backs the host off
+    /// ([`Self::back_off_begins`]).
+    refusals: Notify,
 }
 
 #[derive(Debug)]
@@ -323,6 +326,7 @@ impl HostThrottle {
             }),
             answers: AtomicU64::new(0),
             turns: Notify::new(),
+            refusals: Notify::new(),
         }
     }
 
@@ -346,6 +350,19 @@ impl HostThrottle {
         let now = Instant::now();
         self.decay(&mut state, now);
         !state.pace.is_zero() || state.paused_until.is_some_and(|until| until > now)
+    }
+
+    /// Wait until the host backs off ([`Self::backing_off`]).
+    pub(crate) async fn back_off_begins(&self) {
+        loop {
+            let refusal = self.refusals.notified();
+            tokio::pin!(refusal);
+            refusal.as_mut().enable();
+            if self.backing_off() {
+                return;
+            }
+            refusal.await;
+        }
     }
 
     /// End the back-off at once, as its quiet intervals would: no pace and
@@ -544,6 +561,7 @@ impl HostThrottle {
             let paced = raised.then_some(state.pace);
             (state.limits.clone(), paced)
         };
+        self.refusals.notify_waiters();
         let mut cut = false;
         let mut sum = None;
         for limit in &limits {

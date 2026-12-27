@@ -95,7 +95,7 @@ pub fn is_unavailable_status(status: u16) -> bool {
 /// Whether a failed request's last answer was an
 /// [`is_unavailable_status`]. object_store retries each of them with
 /// back-off, so one that reaches an error outlasted every retry.
-fn unavailable(err: &object_store::Error) -> bool {
+pub(crate) fn unavailable(err: &object_store::Error) -> bool {
     http_status(err).is_some_and(is_unavailable_status) || lacks_sas_token(err)
 }
 

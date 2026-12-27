@@ -680,7 +680,7 @@ impl ObjectStore for FailingReads {
 /// What [`quick_backoff`] returns: the host keeps the shorter times while
 /// this lives.
 #[derive(Debug)]
-pub struct QuickBackoff(#[allow(dead_code)] Arc<crate::throttle::HostThrottle>);
+pub struct QuickBackoff(#[allow(dead_code)] pub(crate) Arc<crate::throttle::HostThrottle>);
 
 /// Back off from the host of `url` with times a hundredth of the real
 /// ones (#1290): its pace from 2.5 ms up to 20 ms, a request it refuses

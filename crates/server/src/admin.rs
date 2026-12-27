@@ -93,6 +93,7 @@ fn prune_collection_series(removed: &HashSet<&str>) {
         .unwrap_or_else(|e| e.into_inner());
     counter_state.forget(removed);
     ds_storage::forget_retryable_responses(removed.iter().copied());
+    ds_storage::forget_failovers(removed.iter().copied());
     for (_, prune) in COLLECTION_FAMILIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1185,6 +1186,19 @@ static STORAGE_RETRYABLE_RESPONSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
              per attempt, by the collection whose request it answered (#1336)",
         ),
         &["collection", "host", "status"],
+    )
+    .unwrap();
+    per_collection(counter)
+});
+// One series per collection and pair of sources that has had one.
+static STORAGE_FAILOVERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "storage_failovers_total",
+            "Storage operations a collection's fallback source served, its first source \
+             being unavailable or backing off (#1560)",
+        ),
+        &["collection", "store", "fallback"],
     )
     .unwrap();
     per_collection(counter)
@@ -10507,7 +10521,8 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             .with_label_values(&label)
             .inc_by(throttled);
     }
-    // Every remote store's retryable answers (#1336), S3 and HTTP. Only the
+    // Every remote store's retryable answers (#1336), S3 and HTTP, and the
+    // operations a fallback source served (#1560). Only the
     // accepted config's collections, and the stores no engine named: a
     // request a removed collection still had in flight cannot bring its
     // pruned series back. Each series follows its cumulative count, which
@@ -10529,6 +10544,18 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             &status,
         ]);
         series.inc_by(answers.count.saturating_sub(series.get()));
+    }
+    for failovers in ds_storage::failovers() {
+        let collection = failovers.collection.as_deref();
+        if collection.is_some_and(|id| !live.contains_key(id)) {
+            continue;
+        }
+        let series = STORAGE_FAILOVERS.with_label_values(&[
+            collection.unwrap_or_default(),
+            &failovers.store,
+            &failovers.fallback,
+        ]);
+        series.inc_by(failovers.count.saturating_sub(series.get()));
     }
     drop(live);
     let satellite_engines = state
@@ -15755,6 +15782,67 @@ prewarm_sweeps = 0
         let text = scrape(&state).await;
         assert!(!text.contains(&format!("collection=\"{gone}\"")), "{text}");
         assert_eq!(series_of(&text, kept).get(&line(kept, 503)), Some(&2.0));
+    }
+
+    /// #1560: the operations a collection's fallback source served are on
+    /// `/metrics` by collection and pair of sources, until a reload removes
+    /// the collection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failovers_are_counted_per_collection_and_pruned_on_reload() {
+        use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+        use ds_storage::test_util::ThrottledBucket;
+
+        let radar = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/radar-tm35fin");
+        let config = |ids: &[&str]| {
+            let mut config = "[server]\nhost = \"127.0.0.1\"\nport = 8000\n".to_string();
+            for id in ids {
+                config += &format!(
+                    "[[collections]]\nid = \"{id}\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                     data_path = \"{radar}\"\nengine_type = \"geotiff\"\napis = [\"wms\"]\n\
+                     [collections.geotiff]\nfilename_template = \"radar_tm35_%Y%m%dT%H%MZ.tif\"\n\
+                     parameter = \"reflectivity\"\nunit = \"dBZ\"\n"
+                );
+            }
+            config
+        };
+        let (kept, gone) = ("failover-kept", "failover-gone");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, config(&[kept, gone])).unwrap();
+        let state = crate::watcher::tests::build_state(&config_path);
+
+        let objects = Arc::new(InMemory::new());
+        let path = "object".into();
+        objects.put(&path, "abcd".into()).await.unwrap();
+        let first = ThrottledBucket::new("first.test/forecasts");
+        first.slow_down();
+        let read = |id: &str| {
+            let second = ThrottledBucket::new("second.test/forecasts");
+            let store = first
+                .store(objects.clone())
+                .with_fallback(second.store(objects.clone()))
+                .for_collection(id);
+            assert_eq!(store.get(&path).unwrap(), &b"abcd"[..]);
+        };
+        let line = |id: &str| {
+            format!(
+                "storage_failovers_total{{collection=\"{id}\",\
+                 fallback=\"second.test/forecasts\",store=\"first.test/forecasts\"}}"
+            )
+        };
+        read(kept);
+        read(gone);
+        read(gone);
+        let text = scrape(&state).await;
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&1.0));
+        assert_eq!(series_of(&text, gone).get(&line(gone)), Some(&2.0));
+
+        std::fs::write(&config_path, config(&[kept])).unwrap();
+        super::do_reload(&state).unwrap();
+        read(kept);
+        let text = scrape(&state).await;
+        assert!(!text.contains(&format!("collection=\"{gone}\"")), "{text}");
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&2.0));
     }
 
     /// An S3 bucket a store is built on reports its request limit and

@@ -466,6 +466,29 @@ a query; http is taken to a loopback address only.
 `test_util::BlobServer` is such a container and its token endpoint on
 127.0.0.1, for tests.
 
+## A fallback source
+
+`primary.with_fallback(fallback)` makes one store of two that hold the same
+objects under the same keys (`fallback.rs`, #1560). An operation goes to the
+primary, and to the fallback when the primary's host or bucket backs off, or
+when it failed the operation as `Unavailable`. An operation waiting for the
+primary's first answer moves over as soon as the back-off starts, so it does
+not spend a request's deadline on retries. Any other answer of the primary,
+a 404 or a timeout included, stands. When the fallback fails too, or lacks
+the object, the operation has the primary's answer.
+
+- Each source keeps its span, back-off, limits and gauges. `back_off()`
+  reports a back-off only while both sources back off.
+- A listing is read whole from one source, never half from each. A GET body
+  that fails part-way is not continued on the fallback.
+- The two copies of an object have their own modification times and ETags,
+  so a caller that compares them must not read through a pair
+  (`has_fallback()`).
+- `failovers()` counts the operations the fallback served by collection and
+  pair of sources, for the server's
+  `storage_failovers_total{collection,store,fallback}`. The switch logs a
+  WARN, at most one a minute per store, and the return an INFO.
+
 # The storage span
 
 object_store logs each retry of a throttled or failed request at INFO,
