@@ -330,6 +330,100 @@ fn fill_values_compare_in_the_stored_type() {
     assert_eq!(packing.decode(4.0), 12.0);
 }
 
+/// The one step of `inspected`'s variable `name`, decoded.
+fn decoded(reader: &Reader, inspected: &Inspected, name: &str) -> Vec<f32> {
+    let read = &inspected
+        .fields
+        .iter()
+        .find(|f| &*f.read.name == name)
+        .unwrap_or_else(|| panic!("{name}: {:?}", inspected.skipped))
+        .read;
+    reader
+        .read_field(read, 0, read.span(&[0]), &read.selection(0, 0))
+        .unwrap()
+        .decode(&read.packing, false, 4)
+}
+
+/// `_Unsigned = "true"` on a `byte`, `short` or `int` makes its values and
+/// its fill the unsigned integers of the same bits, in a NetCDF-4 and in a
+/// classic file, coordinates included: raw 40000 with scale 0.01 is 400,
+/// not -255.36. Without the attribute, or with `"false"`, the same bits
+/// read signed.
+#[test]
+fn an_unsigned_attribute_makes_signed_storage_unsigned() {
+    for file in ["unsigned_nc4.nc", "unsigned_classic.nc"] {
+        let reader = open_fixture(&format!("netcdf-unsigned/{file}"));
+        let inspected = inspect(&reader, &Wanted::All, 0).unwrap();
+        assert_unsigned_fixture(&reader, &inspected, file);
+    }
+}
+
+/// What the `netcdf-unsigned` fixture holds, read through `reader`.
+pub(crate) fn assert_unsigned_fixture(reader: &Reader, inspected: &Inspected, file: &str) {
+    let shorts = [
+        0u32, 1, 100, 32767, 32768, 40000, 50000, 60000, 65000, 65533, 65534,
+    ];
+    let bytes = [0u32, 1, 100, 127, 128, 150, 180, 200, 220, 253, 254];
+    let ints = [
+        0u32,
+        1,
+        100,
+        i32::MAX as u32,
+        1 << 31,
+        3_000_000_000,
+        3_500_000_000,
+        4_000_000_000,
+        4_100_000_000,
+        u32::MAX - 2,
+        u32::MAX - 1,
+    ];
+    let check = |name: &str, raws: &[f64], scale: f64, offset: f64| {
+        let values = decoded(reader, inspected, name);
+        let expected: Vec<f32> = raws.iter().map(|r| (r * scale + offset) as f32).collect();
+        assert_eq!(values[..11], expected, "{file} {name}");
+        assert!(values[11].is_nan(), "{file} {name}: the fill");
+    };
+    let wide = |raws: &[u32]| raws.iter().map(|&r| f64::from(r)).collect::<Vec<_>>();
+    check("u_short", &wide(&shorts), 0.01, 0.0);
+    assert_eq!(decoded(reader, inspected, "u_short")[5], 400.0);
+    check("u_byte", &wide(&bytes), 0.5, -10.0);
+    check("u_int", &wide(&ints), 1e-7, 0.0);
+    let signed = shorts.map(|r| f64::from(r as u16 as i16));
+    check("s_short", &signed, 0.01, 0.0);
+    check("f_short", &signed, 0.01, 0.0);
+    // The packed longitudes, 330 to 345 degrees or a turn less.
+    let bbox = inspected.grid.transform().unwrap().bbox();
+    assert!((bbox[0].rem_euclid(360.0) - 327.5).abs() < 1e-6, "{bbox:?}");
+}
+
+/// A fill declares the unsigned value by its bits (-1) or by the value
+/// itself, in a wider type (65535): both are the same cell.
+#[test]
+fn an_unsigned_fill_compares_by_its_bits_or_its_value() {
+    let var = |fill: NcAttrValue, unsigned: &str| {
+        let mut var = variable("t", &[("x", 1)], &[("_Unsigned", unsigned)]);
+        var.dtype = NcType::Short;
+        var.attributes.push(NcAttribute {
+            name: "missing_value".into(),
+            value: fill,
+        });
+        var
+    };
+    for unsigned in ["true", "True"] {
+        for fill in [
+            NcAttrValue::Shorts(vec![-1]),
+            NcAttrValue::Ints(vec![65535]),
+        ] {
+            assert_eq!(fill_values(&var(fill, unsigned), Stored::Short), [65535.0]);
+        }
+    }
+    // No short: it masks nothing, neither 0 nor 32768.
+    let out_of_range = var(NcAttrValue::Ints(vec![-99_999]), "true");
+    assert_eq!(fill_values(&out_of_range, Stored::Short), [-99_999.0]);
+    let signed = var(NcAttrValue::Shorts(vec![-1]), "false");
+    assert_eq!(fill_values(&signed, Stored::Short), [-1.0]);
+}
+
 /// #1067 PR 6: a later file of the family spelling a unit another way
 /// (`kg m-2` for the first file's `kg/m^2`) holds the same quantity and is
 /// served; another unit, level or level unit is not.
@@ -762,6 +856,7 @@ fn field_on(name: &str, pressure: Option<&[f64]>) -> Field {
             name: name.into(),
             dims: vec![Dim::Time, Dim::Whole(2), Dim::Whole(2)],
             stored: Stored::Float,
+            unsigned: false,
             packing: Packing {
                 scale: 1.0,
                 offset: 0.0,
