@@ -215,7 +215,11 @@ fn write(dir: &std::path::Path, layout: &Layout) -> Arc<EngineStore> {
     if layout.unstated_block {
         let path = dir.join("a/zarr.json");
         let stated = std::fs::read_to_string(&path).unwrap();
-        let unstated = stated.replace("\"blocksize\": 2097152", "\"blocksize\": 0");
+        let unstated = [2u32 << 20, 4 << 20]
+            .iter()
+            .fold(stated.clone(), |text, block| {
+                text.replace(&format!("\"blocksize\": {block}"), "\"blocksize\": 0")
+            });
         assert_ne!(stated, unstated);
         std::fs::write(&path, unstated).unwrap();
     }
@@ -364,6 +368,94 @@ fn a_cold_chunk_reserves_at_least_what_decoding_it_allocates() {
                 "{}, resident {resident}: reserved {reserved}, held {rust} + {native} + {context}",
                 layout.name
             );
+        }
+    }
+}
+
+/// An array's metadata states the block size its writer asked for, not what
+/// its frames hold, and c-blosc releases before 1.11 choose blocks of up to
+/// 4 MiB and more. The frame's header governs: at any budget, a chunk of 4 MiB
+/// blocks is read with its scratch reserved, or refused before Blosc runs.
+#[test]
+fn a_frames_own_block_size_is_reserved_or_refused_at_any_budget() {
+    const NATIVE: u64 = 8 * MIB;
+    const SCRATCH: u64 = 3 * (4 * MIB) + 4 * 4;
+    let context = zstd::zstd_safe::DCtx::create().sizeof() as u64;
+    let options = crate::catalog::single_threaded_opts();
+    for unstated_block in [true, false] {
+        for sharded in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = Layout {
+                name: "4 MiB blocks",
+                codecs: blosc(Some(4 << 20)),
+                sharded,
+                transposed: false,
+                inner: [8, 512, 512],
+                shape: [8, 512, 1024],
+                // Encoded to almost nothing, so no slack hides a shortfall.
+                field: Field::Constant,
+                unstated_block,
+            };
+            let written = write(dir.path(), &layout);
+            let subset = ArraySubset::new_with_ranges(&[0..1, 0..1, 0..1]);
+            // The outcome, the most reserved, and the Rust heap at a budget.
+            let read = |capacity: u64| {
+                let (array, store) = open(written.clone(), Duration::ZERO, None);
+                let reader = reader(&array);
+                if let Some(shards) = reader.shard_indexes() {
+                    shards.load(&array, &[0, 0, 0], &options).unwrap();
+                }
+                store.scratch.store(0, Ordering::SeqCst);
+                let budget = Arc::new(Budget::new(capacity));
+                let (result, rust) = crate::alloc_meter::peak(|| {
+                    let _encoded = crate::encoded::enter(Some(budget.clone()));
+                    reader.read(&array, &subset, &options, 1).map(drop)
+                });
+                assert_eq!(budget.metrics().0, 0);
+                let stated = store.scratch.load(Ordering::SeqCst) as u64;
+                (result, budget.take_peak(), rust, stated)
+            };
+            let (result, ample, ..) = read(1024 * MIB);
+            result.unwrap();
+            assert!(ample >= 4 * NATIVE + SCRATCH + context);
+            let steps = [0, 1, 64 << 10, 128 << 10, 256 << 10, 300 << 10, 1 << 20];
+            let budgets = steps
+                .into_iter()
+                .chain((1..=11).map(|n| n * 4 * MIB))
+                .map(|less| ample - less);
+            let mut outcomes = [0; 2];
+            for capacity in budgets {
+                let (result, reserved, rust, stated) = read(capacity);
+                let case = format!(
+                    "unstated {unstated_block}, sharded {sharded}, {} below {ample}: \
+                     reserved {reserved}, Rust heap {rust}",
+                    ample - capacity
+                );
+                match result {
+                    Ok(()) => {
+                        outcomes[0] += 1;
+                        assert_eq!(stated, SCRATCH, "{case}");
+                        assert!(reserved >= rust + SCRATCH + context, "{case}");
+                    }
+                    Err(DataServerError::ResourceExhausted) => {
+                        outcomes[1] += 1;
+                        // Blosc's output buffer, allocated just before its
+                        // scratch, is not there: a shard read holds only the
+                        // chunk it decodes into, a plain read nothing.
+                        let before = if sharded { NATIVE } else { 0 };
+                        assert!(rust < before + NATIVE, "{case}");
+                        // Indices and errors take a few KB nothing reserves.
+                        assert!(reserved + (64 << 10) >= rust, "{case}");
+                    }
+                    Err(error) => panic!("{case}: {error}"),
+                }
+            }
+            println!(
+                "unstated {unstated_block}, sharded {sharded}: ample {ample}, \
+                 {} read, {} refused",
+                outcomes[0], outcomes[1]
+            );
+            assert!(outcomes.iter().all(|&n| n > 0));
         }
     }
 }

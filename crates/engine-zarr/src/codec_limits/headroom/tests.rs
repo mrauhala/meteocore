@@ -115,7 +115,7 @@ fn blosc_scratch_follows_the_encoders_block_and_a_known_length_replaces_its_boun
     };
     let scratch = |block: u64| 3 * block + 4 * 255 + DECODER_CONTEXT;
     let bound = 2 * (NATIVE + 16);
-    // c-blosc's own block size never passes 1 MiB; a stated one may.
+    // An unstated block is taken as at most 1 MiB; a stated one may be more.
     assert_eq!(estimate(None, None), Some(bound + scratch(1 << 20)));
     assert_eq!(estimate(Some(4096), None), Some(bound + scratch(1 << 20)));
     assert_eq!(

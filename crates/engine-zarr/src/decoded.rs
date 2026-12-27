@@ -322,11 +322,15 @@ impl DecodedArray {
                     } else {
                         // Encoder bounds can greatly exceed actual compressed
                         // sizes. If only the native workspace fits, run one
-                        // chunk and admit its actual storage/codec sizes later.
+                        // chunk and admit its actual storage/codec sizes later;
+                        // the decoder's own state is never admitted there.
                         serial = true;
                         Some(
-                            budget
-                                .try_reserve_bytes(bytes)?
+                            bytes
+                                .checked_add(headroom.unwrap_or_default().context)
+                                .map(|bytes| budget.try_reserve_bytes(bytes))
+                                .transpose()?
+                                .flatten()
                                 .ok_or_else(|| budget.reject())?,
                         )
                     }

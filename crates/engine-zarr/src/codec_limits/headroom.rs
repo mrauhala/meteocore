@@ -8,9 +8,11 @@ use zarrs::array::{
 };
 use zarrs::metadata_ext::codec::blosc::BloscCodecConfiguration;
 
-/// The largest block c-blosc 1's `compute_blocksize` picks by itself, at any
-/// level, compressor and element size. A larger one needs an explicit
-/// `blocksize`, which the array's metadata states.
+/// The largest block c-blosc's `compute_blocksize` picks by itself since
+/// 1.11, in its default split mode. A guess at the writer, not a limit: older
+/// releases pick up to 4 MiB for elements of up to 8 bytes, and more for wider
+/// ones, c-blosc2 has its own rule, and `BLOSC_BLOCKSIZE` overrides them all.
+/// `blosc::validate_and_admit` reserves by each frame's own header.
 const BLOSC_AUTO_BLOCK: u64 = 1024 * 1024;
 
 /// What a decoder allocates for itself, which the encoder bounds' slack used
@@ -56,7 +58,7 @@ impl Estimate {
 struct Step {
     codec: Arc<dyn BytesToBytesCodecTraits>,
     compressed: bool,
-    /// For Blosc, the largest block its encoder writes.
+    /// For Blosc, the largest block its encoder is expected to write.
     blosc_block: Option<u64>,
 }
 
@@ -181,8 +183,8 @@ impl Chain {
             if let Some(block) = step.blosc_block {
                 // A block never exceeds the decoded length, and a frame's
                 // typesize is one byte. Cover getitem as well as full decode.
-                // A frame whose block is larger than its encoder writes still
-                // admits its actual scratch before the native call.
+                // A frame with a larger block still admits its actual scratch
+                // before the native call.
                 let whole = size.checked_mul(3)?.checked_add(4 * 255)?;
                 whole_scratch = whole_scratch.max(whole);
                 scratch = scratch.max(whole.min(block.checked_mul(3)?.checked_add(4 * 255)?));
@@ -219,7 +221,7 @@ impl Chain {
     }
 }
 
-/// The largest block `codec` writes: the array metadata's explicit
+/// The largest block `codec` is expected to write: the array metadata's explicit
 /// `blocksize`, or c-blosc's own choice. No bound, so the whole chunk
 /// counts, when the metadata cannot be read.
 fn encoder_block(codec: &dyn BytesToBytesCodecTraits) -> u64 {

@@ -214,13 +214,16 @@ pool: they do not use the Icechunk runtime bridge.
   scratch guards and both serial options; every concurrent chunk still owns
   its own allowance. Keep actual-size growth checks and the unknown fallback.
   Two facts tighten that estimate for a large chunk (#777). Blosc scratch
-  follows the largest block its encoder writes: the metadata's `blocksize`,
-  or c-blosc's own choice, never over 1 MiB. The encoded copies take the
+  assumes the metadata's `blocksize`, or 1 MiB, the most c-blosc chooses by
+  itself since 1.11. That is a guess at the writer, never a limit: the
+  frame's header sets what `blosc::validate_and_admit` reserves before the
+  native call, taking any excess from the budget or refusing. The encoded copies take the
   chunk's stored length where its shard's index is resident
   (`DecodedArray::stored_length`), else the encoder's bound. A tightened
   estimate adds `DECODER_CONTEXT` for the decoder's own state, which the
   bounds' slack used to hide: it is reserved but never part of the credit,
-  or a frame larger than its metadata states would spend it. The native four
+  or a frame larger than its metadata states would spend it, and the serial
+  fallback for a chunk whose whole estimate does not fit reserves it too. The native four
   copies stay: a cold inner chunk of a shard holds all four at once.
   `decoded/estimate_tests.rs` compares every layout's reservation with the
   heap its decode takes (`alloc_meter`, the test binary's allocator); extend
