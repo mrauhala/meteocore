@@ -381,6 +381,24 @@ impl ZarrEngine {
     }
 }
 
+impl ds_poll::PollLoop for ZarrEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// The variables an EDR query addresses: every one when `parameters` is
 /// absent, else exactly the named ones (case-insensitive; an unknown name
 /// is a 400, `select_parameters`), in request order. Shared by position

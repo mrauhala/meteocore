@@ -767,8 +767,19 @@ impl BufrEngine {
     /// Public for the heap-gauge test (#1307) only.
     #[doc(hidden)]
     pub fn snapshot_if_dirty(&self) {
+        /// Marks the store changed again unless forgotten: a rebuild that
+        /// panicked is due still, or the restarted loop would leave the old
+        /// snapshot in place until the next report.
+        struct StillDue<'a>(&'a AtomicBool);
+        impl Drop for StillDue<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
         if self.dirty.swap(false, Ordering::AcqRel) {
+            let due = StillDue(&self.dirty);
             self.rebuild_snapshot();
+            std::mem::forget(due);
         }
     }
 
@@ -886,6 +897,24 @@ impl BufrEngine {
             parameters: descs,
             ranges,
         }))
+    }
+}
+
+impl ds_poll::PollLoop for BufrEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 

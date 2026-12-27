@@ -1635,6 +1635,24 @@ impl NetcdfEngine {
     }
 }
 
+impl ds_poll::PollLoop for NetcdfEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// `param` drawn onto `map` (`size` pixels) from the fields
 /// [`NetcdfEngine::fields_of`] read: a variable's field sampled in its
 /// served unit, a per-step amount by [`sample_step_amount`].

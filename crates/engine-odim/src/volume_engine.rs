@@ -4153,6 +4153,24 @@ impl PolarVolumeEngine {
     }
 }
 
+impl ds_poll::PollLoop for PolarVolumeEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Sample one moment of a sweep at a WGS84 `(lon, lat)`.
 ///
 /// Computes ground distance + azimuth from the site, maps them to a

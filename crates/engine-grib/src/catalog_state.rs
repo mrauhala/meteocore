@@ -585,7 +585,11 @@ impl GribEngine {
                     hours_minutes(age),
                     started.elapsed()
                 );
-                *self.source.restored.lock().unwrap() = decoded.restored;
+                *self
+                    .source
+                    .restored
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = decoded.restored;
             }
             Err(reason) => tracing::info!(
                 "Collection '{id}': GRIB catalog snapshot {at} not used ({reason}); the \

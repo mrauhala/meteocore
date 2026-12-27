@@ -32,8 +32,17 @@
 //! Loops whose delay varies per iteration (failure backoff) use
 //! [`Shutdown::sleep`] instead; loops with several cadences in one task
 //! (ping + refresh) keep their own `tokio::select!` over [`Shutdown::wait`].
+//!
+//! The server never spawns such a loop bare: an engine implements
+//! [`PollLoop`] and [`supervise`] runs it, so a panic in one poll restarts
+//! the loop instead of ending the collection's polling for good.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod supervise;
+
+pub use supervise::{supervise, PollLoop};
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -49,6 +58,8 @@ use tokio::time::MissedTickBehavior;
 pub struct Shutdown {
     fired: AtomicBool,
     notify: Notify,
+    /// See [`Shutdown::consecutive_panics`].
+    panics: AtomicU32,
 }
 
 impl Shutdown {
@@ -87,6 +98,13 @@ impl Shutdown {
         notified.await;
     }
 
+    /// How often in a row the poll loop of this handle has panicked, as
+    /// [`supervise`] counts it: 0 again once a restarted loop has run long
+    /// enough to have polled. What `/health` degrades the collection by.
+    pub fn consecutive_panics(&self) -> u32 {
+        self.panics.load(Ordering::Relaxed)
+    }
+
     /// A tick source for the standard fixed-cadence poll loop:
     /// `while ticker.tick().await { self.poll_once(); }`.
     ///
@@ -116,6 +134,18 @@ impl Shutdown {
             _ = self.wait() => false,
             _ = tokio::time::sleep(duration) => !self.is_shutdown(),
         }
+    }
+}
+
+/// Fires its [`Shutdown`] when dropped, on an unwind too: for a task a poll
+/// loop starts under a shutdown of its own, such as a WIS2 pipeline, which
+/// must not outlive a loop that panicked and is started again.
+#[derive(Debug)]
+pub struct ShutdownOnDrop(pub Arc<Shutdown>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
     }
 }
 
@@ -155,7 +185,6 @@ impl PollTicker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use tokio::time::Instant;
 
     /// `shutdown()` before the loop ever starts must still stop the loop on

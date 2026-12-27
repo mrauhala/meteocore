@@ -108,6 +108,11 @@ unlike GeoTIFF's one band per collection.
 - `GribSource` owns the single poll loop, storage and cache. Collection views
   share it; the server retains only the owner in `grib_engines`. Never spawn
   one poll loop or allocate a grid cache per view.
+- A scan marks its index files known before it publishes their messages;
+  `UnpublishedScan` undoes both when the scan panics in between, or the
+  restarted poll loop (`ds_poll::supervise`) would skip those files as read
+  and the collection would silently miss their steps
+  (`interrupted_scan_tests`).
 - Family catalogs, run-level lists and collection-level unions are built on
   the scan path and published with the source catalog. Drop empty steps/runs
   in each family: run selection and instances must reflect that family's data.

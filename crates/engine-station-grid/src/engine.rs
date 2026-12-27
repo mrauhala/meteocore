@@ -849,6 +849,24 @@ impl StationGridEngine {
     }
 }
 
+impl ds_poll::PollLoop for StationGridEngine {
+    fn collection_id(&self) -> &str {
+        self.collection_id()
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.inner.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// The precision of every EDR range (#1341): the analysis grids are `f32`
 /// ([`value`]).
 const VALUE_PRECISION: ValuePrecision = ValuePrecision::F32;
