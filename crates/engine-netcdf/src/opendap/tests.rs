@@ -744,6 +744,31 @@ fn whole_reads_are_capped_and_budgeted_before_they_are_asked_for() {
     assert!(server.take().is_empty(), "nothing was asked for");
 }
 
+/// `_Unsigned = "true"` on an `Int16` or `Int32` a server serves as it is
+/// stored makes it unsigned, as it does in the file read directly. A DAP2
+/// `Byte` is unsigned already.
+#[test]
+fn an_unsigned_attribute_applies_through_opendap() {
+    let server = TestServer::new();
+    let key = "thredds/dodsC/x/unsigned.nc";
+    let bytes = std::fs::read(testdata("netcdf-unsigned/unsigned_classic.nc")).unwrap();
+    server.put_opendap(key, bytes, false, None);
+    let (host, _) = remote::host("unsigned", &format!("{}/thredds/dodsC/x/", server.url)).unwrap();
+    let file = DapFile::open(
+        host,
+        &server.url,
+        key,
+        ObjectVersion::sized(1),
+        crate::next_file_id(),
+        Arc::default(),
+        Arc::new(Budget::new(1 << 20)),
+    )
+    .unwrap();
+    let reader = Reader::Dap(file);
+    let inspected = inspect(&reader, &Wanted::All, 0).unwrap();
+    crate::ingest::tests::assert_unsigned_fixture(&reader, &inspected, "opendap");
+}
+
 /// A `.` is legal in a netCDF name: a server writing `a.b` serves a
 /// coordinate read at open, a plain array read whole and a Grid's field,
 /// each asked for with its dots escaped (`%252E` in the URL), so the one
@@ -811,6 +836,7 @@ fn dotted_names_are_asked_for_and_found_whole() {
         name: "g.h".into(),
         dims: vec![Dim::Time, Dim::Whole(2), Dim::Whole(2)],
         stored: Stored::Float,
+        unsigned: false,
         packing: crate::ingest::Packing {
             scale: 1.0,
             offset: 0.0,
