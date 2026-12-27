@@ -17,6 +17,7 @@ fn local_config() -> GribConfig {
         data_path: Some("../../testdata/grib-local".to_string()),
         endpoint: None,
         bucket: None,
+        azure: None,
         prefix_pattern: None,
         index_suffix: None,
         data_suffix: None,

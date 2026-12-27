@@ -692,6 +692,7 @@ fn store_bytes() -> u64 {
 fn local_grib(collection: &CollectionConfig) -> bool {
     collection.grib.as_ref().is_some_and(|grib| {
         grib.endpoint.is_none()
+            && grib.azure.is_none()
             && grib.data_path.as_deref().is_none_or(|path| {
                 let lower = path.to_ascii_lowercase();
                 !["s3://", "http://", "https://"]
