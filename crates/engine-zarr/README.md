@@ -89,7 +89,9 @@ or map window. Nothing is converted or copied first.
 - **Memory admission.** A read first reserves its estimated source buffers
   from one process-wide budget, `[memory.caches] zarr_read` (default 1024 MiB,
   an estimate, not a RAM limit); one that does not fit fails at once with
-  503. gzip, zstd and Blosc output is capped at the chunk's decoded size,
+  503. An Icechunk read then reserves each inner chunk it decodes: four
+  times its decoded size, twice its stored size, and for Blosc three times
+  the encoder's block. gzip, zstd and Blosc output is capped at the chunk's decoded size,
   and a Blosc block must be a whole number of elements. Coordinate
   variables, read at each catalog build, take nothing from the budget:
   each is at most 4 Mi values by its metadata, decodes through the same

@@ -49,6 +49,8 @@ Cold batches also reserve encoded and codec headroom together with each native w
 
 Within each recognized bytes-codec chain, headroom now uses the maximum Blosc scratch allowance instead of adding allowances across sequential stages. The collected body and all bounded intermediates remain additive, and concurrent chunks prepay independent credit. This follows pinned zarrs 0.23.14's `CodecChain::decode`/`decode_into`, which advance only after each codec call returns. For partial decoding, the adapter's `CheckedInput::decode` completes upstream input decoding before admitting its own frame's scratch. Per-call guards release that scratch before the next stage acquires it. Both serial options remain required. Estimates still cover any accepted frame block/type sizes, retain actual-size growth checks, and keep nested/unknown layouts on the existing fallback.
 
+For a large chunk those bounds are far above what a decode takes, so two of them give way to known sizes ([#777](https://github.com/mrauhala/meteocore/issues/777)). Blosc scratch is three times the largest block the encoder writes, not three times the whole chunk: the `blocksize` in the array's metadata, or c-blosc's own choice, which never passes 1 MiB. The encoded copies take the inner chunk's stored length from its shard's index when that index is resident, as it is for the default run. A tightened estimate also reserves 256 KiB for the decoder's own state, such as a zstd context, which no codec admits and which the credit for actual sizes never spends. The estimate is never above the bounds alone, so small chunks reserve as before. A frame with a larger block than its metadata states still admits its actual scratch before the native call.
+
 Encoder bounds may exceed actual payload sizes. If one combined estimate cannot fit but its native workspace can, the reader attempts just that chunk with actual-size admission. Unknown layouts, including nested shards, also run one cold chunk per batch. Neither fallback waits for memory; genuine exhaustion remains a typed 503. Actual bytes beyond an encoder estimate still require additional admission. This retains support for valid encodings whose optional headers exceed an encoder's usual bound. These hints are not new codec-output limits.
 
 The budget is shared by all collections and snapshots and survives reloads. A span's windows share one reservation until its last window is dropped, so HTTP cancellation cannot release memory still used by the executing worker. Budget exhaustion maps to the existing 503 resource-exhausted response. Zero rejects on-grid variable reads; metadata loading and off-grid empty responses do not reserve this budget.
@@ -177,13 +179,33 @@ rejection-stage visibility, cold stage timings, and release-build concurrent
 benchmarks belong to #778. Source-bound request filtering needs care where a
 collection's reported extent changes with time or parameter.
 
+### Replayed burst
+
+`icon_eu_tile_burst_probe` replays those six tiles over a local store of the same
+shape, at the default budget and decoded cache, with 50 ms per storage read:
+
+```sh
+cargo test --release -p engine-zarr --lib icon_eu -- --ignored --nocapture
+```
+
+| Ten cold bursts of six tiles | Refused tiles | Most reserved |
+|---|---:|---:|
+| Before the tightened estimates | 15 of 60 | 1,023 MiB in every burst |
+| After | 0 of 60 | 749 to 930 MiB |
+
+One cold chunk reserved nine times its 11.9 MiB native size, 107 MiB; it now
+reserves about 51 MiB plus twice its stored length. The field is synthetic and
+compresses well, so real chunks reserve more than in this probe.
+
 ## Remaining review work
 
-1. [#777](https://github.com/mrauhala/meteocore/issues/777): encoded/intermediate allowances now release between stored chunks on serial reads, and Blosc scratch releases after each decoder call. Stacked Blosc chains prepay peak scratch rather than the sum of sequential calls. Further shortening within a single chunk's codec/index chain still needs an ownership proof. Coalesced decoded waiters avoid duplicate cold allowances, and replacement owners must pass admission. Common cold layouts prepay encoded/intermediate/scratch headroom; unknown or oversized estimates use serial actual-size admission. More precise size estimates and additional layouts can improve concurrency. Compressor-private contexts, other codecs, and coordinate/metadata discovery remain outside these explicit bounds.
+1. [#777](https://github.com/mrauhala/meteocore/issues/777): encoded/intermediate allowances now release between stored chunks on serial reads, and Blosc scratch releases after each decoder call. Stacked Blosc chains prepay peak scratch rather than the sum of sequential calls. Further shortening within a single chunk's codec/index chain still needs an ownership proof. Coalesced decoded waiters avoid duplicate cold allowances, and replacement owners must pass admission. Common cold layouts prepay encoded/intermediate/scratch headroom; unknown or oversized estimates use serial actual-size admission. Large chunks reserve known block and stored sizes in place of whole-chunk bounds. The native workspace still counts four copies, which plain chunks do not reach, and one request may still take fan-out slots that would admit another; estimates for additional layouts can improve concurrency too. Compressor-private contexts, other codecs, and coordinate/metadata discovery remain outside these explicit bounds.
 2. [#778](https://github.com/mrauhala/meteocore/issues/778): extend layout diagnostics and decoded-cache metrics with requested/decoded-byte amplification and fetch/decode/resample timings (Icechunk storage requests and bytes are counted since #1353); make a controlled comparison with GRIB on S3.
 3. [#779](https://github.com/mrauhala/meteocore/issues/779): replace plain-Zarr whole-object shard reads with efficient range retrieval where appropriate. Parallelizing this backend or outer-transformed Icechunk shards needs a separate runtime/admission design.
 
 ## Regression coverage
+
+`decoded/estimate_tests.rs` compares what one cold chunk reserves with what its decode holds: Rust heap measured by the test binary's allocator, the Blosc scratch its frames state, and a zstd context. It covers sharded and plain Blosc, gzip and zstd, stacked Blosc, transposed, clipped, incompressible and constant chunks, whole-chunk blocks, and a frame with a larger block than its metadata states. For a 2 MiB chunk of a Blosc shard the reservation falls from 18.9 MB to 11.8 MB against 8.9 MB held. A second test admits five concurrent four-chunk tiles at the default budget's proportion, where the former estimate refused the fifth.
 
 Blosc tests compare full/getitem reads across BloscLZ, LZ4, zlib, and zstd with no shuffle, byte shuffle, and bitshuffle; they cover multiple ranges, block boundaries, malformed headers, frame/representation mismatches, scratch/intermediate admission, and typed deadline errors. Exact-range tests compare every start with empty, short, block-spanning, and open-ended lengths, plus every suffix, against the raw bytes for typesize 4 and 8 frames, including lengths that leave a final partial element, across shuffle modes and in sync and async decoding. A frame with a corrupt last block shows that unaligned ranges before it stay on getitem while ranges reaching the partial element take the full decode. A stacked gzip → Blosc(typesize=4) → zstd chain returns exact intermediate and decoded bytes, and the nested-shard stacked fixture covers typesize 1 and 4. V2 Fortran layout and V3 inner/outer/nested sharding tests include Blosc. A local Icechunk map test commits oversized inner-frame headers, verifies rejection with decoded retention on/off, then repairs the payload and verifies refresh recovery.
 
