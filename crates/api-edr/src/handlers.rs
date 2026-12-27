@@ -3541,16 +3541,19 @@ async fn run_area_query(
     // inventory to name the stations.
     let response = execute_query(false, move |budget| {
         let coords = params.coords;
-        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
-            engine.query_area(
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_area(
                 &coords,
                 datetime,
                 param_names.as_deref(),
                 z.as_deref(),
                 reference_time,
             )
-        })
-        .map_err(|e| map_query_error(&e, "Area"))?;
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Area"))?;
         render_coverage_response(
             limit_coverages(result, limit),
             None,
@@ -3650,8 +3653,9 @@ async fn run_radius_query(
     // location inventory to name the stations.
     let response = execute_query(false, move |budget| {
         let coords = params.coords;
-        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
-            engine.query_radius(
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_radius(
                 &coords,
                 within_m,
                 datetime,
@@ -3659,8 +3663,10 @@ async fn run_radius_query(
                 z.as_deref(),
                 reference_time,
             )
-        })
-        .map_err(|e| map_query_error(&e, "Radius"))?;
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Radius"))?;
         let matched = coverage_count(&result);
         render_coverage_response(
             limit_coverages(result, limit),
