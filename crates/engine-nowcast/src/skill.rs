@@ -59,7 +59,7 @@ impl Contingency {
 }
 
 fn ratio(num: u64, den: u64) -> Option<f64> {
-    (den > 0).then(|| num as f64 / den as f64)
+    (den > 0).then_some(num as f64 / den as f64)
 }
 
 /// Score `forecast` against `observed` at `threshold`, skipping pixels where

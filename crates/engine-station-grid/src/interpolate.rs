@@ -288,7 +288,7 @@ fn estimate(
         .zip(neighbours)
         .map(|(w, &(_, i))| w * stations.values[i])
         .sum();
-    (total > 0.0).then(|| weighted / total)
+    (total > 0.0).then_some(weighted / total)
 }
 
 /// Every cell of `geom` estimated at its centre, row-major, NaN for nodata.

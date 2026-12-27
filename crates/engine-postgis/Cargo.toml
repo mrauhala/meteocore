@@ -27,7 +27,6 @@ futures = "0.3"
 # webpki-roots) are deliberately absent until #110 wires real TLS. The
 # engine currently passes NoTls. Adding those deps now implies TLS
 # support that does not exist.
-postgis = "0.9"
 arc-swap = "1"
 tracing = "0.1"
 thiserror = "2"
