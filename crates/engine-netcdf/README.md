@@ -133,7 +133,8 @@ time axis; an ensemble axis is read at `member`; every other axis has
 size 1, except one pressure axis. Rows stored south to north are drawn
 north-up. CF `scale_factor`/`add_offset`, `_FillValue`, `missing_value`,
 NaN, and netCDF's default float fill (when no `_FillValue` is set) are
-applied.
+applied. A `byte`, `short` or `int` marked `_Unsigned = "true"` is read as
+unsigned, its fill values included.
 
 **Grid mappings.** `lambert_conformal_conic` (one or two standard
 parallels, on a sphere or WGS84), `geostationary` (x/y may also be a scan
@@ -400,7 +401,8 @@ pressure-level files cropped to 11 × 10 points, two runs);
 `netcdf-pressure-13/` (synthetic, MEPS's 13 pressure levels stored top
 first, six steps in one file, for the OPeNDAP window tests);
 `netcdf-global/` (synthetic global grid without runs, packed and filled
-values); `netcdf-pressure-pa/` (synthetic Pa pressure axis, earth-relative
+values); `netcdf-unsigned/` (synthetic, unsigned integers in signed types
+marked `_Unsigned`, as NetCDF-4 and classic files); `netcdf-pressure-pa/` (synthetic Pa pressure axis, earth-relative
 wind); `netcdf-remote/` (synthetic MEPS-like files, served by a local HTTP
 test server for the range-read tests); `netcdf-projections/` (synthetic
 polar stereographic, LAEA, transverse Mercator and oblique stereographic
