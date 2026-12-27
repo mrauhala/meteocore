@@ -20,7 +20,8 @@ fn gzip_shard_estimate_covers_one_inner_payload_and_index_without_io() {
     // bytes plus its crc32c trailer. Gzip's declared encoder bound is 42.
     let plan = Plan::new(&array);
     assert_eq!(
-        plan.bytes(&array, &array.subset_all()),
+        plan.bytes(&array, &array.subset_all(), None)
+            .and_then(Estimate::total),
         Some(2 * (42 + 260))
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -34,7 +35,12 @@ fn stacked_codecs_include_intermediates_and_blosc_scratch() {
         Arc::new(ZstdCodec::new(1, false)),
     ];
     let chain = CodecChain::new(vec![], Arc::new(BytesCodec::default()), codecs);
-    let estimate = Chain::new(&chain).unwrap().bytes(192).unwrap();
+    let estimate = Chain::new(&chain)
+        .unwrap()
+        .bytes(192, None)
+        .unwrap()
+        .total()
+        .unwrap();
     // Gzip input is fixed (native workspace). Its bounded 242-byte output
     // is Blosc's input; Blosc adds a 16-byte header before the zstd stage.
     let gzip = 242u64;
@@ -44,7 +50,7 @@ fn stacked_codecs_include_intermediates_and_blosc_scratch() {
         estimate,
         2 * gzip + 3 * gzip + 4 * 255 + 2 * blosc + 2 * zstd
     );
-    assert_eq!(Chain::new(&chain).unwrap().bytes(u64::MAX), None);
+    assert_eq!(Chain::new(&chain).unwrap().bytes(u64::MAX, None), None);
 }
 
 #[test]
@@ -75,12 +81,53 @@ fn stacked_blosc_prepays_peak_scratch_and_retains_every_intermediate() {
             let encoded = 2 * (native + stages * 16);
             let peak_scratch = 3 * (native + (stages - 1) * 16) + 4 * 255;
             assert_eq!(
-                chain.bytes(native),
+                chain.bytes(native, None).and_then(Estimate::total),
                 Some(intermediates + encoded + peak_scratch)
             );
         }
-        assert_eq!(chain.bytes(u64::MAX), None);
+        assert_eq!(chain.bytes(u64::MAX, None), None);
     }
+}
+
+#[test]
+fn blosc_scratch_follows_the_encoders_block_and_a_known_length_replaces_its_bound() {
+    use zarrs::array::codec::{BloscCompressor, BloscShuffleMode};
+
+    const NATIVE: u64 = 12 << 20;
+    let estimate = |blocksize: Option<usize>, encoded| {
+        let codec = BloscCodec::new(
+            BloscCompressor::Zstd,
+            9.try_into().unwrap(),
+            blocksize,
+            BloscShuffleMode::Shuffle,
+            Some(4),
+        )
+        .unwrap();
+        let chain = CodecChain::new(
+            vec![],
+            Arc::new(BytesCodec::default()),
+            vec![Arc::new(codec)],
+        );
+        Chain::new(&chain)
+            .unwrap()
+            .bytes(NATIVE, encoded)
+            .and_then(Estimate::total)
+    };
+    let scratch = |block: u64| 3 * block + 4 * 255 + DECODER_CONTEXT;
+    let bound = 2 * (NATIVE + 16);
+    // An unstated block is taken as at most 1 MiB; a stated one may be more.
+    assert_eq!(estimate(None, None), Some(bound + scratch(1 << 20)));
+    assert_eq!(estimate(Some(4096), None), Some(bound + scratch(1 << 20)));
+    assert_eq!(
+        estimate(Some(4 << 20), None),
+        Some(bound + scratch(4 << 20))
+    );
+    assert_eq!(estimate(None, Some(1000)), Some(2000 + scratch(1 << 20)));
+    // Never above what the bounds alone give, whatever an index states.
+    let loose = bound + 3 * NATIVE + 4 * 255;
+    assert_eq!(estimate(Some(NATIVE as usize), None), Some(loose));
+    assert_eq!(estimate(None, Some(u64::MAX / 4)), Some(loose));
+    assert_eq!(estimate(None, Some(u64::MAX)), None);
 }
 
 #[test]
