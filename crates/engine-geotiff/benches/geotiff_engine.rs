@@ -152,6 +152,37 @@ fn bench_get_raster_tile_projected(c: &mut Criterion) {
     });
 }
 
+/// One 256×256 meta-tile of a projected GetMap over the EPSG:3067 fixture,
+/// the unit a cold WMS view renders, in Web Mercator (reprojected) and in
+/// the source's own CRS.
+fn bench_get_raster_tile_metatile(c: &mut Criterion) {
+    let engine = load_tm35fin_engine();
+    let tm35 = OutputCrs::Projected {
+        crs: ds_core::geo::projected_output_crs("EPSG:3067").unwrap(),
+        bbox: [330_000.0, 6_800_000.0, 586_000.0, 7_056_000.0],
+    };
+    for (name, crs) in [("3857", OutputCrs::WebMercator), ("3067", tm35)] {
+        c.bench_function(&format!("geotiff_metatile_256_{name}"), |b| {
+            b.iter(|| {
+                black_box(
+                    engine
+                        .get_raster_tile(
+                            black_box([23.5, 61.3, 28.7, 63.6]),
+                            256,
+                            256,
+                            None,
+                            &crs,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                )
+            })
+        });
+    }
+}
+
 /// The production COG: `testdata/fmi-radar/20260406064000_fmi_radar_composite_dbz.tif`
 /// (the `fmi-radar-composite-dbz` collection that drives the ~1.5 s cold-render
 /// tail). Used to profile where a cold meta-tile render spends time.
@@ -259,6 +290,7 @@ criterion_group!(
     bench_query_area_small,
     bench_query_area_large,
     bench_get_raster_tile_projected,
+    bench_get_raster_tile_metatile,
     bench_get_raster_tile_fmi_metatile,
     bench_get_raster_tile_fmi_fullscreen,
     bench_get_parameters,
