@@ -6,7 +6,7 @@
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 
-use crate::catalog::MessageEntry;
+use crate::catalog::{MessageEntry, MAX_STEP_HOURS};
 
 /// Index file format.
 ///
@@ -99,6 +99,12 @@ fn parse_lines(content: &str) -> Result<Option<IndexResult>, String> {
                 entry.step, entry.param
             ));
         };
+        if entry_step > MAX_STEP_HOURS {
+            return Err(format!(
+                "the step {:?} of '{}' is past {MAX_STEP_HOURS} h, longer than any forecast",
+                entry.step, entry.param
+            ));
+        }
         match step {
             None => {
                 date.clone_from(&entry.date);
@@ -235,6 +241,15 @@ mod tests {
             // Wherever the line is.
             assert_eq!(parsed_step(&[("24", "2t"), (step, "tp")]), None, "{step:?}");
         }
+    }
+
+    #[test]
+    fn a_step_longer_than_any_forecast_refuses_the_file() {
+        let max = MAX_STEP_HOURS.to_string();
+        assert_eq!(parsed_step(&[(&max, "tp")]), Some(MAX_STEP_HOURS));
+        let past = (MAX_STEP_HOURS + 1).to_string();
+        assert_eq!(parsed_step(&[(&past, "tp")]), None);
+        assert_eq!(parsed_step(&[(&format!("0-{past}"), "tp")]), None);
     }
 
     #[test]

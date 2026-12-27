@@ -525,3 +525,52 @@ async fn a_scans_index_reads_are_background_work() {
     engine.source.store.get(&Path::from("f000.idx")).unwrap();
     assert_eq!(classes.take(), [("f000.idx".to_string(), false)]);
 }
+
+/// The newest run's steps with their parameters.
+fn catalogued(engine: &GribEngine) -> Vec<(u32, Vec<String>)> {
+    let catalog = engine.catalog();
+    let run = catalog.latest_run().unwrap();
+    run.steps
+        .iter()
+        .map(|(&step, file)| (step, file.param_names()))
+        .collect()
+}
+
+/// A step no forecast has, but which fits the `u32` a catalog keeps, used to
+/// overflow chrono's dates and panic the poll (with a `time_window`, in its
+/// filter). A wgrib2 record with one is skipped, an ECMWF file with one too;
+/// the rest of the scan is catalogued.
+#[test]
+fn an_implausible_step_is_skipped_and_the_scan_goes_on() {
+    for time_window in [None, Some("-P3650D")] {
+        let source = test_support::TestSource::new();
+        std::fs::write(
+            source.dir.join("a.idx"),
+            "1:0:d=2026040500:TMP:surface:4000000000 hour fcst:\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.dir.join("b.idx"),
+            "1:0:d=2026040500:TMP:surface:24 hour fcst:\n\
+             2:200:d=2026040500:APCP:surface:0-4000000000 hour acc fcst:\n\
+             3:400:d=2026040500:RH:surface:24 hour fcst:\n",
+        )
+        .unwrap();
+        let mut config = source.config();
+        config.time_window = time_window.map(str::to_owned);
+        let engine = GribEngine::new("steps", &config).unwrap();
+        assert_eq!(catalogued(&engine), [(24, vec!["TMP".into(), "RH".into()])]);
+
+        let source = test_support::TestSource::new();
+        for (name, step) in [("a", "4000000000"), ("b", "0-4000000000"), ("c", "24")] {
+            let line = index_body("ecmwf-json", 0)
+                .replace("\"step\":\"0\"", &format!("\"step\":\"{step}\""));
+            std::fs::write(source.dir.join(format!("{name}.idx")), line).unwrap();
+        }
+        let mut config = source.config();
+        config.index_format = Some("ecmwf-json".into());
+        config.time_window = time_window.map(str::to_owned);
+        let engine = GribEngine::new("steps", &config).unwrap();
+        assert_eq!(catalogued(&engine), [(24, vec!["TMP".into()])]);
+    }
+}

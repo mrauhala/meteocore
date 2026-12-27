@@ -15,6 +15,8 @@ use std::borrow::Cow;
 
 use chrono::{DateTime, TimeZone, Utc};
 
+use crate::catalog::MAX_STEP_HOURS;
+
 /// Maximum plausible GRIB2 message length. Anything larger indicates a
 /// corrupted index or overflowing offsets, so we reject the whole file.
 const MAX_MESSAGE_LEN: u64 = 1 << 30; // 1 GiB
@@ -299,6 +301,9 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
     // message followed by skipped ones spans them too: GFS GUST:surface,
     // followed by the fractional-mb levels, became 65 MB instead of 0.6 MB.
     let mut starts: Vec<u64> = Vec::new();
+    // Records skipped for a step past MAX_STEP_HOURS, with the first's time
+    // descriptor: one warning per file, not one per record.
+    let mut implausible: Option<(usize, &str)> = None;
 
     for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -407,6 +412,11 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
             }
         };
 
+        if nominal_step > MAX_STEP_HOURS {
+            implausible.get_or_insert((0, time_desc)).0 += 1;
+            continue;
+        }
+
         records.push((
             record_num,
             ParsedMessage {
@@ -419,6 +429,13 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
                 nominal_step,
             },
         ));
+    }
+
+    if let Some((count, first)) = implausible {
+        tracing::warn!(
+            "wgrib2_index: skipping {count} record(s) with a step past {MAX_STEP_HOURS} h, \
+             longer than any forecast, first {first:?}"
+        );
     }
 
     let reference_time = reference_time?;
@@ -840,6 +857,22 @@ mod tests {
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.messages[0].length, Some(1000));
         assert_eq!(result.messages[1].length, None);
+    }
+
+    #[test]
+    fn records_with_a_step_longer_than_any_forecast_are_skipped() {
+        let past = MAX_STEP_HOURS + 1;
+        let input = format!(
+            "1:0:d=2026040800:TMP:surface:{MAX_STEP_HOURS} hour fcst:\n\
+             2:1000:d=2026040800:RH:surface:{past} hour fcst:\n\
+             3:3000:d=2026040800:APCP:surface:0-{past} hour acc fcst:\n"
+        );
+        let result = parse_wgrib2(&input).expect("should parse");
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].nominal_step, MAX_STEP_HOURS);
+        // The skipped record still ends the message before it.
+        assert_eq!(result.messages[0].length, Some(1000));
+        assert!(parse_wgrib2("1:0:d=2026040800:RH:surface:4000000000 hour fcst:\n").is_none());
     }
 
     // ---------- Aggregate mixing ----------

@@ -8,6 +8,22 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use ds_core::config::GribLevelType;
 
+/// The longest forecast step the index parsers accept, in hours: 100 years.
+/// Seasonal forecasts reach about a year and decadal predictions ten; a
+/// longer one is a corrupt index. A step a `u32` holds can still end past
+/// the last date chrono has (about 2.3 billion hours from now), and one of
+/// centuries would stretch the collection's time axis for nothing.
+pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
+
+/// When the forecast `step` hours into the run of `reference_time` is
+/// valid. A step past chrono's last date is valid at that date: adding it
+/// with `+` panics, which ends a poll loop for good.
+pub(crate) fn step_time(reference_time: DateTime<Utc>, step: u32) -> DateTime<Utc> {
+    reference_time
+        .checked_add_signed(chrono::Duration::hours(i64::from(step)))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
 /// The level identity behind a public parameter name. Keep the level type:
 /// pressure at 2 hPa and height at 2 m must never name the same message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -236,7 +252,7 @@ impl ForecastRun {
     pub fn valid_times(&self) -> Vec<DateTime<Utc>> {
         self.steps
             .keys()
-            .map(|&step| self.reference_time + chrono::Duration::hours(i64::from(step)))
+            .map(|&step| step_time(self.reference_time, step))
             .collect()
     }
 
@@ -251,7 +267,7 @@ impl ForecastRun {
         self.steps
             .iter()
             .map(|(&step, file)| {
-                let time = self.reference_time + chrono::Duration::hours(i64::from(step));
+                let time = step_time(self.reference_time, step);
                 (time, file)
             })
             .filter(move |(time, _)| start <= *time && *time <= end)
@@ -261,8 +277,8 @@ impl ForecastRun {
     pub fn find_step_for_time(&self, valid_time: DateTime<Utc>) -> Option<(u32, &StepFile)> {
         let (&first, _) = self.steps.first_key_value()?;
         let (&last, _) = self.steps.last_key_value()?;
-        let first_time = self.reference_time + chrono::Duration::hours(i64::from(first));
-        let last_time = self.reference_time + chrono::Duration::hours(i64::from(last));
+        let first_time = step_time(self.reference_time, first);
+        let last_time = step_time(self.reference_time, last);
         if valid_time < first_time || valid_time > last_time {
             return None;
         }
@@ -279,7 +295,7 @@ impl ForecastRun {
             .into_iter()
             .chain(after)
             .min_by_key(|(&step, _)| {
-                let time = self.reference_time + chrono::Duration::hours(i64::from(step));
+                let time = step_time(self.reference_time, step);
                 (time - valid_time).abs()
             })
             .map(|(&step, file)| (step, file))
@@ -304,7 +320,7 @@ impl<'a> CarriedSteps<'a> {
     }
 
     fn valid(&self, step: u32) -> DateTime<Utc> {
-        self.run().reference_time + chrono::Duration::hours(i64::from(step))
+        step_time(self.run().reference_time, step)
     }
 
     fn file(&self, step: u32) -> Option<(u32, &'a StepFile)> {
@@ -647,7 +663,7 @@ impl Catalog {
         self.runs
             .iter()
             .map(|(&reference_time, run)| {
-                let valid = |step: &u32| reference_time + chrono::Duration::hours(i64::from(*step));
+                let valid = |step: &u32| step_time(reference_time, *step);
                 let partial = self
                     .partial_steps
                     .get(&reference_time)
@@ -678,9 +694,9 @@ impl Catalog {
                             CarriedSteps::Every(run) => run.steps.keys().copied().collect(),
                             CarriedSteps::Listed(_, steps) => steps.into_owned(),
                         };
-                        steps.into_iter().map(move |step| {
-                            run.reference_time + chrono::Duration::hours(i64::from(step))
-                        })
+                        steps
+                            .into_iter()
+                            .map(move |step| step_time(run.reference_time, step))
                     })
                     .collect();
                 times.sort_unstable();
@@ -898,6 +914,32 @@ mod tests {
         assert_eq!(run.find_step_for_time(at(270)).unwrap().0, 3); // tie
         assert_eq!(run.find_step_for_time(at(271)).unwrap().0, 6);
         assert_eq!(run.find_step_for_time(at(360)).unwrap().0, 6);
+    }
+
+    /// The parsers bound the step, so no index gives one like this; one that
+    /// got here some other way must not panic a poll or a request.
+    #[test]
+    fn a_step_past_the_calendar_does_not_panic() {
+        let reference_time = parse_reference_time("20260405", "0000").unwrap();
+        let file = StepFile {
+            grib_url: "unused".into(),
+            messages: vec![],
+        };
+        let run = ForecastRun {
+            reference_time,
+            steps: [(6, file.clone()), (u32::MAX, file)].into_iter().collect(),
+        };
+        let six = reference_time + chrono::Duration::hours(6);
+        assert_eq!(run.valid_times(), [six, DateTime::<Utc>::MAX_UTC]);
+        assert_eq!(run.steps_within(six, six).count(), 1);
+        assert_eq!(run.find_step_for_time(six).unwrap().0, 6);
+        let carried = CarriedSteps::Every(&run);
+        assert!(carried.covers(six));
+        assert_eq!(carried.nearest(six).unwrap().0, 6);
+        let mut catalog = Catalog::default();
+        catalog.runs.insert(reference_time, run);
+        catalog.refresh_metadata();
+        assert_eq!(catalog.all_valid_times().first(), Some(&six));
     }
 
     #[test]

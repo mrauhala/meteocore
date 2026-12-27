@@ -45,6 +45,11 @@ unlike GeoTIFF's one band per collection.
   first line, 1480 fields of the 240 h one were served at 75 h.
   A parser change that gives an index other entries must bump
   `catalog_state::VERSION`, or restored files keep the old ones.
+- Both parsers refuse a step past `catalog::MAX_STEP_HOURS` (100 years):
+  wgrib2 skips the record, ECMWF JSON the file, with a WARN. Compute a
+  step's valid time with `catalog::step_time`, never `reference_time +
+  Duration::hours(step)`, which panics past chrono's last date and ends the
+  poll loop.
 - Wgrib2 indexes carry only byte offsets. A message ends where the next
   record of the index starts, a record the parser skips (fractional-mb
   levels, PV surfaces) included: measured to the next record kept, GFS

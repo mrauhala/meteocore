@@ -1283,7 +1283,7 @@ impl GribEngine {
             let (tw_start, tw_end) = tw.to_range(now);
             for run in new_catalog.runs.values_mut() {
                 run.steps.retain(|&step, _| {
-                    let vt = run.reference_time + chrono::Duration::hours(i64::from(step));
+                    let vt = catalog::step_time(run.reference_time, step);
                     vt >= tw_start && vt <= tw_end
                 });
             }
@@ -2084,9 +2084,7 @@ fn select_run_step<'a>(
             .find_map(|run| carried(run).last().map(|(step, file)| (run, step, file)))
             .ok_or_else(missing);
     };
-    let valid = |run: &ForecastRun, step: u32| {
-        run.reference_time + chrono::Duration::hours(i64::from(step))
-    };
+    let valid = |run: &ForecastRun, step: u32| catalog::step_time(run.reference_time, step);
     let spanning = runs().find_map(|run| {
         let steps = carried(run);
         steps
@@ -2330,7 +2328,7 @@ fn grid_steps<'a>(
                     .map(|(&step, file)| (step, file))
             })
             .ok_or_else(|| DataServerError::Engine("forecast run has no steps".to_string()))?;
-        let time = run.reference_time + chrono::Duration::hours(i64::from(step));
+        let time = catalog::step_time(run.reference_time, step);
         return Ok(vec![(time, file)]);
     };
     let steps: Vec<_> = run.steps_within(start, end).collect();
@@ -2722,7 +2720,7 @@ impl MapEngine for GribEngine {
     ) -> Option<DateTime<Utc>> {
         let catalog = self.catalog();
         select_run_step(&catalog, parameters, reference_time, time)
-            .map(|(run, step, _)| run.reference_time + chrono::Duration::hours(i64::from(step)))
+            .map(|(run, step, _)| catalog::step_time(run.reference_time, step))
             .ok()
             .or(time)
     }
