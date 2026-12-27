@@ -115,7 +115,7 @@ fn app() -> axum::Router {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids: HashSet::new(),
         discovery: Default::default(),
     })))
@@ -323,7 +323,7 @@ async fn contours_draw_the_named_run_as_the_fill_does() {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(0)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids: HashSet::new(),
         discovery: Default::default(),
     })));

@@ -299,8 +299,15 @@ GetCapabilities OnlineResource/legend URLs, 3D Tiles docs, …) are built from a
 base URL. By default it is resolved once at startup: `BASE_URL` env >
 `[server] base_url` > `http://{host}:{port}` — wrong behind a reverse proxy.
 
-With `[server] trust_proxy_headers = true`, the base's origin is resolved per
-request:
+`[server] trust_proxy_headers` names the header family the proxy manages
+(`ds_core::proxy::TrustedProxyHeaders`, #1609): `"x-forwarded"` (steps 2 and
+the prefix below) or `"forwarded"` (step 1 only: RFC 7239 has no prefix
+parameter). The other family is ignored, since a proxy that overwrites one
+usually passes a client's own headers of the other through. `true` honours
+both in the order below, as before #1609, and is deprecated: a WARN at boot
+and on every reload (`ServerConfig::security_warnings`, in `from_file`'s
+warnings). `false` is the default. With a family named, the base's origin is
+resolved per request:
 
 1. RFC 7239 `Forwarded` — `proto=`/`host=` of the **last** element across
    **all** header lines (the closest trusted proxy; proxies append, RFC 7239
@@ -360,23 +367,23 @@ reach the backend directly — otherwise a client could spoof the emitted
 self-links (open-redirect risk downstream). `X-Forwarded-Prefix` is one of
 these headers: the proxy must set it, or remove a client's own, on every
 route, as for `Forwarded`. **Upgrade note:** a deployment that already had
-`trust_proxy_headers = true` starts honouring it, and many proxies pass a
-client's value through by default — nginx `proxy_pass`, ingress-nginx
-without its annotation, Caddy, Traefik before 2.11.14 / 3.2.1 (which then
-started dropping an untrusted one). There is no separate flag. A client
-value that passes through changes only the links in that client's own
-response. The one MeteoCore cache that stores a link-bearing document,
-WMS GetCapabilities (#1482), keys it on the resolved base URL, so it is
-served only to requests whose headers resolve to the same links. It holds
-at most four documents and builds two at a time: forged values cycle the
-documents and queue for the builds. That bounds documents, not bytes,
-since every link repeats the host. The other server-side caches hold
+`trust_proxy_headers = true` honours it, as `"x-forwarded"` does, and many
+proxies pass a client's value through by default — nginx `proxy_pass`,
+ingress-nginx without its annotation, Caddy, Traefik before 2.11.14 / 3.2.1
+(which then started dropping an untrusted one). A client value that passes
+through changes only the links in that client's own response. The one
+MeteoCore cache that stores a link-bearing document, WMS GetCapabilities
+(#1482), keys it on the resolved base URL, so it is served only to requests
+whose headers resolve to the same links. It holds at most four documents and
+builds two at a time: forged values cycle the documents, never the static
+base URL's (#1609), and queue for the builds. That bounds documents, not
+bytes, since every link repeats the host. The other server-side caches hold
 rendered images, MVT tiles and 3D Tiles binaries (tileset JSON links its
-content relatively and is rebuilt per request); metadata and HTML are
-built per request, and `caching::conditional_get` only hashes. Responses do carry
+content relatively and is rebuilt per request); metadata and HTML are built
+per request, and `caching::conditional_get` only hashes. Responses do carry
 `Cache-Control: public`, so a URL-keyed shared HTTP cache that sees
-unsanitised headers could hand one client's links to others — the proxy
-must own the header.
+unsanitised headers could hand one client's links to others — the proxy must
+own the header.
 
 ## Request log (`request_logging_middleware`)
 
@@ -389,6 +396,20 @@ the first `?` or `#`, since the query and fragment can carry tokens. Both stay
 log-body fields: `docker/alloy/config.alloy` must never promote them to Loki
 labels (unbounded cardinality). The client IP is deliberately not logged
 pending a privacy decision (#995).
+
+## Secrets in logs and `Debug` output (#1609)
+
+- A configured location (`data_path`, `endpoint`, a feed or STAC URL) is
+  logged, or put in an error, through `ds_core::redact::url`: scheme, host,
+  port and path, never userinfo or query. A reqwest error names its URL, so
+  log it `.without_url()`.
+- A struct holding a secret has a hand-written `Debug` that destructures
+  `Self` exhaustively (`ServerSettings`, `PostgisConfig`, `Wis2Config`,
+  `engine_postgis::PostgisEngineConfig`, whose DSN goes through
+  `redact_db_url`): a new field does not compile until it is shown or
+  redacted. The engine source tables (`GribConfig`, `CollectionConfig`, …)
+  still derive it and print their URLs as written: never log one with
+  `{:?}`.
 
 ## Render admission and deadlines
 
@@ -767,6 +788,13 @@ its own header, idle and response timeouts.
   the first). `zarr_icechunk_staged_bytes` is one: ranges fetched ahead
   and held outside the payload cache.
 - Without `ADMIN_TOKEN` every admin route answers 403 (`require_admin_token`).
+  With it, a missing or wrong token is 401 and spends
+  `ServerState::admin_failures`, api-mcp's `RateLimiter` at
+  `FAILED_AUTH_PER_MIN` (60) a minute for all admin routes together; past it
+  the answer is 429 with `Retry-After` (#1609). The bucket is read only
+  after a failed comparison, never before it, or a stranger could lock the
+  operator out. `admin_auth_failures_total{outcome}` counts both. A token in
+  `[server] admin_token` logs a WARN at load recommending the variable.
   An empty or whitespace-only token, from the variable or `[server]
   admin_token`, counts as none: `resolve_admin_token` warns and skips it,
   and the guard refuses it again.

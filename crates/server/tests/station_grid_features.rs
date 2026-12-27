@@ -89,7 +89,7 @@ fn features_app(collection: Value, engine: Arc<dyn FeatureEngine>) -> axum::Rout
         collections: HashMap::from([(collection.id.clone(), collection)]),
         discovery: Default::default(),
         base_url: "https://example.org".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
     })))

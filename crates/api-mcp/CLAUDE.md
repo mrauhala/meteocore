@@ -17,9 +17,11 @@ to anyone who finds the URL. Rules, all tested:
   typo publish the endpoint.
 - **The token comes from an env var** (`token_env`, default `MCP_TOKEN`),
   never inline — same reasoning as `[postgis] dsn_env`.
-- **Comparison is constant-time.** `/admin` uses `==` (a known wart); a
-  byte-by-byte compare leaks position-of-first-mismatch, which is practical
-  against a token an MCP client retries cheaply.
+- **Comparison is constant-time.** A byte-by-byte compare leaks
+  position-of-first-mismatch, which is practical against a token an MCP
+  client retries cheaply. The server's `/admin` guard uses the same
+  `token_matches`, and a `RateLimiter` of its own for failed attempts
+  (#1609).
 - **Auth failures are indistinguishable.** Missing and wrong tokens return the
   same body — a distinguishable message is a small oracle.
 - **`router()` returns a Router, not the bare transport**, because the guard
@@ -50,6 +52,8 @@ to anyone who finds the URL. Rules, all tested:
   exhaust it and lock out the legitimate client — trading a brute-force hole
   for a denial of service. As originally written the limiter only ever saw
   requests that had *already* authenticated, leaving guessing unmetered.
+  `rate_limit_per_min = 0` lifts only the authenticated bucket: the failure
+  bucket then holds `FAILED_AUTH_PER_MIN` (60), never unlimited (#1609).
 - **Rate limiting is global, not per-client.** One shared token means there is
   no client identity to key on, so it caps blast radius rather than
   apportioning fairly. Fixed window, so a burst across a boundary can briefly

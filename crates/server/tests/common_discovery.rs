@@ -9,6 +9,7 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Utc};
+use ds_core::proxy::TrustedProxyHeaders;
 use ds_core::{
     config::CollectionConfig,
     edr_engine::EdrEngine,
@@ -324,7 +325,7 @@ fn maps_state(
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids,
     }))
 }
@@ -350,7 +351,7 @@ fn tiles_state(
         rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
         vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(1)),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: discovery(),
     }))
 }
@@ -367,7 +368,7 @@ fn features_state(
         collections: configs,
         discovery: discovery(),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 
@@ -428,7 +429,7 @@ fn app_over(surface: &str, catalog: Catalog) -> (Router, String) {
                 discovery: discovery(),
                 styles: HashMap::new(),
                 base_url: BASE.into(),
-                trust_proxy_headers: false,
+                trust_proxy_headers: Default::default(),
             },
         ))),
         "features" => api_features::router(features_state(configs, features)),
@@ -2802,7 +2803,7 @@ fn background_parameters_declared(parameter: &dyn Fn(&str) -> Option<Value>, pat
 /// it strips `/open` and says so in `X-Forwarded-Prefix`.
 const GATEWAY: &str = "https://gw.example.org/open";
 
-/// The server's APIs as it routes them, `trust_proxy_headers` on and the
+/// The server's APIs as it routes them, `trust_proxy_headers` as given and the
 /// static [`BASE`] as fallback: the shared root at `/`, EDR at `/edr`, and
 /// the per-API Maps, Tiles and Features services at their mounts.
 struct Trusted {
@@ -2811,7 +2812,7 @@ struct Trusted {
     per_api: Router,
 }
 
-fn trusted_apps() -> Trusted {
+fn trusted_apps(trusted: TrustedProxyHeaders) -> Trusted {
     fn trust<T: Clone>(state: Arc<ArcSwap<T>>, set: impl FnOnce(&mut T)) -> Arc<ArcSwap<T>> {
         let mut inner = T::clone(&state.load());
         set(&mut inner);
@@ -2820,14 +2821,14 @@ fn trusted_apps() -> Trusted {
     }
     let (configs, edr, maps, features) = catalog();
     let maps_api = trust(maps_state(configs.clone(), maps.clone()), |s| {
-        s.trust_proxy_headers = true
+        s.trust_proxy_headers = trusted
     });
     let tiles_api = trust(
         tiles_state(configs.clone(), maps, features.clone(), false),
-        |s| s.trust_proxy_headers = true,
+        |s| s.trust_proxy_headers = trusted,
     );
     let features_api = trust(features_state(configs.clone(), features), |s| {
-        s.trust_proxy_headers = true
+        s.trust_proxy_headers = trusted
     });
     let shared = api_common::shared::SharedApi::new(
         "",
@@ -2846,7 +2847,7 @@ fn trusted_apps() -> Trusted {
             discovery: discovery(),
             styles: HashMap::new(),
             base_url: BASE.into(),
-            trust_proxy_headers: true,
+            trust_proxy_headers: trusted,
         },
     )));
     Trusted {
@@ -2889,12 +2890,14 @@ async fn via(apps: &Trusted, path: &str, headers: &[(&str, &str)]) -> (StatusCod
 }
 
 /// GET `path` as the gateway forwards it: `X-Forwarded-Proto: https`,
-/// `X-Forwarded-Host: gw.example.org` and `X-Forwarded-Prefix: prefix`.
+/// `X-Forwarded-Host: gw.example.org` and `X-Forwarded-Prefix: prefix`, and
+/// a client's own `Forwarded`, passed through, where `apps` ignores it.
 async fn via_gateway(apps: &Trusted, path: &str, prefix: &str) -> (StatusCode, String) {
     let headers = [
         ("x-forwarded-proto", "https"),
         ("x-forwarded-host", "gw.example.org"),
         ("x-forwarded-prefix", prefix),
+        ("forwarded", "host=client.invalid;proto=https"),
     ];
     via(apps, path, &headers).await
 }
@@ -2937,7 +2940,7 @@ const API_MOUNTS: [&str; 5] = ["", "/edr", "/maps", "/tiles", "/features"];
 /// reaches every Common resource.
 #[tokio::test]
 async fn forwarded_prefix_keeps_every_self_link_under_the_gateway_door() {
-    let apps = trusted_apps();
+    let apps = trusted_apps(TrustedProxyHeaders::XForwarded);
     let mut queue: Vec<String> = API_MOUNTS
         .iter()
         .map(|mount| format!("{GATEWAY}{mount}/"))
@@ -3083,7 +3086,7 @@ async fn assert_no_prefix(apps: &Trusted, path: &str, headers: &[(&str, &str)], 
 /// with no prefix at all.
 #[tokio::test]
 async fn forged_or_ambiguous_forwarded_prefix_is_ignored() {
-    let apps = trusted_apps();
+    let apps = trusted_apps(TrustedProxyHeaders::XForwarded);
     let paths = ["/", "/collections", "/edr", "/edr/collections"];
     for forged in [
         "/../evil",
@@ -3122,7 +3125,7 @@ async fn forged_or_ambiguous_forwarded_prefix_is_ignored() {
 /// it used, where a static base can be an unreachable bind address.
 #[tokio::test]
 async fn openapi_servers_only_when_the_base_has_a_path() {
-    let apps = trusted_apps();
+    let apps = trusted_apps(TrustedProxyHeaders::Any);
     let no_prefix = [
         ("x-forwarded-proto", "https"),
         ("x-forwarded-host", "gw.example.org"),
@@ -3143,5 +3146,51 @@ async fn openapi_servers_only_when_the_base_has_a_path() {
         let (app, prefix) = app(surface);
         let api = get_json(&app, &format!("{prefix}/api")).await;
         assert_eq!(api["servers"], json!([{"url": BASE}]), "{surface}");
+    }
+}
+
+/// `trust_proxy_headers` names one family (#1609): a client's headers of the
+/// other, which its proxy passes through, change no link on any service.
+#[tokio::test]
+async fn an_untrusted_header_family_never_reaches_a_link() {
+    let x_forwarded = [
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "x.example.org"),
+        ("x-forwarded-prefix", "/open"),
+    ];
+    let forwarded = [("forwarded", "host=f.example.org;proto=https")];
+    let both: Vec<_> = x_forwarded.into_iter().chain(forwarded).collect();
+    for (trusted, base, untrusted) in [
+        (
+            TrustedProxyHeaders::XForwarded,
+            "https://x.example.org/open",
+            &forwarded[..],
+        ),
+        (
+            TrustedProxyHeaders::Forwarded,
+            "https://f.example.org",
+            &x_forwarded[..],
+        ),
+    ] {
+        let apps = trusted_apps(trusted);
+        for mount in API_MOUNTS {
+            let path = format!("{mount}/collections");
+            for (headers, base) in [(&both[..], base), (untrusted, BASE)] {
+                let (status, body) = via(&apps, &path, headers).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                let doc: Value = serde_json::from_str(&body).unwrap();
+                let own = doc["links"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|link| link["rel"] == "self")
+                    .unwrap();
+                let href = own["href"].as_str().unwrap();
+                assert!(
+                    href.starts_with(&format!("{base}{path}")),
+                    "{trusted:?} {path}: {href}"
+                );
+            }
+        }
     }
 }

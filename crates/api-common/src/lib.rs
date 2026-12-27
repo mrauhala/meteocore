@@ -884,7 +884,11 @@ pub fn collection_parameters() -> Value {
 /// would let a client's own `Forwarded` line, sent before the proxy's,
 /// decide the links. A line that is not text is passed as `""`, an invalid
 /// value.
-pub fn request_base_url(fallback: &str, trust: bool, headers: &axum::http::HeaderMap) -> String {
+pub fn request_base_url(
+    fallback: &str,
+    trust: ds_core::proxy::TrustedProxyHeaders,
+    headers: &axum::http::HeaderMap,
+) -> String {
     ds_core::proxy::resolve_base_url(fallback, trust, |name| {
         headers
             .get_all(name)
@@ -938,6 +942,7 @@ mod tests {
     use super::*;
     use ds_core::error::ErrorReason;
     use ds_core::map_engine::ParameterInfo;
+    use ds_core::proxy::TrustedProxyHeaders;
 
     fn lines(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
         let mut headers = axum::http::HeaderMap::new();
@@ -957,7 +962,7 @@ mod tests {
             ("forwarded", "host=gw.example.org;proto=https"),
         ]);
         assert_eq!(
-            request_base_url(fallback, true, &forwarded),
+            request_base_url(fallback, TrustedProxyHeaders::Any, &forwarded),
             "https://gw.example.org"
         );
         let prefixes = lines(&[
@@ -966,7 +971,7 @@ mod tests {
             ("x-forwarded-prefix", "/open"),
         ]);
         assert_eq!(
-            request_base_url(fallback, true, &prefixes),
+            request_base_url(fallback, TrustedProxyHeaders::Any, &prefixes),
             "http://gw.example.org"
         );
         let prefix = lines(&[
@@ -974,10 +979,13 @@ mod tests {
             ("x-forwarded-prefix", "/open"),
         ]);
         assert_eq!(
-            request_base_url(fallback, true, &prefix),
+            request_base_url(fallback, TrustedProxyHeaders::Any, &prefix),
             "http://gw.example.org/open"
         );
-        assert_eq!(request_base_url(fallback, false, &prefix), fallback);
+        assert_eq!(
+            request_base_url(fallback, TrustedProxyHeaders::Off, &prefix),
+            fallback
+        );
         // A line that is not text is a line, and an invalid one.
         let mut binary = prefix.clone();
         binary.append(
@@ -985,7 +993,7 @@ mod tests {
             HeaderValue::from_bytes(b"/\xff").unwrap(),
         );
         assert_eq!(
-            request_base_url(fallback, true, &binary),
+            request_base_url(fallback, TrustedProxyHeaders::Any, &binary),
             "http://gw.example.org"
         );
     }

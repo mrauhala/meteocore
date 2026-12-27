@@ -37,7 +37,7 @@ pub struct FeaturesState {
     /// Used as-is unless `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// Collections the Tiles service encodes as vector tiles. The
     /// `tilesets-vector` link is advertised only for these, so it never names
     /// a tileset list that does not exist or holds map tiles (#789).

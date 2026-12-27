@@ -530,11 +530,12 @@ handler's task.
   Keying on the base URL keeps links from crossing hosts with
   `trust_proxy_headers`.
 - **Bounds: documents and builds, not bytes.** At most `MAX_BASE_URLS` (4)
-  documents, the oldest dropped first, and `BUILD_PERMITS` (2) builds at
-  once, a permit taken asynchronously inside the fill. Forged forwarding
-  headers cycle the slots and queue for the permits. Every link repeats
-  the base URL, so a long forged host makes a long document: the bound is
-  four of them, never a byte count.
+  documents, the oldest dropped first but never the static base URL's
+  (#1609), and `BUILD_PERMITS` (2) builds at once, a permit taken
+  asynchronously inside the fill. Forged forwarding headers cycle the other
+  slots and queue for the permits. Every link repeats the base URL, so a
+  long forged host makes a long document: the bound is four of them, never a
+  byte count.
 - **Reload: at once.** A slot holds a `Weak<WmsState>` of the state it was
   built from, and the first lookup under another state drops every other
   state's slots. Compare through the `Weak` (`Weak::as_ptr`), whose

@@ -1046,7 +1046,7 @@ impl GeoTiffEngine {
         let (store_mode, display) = if let Some(stac_url) = &config.stac_url {
             let allowlist = config.stac_asset_allowlist.clone().unwrap_or_default();
             let client = stac::StacClient::new(stac_url, &config.stac_asset_key, allowlist)?;
-            let display = format!("stac:{}", stac_url);
+            let display = format!("stac:{}", ds_core::redact::url(stac_url));
             (StoreMode::RemoteStac { client }, display)
         } else if let (Some(endpoint), Some(bucket)) = (&config.endpoint, &config.bucket) {
             let store = ds_storage::build_s3_store_from_parts(endpoint, bucket)?
@@ -1078,7 +1078,10 @@ impl GeoTiffEngine {
             if is_remote {
                 let (store, prefix) = ds_storage::build_store(data_path)?;
                 let store = store.for_collection(collection_id);
-                (StoreMode::Remote { store, prefix }, data_path.to_string())
+                (
+                    StoreMode::Remote { store, prefix },
+                    ds_core::redact::url(data_path),
+                )
             } else {
                 let directory = PathBuf::from(data_path);
                 if !directory.is_dir() {

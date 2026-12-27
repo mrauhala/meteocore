@@ -1343,9 +1343,11 @@ one never implies the other.
 host = "0.0.0.0"
 port = 8000
 # base_url = "https://api.example.com"  # optional, static fallback for absolute links behind a proxy
-# trust_proxy_headers = true            # optional, per-request link base from proxy headers, incl. a
-                                        # stripped X-Forwarded-Prefix (default false). The proxy must
-                                        # set or remove every one of them, X-Forwarded-Prefix included
+# trust_proxy_headers = "x-forwarded"   # optional, per-request link base from the headers the proxy
+                                        # sets: "x-forwarded" (incl. a stripped X-Forwarded-Prefix) or
+                                        # "forwarded" (RFC 7239); the other family is ignored (default
+                                        # false; true = both, deprecated, #1609). The proxy must set or
+                                        # remove every header of the family, X-Forwarded-Prefix included
 # collections_dir = "collections.d"     # optional, directory of per-collection .toml files
 # watch_collections_dir = true          # optional, auto-reload on collections_dir + colormaps_dir changes (default false)
 # watch_debounce_ms = 500               # optional, coalesce-window for the watcher (default 500)
@@ -1394,7 +1396,8 @@ token_env = "MCP_TOKEN"     # env var holding the bearer token (never inline)
                             # base_url must be correct or nothing works.
 rate_limit_per_min = 60     # PER BUCKET — authenticated requests and failed
                             # auth attempts are budgeted separately, so the
-                            # endpoint total is up to 2x this. 0 disables both.
+                            # endpoint total is up to 2x this. 0 lifts only the
+                            # first: failed attempts keep 60 a minute.
 # A reload can turn MCP OFF (a disabled endpoint 404s) and back on again, but
 # cannot introduce it on a server that started without it — the route is built
 # at boot. Enabling for the first time, and changing token_env or

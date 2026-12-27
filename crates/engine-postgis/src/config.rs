@@ -80,7 +80,7 @@ pub enum PostgisConfigError {
 /// identifiers in this struct have already passed the SQL whitelist regex;
 /// `quote_ident` in `security.rs` still wraps them at emit time for defense
 /// in depth.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgisEngineConfig {
     /// Resolved DSN — either the env var's value, or the literal URL (when
     /// `MC_ALLOW_INLINE_DB_URL=1` is set at resolve time).
@@ -112,6 +112,43 @@ pub struct PostgisEngineConfig {
     /// Station shapes: how the map layers draw the stations (`[postgis.map]`,
     /// #1063). The defaults for the events shape, which never reads it.
     pub station_map: StationMapSettings,
+}
+
+/// Prints the DSN without its password (#1609).
+impl std::fmt::Debug for PostgisEngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            dsn,
+            dsn_was_literal,
+            pool_size,
+            pool_label,
+            metadata_refresh_secs,
+            max_locations,
+            location_source,
+            observations,
+            parameters,
+            locations_window,
+            events_default_window,
+            events_extent_bbox,
+            station_map,
+        } = self;
+        f.debug_struct("PostgisEngineConfig")
+            .field("dsn", &crate::security::redact_db_url(dsn))
+            .field("dsn_was_literal", dsn_was_literal)
+            .field("pool_size", pool_size)
+            .field("pool_label", pool_label)
+            .field("metadata_refresh_secs", metadata_refresh_secs)
+            .field("max_locations", max_locations)
+            .field("location_source", location_source)
+            .field("observations", observations)
+            .field("parameters", parameters)
+            .field("locations_window", locations_window)
+            .field("events_default_window", events_default_window)
+            .field("events_extent_bbox", events_extent_bbox)
+            .field("station_map", station_map)
+            .finish()
+    }
 }
 
 /// Parameter descriptor after cross-checking against the observation shape.
@@ -857,6 +894,23 @@ mod tests {
             assert!(
                 matches!(err, PostgisConfigError::InvalidValueFilter { ref name, .. } if name == "t2m"),
                 "got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_has_no_dsn_password() {
+        let g = env_guard();
+        g.set(
+            "TEST_DSN",
+            Some("postgres://user:hunter2@db.example:5433/obs"),
+        );
+        let resolved = PostgisEngineConfig::resolve(&nexus_config()).unwrap();
+        for shown in [format!("{resolved:?}"), format!("{resolved:#?}")] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(
+                shown.contains("postgres://user@db.example:5433/obs"),
+                "{shown}"
             );
         }
     }

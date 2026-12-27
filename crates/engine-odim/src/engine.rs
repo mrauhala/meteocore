@@ -1373,8 +1373,9 @@ fn build_source(
             };
             validate_prefix_pattern(&prefix_pattern, time_window.as_ref())?;
             tracing::info!(
-                "[{}] ODIM S3 source: endpoint={endpoint} bucket={bucket} prefix='{prefix_pattern}'",
-                collection_id
+                "[{}] ODIM S3 source: endpoint={} bucket={bucket} prefix='{prefix_pattern}'",
+                collection_id,
+                ds_core::redact::url(endpoint)
             );
             Ok(Source::Remote {
                 store,
@@ -1424,9 +1425,10 @@ fn build_source(
                             .filter(|c| *c > 0)
                             .ok_or(EngineError::TemplateNeedsCadence)?;
                         tracing::info!(
-                            "[{}] ODIM HTTP template source: url={data_path} prefix='{base_prefix}' \
+                            "[{}] ODIM HTTP template source: url={} prefix='{base_prefix}' \
                              cadence={cadence_secs}s",
-                            collection_id
+                            collection_id,
+                            ds_core::redact::url(data_path)
                         );
                         let prober = template_prober(
                             collection_id,
@@ -1448,8 +1450,9 @@ fn build_source(
                     DiscoveryMode::List => {
                         validate_prefix_pattern(&base_prefix, time_window.as_ref())?;
                         tracing::info!(
-                            "[{}] ODIM HTTP source: url={data_path} prefix='{base_prefix}'",
-                            collection_id
+                            "[{}] ODIM HTTP source: url={} prefix='{base_prefix}'",
+                            collection_id,
+                            ds_core::redact::url(data_path)
                         );
                         Ok(Source::Remote {
                             store,
@@ -1531,9 +1534,11 @@ fn source_label(source: &Source) -> String {
             ..
         } => match origin {
             RemoteOrigin::S3 { endpoint, bucket } => {
+                let endpoint = ds_core::redact::url(endpoint);
                 format!("s3 {endpoint}/{bucket}/{prefix_pattern}")
             }
             RemoteOrigin::Http { base_url } => {
+                let base_url = ds_core::redact::url(base_url);
                 format!("http {base_url} (prefix '{prefix_pattern}')")
             }
         },
@@ -1541,6 +1546,7 @@ fn source_label(source: &Source) -> String {
             base_url, prober, ..
         } => {
             let prober = prober.lock().unwrap_or_else(PoisonError::into_inner);
+            let base_url = ds_core::redact::url(base_url);
             format!(
                 "http {base_url} (template-probe, prefix '{}')",
                 prober.spec().base

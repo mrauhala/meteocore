@@ -456,8 +456,9 @@ async fn build_storage(
         // `endpoint`+`bucket` for S3.
         if data_path.contains("://") {
             return Err(cfg_err(format!(
-                "icechunk 'data_path' must be a local directory, not a URL ('{data_path}'); \
-                 use 'endpoint'+'bucket' for an S3 repo"
+                "icechunk 'data_path' must be a local directory, not a URL ('{}'); \
+                 use 'endpoint'+'bucket' for an S3 repo",
+                ds_core::redact::url(data_path)
             )));
         }
         let root = match &config.path {

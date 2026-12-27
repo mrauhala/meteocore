@@ -97,7 +97,7 @@ fn features_app(dir: &std::path::Path) -> (Router, Arc<dyn FeatureEngine>) {
                 collections: HashMap::from([("cap".into(), config)]),
                 discovery: Default::default(),
                 base_url: BASE.into(),
-                trust_proxy_headers: false,
+                trust_proxy_headers: Default::default(),
                 vector_tileset_ids: Default::default(),
                 collection_pages: Default::default(),
             },

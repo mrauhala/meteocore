@@ -282,7 +282,7 @@ fn app() -> (axum::Router, Arc<Levels>, Arc<Levels>) {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     (app, p, q)
 }

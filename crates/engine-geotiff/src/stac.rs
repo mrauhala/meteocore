@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use url::Url;
 
 use crate::reader;
@@ -189,7 +190,11 @@ impl StacClient {
         asset_allowlist: Vec<String>,
     ) -> Result<Self, DataServerError> {
         let parsed_url = Url::parse(items_url).map_err(|e| {
-            DataServerError::Engine(format!("Invalid STAC URL '{}': {}", items_url, e))
+            DataServerError::Engine(format!(
+                "Invalid STAC URL '{}': {}",
+                redact::url(items_url),
+                e
+            ))
         })?;
 
         if parsed_url.scheme() != "https" && parsed_url.scheme() != "http" {
@@ -210,13 +215,17 @@ impl StacClient {
         let mut parsed_allowlist = Vec::with_capacity(asset_allowlist.len());
         for entry in &asset_allowlist {
             let parsed = Url::parse(entry).map_err(|e| {
-                DataServerError::Engine(format!("Invalid allowlist URL '{}': {}", entry, e))
+                DataServerError::Engine(format!(
+                    "Invalid allowlist URL '{}': {}",
+                    redact::url(entry),
+                    e
+                ))
             })?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(DataServerError::Engine(format!(
                     "Allowlist URL must use http or https scheme, got '{}' in '{}'",
                     parsed.scheme(),
-                    entry
+                    redact::url(entry)
                 )));
             }
             parsed_allowlist.push(parsed);
@@ -290,20 +299,25 @@ impl StacClient {
     /// Returns spatial bbox and temporal interval without fetching any items.
     /// This is used at startup to seed the catalog with extent information.
     pub fn fetch_extent(&self) -> Result<StacExtent, DataServerError> {
-        tracing::debug!("STAC collection fetch: {}", self.collection_url);
         let url = self.collection_url.as_str().to_string();
+        let shown = redact::url(&url);
+        tracing::debug!("STAC collection fetch: {shown}");
         let http = self.http.clone();
         let page_bytes = self.body_limits.page_bytes;
         let body: serde_json::Value = self.block_on(async {
             let response = http.get(&url).send().await.map_err(|e| {
-                tracing::warn!("STAC collection request to {} failed: {}", url, e);
+                tracing::warn!(
+                    "STAC collection request to {} failed: {}",
+                    shown,
+                    e.without_url()
+                );
                 DataServerError::Engine("STAC collection request failed".into())
             })?;
 
             if !response.status().is_success() {
                 tracing::warn!(
                     "STAC collection {} returned HTTP {}",
-                    url,
+                    shown,
                     response.status()
                 );
                 return Err(DataServerError::Engine(
@@ -312,7 +326,7 @@ impl StacClient {
             }
 
             read_json(response, page_bytes).await.map_err(|e| {
-                tracing::warn!("STAC collection response from {} invalid: {}", url, e);
+                tracing::warn!("STAC collection response from {} invalid: {}", shown, e);
                 DataServerError::Engine("STAC collection response invalid".into())
             })
         })?;
@@ -428,8 +442,9 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            tracing::debug!("STAC fetch: {}", url);
             let url_str = url.as_str().to_string();
+            let shown = redact::url(&url_str);
+            tracing::debug!("STAC fetch: {shown}");
             let http = self.http.clone();
             let page_bytes = self.body_limits.page_bytes;
             let body: Option<serde_json::Value> = self.block_on(async {
@@ -451,7 +466,7 @@ impl StacClient {
                                     |e| {
                                         tracing::warn!(
                                             "STAC response from {} is invalid: {}",
-                                            url_str,
+                                            shown,
                                             e
                                         );
                                         DataServerError::Engine("STAC response invalid".into())
@@ -462,7 +477,7 @@ impl StacClient {
                             if status.is_client_error() {
                                 tracing::warn!(
                                     "STAC API {} returned HTTP {} (not retrying)",
-                                    url_str,
+                                    shown,
                                     status
                                 );
                                 // A timeout or throttle is the host's state.
@@ -480,7 +495,7 @@ impl StacClient {
                             // 5xx: retry
                             tracing::warn!(
                                 "STAC API {} returned HTTP {} (attempt {}/{})",
-                                url_str,
+                                shown,
                                 status,
                                 attempt + 1,
                                 max_attempts
@@ -492,8 +507,8 @@ impl StacClient {
                         Err(e) => {
                             tracing::warn!(
                                 "STAC request to {} failed: {} (attempt {}/{})",
-                                url_str,
-                                e,
+                                shown,
+                                e.without_url(),
                                 attempt + 1,
                                 max_attempts
                             );
@@ -671,7 +686,7 @@ impl StacClient {
                 if !self.is_same_origin(&next_url) {
                     tracing::warn!(
                         "STAC pagination: next link '{}' is cross-origin, stopping",
-                        href
+                        redact::url(href)
                     );
                     return None;
                 }
@@ -736,7 +751,11 @@ impl StacClient {
     /// failure: the origin does not serve HEAD.
     pub async fn head_asset_async(&self, url: &str) -> Result<AssetHead, DataServerError> {
         let resp = self.http.head(url).send().await.map_err(|e| {
-            tracing::warn!("HEAD failed for '{}': {}", url, e);
+            tracing::warn!(
+                "HEAD failed for '{}': {}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to fetch remote file metadata".into())
         })?;
         let status = resp.status();
@@ -746,11 +765,11 @@ impl StacClient {
         if ds_storage::is_unavailable_status(status.as_u16())
             || (status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED)
         {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
             return Err(reader::http_status_error("STAC asset HEAD", status));
         }
         if !status.is_success() {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
             return Ok(AssetHead::Size(0));
         }
         let size = resp
@@ -780,18 +799,30 @@ impl StacClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    tracing::warn!("Range read failed for '{}': {}", url_owned, e);
+                    tracing::warn!(
+                        "Range read failed for '{}': {}",
+                        redact::url(&url_owned),
+                        e.without_url()
+                    );
                     DataServerError::Engine("Failed to read remote file".into())
                 })?;
             if !resp.status().is_success() {
-                tracing::warn!("Range read returned {} for '{}'", resp.status(), url_owned);
+                tracing::warn!(
+                    "Range read returned {} for '{}'",
+                    resp.status(),
+                    redact::url(&url_owned)
+                );
                 return Err(reader::http_status_error(
                     "STAC asset range read",
                     resp.status(),
                 ));
             }
             let data = resp.bytes().await.map_err(|e| {
-                tracing::warn!("Failed to read body from '{}': {}", url_owned, e);
+                tracing::warn!(
+                    "Failed to read body from '{}': {}",
+                    redact::url(&url_owned),
+                    e.without_url()
+                );
                 DataServerError::Engine("Failed to read remote file".into())
             })?;
             Ok(data)
@@ -816,11 +847,19 @@ impl StacClient {
     pub async fn get_asset_async(&self, url: &str) -> Result<bytes::Bytes, DataServerError> {
         let limit = self.body_limits.asset_bytes;
         let resp = self.http.get(url).send().await.map_err(|e| {
-            tracing::warn!("Download failed for '{}': {:?}", url, e);
+            tracing::warn!(
+                "Download failed for '{}': {:?}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to download remote file".into())
         })?;
         if !resp.status().is_success() {
-            tracing::warn!("Download returned {} for '{}'", resp.status(), url);
+            tracing::warn!(
+                "Download returned {} for '{}'",
+                resp.status(),
+                redact::url(url)
+            );
             return Err(reader::http_status_error(
                 "STAC asset download",
                 resp.status(),
@@ -832,7 +871,7 @@ impl StacClient {
             Ok(None) => {
                 tracing::warn!(
                     "STAC asset '{}' holds more than {} bytes, not downloading it",
-                    url,
+                    redact::url(url),
                     limit
                 );
                 Err(DataServerError::Engine(format!(
@@ -840,7 +879,11 @@ impl StacClient {
                 )))
             }
             Err(e) => {
-                tracing::warn!("Failed to read download body from '{}': {}", url, e);
+                tracing::warn!(
+                    "Failed to read download body from '{}': {}",
+                    redact::url(url),
+                    e
+                );
                 Err(DataServerError::Engine(
                     "Failed to download remote file".into(),
                 ))

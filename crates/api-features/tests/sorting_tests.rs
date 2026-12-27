@@ -194,7 +194,7 @@ fn build_router() -> axum::Router {
         engines,
         collections,
         base_url: "http://test".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
         discovery: Default::default(),

@@ -120,7 +120,7 @@ fn app(metatile_cache_mb: u64) -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(0)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(metatile_cache_mb)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 

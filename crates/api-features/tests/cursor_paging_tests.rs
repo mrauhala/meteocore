@@ -143,7 +143,7 @@ fn app(events: Arc<Keyed>, stations: Arc<Keyed>) -> axum::Router {
         ]),
         discovery: Default::default(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
     };
@@ -485,7 +485,7 @@ async fn a_default_window_chain_reads_one_fixed_interval() {
         collections: HashMap::from([("events".to_string(), collection("events"))]),
         discovery: Default::default(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
     };

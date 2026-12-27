@@ -159,7 +159,7 @@ fn maps_state(registries: Registries) -> api_maps::AppState {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(4)),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 
@@ -176,7 +176,7 @@ fn tiles_state(registries: Registries) -> api_tiles::AppState {
         rendered_cache: Arc::new(RenderedCache::new(4)),
         vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(4)),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 
@@ -191,7 +191,7 @@ fn wms_state(registries: Registries) -> api_wms::AppState {
         rendered_cache: Arc::new(RenderedCache::new(4)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(4)),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 

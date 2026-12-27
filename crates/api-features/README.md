@@ -388,7 +388,7 @@ collection's `apis`. The engine types that accept it are `csv`, `geojson`,
 ```toml
 [server]
 # base_url = "https://api.example.com"  # absolute links behind a proxy
-# trust_proxy_headers = true            # links from X-Forwarded-* / Forwarded
+# trust_proxy_headers = "x-forwarded"   # links from X-Forwarded-*, or "forwarded"
 
 [[collections]]
 id = "weather"
