@@ -25,3 +25,8 @@ test-util = []
 
 [dev-dependencies]
 toml = "1.1"
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "metatile"
+harness = false
