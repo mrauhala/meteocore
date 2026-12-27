@@ -270,6 +270,13 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 - The engine never builds indexes: a data file without a sidecar is not
   seen. Forecast steps are whole hours. An index is read once per path, so
   a file rewritten in place under the same name is not picked up.
+- An index file is catalogued at one forecast step. In an ECMWF index a
+  range such as `"0-24"` is its end. A file whose lines give different steps
+  or one that cannot be read is skipped with a WARN naming it, at every scan
+  that lists it. ECMWF's ensemble folders (`enfo`, `waef`) hold such files:
+  the probabilities and ensemble means `…-240h-enfo-ep` and `…-360h-enfo-ep`
+  carry every step in one file and are not served. Set `filename_contains`,
+  such as `"-enfo-ef"`, to leave them out without the warning.
 - Without `max_runs` or `time_window` no run is evicted. A parameter
   dropped from later runs stays listed until its last run is evicted.
   A run once judged finished stays so until a newer run appears: steps
