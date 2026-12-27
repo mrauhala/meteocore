@@ -63,8 +63,9 @@ impl DatetimeSelector {
 }
 
 /// Parse the EDR `datetime` query parameter: an RFC 3339 instant, an
-/// interval (`start/end`, `../end`, `start/..`), or one of EDR 1.2's two
-/// multi-instant forms, at most [`MAX_DATETIME_INSTANTS`] instants each:
+/// interval (`start/end`, `../end`, `start/..`, or with the open side empty,
+/// `/end`, `start/`), or one of EDR 1.2's two multi-instant forms, at most
+/// [`MAX_DATETIME_INSTANTS`] instants each:
 ///
 /// - `list of datetimes`: a comma-separated list of instants. A list element
 ///   must be an instant, not an interval. Repeated instants collapse; a list
@@ -2148,6 +2149,17 @@ mod tests {
             parse_datetime(Some("../2024-01-01T03:00:00Z")).unwrap(),
             Some(DatetimeSelector::Window(DateTime::<Utc>::MIN_UTC, at))
         );
+        assert_eq!(
+            parse_datetime(Some("/2024-01-01T03:00:00Z")).unwrap(),
+            Some(DatetimeSelector::Window(DateTime::<Utc>::MIN_UTC, at))
+        );
+        assert_eq!(
+            parse_datetime(Some("2024-01-01T03:00:00Z/")).unwrap(),
+            Some(DatetimeSelector::Window(at, DateTime::<Utc>::MAX_UTC))
+        );
+        for bad in ["/", "../", "/.."] {
+            assert!(parse_datetime(Some(bad)).is_err(), "{bad}");
+        }
         // Blank is absent, as the query form submits it without JavaScript
         // (#1500); a stray comma is still a malformed list.
         assert_eq!(parse_datetime(Some("")).unwrap(), None);
