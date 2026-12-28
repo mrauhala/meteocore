@@ -19,6 +19,8 @@ mod field_plan_tests;
 mod geopotential_tests;
 pub mod index;
 #[cfg(test)]
+mod interrupted_scan_tests;
+#[cfg(test)]
 mod map_fault_tests;
 #[cfg(test)]
 mod map_version_tests;
@@ -47,6 +49,8 @@ mod run_eviction_tests;
 mod runtime;
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod seam_tests;
 #[cfg(test)]
 mod test_support;
 mod trajectory;
@@ -866,7 +870,12 @@ impl GribEngine {
         // Without `max_runs` set, we fall back to listing every prefix.
         let scan_budget = self.source.config.max_runs.map(|max_runs| {
             let extra = self.source.catalog.load().runs.is_empty()
-                || self.source.publication.lock().unwrap().publishing(now);
+                || self
+                    .source
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publishing(now);
             max_runs.saturating_add(usize::from(extra))
         });
 
@@ -908,9 +917,14 @@ impl GribEngine {
             .source
             .last_full_scan
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .is_none_or(|t| t.elapsed() >= SETTLED_REVALIDATE_INTERVAL);
-        let settled_snapshot = self.source.settled_prefixes.lock().unwrap().clone();
+        let settled_snapshot = self
+            .source
+            .settled_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut listed_with_hits: Vec<String> = Vec::new();
         for (rank, RunPrefix { prefix, .. }) in prefixes.iter().enumerate() {
             if let Some(budget) = scan_budget {
@@ -985,7 +999,11 @@ impl GribEngine {
         // rescanned).
         let settle = |unread: &[ds_storage::object_store::path::Path]| {
             let window: HashSet<&str> = prefixes.iter().map(|run| run.prefix.as_str()).collect();
-            let mut settled = self.source.settled_prefixes.lock().unwrap();
+            let mut settled = self
+                .source
+                .settled_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             settle_completed_runs(&mut settled, &listed_with_hits, &window, unread);
         };
 
@@ -999,7 +1017,11 @@ impl GribEngine {
         // lets a single chronically-unreachable prefix pin force_full on
         // forever, defeating the settled-skip optimization entirely.)
         if force_full {
-            *self.source.last_full_scan.lock().unwrap() = Some(Instant::now());
+            *self
+                .source
+                .last_full_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         tracing::debug!(
             "Collection '{}': listed {}/{} prefixes ({} settled, skipped), {} runs produced hits, {} candidate index files",
@@ -1030,9 +1052,21 @@ impl GribEngine {
         // (#1559), but merged in the same order.
         let mut new_paths = Vec::new();
         {
-            let known = self.source.known_indexes.lock().unwrap();
-            let mut evicted = self.source.evicted_indexes.lock().unwrap();
-            let mut restored = self.source.restored.lock().unwrap();
+            let known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut evicted = self
+                .source
+                .evicted_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut restored = self
+                .source
+                .restored
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (rank, path, version) in &all_index_paths {
                 if known.contains_key(path.as_ref()) {
                     continue;
@@ -1212,8 +1246,16 @@ impl GribEngine {
         // Merge what was read and what the snapshot held, in the sorted
         // order, whatever was read when.
         let candidates = new_paths.len();
+        let undo = UnpublishedScan {
+            source: &self.source,
+            previous: &previous,
+        };
         {
-            let mut known = self.source.known_indexes.lock().unwrap();
+            let mut known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (path, version, entries) in new_paths {
                 let Some(index::IndexResult {
                     reference_time: ref_time,
@@ -1273,7 +1315,11 @@ impl GribEngine {
             );
         }
         settle(&unread);
-        *self.source.deferred_indexes.lock().unwrap() =
+        *self
+            .source
+            .deferred_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
             unread.iter().map(|path| path.as_ref().to_owned()).collect();
 
         ambiguities.emit(&self.collection_id);
@@ -1310,7 +1356,11 @@ impl GribEngine {
         // (#1567). One the time window dropped is not: a step past the
         // window's end comes into it later.
         {
-            let mut known = self.source.known_indexes.lock().unwrap();
+            let mut known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let valid_prefixes = data_files(new_catalog.runs.values());
             let evicted_files = data_files(&evicted_runs);
             let listed: HashMap<&str, publication::Version> = if evicted_files.is_empty() {
@@ -1321,7 +1371,11 @@ impl GribEngine {
                     .map(|(_, path, version)| (path.as_ref(), *version))
                     .collect()
             };
-            let mut evicted = self.source.evicted_indexes.lock().unwrap();
+            let mut evicted = self
+                .source
+                .evicted_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             known.retain(|path, _| {
                 // Keep if the corresponding grib URL is still in the catalog
                 let grib_path = path.replace(index_suffix, data_suffix);
@@ -1354,6 +1408,7 @@ impl GribEngine {
                 .unwrap_or_default(),
         );
         self.publish_catalog(new_catalog);
+        std::mem::forget(undo);
 
         // Probe one message per advertised parameter, in the newest run that
         // has it, to populate the parameter metadata cache. Without this, the EDR
@@ -1387,18 +1442,30 @@ impl GribEngine {
             urls.get_or_init(|| data_files(newest))
                 .contains(path.replace(index_suffix, data_suffix).as_str())
         };
-        let known = self.source.known_indexes.lock().unwrap();
-        let deferred = self.source.deferred_indexes.lock().unwrap();
-        self.source.publication.lock().unwrap().observe(
-            now,
-            newest.map(|run| run.reference_time),
-            listed,
-            publication::Reads {
-                read: |path: &str| known.contains_key(path),
-                deferred: |path: &str| deferred.contains(path),
-                in_newest,
-            },
-        )
+        let known = self
+            .source
+            .known_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deferred = self
+            .source
+            .deferred_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.source
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(
+                now,
+                newest.map(|run| run.reference_time),
+                listed,
+                publication::Reads {
+                    read: |path: &str| known.contains_key(path),
+                    deferred: |path: &str| deferred.contains(path),
+                    in_newest,
+                },
+            )
     }
 
     /// For each advertised parameter whose key (that of the newest run that
@@ -1430,7 +1497,11 @@ impl GribEngine {
             .map(|&(file, entry)| (file.message_url(entry), entry.offset))
             .collect();
         let mut todo = {
-            let cache = self.source.param_meta.read().unwrap();
+            let cache = self
+                .source
+                .param_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let mut todo = BTreeMap::new();
             for catalog in catalogs {
                 // Each advertised parameter at the key of the newest run
@@ -1489,7 +1560,13 @@ impl GribEngine {
         // wgrib2 catalog. Users are expected to set `parameters` when using
         // wgrib2 — see the warning emitted elsewhere.
         const MAX_PROBES_PER_SCAN: usize = 32;
-        if let Some(last) = self.source.probe_cursor.lock().unwrap().as_deref() {
+        if let Some(last) = self
+            .source
+            .probe_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+        {
             let start = todo.partition_point(|(key, _)| key.as_str() <= last);
             let start = start % todo.len();
             todo.rotate_left(start);
@@ -1512,7 +1589,11 @@ impl GribEngine {
         // representatives even when the reads complete out of order.
         let mut changed = false;
         for ((cursor, (file, entry)), result) in todo.into_iter().zip(results) {
-            *self.source.probe_cursor.lock().unwrap() = Some(cursor);
+            *self
+                .source
+                .probe_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
             match result {
                 Ok(meta) => {
                     changed |= self.populate_message_metadata(&entry.key(), &meta, entry.step_kind);
@@ -1858,7 +1939,11 @@ impl GribEngine {
     ) -> bool {
         let short_name = &key.param;
         {
-            let cache = self.source.param_meta.read().unwrap();
+            let cache = self
+                .source
+                .param_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if cache.by_level.contains_key(key) {
                 return false;
             }
@@ -1902,7 +1987,11 @@ impl GribEngine {
         meta.triple = Some(message.triple);
         meta.uv_frame = message.uv_frame;
 
-        let mut cache = self.source.param_meta.write().unwrap();
+        let mut cache = self
+            .source
+            .param_meta
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         cache.insert(key.clone(), meta);
         true
     }
@@ -1921,7 +2010,11 @@ impl GribEngine {
 
     /// [`Self::param_metadata_for`] at `short_name`'s key itself.
     fn param_metadata_at(&self, key: Option<&ParameterKey>, short_name: &str) -> ParamMetadata {
-        let metadata = self.source.param_meta.read().unwrap();
+        let metadata = self
+            .source
+            .param_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut meta = key
             .and_then(|key| metadata.get(key, self.vertical_kind().is_some()))
             .cloned()
@@ -1933,6 +2026,53 @@ impl GribEngine {
             meta.first_surface_value = None;
         }
         meta
+    }
+}
+
+impl ds_poll::PollLoop for GribEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.source.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.source.config.poll_interval_secs)
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
+/// Undoes a scan that panicked between marking its index files known and
+/// publishing their messages, when dropped. Without it the restarted poll
+/// loop would skip those files as read already, and the collection would
+/// miss their steps while it looked healthy: the previous catalog serves
+/// again, and the next scan lists and reads what it lacks.
+struct UnpublishedScan<'a> {
+    source: &'a GribSource,
+    previous: &'a Arc<Catalog>,
+}
+
+impl Drop for UnpublishedScan<'_> {
+    fn drop(&mut self) {
+        let source = self.source;
+        source.catalog.store(self.previous.clone());
+        let (index_suffix, data_suffix) = suffixes(&source.config);
+        let served = data_files(self.previous.runs.values());
+        source
+            .known_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|path, _| served.contains(path.replace(index_suffix, data_suffix).as_str()));
+        source
+            .settled_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -2422,7 +2562,11 @@ impl EdrEngine for GribEngine {
 
     /// The view's snapshot, rebuilt with its `RasterInfo` (#1500).
     fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         discovery
             .descriptions
             .get(&self.family)
@@ -2780,7 +2924,11 @@ impl MapEngine for GribEngine {
     }
 
     fn raster_info_shared(&self) -> Arc<RasterInfo> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         discovery
             .views
             .get(&self.family)
@@ -2793,7 +2941,11 @@ impl MapEngine for GribEngine {
 /// `Arc` clone of the snapshot rebuilt with the view's `RasterInfo`.
 impl ds_core::wind::WindSource for GribEngine {
     fn wind_facts(&self) -> Arc<ds_core::wind::WindFacts> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         discovery
             .wind
             .get(&self.family)
@@ -3266,6 +3418,43 @@ mod tests {
         assert_eq!(parsed.step, 384);
         assert!(parsed.messages.len() > 300);
         assert_eq!(catalog::duplicate_message_keys(&parsed.messages).count(), 0);
+        // The run totals (`0-16 day acc fcst`) beside the 6 h windows.
+        for param in ["APCP", "ACPCP"] {
+            for (window, start) in [("384h", 0), ("6h", 378)] {
+                let name = format!("{param}_acc_{window}");
+                let entry = parsed.messages.iter().find(|m| m.param == name);
+                assert_eq!(
+                    entry.map(|m| m.step_kind),
+                    Some(wgrib2_index::StepKind::Accumulation { start, end: 384 }),
+                    "{name}"
+                );
+            }
+        }
+        // Reading days only adds entries: the others are those the file
+        // gives when its day records are in a unit the parser refuses.
+        let hours_only = fixture.replace(" day acc fcst", " month acc fcst");
+        let hours_only =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &hours_only).unwrap();
+        let (days, others): (Vec<_>, Vec<_>) = parsed
+            .messages
+            .iter()
+            .partition(|m| m.param.ends_with("_acc_384h"));
+        assert_eq!(days.len(), 2);
+        assert_eq!(
+            format!("{others:?}"),
+            format!("{:?}", hours_only.messages.iter().collect::<Vec<_>>())
+        );
+        // A day window ending at another step rejects the file, and a
+        // repeated one is ambiguous, as for hour windows.
+        let mixed = fixture.replace("0-16 day acc fcst", "0-15 day acc fcst");
+        assert!(GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &mixed).is_none());
+        let repeated = fixture.replace("378-384 hour acc fcst", "0-16 day acc fcst");
+        let repeated =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &repeated).unwrap();
+        let ambiguous: Vec<_> = catalog::duplicate_message_keys(&repeated.messages)
+            .map(|(first, _)| first.param.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["APCP_acc_384h", "ACPCP_acc_384h"]);
         for message in parsed.messages.iter().filter(|m| m.level.is_none()) {
             assert_eq!(message.level_type(), Some(GribLevelType::Single));
         }

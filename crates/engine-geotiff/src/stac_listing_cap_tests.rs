@@ -29,10 +29,12 @@ fn set_limits(engine: &mut GeoTiffEngine, limits: ListingLimits) {
     client.set_listing_limits(limits);
 }
 
-/// Lift the caps of an engine no request is running on.
+/// Lift the caps of an engine no request is running on, and let it forget
+/// the listings they cut (#1418).
 fn uncap(engine: &mut Arc<GeoTiffEngine>) {
     let engine = Arc::get_mut(engine).expect("no request is running");
     set_limits(engine, ListingLimits::default());
+    engine.listings.set_remember(Duration::ZERO);
 }
 
 /// A STAC API serving `count` items in pages, filtered by `datetime`.
@@ -85,8 +87,8 @@ async fn a_listing_is_cut_only_with_a_page_left() {
 }
 
 /// #1400: an EDR window whose listing the page cap cuts is a 400 that
-/// installs nothing, so the next request lists it again and, the cap no
-/// longer cutting it, sees its later items. Before, the items read so far
+/// installs nothing, so once the cut is forgotten a request lists it again
+/// and, the cap no longer cutting it, sees its later items. Before, the items read so far
 /// answered as the whole window, and it was never listed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_the_page_cap_cuts_is_listed_again() {
@@ -107,16 +109,12 @@ async fn a_window_the_page_cap_cuts_is_listed_again() {
     assert_eq!(asset_requests(&mock), 0, "nothing loaded");
     assert_eq!(stac_failures(&engine), 0, "the STAC API did not fail");
 
-    // Nothing remembers the cut: every request pays for the listing again.
-    expect_too_large(query_position(&engine, window).await, "did not finish");
-    assert_eq!(pages(&mock), 2, "listed again by the next request");
-
     uncap(&mut engine);
     let response = query_position(&engine, window)
         .await
         .expect("the listing is no longer cut");
     assert_eq!(series_times(response), times, "with its later item");
-    assert_eq!(pages(&mock), 2 + 2, "listed again from its first page");
+    assert_eq!(pages(&mock), 1 + 2, "listed again from its first page");
 }
 
 /// #1400: the main way to reach a cap, a `max_files` catalog, which lists a

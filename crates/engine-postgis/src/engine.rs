@@ -868,6 +868,24 @@ impl PostgisEngine {
     }
 }
 
+impl ds_poll::PollLoop for PostgisEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.config.metadata_refresh_secs)
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// The property a GetFeatureInfo pick of an event adds after the ones
 /// Features reports (#1446): the event's Features id, `<id>@<time>`, while
 /// the pick's own id stays the bare `id_col` value WMS clients already read.
@@ -1529,7 +1547,7 @@ static FANOUT_LIMITERS: std::sync::OnceLock<
 pub(crate) fn fanout_limiter(pool_key: &str, width: usize) -> Arc<tokio::sync::Semaphore> {
     let map = FANOUT_LIMITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     map.lock()
-        .expect("fanout limiter mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .entry(pool_key.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(width)))
         .clone()

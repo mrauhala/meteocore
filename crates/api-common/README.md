@@ -55,7 +55,7 @@ from `ds_core::collection_search::CollectionParameter`.
 |---|---|
 | `bbox` | 4 or 6 comma-separated CRS84 numbers. Matches on horizontal intersection; vertical bounds are ignored. `west > east` crosses the antimeridian |
 | `bbox-crs` | CRS84 only, as a URI, CURIE or short form |
-| `datetime` | An RFC 3339 instant or interval (`start/end`, `../end`, `start/..`) that must overlap the collection's temporal extent |
+| `datetime` | An RFC 3339 instant or interval (`start/end`, `../end`, `start/..`, the dots optional: `/end`, `start/`) that must overlap the collection's temporal extent |
 | `q`, `query` | Text search (see below) |
 | `sortby` | Comma-separated `title` and `id` keys, each with an optional `-` for descending order. Titles compare case-insensitively; ties sort by id |
 | `limit` | 1–1000; larger values are clamped. Default: 1000 for JSON, 24 for an HTML page |

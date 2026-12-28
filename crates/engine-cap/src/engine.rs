@@ -577,6 +577,9 @@ impl CapEngine {
         let mut pending = FuturesOrdered::new();
         'session: loop {
             let shutdown = Arc::new(Shutdown::new());
+            // A panic below ends the subscription too: the restarted loop
+            // makes its own.
+            let _stop = ds_poll::ShutdownOnDrop(shutdown.clone());
             let mut pipeline =
                 match ds_wis2::spawn_pipeline(&w.config, &self.collection_id, shutdown.clone()) {
                     Ok(p) => p,
@@ -773,6 +776,24 @@ impl CapEngine {
 
     fn snapshot(&self) -> arc_swap::Guard<Arc<Catalog>> {
         self.catalog.load()
+    }
+}
+
+impl ds_poll::PollLoop for CapEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 

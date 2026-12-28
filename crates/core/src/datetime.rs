@@ -266,30 +266,42 @@ pub fn regular_step_duration(times: &[DateTime<Utc>]) -> Option<String> {
 
 /// Parses an OGC datetime interval string like "2024-01-01T00:00:00Z/2024-01-01T06:00:00Z"
 /// or a single instant "2024-01-01T00:00:00Z" (treated as a zero-width interval).
-/// Also supports open intervals with ".." (e.g., "../2024-01-01T06:00:00Z").
+/// Also supports open intervals, in the forms [`parse_interval_bounds`] takes
+/// (e.g., "../2024-01-01T06:00:00Z"); an open side is `MIN_UTC` / `MAX_UTC`.
 pub fn parse_datetime_interval(
     input: &str,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), DataServerError> {
     if let Some((start_str, end_str)) = input.split_once('/') {
-        let start = parse_bound(start_str, false)?;
-        let end = parse_bound(end_str, true)?;
-        Ok((start, end))
+        let (start, end) = parse_interval_bounds(start_str, end_str)?;
+        Ok((
+            start.unwrap_or(DateTime::<Utc>::MIN_UTC),
+            end.unwrap_or(DateTime::<Utc>::MAX_UTC),
+        ))
     } else {
         let instant = parse_single(input)?;
         Ok((instant, instant))
     }
 }
 
-fn parse_bound(s: &str, is_end: bool) -> Result<DateTime<Utc>, DataServerError> {
-    if s == ".." {
-        if is_end {
-            Ok(DateTime::<Utc>::MAX_UTC)
+/// An interval's `(start, end)`, `None` for an open side.
+pub type OpenInterval = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+/// The bounds of an interval written `start/end`.
+///
+/// An open side is `..`, or empty beside a date-time: OGC API - Features
+/// Part 1 (`/req/core/fc-time-definition`) and EDR write a half-bounded
+/// interval `[".."] "/" date-time` or `date-time "/" [".."]`. The grammar has
+/// no interval without a date-time, so an empty side beside another open one
+/// (`/`, `../`, `/..`) is an error; `../..` is accepted as a leniency.
+pub fn parse_interval_bounds(start: &str, end: &str) -> Result<OpenInterval, DataServerError> {
+    let bound = |side: &str, other: &str| {
+        if side == ".." || (side.is_empty() && !matches!(other, "" | "..")) {
+            Ok(None)
         } else {
-            Ok(DateTime::<Utc>::MIN_UTC)
+            parse_single(side).map(Some)
         }
-    } else {
-        parse_single(s)
-    }
+    };
+    Ok((bound(start, end)?, bound(end, start)?))
 }
 
 fn parse_single(s: &str) -> Result<DateTime<Utc>, DataServerError> {
@@ -320,6 +332,28 @@ mod tests {
         let (start, end) = parse_datetime_interval("../2024-01-01T06:00:00Z").unwrap();
         assert_eq!(start, DateTime::<Utc>::MIN_UTC);
         assert_eq!(end.to_rfc3339(), "2024-01-01T06:00:00+00:00");
+    }
+
+    /// A half-bounded interval's open side is `..` or empty, alike; no other
+    /// form with an empty side is an interval.
+    #[test]
+    fn an_empty_side_beside_a_date_time_is_open() {
+        const T: &str = "2024-01-01T06:00:00Z";
+        let t: DateTime<Utc> = T.parse().unwrap();
+        let (min, max) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        for open in [format!("../{T}"), format!("/{T}")] {
+            assert_eq!(parse_datetime_interval(&open).unwrap(), (min, t), "{open}");
+        }
+        for open in [format!("{T}/.."), format!("{T}/")] {
+            assert_eq!(parse_datetime_interval(&open).unwrap(), (t, max), "{open}");
+        }
+        assert_eq!(parse_datetime_interval("../..").unwrap(), (min, max));
+        for bad in ["", "/", "../", "/..", " /", "//"] {
+            assert!(parse_datetime_interval(bad).is_err(), "{bad:?}");
+        }
+        for bad in [format!("{T}//"), format!("//{T}"), format!("/{T}/")] {
+            assert!(parse_datetime_interval(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

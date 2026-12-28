@@ -252,10 +252,8 @@ impl BuiltQuery {
 
 /// List all stations advertised by the collection.
 ///
-/// No bind parameters — the optional `where_clause` is a config-time
-/// constant the config loader already validated as a non-empty string
-/// (identifier whitelist is not applied to the WHERE body; see plan doc
-/// B3 "only pre-validated `stations.where`").
+/// No bind parameters: the optional `where_clause` is a config-time
+/// constant in the grammar the config loader checked.
 pub fn build_locations(cfg: &PostgisEngineConfig) -> Result<BuiltQuery, BuildError> {
     let s = cfg
         .location_source
@@ -281,20 +279,14 @@ pub fn build_locations(cfg: &PostgisEngineConfig) -> Result<BuiltQuery, BuildErr
          {coordinates}{props}, {geometry_check} AS mc_geometry_valid \
          FROM {table}"
     ));
-    // SAFETY: `where_clause` is inlined verbatim — it CANNOT be
-    // parameterised with `$N` because its role is to contribute SQL
-    // fragments (identifiers, operators), not values. The string is
-    // validated at config load time by
-    // `ds_core::config::validate_stations_where_clause`, which rejects
-    // `;`, comments (`--`/`/*`/`*/`), and whole-word DML/DDL/exfil
-    // verbs (`drop`/`delete`/`update`/`insert`/`truncate`/`alter`/
-    // `create`/`grant`/`revoke`/`copy`/`union`/`execute`/`call`/
-    // `perform`/`select`/`from`). The CI tripwire
-    // `scripts/check_sql_safety.sh` does NOT see this call site
-    // (`push_str(&format!(...))` with no verb in the template). For any
-    // filter logic beyond simple `col OP value AND col OP value`,
-    // create a Postgres VIEW and point `stations.table` at it —
-    // that's the documented extension path.
+    // SAFETY: `where_clause` is inlined verbatim: it holds columns and
+    // operators, which no `$N` can carry. Config load accepted it only in
+    // the grammar of `ds_core::config::validate_stations_where_clause`
+    // (comparisons of a column with a literal, IN, IS [NOT] NULL, AND/OR,
+    // parentheses), so it holds no function call, subquery, comment or
+    // second statement. `scripts/check_sql_safety.sh` does NOT see this
+    // call site (`push_str(&format!(...))` with no verb in the template).
+    // Any richer filter is a Postgres VIEW that `stations.table` names.
     if let Some(w) = s.where_clause.as_deref() {
         if !w.trim().is_empty() {
             sql.push_str(&format!(" WHERE {w}"));
@@ -3440,7 +3432,7 @@ mod tests {
             unreachable!()
         };
         stations.id_col = "id".into();
-        stations.where_clause = Some("stations.active".into());
+        stations.where_clause = Some("stations.active = true".into());
         if let ObservationSchema::PerParameter(pp) = &mut cfg.observations {
             for table in &mut pp.tables {
                 table.station_fk_col = "id".into();

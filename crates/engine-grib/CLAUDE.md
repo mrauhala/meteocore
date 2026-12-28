@@ -115,6 +115,11 @@ unlike GeoTIFF's one band per collection.
 - `GribSource` owns the single poll loop, storage and cache. Collection views
   share it; the server retains only the owner in `grib_engines`. Never spawn
   one poll loop or allocate a grid cache per view.
+- A scan marks its index files known before it publishes their messages;
+  `UnpublishedScan` undoes both when the scan panics in between, or the
+  restarted poll loop (`ds_poll::supervise`) would skip those files as read
+  and the collection would silently miss their steps
+  (`interrupted_scan_tests`).
 - Family catalogs, run-level lists and collection-level unions are built on
   the scan path and published with the source catalog. Drop empty steps/runs
   in each family: run selection and instances must reflect that family's data.
@@ -358,7 +363,12 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - All rectangular scan orders are normalized to eastward columns and
   north-to-south rows using the decoder's grid-index iterator. Basic-angle
   units are honored; unsupported staggered scan flags are rejected.
-- Hour-window `acc fcst` and `ave fcst` records are preserved (#80).
+- `acc fcst` and `ave fcst` records over windows of whole hours or days are
+  preserved (#80). wgrib2 reduces a window to days when its start and length
+  are both whole days (GFS APCP: `0-30 hour` at f030, `0-1 day` at f024);
+  `parse_wgrib2_step` turns days into hours, so `0-16 day acc fcst` is
+  `APCP_acc_384h`. A parser change that gives an index other entries must
+  bump `catalog_state::VERSION`, or restored files keep the old ones.
   They use distinct keys (`APCP_acc_6h`, `DSWRF_avg_6h`), so two window
   lengths or an instantaneous field at the same valid time cannot collide.
   The `MessageEntry` retains the original start/end; EDR reports the window
@@ -847,6 +857,12 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   op (`(R + raw as f32 × 2^E) × 10^-D`; zero bits `R × 10^-D`), and one
   interpolation, `Lattice::bilinear_at` + `Bilinear::interpolate`, which
   `DecodedGrid` uses too. Change sampling there, never in one path.
+- `Lattice::bilinear` is the one lookup of an EDR longitude: it moves it
+  into the grid's frame (`Lattice::lon_in_frame`, which the CRS:84 and
+  EPSG:3857 map sampler shares), so a regional grid stored across the
+  antimeridian (160..200°E) answers 170°W on every read path and in
+  trajectories. Never call `lonlat_to_src_px` with a requester's raw
+  longitude. `seam_tests.rs` pins positions, trajectories, areas and cubes.
 - Readable: 5.42, bitmap indicator 255, template 3.0 scan mode 0, original
   field type 0, a byte layout `grib` reads alike (MSB, 24-bit samples in 3
   bytes, unsigned, no `AEC_PAD_RSI`), |E| ≤ 126. Template 5.3 goes to its
@@ -1176,6 +1192,13 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   `node_coordinate` (the f64 nearest the whole microdegree: `19.9`, never
   `19.900000000000006`). `cache::tests::bbox_edges_on_nodes_keep_exactly_those_nodes`
   and `seam_box_columns_are_pinned_on_global_grids` pin both.
+- On a regional grid with a node at or past 180° `bbox_subset` also takes the
+  columns one turn past the bbox, each column once: a bbox wholly east of
+  the antimeridian finds its cells, and −180..180 both sides, western
+  longitudes first, the `x` axis then stepping over the part of the world
+  the grid lacks (`GridSubset::x_runs`; a rectangle masks each run alone,
+  since footprints reach halfway to a neighbour). A bbox that itself crosses
+  (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always
   a `t` axis, one step included (`[t, z, y, x]` like cube, `[t, y, x]`
