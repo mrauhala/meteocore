@@ -490,6 +490,33 @@ fn a_restart_reads_no_index_file_the_filter_emptied() {
     assert_eq!(steps(&again), [0, 6]);
 }
 
+/// An index file the parser refuses is not in the snapshot, so a restart
+/// reads it: a build that accepts it needs no other [`VERSION`].
+#[test]
+fn a_restart_reads_an_index_file_the_parser_refused() {
+    let bucket = Bucket::new(2);
+    bucket.write(R00, 6, "TMP");
+    let field = || message(0, 280.0, [0; 4], 103, 2);
+    let level = "2 m above ground";
+    bucket.upstream.write_run(
+        "20260406/00/f000",
+        R00,
+        &[
+            ("TMP", level, "anl", field()),
+            ("TMAX", level, "3 hour fcst", field()),
+        ],
+    );
+    mirror(&bucket.upstream.dir, &bucket.store);
+    let boot = t("2026-04-06T12:00:00Z");
+    let cold = bucket.start(boot);
+    assert_eq!(poll_reads(&bucket.store).1.len(), 2);
+    assert!(written(cold.write_state(false)));
+    assert_eq!(bucket.snapshot_indexes(), 1);
+
+    bucket.start(boot + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, ["20260406/00/f000.idx"]);
+}
+
 /// A fixed-prefix source holding more runs than `max_runs` keeps reads,
 /// after a restart, the index files of the runs it evicts once, as a cold
 /// start does: the evicted-file memory (#1567) is not in the snapshot.

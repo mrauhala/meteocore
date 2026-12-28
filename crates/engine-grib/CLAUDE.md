@@ -46,12 +46,28 @@ unlike GeoTIFF's one band per collection.
   as shipped by ECMWF open data) and `"wgrib2"` (colon-separated text as
   shipped by NOAA GFS).
 - An index is one forecast step (`IndexResult::step`). An ECMWF range step
-  (`"0-24"`) is its end; lines that disagree, or a step that cannot be read,
-  refuse the file with a WARN naming it, never step 0. The `enfo-ep` and
-  `waef-ep` files hold every step in one file and are refused: read by their
-  first line, 1480 fields of the 240 h one were served at 75 h.
-  A parser change that gives an index other entries must bump
-  `catalog_state::VERSION`, or restored files keep the old ones.
+  (`"0-24"`) is its end; a step that cannot be read refuses the file with a
+  WARN naming it, never step 0. Where an ECMWF file's lines disagree
+  (`index::file_step`), its step is the one more than half of them give,
+  and the lines of other steps are left out, counted in one INFO per file.
+  The file is refused with the WARN when no step has more than half of its
+  lines, or when its name (`<run>-<step>h-<stream>-<type>`) gives another
+  step than the majority. The name can only veto: lines that all agree are
+  the step whatever the name, and `…-240h-enfo-ep` holds 240 h lines among
+  those of every step. The `enfo-ep` and `waef-ep` files are refused so:
+  read by their first line, 1480 fields of the 240 h one were served at 75 h.
+- Every IFS run's 0 h index holds `mx2t3` and `mn2t3` at step `"3"`,
+  224-byte placeholders among 192 lines of step 0
+  (`testdata/ecmwf-open-data`). Never catalogue a line at its own step
+  instead of leaving it out: files of one run and step are merged and the
+  first message of a parameter and level is the one read, so the 0 h file's
+  placeholder would shadow the 3 h file's field. `mx2t3` is thus at 3 h from
+  the 3 h file and absent at 0 h.
+- A parser change that gives an index other entries must bump
+  `catalog_state::VERSION`, or restored files keep the old ones. One that
+  only accepts files refused before need not: a refused file is in neither
+  `known_indexes` nor `passed_over`, so no snapshot holds it and a restart
+  reads it (`a_restart_reads_an_index_file_the_parser_refused`).
 - Both parsers refuse a step past `catalog::MAX_STEP_HOURS` (100 years):
   wgrib2 skips the record, ECMWF JSON the file, with a WARN. Compute a
   step's valid time with `catalog::step_time`, never `reference_time +
