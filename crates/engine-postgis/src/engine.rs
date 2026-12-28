@@ -4289,6 +4289,36 @@ mod tests {
         assert_eq!(id, "helsinki");
     }
 
+    /// Stations at one place are equally near: the first id in byte order
+    /// answers, whatever order the location list came in, and an id that
+    /// sorts before it does not win from farther away.
+    #[test]
+    fn nearest_in_memory_breaks_a_tie_by_station_id() {
+        let mut locations = vec![
+            loc("b-second-scheme", 24.94, 60.17),
+            loc("B-first-scheme", 24.94, 60.17),
+            loc("a-third-scheme", 24.94, 60.17),
+            loc("A-farther", 24.96, 60.17),
+        ];
+        for turn in 0..locations.len() {
+            locations.rotate_left(1);
+            for reversed in [false, true] {
+                let mut list = locations.clone();
+                if reversed {
+                    list.reverse();
+                }
+                // On the place itself, and beside it.
+                for (lon, lat) in [(24.94, 60.17), (24.93, 60.16)] {
+                    assert_eq!(
+                        nearest_in_memory(&meta_with(list.clone()), lon, lat, 25_000.0).as_deref(),
+                        Some("B-first-scheme"),
+                        "turn {turn}, reversed {reversed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn nearest_in_memory_none_when_all_outside_radius() {
         let meta = meta_with(vec![loc("tampere", 23.76, 61.50)]);
