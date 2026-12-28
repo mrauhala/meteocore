@@ -599,6 +599,65 @@ async fn cell_track_walks_frames_and_says_so_when_the_id_is_gone() {
         .contains("restart when the server reloads"));
 }
 
+/// #652: every frame carried the full property set. `properties` cuts each
+/// frame to the named ones, always keeping what places the cell.
+#[tokio::test]
+async fn cell_track_returns_only_the_named_properties() {
+    let app = app();
+    let sid = handshake(&app).await;
+    let track = |properties: Value| json!({"collection": "cells", "cell_id": "42", "properties": properties});
+    let keys = |frame: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = frame.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+
+    let full = call_tool(
+        &app,
+        &sid,
+        "get_cell_track",
+        json!({"collection": "cells", "cell_id": "42"}),
+    )
+    .await;
+    assert!(full["history"][0].get("max_dbz").is_some(), "{full}");
+    assert!(full["history"][0].get("significance").is_some(), "{full}");
+
+    let cut = call_tool(&app, &sid, "get_cell_track", track(json!(["max_dbz"]))).await;
+    let history = cut["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{cut}");
+    for (frame, whole) in history.iter().zip(full["history"].as_array().unwrap()) {
+        assert_eq!(keys(frame), ["id", "lat", "lon", "max_dbz", "observed"]);
+        assert_eq!(frame["max_dbz"], whole["max_dbz"]);
+    }
+
+    // A misspelling is an error naming the valid ones, never a missing key.
+    let error = call_tool_expect_error(
+        &app,
+        &sid,
+        "get_cell_track",
+        track(json!(["max_dbz", "max_dBZ"])),
+    )
+    .await;
+    assert!(
+        error.contains("'max_dBZ'")
+            && error.contains("max_dbz, ")
+            && error.contains("significance"),
+        "{error}"
+    );
+    let error = call_tool_expect_error(&app, &sid, "get_cell_track", track(json!([]))).await;
+    assert!(error.contains("at least one"), "{error}");
+
+    // An id no frame has still answers with its note, whatever is named.
+    let missing = call_tool(
+        &app,
+        &sid,
+        "get_cell_track",
+        json!({"collection": "cells", "cell_id": "99999", "properties": ["nope"]}),
+    )
+    .await;
+    assert!(missing["history"].as_array().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_disabled_endpoint_looks_absent() {
     // Reload can flip this; the route stays nested from boot, so without the
