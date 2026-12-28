@@ -432,7 +432,9 @@ fn obs_locations_query(
 // ─── position (nearest station) ────────────────────────────────────────────
 
 /// Nearest station within `radius_m` metres of `(lon, lat)`. Used to turn
-/// an EDR position query into a station-keyed location query.
+/// an EDR position query into a station-keyed location query. Of equally near
+/// stations the first id in byte order wins ([`id_byte_order`]), as in the
+/// engine's in-memory selection: without it the database picks any.
 pub fn build_position(
     cfg: &PostgisEngineConfig,
     lon: f64,
@@ -476,7 +478,11 @@ pub fn build_position(
             sql.push_str(&format!(" AND ({w})"));
         }
     }
-    sql.push_str(" ORDER BY dist_m LIMIT 1");
+    // The table's own `id_col`, not the `id` output column (#1446).
+    sql.push_str(&format!(
+        " ORDER BY dist_m, {} LIMIT 1",
+        id_byte_order(&qualified(&table, &id))
+    ));
 
     Ok(BuiltQuery::new(
         sql,
@@ -1064,7 +1070,7 @@ fn events_where(
         let key = push_bind(params, SqlParam::Text(key.to_string()));
         conditions.push(format!(
             "{time_col} <= {time} AND ({time_col} < {time} OR {} < {key})",
-            event_id_order(&id)
+            id_byte_order(&id)
         ));
     }
     Ok(if conditions.is_empty() {
@@ -1074,10 +1080,11 @@ fn events_where(
     })
 }
 
-/// An event id as the Features statements order and compare it (#503): as
-/// text in byte order, whatever the column's type, so a cursor carries it
-/// as text and every page orders it the same way.
-fn event_id_order(id: &str) -> String {
+/// An id as the Features event statements order and compare it (#503) and a
+/// position breaks a tie by it: as text in byte order, whatever the column's
+/// type or collation. A cursor carries it as text and every page orders it
+/// the same way, and the order is the one Rust gives the decoded `String`s.
+fn id_byte_order(id: &str) -> String {
     format!("{id}::text COLLATE \"C\"")
 }
 
@@ -1106,7 +1113,7 @@ pub fn build_events_features(
     let projection = event_projection(shape, parameters, source_keys, &mut params)?;
     let limit = push_bind(&mut params, SqlParam::Int(row_limit as i64));
     let time = qualified(EVENTS_ALIAS, &time_col);
-    let order = event_id_order(&qualified(EVENTS_ALIAS, &id));
+    let order = id_byte_order(&qualified(EVENTS_ALIAS, &id));
     let mut sql = String::from("SELECT ");
     sql.push_str(&format!(
         "{projection}, {geometry_check} AS mc_geometry_valid \
@@ -1158,7 +1165,7 @@ pub fn build_events_feature(
          WHERE {time_col} = {time} AND {} = {key} LIMIT 1",
         match id_match {
             EventIdMatch::Column => id,
-            EventIdMatch::Text => event_id_order(&id),
+            EventIdMatch::Text => id_byte_order(&id),
         }
     ));
     Ok(BuiltQuery::new(sql, params))
@@ -2087,7 +2094,14 @@ mod tests {
         assert!(q.sql.contains("ST_MakePoint($1, $2)"));
         assert!(q.sql.contains("$3)"));
         assert!(q.sql.contains("AND (active = true)"));
-        assert!(q.sql.ends_with(" LIMIT 1"));
+        // Equally near stations by id in byte order, the in-memory tie-break.
+        assert!(
+            q.sql.ends_with(
+                " ORDER BY dist_m, \"public\".\"stations\".\"fmisid\"::text COLLATE \"C\" LIMIT 1"
+            ),
+            "{}",
+            q.sql
+        );
     }
 
     #[test]

@@ -1937,13 +1937,16 @@ fn resolve_nearest_station(
 /// great-circle distance. Used by `query_position` in the observations-derived
 /// modes (A/B) — a linear scan over the cached set (a few thousand points)
 /// instead of a spatial query against the obs hypertable. Returns the
-/// location id, or `None` when nothing is in range.
+/// location id, or `None` when nothing is in range. Of equally near stations
+/// the first id in byte order wins, as in [`build_position`], so the answer
+/// does not follow the list's order.
 fn nearest_in_memory(meta: &CollectionMeta, lon: f64, lat: f64, radius_m: f64) -> Option<String> {
     let mut best: Option<(f64, &str)> = None;
     for loc in meta.locations.iter() {
         let d = haversine_m(lat, lon, loc.latitude, loc.longitude);
-        if d <= radius_m && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, loc.id.as_str()));
+        let id = loc.id.as_str();
+        if d <= radius_m && best.is_none_or(|(bd, bid)| d < bd || (d == bd && id < bid)) {
+            best = Some((d, id));
         }
     }
     best.map(|(_, id)| id.to_string())

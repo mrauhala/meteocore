@@ -351,8 +351,12 @@ column's index probe.
 
 ## Queries and budgets
 
-- `position` picks the nearest station within 25 km. An instant `datetime`
-  matches that timestamp exactly.
+- `position` picks the nearest station within 25 km. Of equally near ones,
+  such as one site under two ids, the first id in byte order answers, always
+  the same one. The station is picked before its data is read: without data
+  in the window it is a 404, even if the station beside it has some. An
+  `area` or `radius` returns every station. An instant `datetime` matches
+  that timestamp exactly.
 - `radius` runs as an area query over a circle polygon.
 - An area polygon is read as every engine reads it before any statement
   runs, so what that refuses is a 400 (`POLYGON Z`, `M` and `EMPTY`
