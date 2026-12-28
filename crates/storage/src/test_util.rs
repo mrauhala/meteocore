@@ -275,6 +275,42 @@ pub fn run_stalled<T: Send + 'static>(
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// A current-thread runtime whose clock is paused, for
+/// [`run_as_time_passes`].
+pub fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("a current-thread runtime")
+}
+
+/// Run `call` on a thread of its own that entered `runtime`
+/// ([`paused_runtime`]), as [`run_stalled`] does, while its clock moves on a
+/// second at a time until `call` returns: minutes of waiting for a permit or
+/// a turn pass in a fraction of a second. How far the clock gets while
+/// `call` is busy is not fixed, so nothing in the test may depend on it: let
+/// what must not end meanwhile never end. A panic in `call` is resumed here.
+pub fn run_as_time_passes<T: Send>(
+    runtime: &tokio::runtime::Runtime,
+    call: impl FnOnce() -> T + Send,
+) -> T {
+    let handle = runtime.handle().clone();
+    std::thread::scope(|scope| {
+        let caller = scope.spawn(move || {
+            let _entered = handle.enter();
+            call()
+        });
+        while !caller.is_finished() {
+            runtime.block_on(tokio::time::advance(Duration::from_secs(1)));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        caller
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 impl std::fmt::Display for StalledBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StalledBody")

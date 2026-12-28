@@ -1661,11 +1661,12 @@ view without a vertical axis. The single-level view also selects a canonical
 fixed level per short name when names repeat, preferring near-surface products;
 its labels retain qualifiers such as “2 m above ground”. Pressure/model parameter
 labels describe the field without fixing it to one level. Soil-depth and
-isentropic fields are outside these three families; index levels must be
+isentropic or isothermal fields are outside these three families; index levels must be
 non-negative integers (e.g. fractional pressure levels are not supported).
 
 Wgrib2 named surfaces retain distinct identities: ground, mean sea level,
-whole atmosphere, tropopause, cloud ceiling and other named levels are not
+whole atmosphere, tropopause, top of atmosphere, cloud bases, tops and layers,
+cloud ceiling and other named levels are not
 aliases. Canonical selection prefers ground/MSL/whole-atmosphere products over
 named upper-air products, while retaining the usual 2 m/10 m defaults. Soil
 layers retain both depth boundaries internally, even in the legacy view.

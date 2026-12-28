@@ -68,6 +68,10 @@ pub struct IndexResult {
 /// real fields are in the 3 h file, and catalogued at step 3 a placeholder
 /// would stand beside the real field in one step's messages.
 ///
+/// At step 0 a maximum or minimum over the time before the step
+/// ([`is_window_extremum`]) is left out too, in the same INFO: `10fg` of
+/// that file is the same placeholder, at the file's own step.
+///
 /// Returns `None`, with a WARN naming the file by `path`, if no line of it
 /// can be read, a step cannot be read or its lines give no one step for the
 /// file. ECMWF's ensemble probabilities and means
@@ -140,10 +144,15 @@ pub(crate) fn read_ecmwf_json(path: &str, content: &str) -> Result<IndexResult, 
     // Messages left out, counted with the first's name and step or length:
     // one line per file, not one per message.
     let mut other_steps: Option<(usize, String, String)> = None;
+    let mut no_window: Option<(usize, String)> = None;
     let mut oversized: Option<(usize, String, u64)> = None;
     for (entry_step, entry) in entries {
         if entry_step != step {
             other_steps.get_or_insert((0, entry.param, entry.step)).0 += 1;
+            continue;
+        }
+        if step == Step::ZERO && is_window_extremum(&entry.param) {
+            no_window.get_or_insert((0, entry.param)).0 += 1;
             continue;
         }
         if entry.length > MAX_MESSAGE_LEN {
@@ -170,14 +179,26 @@ pub(crate) fn read_ecmwf_json(path: &str, content: &str) -> Result<IndexResult, 
              '{param}' of {length} bytes"
         ));
     }
+    if let (true, Some((_, param))) = (messages.is_empty(), &no_window) {
+        return Err(format!(
+            "all it holds at step 0 are maxima and minima over no time, first '{param}'"
+        ));
+    }
     if let Some((count, e)) = unparseable {
         tracing::warn!("Index {path}: skipping {count} unparseable line(s), first: {e}");
     }
-    if let Some((count, param, other)) = other_steps {
-        tracing::info!(
-            "Index {path}: leaving out {count} message(s) of another step than the file's \
-             {step}, first '{param}' of step {other:?}"
-        );
+    let other_steps = other_steps.map(|(count, param, other)| {
+        format!(
+            "{count} message(s) of another step than the file's {step}, first '{param}' of \
+             step {other:?}"
+        )
+    });
+    let no_window = no_window.map(|(count, param)| {
+        format!("{count} maximum or minimum field(s) over no time at step 0, first '{param}'")
+    });
+    let left_out: Vec<String> = other_steps.into_iter().chain(no_window).collect();
+    if !left_out.is_empty() {
+        tracing::info!("Index {path}: leaving out {}", left_out.join(", and "));
     }
     if let Some((count, param, length)) = oversized {
         tracing::warn!(
@@ -191,6 +212,24 @@ pub(crate) fn read_ecmwf_json(path: &str, content: &str) -> Result<IndexResult, 
         step,
         messages,
     })
+}
+
+/// Whether `param` is a maximum or minimum over the time before its step, by
+/// ECMWF's short name: since the previous post-processing step (`10fg`,
+/// `mx2t`), or over the last hours the name states (`10fg3`, `mn2t6`).
+///
+/// Such a field does not exist at step 0, where no time has passed: ECMWF
+/// publishes a placeholder, a constant 0 whose Section 4 states a maximum
+/// over 0 hours, and served it is a gust of 0 m/s, or 0 K, everywhere. An
+/// accumulation over no time is 0 and stays (`tp`, `ssrd`), though it is as
+/// short a message, so the length does not tell the two apart. Neither
+/// does the index: its lines name no statistic. `i10fg` is instantaneous,
+/// and `10fgg15` a probability.
+fn is_window_extremum(param: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "10fg", "10efg", "10nfg", "mx2t", "mn2t", "mxtpr", "mntpr", "mxcape", "mxcapes",
+    ];
+    NAMES.contains(&param.trim_end_matches(|c: char| c.is_ascii_digit()))
 }
 
 /// The one step an index file is catalogued at: the step of all its lines,
@@ -393,6 +432,26 @@ mod tests {
     }
 
     #[test]
+    fn a_maximum_over_no_time_is_left_out_at_step_0_only() {
+        let extrema = [
+            "10fg", "10fg3", "10fg6", "mx2t", "mn2t", "mx2t3", "mn2t6", "mxtpr", "mntpr3",
+            "mxcape6", "mxcapes6",
+        ];
+        // Zero accumulated, instantaneous, a probability, and near misses.
+        let kept = ["tp", "ssrd", "i10fg", "10fgg15", "2t", "mx2ta", "10", ""];
+        for step in ["0", "0m", "0-0", "3", "0-3"] {
+            let lines: Vec<_> = kept.iter().chain(&extrema).map(|&p| (step, p)).collect();
+            let parsed = read_ecmwf_json("test.index", &index(&lines)).unwrap();
+            let names: Vec<_> = parsed.messages.iter().map(|m| m.param.as_str()).collect();
+            let all = [&kept[..], &extrema[..]].concat();
+            let expected = if step.ends_with('3') { &all[..] } else { &kept };
+            assert_eq!(names, expected, "{step}");
+        }
+        let refused = read_ecmwf_json("test.index", &index(&[("0", "10fg")]));
+        assert!(refused.is_err_and(|reason| reason.contains("'10fg'")));
+    }
+
+    #[test]
     fn a_step_longer_than_any_forecast_refuses_the_file() {
         let hours = Step::MAX.whole_hours().unwrap();
         let max = hours.to_string();
@@ -465,18 +524,26 @@ mod tests {
             parsed.reference_time.to_rfc3339(),
             "2026-12-28T00:00:00+00:00"
         );
-        assert_eq!(parsed.messages.len(), 192);
+        assert_eq!(parsed.messages.len(), 191);
         assert!(!parsed
             .messages
             .iter()
-            .any(|m| ["mx2t3", "mn2t3"].contains(&m.param.as_str())));
+            .any(|m| ["mx2t3", "mn2t3", "10fg"].contains(&m.param.as_str())));
+        // As short, and right: nothing has accumulated.
+        assert!(parsed
+            .messages
+            .iter()
+            .any(|m| m.param == "tp" && m.length == Some(224)));
 
         // One line per file, below WARN.
         assert_eq!(log.len(), 1, "{log:?}");
         assert_eq!(log[0]["level"], "INFO");
         let message = log[0]["message"].as_str().unwrap();
         assert!(
-            message.contains(IFS_0H) && message.contains("2 message(s)"),
+            message.contains(IFS_0H)
+                && message.contains("2 message(s) of another step")
+                && message.contains("1 maximum or minimum field(s)")
+                && message.contains("'10fg'"),
             "{message}"
         );
     }
@@ -515,7 +582,7 @@ mod tests {
         assert_eq!(engine.raster_info().times.to_vec(), [hour(0), hour(3)]);
         let catalog = engine.catalog();
         let run = catalog.latest_run().unwrap();
-        assert_eq!(run.steps[&Step::hours(0)].messages.len(), 192);
+        assert_eq!(run.steps[&Step::hours(0)].messages.len(), 191);
         let three: Vec<_> = run.steps[&Step::hours(3)]
             .messages
             .iter()
