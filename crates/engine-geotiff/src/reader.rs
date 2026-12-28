@@ -3299,20 +3299,28 @@ fn parse_crs_inner(decoder: &mut DecoderWrapper) -> Result<(Crs, u16), DataServe
             // Value is stored directly in the value_offset field
             keys.insert(key_id, GeoKeyValue::Short(value_offset as u16));
         } else if tiff_tag == 34736 {
-            // Value is in GeoDoubleParamsTag
-            if value_offset < double_params.len() {
-                if count == 1 {
-                    keys.insert(key_id, GeoKeyValue::Double(double_params[value_offset]));
-                } else {
-                    keys.insert(
-                        key_id,
-                        GeoKeyValue::Doubles(
-                            double_params[value_offset..value_offset + count].to_vec(),
-                        ),
-                    );
-                }
-            }
+            // Values in GeoDoubleParamsTag. A key that reaches past the array
+            // leaves the file's CRS unknown: reject it, never guess.
+            let values = value_offset
+                .checked_add(count)
+                .and_then(|end| double_params.get(value_offset..end))
+                .ok_or_else(|| {
+                    DataServerError::Engine(format!(
+                        "GeoKey {key_id} names {count} values at {value_offset} of \
+                         GeoDoubleParamsTag, which holds {}",
+                        double_params.len()
+                    ))
+                })?;
+            keys.insert(
+                key_id,
+                match values {
+                    [value] => GeoKeyValue::Double(*value),
+                    _ => GeoKeyValue::Doubles(values.to_vec()),
+                },
+            );
         }
+        // Keys in GeoAsciiParamsTag (34737) are citations, never read, and
+        // no key read here is an array of shorts (34735).
     }
 
     // Key 1024: GTModelTypeGeoKey (1=Projected, 2=Geographic)
@@ -3710,6 +3718,8 @@ fn extract_doubles(value: &tiff::decoder::ifd::Value) -> Option<Vec<f64>> {
             }
             Some(result)
         }
+        // The decoder returns a tag of one value as that value, not a list.
+        tiff::decoder::ifd::Value::Double(v) => Some(vec![*v]),
         _ => None,
     }
 }
@@ -5816,6 +5826,51 @@ mod tests {
         let (lon, lat) = gt.pixel_to_world(0, 0);
         assert!((lon - 13.463229343).abs() < 1e-6, "lon {lon}");
         assert!((lat - 63.966371701).abs() < 1e-6, "lat {lat}");
+    }
+
+    /// `lcc_sphere.tif` with the directory entry of its `key` GeoKey, which
+    /// points into GeoDoubleParams, rewritten to `count` values at `offset`.
+    fn lcc_sphere_with_geokey(key: u16, count: u16, offset: u16) -> DataSource {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lcc_sphere.tif");
+        let mut bytes = std::fs::read(path).unwrap();
+        let entry: Vec<u8> = [key, 34736, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let at: Vec<usize> = (0..bytes.len() - entry.len())
+            .filter(|&i| bytes[i..].starts_with(&entry))
+            .collect();
+        assert_eq!(at.len(), 1, "one directory entry of GeoKey {key}");
+        bytes[at[0] + 4..at[0] + 6].copy_from_slice(&count.to_le_bytes());
+        bytes[at[0] + 6..at[0] + 8].copy_from_slice(&offset.to_le_bytes());
+        DataSource::from_bytes(bytes)
+    }
+
+    /// A GeoKey whose values reach past GeoDoubleParams is an error the scan
+    /// skips the file on. A count past the end used to panic, which ended
+    /// the collection's poll loop; an offset past it dropped the key, so the
+    /// grid was placed with that parameter 0.
+    #[test]
+    fn a_geokey_past_the_double_params_rejects_the_file() {
+        const LAT_1: u16 = 3078; // ProjStdParallel1GeoKey
+        for (count, offset) in [(100, 0), (u16::MAX, 0), (2, u16::MAX), (1, 100)] {
+            let source = lcc_sphere_with_geokey(LAT_1, count, offset);
+            let error = TiffMetadata::from_source(&source)
+                .expect_err("values past the array")
+                .to_string();
+            assert!(error.contains("GeoKey 3078"), "{count}@{offset}: {error}");
+        }
+        // One value inside the array still reads.
+        assert!(TiffMetadata::from_source(&lcc_sphere_with_geokey(LAT_1, 1, 0)).is_ok());
+    }
+
+    /// A GeoDoubleParams tag of a single value, which the decoder returns
+    /// bare, is an array of one: its key must not be taken as out of range.
+    #[test]
+    fn a_single_double_param_is_an_array_of_one() {
+        let value = tiff::decoder::ifd::Value::Double(6_371_220.0);
+        assert_eq!(extract_doubles(&value), Some(vec![6_371_220.0]));
     }
 
     /// A polar azimuthal equal-area GeoTIFF on the original EASE-Grid's

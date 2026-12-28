@@ -18,6 +18,9 @@ mod coalescing;
 #[path = "scratch_tests.rs"]
 mod scratch;
 
+#[path = "estimate_tests.rs"]
+mod estimate;
+
 #[derive(Clone, Copy)]
 enum Outcome {
     Success,
