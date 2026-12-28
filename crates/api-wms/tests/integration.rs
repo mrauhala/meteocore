@@ -110,6 +110,7 @@ fn build_empty_router() -> axum::Router {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -341,6 +342,7 @@ fn build_failing_router() -> axum::Router {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -604,6 +606,7 @@ fn build_populated_state_with_wms(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -1007,6 +1010,7 @@ fn build_counting_router_versioned(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -1289,6 +1293,7 @@ fn build_snapping_router_with(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -1895,6 +1900,7 @@ fn site_collection_config(id: &str) -> CollectionConfig {
         derive_geopotential_height: None,
         discovery: None,
         derive_humidity: None,
+        allow_insecure_http: false,
         expected_interval: None,
     }
 }
@@ -2284,6 +2290,7 @@ fn capabilities_single_param_layer_emits_keywords_and_attribution() {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -2651,6 +2658,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -2739,6 +2747,7 @@ fn capabilities_emit_reference_time_dimension_for_forecast() {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -2819,6 +2828,7 @@ fn capabilities_omit_reference_time_dimension_for_non_forecast() {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -3160,6 +3170,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -3358,6 +3369,7 @@ fn build_advancing_router() -> AdvancingFixture {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -5335,6 +5347,7 @@ mod per_parameter_times {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         };
         let style = StyleInfo {
@@ -6282,6 +6295,7 @@ mod composites {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         };
         let style = StyleInfo {
@@ -7097,6 +7111,7 @@ fn archive_capabilities() -> String {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );

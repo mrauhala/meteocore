@@ -256,3 +256,23 @@ fn a_step_the_filter_empties_is_advertised_nowhere() {
     assert_eq!(folder.scan(at(8)), ["b6.idx"]);
     assert_eq!(engine.raster_info().times.to_vec(), [at(6), at(12)]);
 }
+
+/// #1613: a folder that grows past the listing ceiling is refused, and the
+/// engine keeps the steps it serves.
+#[test]
+fn a_refused_listing_keeps_the_catalog() {
+    let id = "grib-refused";
+    let _ceiling = ds_storage::test_util::listing_ceiling(id, 4, u64::MAX);
+    let mut folder = Folder::new(None, None);
+    Arc::get_mut(&mut folder.engine.source).unwrap().store =
+        ds_storage::DataStore::remote(folder.store.clone(), id);
+    // An index and a data file each.
+    folder.write("a", 0, &["TMP"]);
+    folder.write("b", 6, &["TMP"]);
+    folder.scan(at(1));
+    assert_eq!(folder.times(), [at(0), at(6)]);
+
+    folder.write("c", 12, &["TMP"]);
+    assert_eq!(folder.scan(at(2)), NONE);
+    assert_eq!(folder.times(), [at(0), at(6)]);
+}

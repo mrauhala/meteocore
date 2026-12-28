@@ -141,3 +141,33 @@ fn a_poll_stops_ingesting_when_its_budget_is_spent() {
     assert_eq!(stalled.stalled(), 4);
     assert_eq!(held(&engine), minutes.map(scan_time));
 }
+
+/// #1613: a listing over the ceiling is refused, and the poll keeps the
+/// scans it holds.
+#[test]
+fn a_refused_listing_keeps_the_scans() {
+    use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+    let id = "satellite-refused";
+    let _ceiling = ds_storage::test_util::listing_ceiling(id, 1, u64::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let inner = Arc::new(InMemory::new());
+        let put = |minute| {
+            let path = ObjectPath::from(scan(minute));
+            let inner = inner.clone();
+            async move { inner.put(&path, fixture().into()).await.unwrap() }
+        };
+        put(0).await;
+        let mut engine = engine(&StalledBody::with_objects([(scan(0), fixture())]));
+        Arc::get_mut(&mut engine).unwrap().source = Source::Directory {
+            store: DataStore::remote(inner.clone(), id),
+            base: ObjectPath::from(""),
+        };
+        engine.poll_once();
+        assert_eq!(held(&engine), [scan_time(0)]);
+
+        put(10).await;
+        engine.poll_once();
+        assert_eq!(held(&engine), [scan_time(0)]);
+    });
+}

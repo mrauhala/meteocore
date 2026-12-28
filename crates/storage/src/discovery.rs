@@ -1204,6 +1204,17 @@ impl RemoteScan {
     }
 }
 
+/// Whether a LIST of `prefix` would return the object `key`. A LIST that
+/// failed says nothing of the objects below its prefix, so an engine whose
+/// other prefixes listed keeps the ones it holds there (#1613).
+pub fn below_prefix(prefix: &ObjectPath, key: &str) -> bool {
+    let prefix: &str = prefix.as_ref();
+    prefix.is_empty()
+        || key
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// List every prefix, at most [`MAX_CONCURRENT_LISTS`] at a time, on one
 /// bridge call ([`DataStore::list_many`]). Returns one result per prefix,
 /// in the order given: a prefix that fails to list carries its error and

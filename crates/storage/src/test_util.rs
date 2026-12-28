@@ -729,6 +729,32 @@ fn quicken(host: &crate::throttle::HostThrottle) {
     });
 }
 
+/// What [`listing_ceiling`] returns: the ceilings stay lowered while this
+/// lives.
+#[derive(Debug)]
+pub struct ListingCeiling(String);
+
+impl Drop for ListingCeiling {
+    fn drop(&mut self) {
+        crate::listing::lower(&self.0, None);
+    }
+}
+
+/// Hold the listings of the remote store labelled `store` to `entries`
+/// entries and `bytes` bytes of replies (#1613), where the server's
+/// ceilings are too large for a test to cross: `host[:port]` of an HTTP
+/// store, `host[:port]/bucket` of an S3 one, or the label given to
+/// [`crate::DataStore::remote`].
+pub fn listing_ceiling(store: &str, entries: usize, bytes: u64) -> ListingCeiling {
+    let limits = crate::listing::Limits {
+        entries,
+        propfind_bytes: bytes,
+        paged_bytes: bytes,
+    };
+    crate::listing::lower(store, Some(limits));
+    ListingCeiling(store.to_string())
+}
+
 /// A store recording, for each GET or HEAD of `inner`, whether it ran as
 /// background work (`DataStore::for_background`, #1530): a test pins which
 /// of a caller's reads are background work and which a request waits on.

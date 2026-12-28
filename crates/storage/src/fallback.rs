@@ -42,7 +42,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use futures::stream::{BoxStream, StreamExt, TryStreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{
@@ -209,7 +209,7 @@ impl Sources {
     /// `operation` on the source the module docs say.
     async fn run<'a, T>(
         &'a self,
-        operation: impl Fn(&'a Arc<dyn ObjectStore>) -> BoxFuture<'a, Result<T>> + Send + Sync,
+        operation: impl Fn(&'a DataStore) -> BoxFuture<'a, Result<T>> + Send + Sync,
     ) -> Result<T> {
         let host = self.primary.throttle();
         let spare = || self.fallback.throttle().and_then(|host| host.trouble());
@@ -240,7 +240,7 @@ impl Sources {
             let unanswered = Unanswered::new(host);
             let begun = tokio::select! {
                 biased;
-                answer = operation(self.primary.inner()) => {
+                answer = operation(&self.primary) => {
                     let why = answer.as_ref().err().and_then(crate::error::trouble);
                     match (answer, why) {
                         (Err(e), Some(why)) => {
@@ -269,7 +269,7 @@ impl Sources {
         }
         drop(trial);
         let why = trouble.unwrap_or(Trouble::Throttled);
-        match operation(self.fallback.inner()).await {
+        match operation(&self.fallback).await {
             Ok(answer) => {
                 self.failed_over(why, refused.as_ref());
                 Ok(answer)
@@ -279,7 +279,7 @@ impl Sources {
                 tracing::debug!("the fallback source failed as well: {error}");
                 match (refused, why) {
                     (Some(refused), _) => Err(refused),
-                    (None, Trouble::Throttled) => operation(self.primary.inner()).await,
+                    (None, Trouble::Throttled) => operation(&self.primary).await,
                     (None, Trouble::Unreachable) => {
                         let (_, primary, fallback) = self.key();
                         Err(object_store::Error::Generic {
@@ -396,7 +396,7 @@ impl ObjectStore for Sources {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.run(|store| {
             let (location, options) = (location.clone(), options.clone());
-            async move { store.get_opts(&location, options).await }.boxed()
+            async move { store.inner().get_opts(&location, options).await }.boxed()
         })
         .await
     }
@@ -414,7 +414,10 @@ impl ObjectStore for Sources {
         let (sources, prefix) = (self.clone(), prefix.cloned());
         async move {
             let listed: Result<Vec<ObjectMeta>> = sources
-                .run(|store| store.list(prefix.as_ref()).try_collect().boxed())
+                .run(|store| {
+                    let prefix = prefix.clone().unwrap_or_default();
+                    async move { store.listed(&prefix).await }.boxed()
+                })
                 .await;
             match listed {
                 Ok(objects) => futures::stream::iter(objects.into_iter().map(Ok)).boxed(),
@@ -430,7 +433,7 @@ impl ObjectStore for Sources {
         let prefix = prefix.cloned();
         self.run(|store| {
             let prefix = prefix.clone();
-            async move { store.list_with_delimiter(prefix.as_ref()).await }.boxed()
+            async move { store.listed_dir(&prefix.unwrap_or_default()).await }.boxed()
         })
         .await
     }

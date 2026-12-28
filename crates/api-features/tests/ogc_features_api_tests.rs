@@ -188,6 +188,7 @@ fn build_router_with(engine: Arc<dyn FeatureEngine>) -> axum::Router {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -521,6 +522,7 @@ mod vector_tile_discovery {
                 derive_geopotential_height: None,
                 discovery: None,
                 derive_humidity: None,
+                allow_insecure_http: false,
                 expected_interval: None,
             },
         );
@@ -1216,6 +1218,7 @@ mod metadata_extras {
                 derive_geopotential_height: None,
                 discovery: None,
                 derive_humidity: None,
+                allow_insecure_http: false,
                 expected_interval: None,
             },
         );

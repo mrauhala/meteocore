@@ -1418,7 +1418,7 @@ impl GeoTiffEngine {
                     ..self.scan_spec()?
                 };
                 let catalog::RemoteCatalogScan {
-                    catalog,
+                    mut catalog,
                     failed,
                     unread,
                 } = scan_remote(store, &prefixes, &spec, &path_index)?;
@@ -1436,6 +1436,7 @@ impl GeoTiffEngine {
                             .collect::<Vec<_>>()
                             .join("; ")
                     );
+                    catalog.keep_unlisted(current, &failed, time_filter);
                 }
                 catalog
             }

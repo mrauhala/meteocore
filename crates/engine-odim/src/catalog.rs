@@ -12,6 +12,7 @@
 //! the matcher to each filename, and returns a list of [`CatalogEntry`]
 //! values sorted by timestamp ascending, one per timestamp.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -139,15 +140,18 @@ const SCAN_LABEL: &str = "catalog";
 /// the most recent N. Returns entries sorted by timestamp ascending,
 /// one per timestamp (the lexicographically-greatest key wins).
 ///
-/// A prefix that fails to `list` (e.g. a date partition that doesn't
-/// exist yet) is logged and skipped. If *every* prefix fails the call
-/// errors rather than silently returning an empty catalog.
+/// `held` is the catalog a poll replaces, empty at construction. A prefix
+/// that fails to `list`, one over the listing ceiling included (#1613), is
+/// logged, and the entries `held` has below it stay: the LIST said nothing
+/// of them. If no prefix lists a file and one failed, the call errors
+/// rather than returning an empty catalog.
 pub fn scan_remote(
     store: &ds_storage::DataStore,
     prefixes: &[String],
     matcher: &FilenameMatcher,
     time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
     max_files: Option<usize>,
+    held: &[CatalogEntry],
 ) -> Result<Vec<CatalogEntry>, DataServerError> {
     use ds_storage::object_store::path::Path as ObjectPath;
 
@@ -177,7 +181,13 @@ pub fn scan_remote(
         );
     }
 
-    Ok(scan
+    let unlisted: Vec<ObjectPath> = scan
+        .prefixes
+        .iter()
+        .filter(|report| report.listed.is_err())
+        .map(|report| report.prefix.clone())
+        .collect();
+    let mut entries: Vec<CatalogEntry> = scan
         .entries
         .into_iter()
         .map(|file| CatalogEntry {
@@ -187,7 +197,22 @@ pub fn scan_remote(
                 key: file.object.location.to_string(),
             },
         })
-        .collect())
+        .collect();
+    if !unlisted.is_empty() {
+        let listed: HashSet<DateTime<Utc>> = entries.iter().map(|entry| entry.time).collect();
+        let kept = held.iter().filter(|entry| {
+            !listed.contains(&entry.time)
+                && time_filter.is_none_or(|(start, end)| start <= entry.time && entry.time <= end)
+                && matches!(&entry.location, Location::Remote { key, .. }
+                    if unlisted.iter().any(|prefix| discovery::below_prefix(prefix, key)))
+        });
+        entries.extend(kept.cloned());
+        entries.sort_by_key(|entry| entry.time);
+        if let Some(max) = max_files {
+            entries.drain(..entries.len().saturating_sub(max));
+        }
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -340,7 +365,7 @@ mod tests {
         let (store, _) = ds_storage::build_store(dir.path().to_str().unwrap()).unwrap();
 
         let local = scan_local_directory(dir.path(), &matcher, None, None).unwrap();
-        let remote = scan_remote(&store, &["".to_string()], &matcher, None, None).unwrap();
+        let remote = scan_remote(&store, &["".to_string()], &matcher, None, None, &[]).unwrap();
         for entries in [local, remote] {
             let names: Vec<_> = entries
                 .iter()
@@ -373,7 +398,7 @@ mod tests {
         let (store, _) = ds_storage::build_store(dir.path().to_str().unwrap()).unwrap();
 
         let local = scan_local_directory(dir.path(), &matcher, None, None).unwrap();
-        let remote = scan_remote(&store, &["".to_string()], &matcher, None, None).unwrap();
+        let remote = scan_remote(&store, &["".to_string()], &matcher, None, None, &[]).unwrap();
         for entries in [local, remote] {
             let names: Vec<_> = entries
                 .iter()
@@ -454,7 +479,7 @@ mod tests {
         let matcher = FilenameMatcher::from_template("OPERA@%Y%m%dT%H%M@0@DBZH.h5").unwrap();
 
         // max_files caps to the most recent 2; README is skipped.
-        let capped = scan_remote(&store, &["".to_string()], &matcher, None, Some(2)).unwrap();
+        let capped = scan_remote(&store, &["".to_string()], &matcher, None, Some(2), &[]).unwrap();
         let times: Vec<_> = capped.iter().map(|e| e.time.to_rfc3339()).collect();
         assert_eq!(
             times,
@@ -470,6 +495,7 @@ mod tests {
             &matcher,
             Some((start, end)),
             None,
+            &[],
         )
         .unwrap();
         let times: Vec<_> = windowed.iter().map(|e| e.time.to_rfc3339()).collect();
@@ -504,6 +530,7 @@ mod tests {
             &matcher,
             None,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(entries.len(), 1, "duplicate timestamp must collapse to one");
@@ -527,9 +554,59 @@ mod tests {
             &matcher,
             None,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].time.to_rfc3339(), "2026-05-15T00:00:00+00:00");
+    }
+
+    /// #1613: a prefix over the listing ceiling, as any whose LIST fails,
+    /// keeps the entries the catalog held below it, inside the window and
+    /// under `max_files`; what a prefix that listed no longer holds goes.
+    #[test]
+    fn a_prefix_that_fails_to_list_keeps_its_entries() {
+        use ds_storage::object_store::path::Path as ObjectPath;
+        use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+        let id = "comp-refused-prefix";
+        let _ceiling = ds_storage::test_util::listing_ceiling(id, 2, u64::MAX);
+        let inner = std::sync::Arc::new(InMemory::new());
+        let put = |key: &str| {
+            let path = ObjectPath::from(key);
+            futures::executor::block_on(inner.put(&path, "x".into())).unwrap();
+        };
+        let store = ds_storage::DataStore::remote(inner.clone(), id);
+        let matcher = FilenameMatcher::from_template("OPERA@%Y%m%dT%H%M@0@DBZH.h5").unwrap();
+        let prefixes = ["a".to_string(), "b".to_string()];
+        let scan = |window, max, held: &[CatalogEntry]| {
+            scan_remote(&store, &prefixes, &matcher, window, max, held).unwrap()
+        };
+        let times = |entries: &[CatalogEntry]| -> Vec<String> {
+            let time = |entry: &CatalogEntry| entry.time.format("%d %H:%M").to_string();
+            entries.iter().map(time).collect()
+        };
+        put("a/OPERA@20260514T2350@0@DBZH.h5");
+        put("a/OPERA@20260514T2355@0@DBZH.h5");
+        put("b/OPERA@20260515T0000@0@DBZH.h5");
+        let held = scan(None, None, &[]);
+        assert_eq!(times(&held), ["14 23:50", "14 23:55", "15 00:00"]);
+
+        put("a/one-too-many.txt");
+        put("b/OPERA@20260515T0005@0@DBZH.h5");
+        let gone = ObjectPath::from("b/OPERA@20260515T0000@0@DBZH.h5");
+        futures::executor::block_on(inner.delete(&gone)).unwrap();
+        assert_eq!(
+            times(&scan(None, None, &held)),
+            ["14 23:50", "14 23:55", "15 00:05"]
+        );
+        assert_eq!(times(&scan(None, Some(2), &held)), ["14 23:55", "15 00:05"]);
+        let window = (
+            "2026-05-14T23:52:00Z".parse().unwrap(),
+            "2026-05-15T01:00:00Z".parse().unwrap(),
+        );
+        assert_eq!(
+            times(&scan(Some(window), None, &held)),
+            ["14 23:55", "15 00:05"]
+        );
     }
 }

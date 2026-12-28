@@ -12,6 +12,7 @@ mod document;
 mod error;
 mod fallback;
 mod gauge;
+mod listing;
 mod retryable;
 #[cfg(test)]
 mod test_store;
@@ -40,6 +41,10 @@ pub use bytes;
 pub use error::{is_unavailable_status, StorageError};
 pub use fallback::{failovers, forget_failovers, Failovers};
 pub use gauge::HostRequests;
+pub use listing::{
+    forget_refused_listings, refused_listings, RefusedListings, MAX_LISTED_ENTRIES,
+    MAX_PAGED_BYTES, MAX_PROPFIND_BYTES,
+};
 pub use object_store;
 pub use retryable::{forget_retryable_responses, retryable_responses, RetryableResponses};
 pub use throttle::throttled_answers;
@@ -809,13 +814,35 @@ impl DataStore {
         self.bytes_read.load(Ordering::Relaxed)
     }
 
-    /// List objects under a prefix.
-    #[allow(clippy::needless_question_mark)]
+    /// List objects under a prefix. A remote listing over a ceiling
+    /// ([`MAX_LISTED_ENTRIES`], [`MAX_PROPFIND_BYTES`],
+    /// [`MAX_PAGED_BYTES`]) is an error, never cut short, and logs its own
+    /// WARN once (#1613, `listing.rs`).
     pub fn list(&self, prefix: &ObjectPath) -> Result<Vec<ObjectMeta>, DataServerError> {
-        self.block_on(prefix, async {
-            use futures::TryStreamExt;
-            Ok(self.inner.list(Some(prefix)).try_collect().await?)
-        })
+        self.block_on(prefix, self.listed(prefix))
+    }
+
+    /// Every object under `prefix`, a remote store's within the ceilings.
+    async fn listed(&self, prefix: &ObjectPath) -> object_store::Result<Vec<ObjectMeta>> {
+        match &self.remote {
+            Some(remote) => listing::list(&self.inner, &remote.labels, prefix).await,
+            // Local, or two sources, which hold each its own to them.
+            None => {
+                use futures::TryStreamExt;
+                self.inner.list(Some(prefix)).try_collect().await
+            }
+        }
+    }
+
+    /// One level under `prefix`, a remote store's within the ceilings.
+    async fn listed_dir(
+        &self,
+        prefix: &ObjectPath,
+    ) -> object_store::Result<object_store::ListResult> {
+        match &self.remote {
+            Some(remote) => listing::list_dir(&self.inner, &remote.labels, prefix).await,
+            None => self.inner.list_with_delimiter(Some(prefix)).await,
+        }
     }
 
     /// Get object metadata (size, last modified, etc.).
@@ -1027,13 +1054,14 @@ impl DataStore {
     /// One-level (delimiter) listing under `prefix`, returning `(objects,
     /// common_prefixes)` — the immediate child objects and the immediate child
     /// "directories". Used for Zarr group/child discovery, which only needs the
-    /// next path segment, not a recursive walk of every chunk key.
+    /// next path segment, not a recursive walk of every chunk key. Under the
+    /// ceilings of [`Self::list`].
     pub fn list_dir(
         &self,
         prefix: &ObjectPath,
     ) -> Result<(Vec<ObjectMeta>, Vec<ObjectPath>), DataServerError> {
         self.block_on(prefix, async {
-            let res = self.inner.list_with_delimiter(Some(prefix)).await?;
+            let res = self.listed_dir(prefix).await?;
             Ok((res.objects, res.common_prefixes))
         })
     }
@@ -1498,7 +1526,7 @@ impl DataStore {
     /// `concurrency` bounds the LISTs in flight (`buffer_unordered`). Each
     /// LIST gets the budget [`Self::list`] has: the request deadline when
     /// one is set, else 30 s of its own, so a long batch is never failed by
-    /// a batch-wide cap.
+    /// a batch-wide cap, and [`Self::list`]'s ceilings.
     ///
     /// Drives the whole batch on ONE bridge call, with the same
     /// thread-context rules as [`Self::get_many`]. Catalog scans list their
@@ -1511,12 +1539,11 @@ impl DataStore {
         prefixes: &[ObjectPath],
         concurrency: usize,
     ) -> Result<Vec<Result<Vec<ObjectMeta>, DataServerError>>, DataServerError> {
-        use futures::{StreamExt, TryStreamExt};
+        use futures::StreamExt;
 
         let conc = concurrency.max(1);
         let deadline = ds_core::deadline::current();
         ds_core::deadline::check()?;
-        let inner = &self.inner;
         let apart = self.queues_apart(deadline);
         let ordered: Vec<(usize, Result<Vec<ObjectMeta>, DataServerError>)> = self
             .block_on_untimed(async {
@@ -1525,8 +1552,7 @@ impl DataStore {
                         let budget = deadline.map_or(Self::REQUEST_TIMEOUT, |deadline| {
                             deadline.saturating_duration_since(std::time::Instant::now())
                         });
-                        let listed = inner.list(Some(p)).try_collect::<Vec<_>>();
-                        let r = match timed(budget, apart, listed).await {
+                        let r = match timed(budget, apart, self.listed(p)).await {
                             Ok(r) => r.map_err(|e| DataServerError::from(StorageError::from(e))),
                             Err(_) if deadline.is_some() => Err(DataServerError::DeadlineExceeded),
                             Err(Expired::Unsent) => Err(unsent(Some(p))),
@@ -2555,7 +2581,7 @@ fn throttled_http_store<S: object_store::client::HttpService + Clone>(
     transport: S,
 ) -> Result<Arc<dyn ObjectStore>, DataServerError> {
     let throttled = throttle::Throttled {
-        inner: retryable::Counted(transport),
+        inner: retryable::Counted(listing::Bounded(transport)),
         host: throttle::for_url(base_url),
     };
     let connector = NoRedirectConnector(throttled.clone());

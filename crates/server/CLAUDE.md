@@ -825,7 +825,9 @@ its own header, idle and response timeouts.
   also calls `ds_storage::forget_retryable_responses`. Each series follows the
   cumulative count (`inc_by(count - series.get())`) under the counter-state lock.
   `storage_failovers_total{collection,store,fallback,reason}` (#1560) is fed and
-  pruned the same way, from `ds_storage::failovers`.
+  pruned the same way, from `ds_storage::failovers`, and so is
+  `storage_listings_refused_total{collection,store,limit}` (#1613), from
+  `ds_storage::refused_listings`.
 - `process_start_time_seconds` comes from `admin::record_process_start`,
   the first call in `main`.
 - Churn families (#1308) come from `ChurnMetricSet`, a field of

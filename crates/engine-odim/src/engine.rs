@@ -196,12 +196,14 @@ struct Overrides {
 }
 
 /// Scan `source` for ODIM files, returning catalog entries sorted by
-/// timestamp ascending. Blocking — remote scans bridge async object-
-/// store I/O internally (see [`ds_storage::DataStore`]).
+/// timestamp ascending. `held` is the catalog it replaces, whose entries
+/// below a prefix that fails to list stay. Blocking — remote scans bridge
+/// async object-store I/O internally (see [`ds_storage::DataStore`]).
 fn scan_source(
     source: &Source,
     matcher: &FilenameMatcher,
     max_files: Option<usize>,
+    held: &[CatalogEntry],
 ) -> Result<Vec<CatalogEntry>, EngineError> {
     match source {
         Source::Local {
@@ -242,6 +244,7 @@ fn scan_source(
                 matcher,
                 time_filter,
                 max_files,
+                held,
             )?)
         }
         Source::TemplateHttp { store, prober, .. } => {
@@ -800,7 +803,7 @@ impl OdimEngine {
     ) -> Result<Self, EngineError> {
         // Construction: the template probe's prober has found nothing yet,
         // so it probes the whole window.
-        let catalog = scan_source(&source, &matcher, max_files)?;
+        let catalog = scan_source(&source, &matcher, max_files, &[])?;
         if catalog.is_empty() {
             return Err(EngineError::NoFiles {
                 location: source_label(&source),
@@ -1006,7 +1009,7 @@ impl OdimEngine {
         // Direct (not `spawn_blocking`) so a remote scan's `ds-storage`
         // `block_in_place` runs on the multi-thread poll-runtime worker —
         // valid there, panics on a `spawn_blocking` thread. See `poll_loop`.
-        let scan = match scan_source(&self.source, &self.matcher, self.max_files) {
+        let scan = match scan_source(&self.source, &self.matcher, self.max_files, &prev) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(

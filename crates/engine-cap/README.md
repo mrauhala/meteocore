@@ -198,8 +198,9 @@ MeteoAlarm warnings topic.
   (XML-DSig) check. WMS GetFeatureInfo answers the alerts active at the
   frame's instant whose areas hold the pixel's centre, most severe first.
 - HTTP redirects are refused; configure the final feed and document URLs.
-  A plain `http://` `feed_url` or `feed_allowlist` entry loads with a WARN:
-  alerts read over it could be altered on the way.
+  A plain `http://` `feed_url` or `feed_allowlist` entry loads with a WARN,
+  unless the collection sets `allow_insecure_http = true`: alerts read over
+  it could be altered on the way.
   Each poll refetches the feed and every linked document.
 - No WIS2 Global Cache backfill: an empty start fills only as producers
   republish their warnings.

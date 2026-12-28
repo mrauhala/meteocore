@@ -327,6 +327,7 @@ fn app_with(engine: Fixed) -> axum::Router {
         derive_geopotential_height: None,
         discovery: None,
         derive_humidity: None,
+        allow_insecure_http: false,
         expected_interval: None,
     };
     api_edr::router(Arc::new(ArcSwap::from_pointee(EdrState {

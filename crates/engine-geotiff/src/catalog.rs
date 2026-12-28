@@ -374,6 +374,33 @@ impl Catalog {
             .is_some_and(|(oldest_kept, _)| *oldest_kept > end)
     }
 
+    /// Keep the entries `held`, the catalog a scan replaces, has inside
+    /// `window` below the prefixes that `failed` to list: a failed LIST, one
+    /// over the listing ceiling included (#1613), says nothing of them. Not
+    /// where the scan found no file at all: the poll then keeps the whole
+    /// of `held` and counts a failure.
+    pub(crate) fn keep_unlisted(
+        &mut self,
+        held: &Catalog,
+        failed: &[FailedPrefix],
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) {
+        if failed.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        for (time, entry) in &held.entries {
+            let key = entry.path.to_string_lossy();
+            if window.is_none_or(|(start, end)| start <= *time && *time <= end)
+                && failed
+                    .iter()
+                    .any(|(prefix, _)| discovery::below_prefix(prefix, &key))
+            {
+                self.entries.entry(*time).or_insert_with(|| entry.clone());
+            }
+        }
+        self.recompute_extents();
+    }
+
     /// Trim to keep only the most recent `max` entries by timestamp.
     pub fn trim_to_latest(&mut self, max: usize) {
         if self.entries.len() <= max {

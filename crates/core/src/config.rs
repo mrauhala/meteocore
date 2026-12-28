@@ -623,6 +623,14 @@ pub struct CollectionConfig {
     /// other engine type rejects the key at load.
     #[serde(default)]
     pub derive_humidity: Option<bool>,
+    /// Accept this collection's remote sources over plain `http://` (or a
+    /// WIS2 broker over `mqtt://`), whose data is neither encrypted nor
+    /// authenticated on the way (#1613). Without it such a source logs a
+    /// WARN at each load, and from [`INSECURE_HTTP_ERROR_RELEASE`] on is to
+    /// be a load error; a loopback host needs none
+    /// ([`ServerConfig::plain_http_warnings`]).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     /// How often the collection's data normally arrives, an ISO 8601
     /// duration such as `"PT6H"` (#1375). `/metrics` exports it as
     /// `collection_expected_interval_seconds` in place of the spacing the
@@ -1453,39 +1461,106 @@ fn quoted_collection_ids(ids: &[&str]) -> String {
     }
 }
 
+/// The release from which a plain `http://` source without
+/// `allow_insecure_http` is to be a load error (#1613). Until then it is a
+/// WARN.
+pub const INSECURE_HTTP_ERROR_RELEASE: &str = "0.18.0";
+
+impl CollectionConfig {
+    /// The settings of this collection that name a remote server it reads
+    /// or lets data be read from, as `(key, URL)`. A `data_path` may be a
+    /// local path. An engine's new one belongs here. Azure's `token_url` and
+    /// `endpoint` do not: they take plain http to a loopback host only
+    /// ([`AzureSourceConfig::check`]).
+    fn remote_sources(&self) -> Vec<(&'static str, &SourceUrl)> {
+        type Source<'a> = (&'static str, &'a SourceUrl);
+        fn one<'a>(key: &'static str, url: &'a Option<SourceUrl>) -> Option<Source<'a>> {
+            url.as_ref().map(|url| (key, url))
+        }
+        let mut sources = Vec::from_iter(one("'data_path'", &self.data_path));
+        if let Some(cap) = &self.cap {
+            sources.extend(one("cap 'data_path'", &cap.data_path));
+            sources.extend(one("cap 'feed_url'", &cap.feed_url));
+            let allowed = cap.feed_allowlist.iter();
+            sources.extend(allowed.map(|url| ("cap 'feed_allowlist' entry", url)));
+            let wis2 = cap.wis2.iter();
+            sources.extend(wis2.map(|wis2| ("cap.wis2 'broker'", &wis2.broker)));
+        }
+        if let Some(bufr) = &self.bufr {
+            sources.extend(one("bufr 'data_path'", &bufr.data_path));
+            let wis2 = bufr.wis2.iter();
+            sources.extend(wis2.map(|wis2| ("bufr.wis2 'broker'", &wis2.broker)));
+        }
+        if let Some(geotiff) = &self.geotiff {
+            sources.extend(one("geotiff 'endpoint'", &geotiff.endpoint));
+            sources.extend(one("geotiff 'stac_url'", &geotiff.stac_url));
+            let allowed = geotiff.stac_asset_allowlist.iter().flatten();
+            sources.extend(allowed.map(|url| ("geotiff 'stac_asset_allowlist' entry", url)));
+        }
+        if let Some(grib) = &self.grib {
+            sources.extend(one("grib 'data_path'", &grib.data_path));
+            sources.extend(one("grib 'endpoint'", &grib.endpoint));
+            if let Some(fallback) = &grib.fallback {
+                sources.extend(one("grib.fallback 'endpoint'", &fallback.endpoint));
+            }
+        }
+        if let Some(netcdf) = &self.netcdf {
+            sources.extend(one("netcdf 'data_path'", &netcdf.data_path));
+            sources.extend(one("netcdf 'catalog_url'", &netcdf.catalog_url));
+        }
+        if let Some(odim) = &self.odim {
+            sources.extend(one("odim 'endpoint'", &odim.endpoint));
+        }
+        if let Some(satellite) = &self.satellite {
+            sources.extend(one("satellite 'data_path'", &satellite.data_path));
+            sources.extend(one("satellite 'endpoint'", &satellite.endpoint));
+        }
+        if let Some(zarr) = &self.zarr {
+            sources.extend(one("zarr 'data_path'", &zarr.data_path));
+            sources.extend(one("zarr 'endpoint'", &zarr.endpoint));
+        }
+        sources
+    }
+}
+
 impl ServerConfig {
-    /// One WARN line for the caller to log per CAP feed or STAC upstream
-    /// configured as `http://` (#1613), naming the collection, the key and
-    /// the URL without its credentials: what it sends could be read or
-    /// replaced on the way. They load anyway.
+    /// One WARN line for the caller to log per remote source setting of a
+    /// collection that names a plain `http://` or `mqtt://` server (#1613),
+    /// unless its `allow_insecure_http` accepts them: the collection, the
+    /// key and the URL without its credentials. What it sends could be read
+    /// or replaced on the way. A loopback host is exempt, and nothing else
+    /// is: a private network is still a network. They load anyway, as a
+    /// deployed config must not stop the server at its next restart without
+    /// notice; [`INSECURE_HTTP_ERROR_RELEASE`] is the notice.
     pub fn plain_http_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for collection in &self.collections {
-            let mut upstreams: Vec<(&str, &str)> = Vec::new();
-            if let Some(cap) = &collection.cap {
-                upstreams.extend(cap.feed_url.iter().map(|url| ("cap 'feed_url'", &**url)));
-                let allowed = cap.feed_allowlist.iter();
-                upstreams.extend(allowed.map(|url| ("cap 'feed_allowlist' entry", &**url)));
+            if collection.allow_insecure_http {
+                continue;
             }
-            if let Some(geotiff) = &collection.geotiff {
-                let url = geotiff.stac_url.iter();
-                upstreams.extend(url.map(|url| ("geotiff 'stac_url'", &**url)));
-                let allowed = geotiff.stac_asset_allowlist.iter().flatten();
-                upstreams
-                    .extend(allowed.map(|url| ("geotiff 'stac_asset_allowlist' entry", &**url)));
-            }
-            for (key, url) in upstreams {
+            for (key, url) in collection.remote_sources() {
                 // A URL's scheme is case-insensitive.
-                let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
-                if scheme.eq_ignore_ascii_case("http") {
-                    warnings.push(format!(
-                        "Collection '{}': {key} '{}' is plain http, so its data is neither \
-                         encrypted nor authenticated on the way; use https where the server \
-                         offers it",
-                        collection.id,
-                        crate::redact::url(url)
-                    ));
+                let Some((scheme, rest)) = url.split_once("://") else {
+                    continue;
+                };
+                let scheme = scheme.to_ascii_lowercase();
+                let secure = match scheme.as_str() {
+                    "http" => "https",
+                    "mqtt" => "mqtts",
+                    _ => continue,
+                };
+                if is_loopback(url_host(rest)) {
+                    continue;
                 }
+                warnings.push(format!(
+                    "Collection '{}': {key} '{}' is plain {scheme}, so its data is neither \
+                     encrypted nor authenticated on the way; use {secure} where the server \
+                     offers it, or set `allow_insecure_http = true` on the collection to \
+                     accept it. Without either, {INSECURE_HTTP_ERROR_RELEASE} will refuse \
+                     to load this config",
+                    collection.id,
+                    crate::redact::url(url)
+                ));
             }
         }
         warnings
@@ -3885,6 +3960,25 @@ impl GribFallbackConfig {
     }
 }
 
+/// The host in `rest`, a URL past its `://`: without credentials, port or an
+/// IPv6 address's brackets.
+fn url_host(rest: &str) -> &str {
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Whether `host` is this machine: nothing sent to it is on a network.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 /// Why `url`, the setting `key`, may not be sent or answer a secret: not
 /// https (http to a loopback address excepted), no host, or credentials, a
 /// query or a fragment in it. The message names the key only: a rejected
@@ -3908,18 +4002,11 @@ fn check_secret_bearing_url(key: &str, url: &str) -> Result<(), String> {
     if authority.contains('@') {
         return Err(format!("{key} must carry no credentials"));
     }
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
+    let host = url_host(rest);
     if host.is_empty() {
         return Err(format!("{key} must name a host"));
     }
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    if !https && !loopback {
+    if !https && !is_loopback(host) {
         return Err(format!(
             "{key} must be an https:// URL (http:// only to a loopback address)"
         ));
@@ -6868,6 +6955,143 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("Collection 's': geotiff 'stac_url'"));
         assert!(warnings[1].contains("geotiff 'stac_asset_allowlist' entry"));
+    }
+
+    /// Every setting that names a remote server is warned about by its key,
+    /// naming the release that will refuse it; `allow_insecure_http` accepts
+    /// the whole collection's, a loopback host needs none, and a secure or
+    /// local source says nothing (#1613).
+    #[test]
+    fn every_plain_http_source_is_warned_about_until_it_is_allowed() {
+        let warnings = |engine: &str, table: &str, url: &str, allow: &str| {
+            let body = table.replace("URL", url);
+            let config: ServerConfig = toml::from_str(&format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\n[[collections]]\nid = \"c\"\n\
+                 title = \"C\"\ndescription = \"\"\nengine_type = \"{engine}\"\n{allow}{body}"
+            ))
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+            config.plain_http_warnings()
+        };
+        let wis2 = "broker = \"URL\"\ntopics = [\"cache/a/wis2/x/#\"]\n";
+        let products = "provider = \"goes-r\"\nproducts = []\n";
+        let cases = [
+            ("odim", "'data_path'", "data_path = \"URL\"\n".into()),
+            (
+                "odim",
+                "odim 'endpoint'",
+                "[collections.odim]\nparameter = \"p\"\nunit = \"u\"\nendpoint = \"URL\"\n".into(),
+            ),
+            (
+                "cap",
+                "cap 'data_path'",
+                "[collections.cap]\ndata_path = \"URL\"\n".into(),
+            ),
+            (
+                "cap",
+                "cap.wis2 'broker'",
+                format!("[collections.cap.wis2]\n{wis2}"),
+            ),
+            (
+                "bufr",
+                "bufr 'data_path'",
+                "[collections.bufr]\ndata_path = \"URL\"\n".into(),
+            ),
+            (
+                "bufr",
+                "bufr.wis2 'broker'",
+                format!("[collections.bufr.wis2]\n{wis2}"),
+            ),
+            (
+                "geotiff",
+                "geotiff 'endpoint'",
+                "[collections.geotiff]\nparameter = \"p\"\nunit = \"u\"\nendpoint = \"URL\"\n"
+                    .into(),
+            ),
+            (
+                "grib",
+                "grib 'data_path'",
+                "[collections.grib]\ndata_path = \"URL\"\n".into(),
+            ),
+            (
+                "grib",
+                "grib 'endpoint'",
+                "[collections.grib]\nendpoint = \"URL\"\n".into(),
+            ),
+            (
+                "grib",
+                "grib.fallback 'endpoint'",
+                "[collections.grib.fallback]\nendpoint = \"URL\"\nbucket = \"b\"\n".into(),
+            ),
+            (
+                "netcdf",
+                "netcdf 'data_path'",
+                "[collections.netcdf]\ndata_path = \"URL\"\n".into(),
+            ),
+            (
+                "netcdf",
+                "netcdf 'catalog_url'",
+                "[collections.netcdf]\ncatalog_url = \"URL\"\n".into(),
+            ),
+            (
+                "satellite",
+                "satellite 'data_path'",
+                format!("[collections.satellite]\n{products}data_path = \"URL\"\n"),
+            ),
+            (
+                "satellite",
+                "satellite 'endpoint'",
+                format!("[collections.satellite]\n{products}endpoint = \"URL\"\n"),
+            ),
+            (
+                "zarr",
+                "zarr 'data_path'",
+                "[collections.zarr]\ndata_path = \"URL\"\n".into(),
+            ),
+            (
+                "zarr",
+                "zarr 'endpoint'",
+                "[collections.zarr]\nendpoint = \"URL\"\n".into(),
+            ),
+        ];
+        for (engine, key, table) in &cases {
+            let table: &String = table;
+            let plain = if key.contains("broker") {
+                "mqtt"
+            } else {
+                "http"
+            };
+            let url = format!("{plain}://u:s3cret@10.0.0.7:8080/d/");
+            let logged = warnings(engine, table, &url, "");
+            assert_eq!(logged.len(), 1, "{key}: {logged:?}");
+            let start =
+                format!("Collection 'c': {key} '{plain}://10.0.0.7:8080/d/' is plain {plain}");
+            assert!(logged[0].starts_with(&start), "{}", logged[0]);
+            assert!(logged[0].contains("0.18.0 will refuse"), "{}", logged[0]);
+            assert!(!logged[0].contains("s3cret"), "{}", logged[0]);
+
+            let none: [String; 0] = [];
+            let allowed = warnings(engine, table, &url, "allow_insecure_http = true\n");
+            assert_eq!(allowed, none, "{key}");
+            for host in ["LOCALHOST:9000", "127.0.0.9", "[::1]:80", "u:p@localhost"] {
+                let url = format!("{plain}://{host}/d/");
+                assert_eq!(warnings(engine, table, &url, ""), none, "{key}: {host}");
+            }
+            for host in [
+                "localhost.example",
+                "localhost@far.example",
+                "far.example\\\\@localhost",
+            ] {
+                let url = format!("{plain}://{host}/d/");
+                assert_eq!(warnings(engine, table, &url, "").len(), 1, "{key}: {host}");
+            }
+            for url in [
+                &format!("{plain}s://far.example/d/"),
+                "/var/lib/d",
+                "s3://bucket/d",
+            ] {
+                assert_eq!(warnings(engine, table, url, ""), none, "{key}: {url}");
+            }
+        }
     }
 
     #[test]
