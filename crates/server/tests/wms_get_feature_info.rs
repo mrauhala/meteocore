@@ -326,6 +326,8 @@ async fn a_geotiff_time_between_frames_is_the_frame_get_map_keys() {
         (StatusCode::OK, "MISS")
     );
     assert_eq!(get(&wms, &map("2026-03-24T23:20:00Z")).await.x_cache, "HIT");
+    // The same frame with its seconds omitted (WMS 1.3.0 D.2.1, #1483).
+    assert_eq!(get(&wms, &map("2026-03-24T23:20Z")).await.x_cache, "HIT");
 
     let info = feature_info(
         &wms,

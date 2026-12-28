@@ -1438,16 +1438,58 @@ async fn only_a_time_drawn_exactly_is_immutable() {
             ("2026-07-11T22:15:00%2B02:00", IMMUTABLE),
             ("2026-07-11T20:15:00", IMMUTABLE),
             ("2026-07-11T20:15", IMMUTABLE),
+            ("2026-07-11T20:15Z", IMMUTABLE),
             // Past the newest step, before the oldest, between two.
             ("2026-07-11T20:20:00Z", SHORT),
             ("2026-07-10T20:10:00Z", SHORT),
             ("2026-07-11T20:12:00Z", SHORT),
+            // The start of an hour, a day and a year, none of them a step.
+            ("2026-07-11T20Z", SHORT),
+            ("2026-07-11", SHORT),
+            ("2026", SHORT),
             // It reads like a step, in another offset: 18:15Z.
             ("2026-07-11T20:15:00%2B02:00", SHORT),
         ] {
             let (status, _, cache_control, _) = snapping_get_map(&app, view, time, None).await;
             assert_eq!(status, StatusCode::OK, "{view:?} {time}");
             assert_eq!(cache_control, expected, "{view:?} {time}");
+        }
+    }
+}
+
+/// WMS 1.3.0 D.2.1 (#1483): a reduced-precision `TIME` is the start of the
+/// period it names. It draws the frame that instant draws, never another of
+/// the period, and shares its cached image, on the direct and the
+/// meta-tiled path.
+#[tokio::test]
+async fn a_reduced_precision_time_shares_the_frame_of_its_start() {
+    for view in [
+        ("CRS:84", "10,55,30,70"),
+        ("EPSG:3857", "2000000,8000000,3000000,9000000"),
+    ] {
+        for (reduced, start) in [
+            ("2026", "2026-01-01T00:00:00Z"),
+            ("2026-07", "2026-07-01T00:00:00Z"),
+            ("2026-07-11", "2026-07-11T00:00:00Z"),
+            ("2026-07-11T20Z", "2026-07-11T20:00:00Z"),
+            ("2026-07-11T20:15Z", "2026-07-11T20:15:00Z"),
+            ("2026-07-11T22%2B02:00", "2026-07-11T20:00:00Z"),
+        ] {
+            // The start is a step, between an earlier step and a later one
+            // of the same period.
+            let at = |shift| {
+                let start: chrono::DateTime<chrono::Utc> = start.parse().unwrap();
+                (start + chrono::Duration::seconds(shift)).to_rfc3339()
+            };
+            let (app, _, _) = build_snapping_router(&[&at(-300), &at(0), &at(30)]);
+            let (status, x_cache, _, etag) = snapping_get_map(&app, view, start, None).await;
+            assert_eq!((status, x_cache.as_str()), (StatusCode::OK, "MISS"));
+            let (status, x_cache, cache_control, reduced_etag) =
+                snapping_get_map(&app, view, reduced, None).await;
+            assert_eq!(status, StatusCode::OK, "{view:?} {reduced}");
+            assert_eq!(x_cache, "HIT", "{view:?} {reduced}");
+            assert_eq!(reduced_etag, etag, "{view:?} {reduced}");
+            assert_eq!(cache_control, "public, max-age=86400, immutable");
         }
     }
 }
@@ -2914,6 +2956,39 @@ async fn getmap_accepts_compact_instance_id_reference_time() {
     assert_eq!(resp.status(), StatusCode::OK);
     let recorded = calls.lock().unwrap().clone();
     assert_eq!(recorded, vec![Some(forecast_runs()[0])]);
+}
+
+/// `DIM_REFERENCE_TIME` takes the reduced-precision forms `TIME` takes
+/// (#1483) and stays exact: the start of the period must be a run, and a run
+/// later in the period is not it.
+#[tokio::test]
+async fn getmap_reduced_precision_reference_time_is_an_exact_run() {
+    let (app, calls) = build_forecast_router();
+    let status = |run: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri(format!("{FC_GETMAP_URI}&DIM_REFERENCE_TIME={run}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    for run in ["2026-06-07", "2026-06-07T12Z"] {
+        assert_eq!(status(run).await, StatusCode::OK, "{run}");
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        forecast_runs().map(Some).to_vec(),
+        "midnight names the 00Z run, not the day's latest"
+    );
+    for run in ["2026", "2026-06", "2026-06-07T06Z", "2026-06-07T12"] {
+        assert_eq!(status(run).await, StatusCode::BAD_REQUEST, "{run}");
+    }
 }
 
 /// The Web Mercator (EPSG:3857) meta-tile render path propagates the pinned run
