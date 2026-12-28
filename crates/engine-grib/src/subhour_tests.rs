@@ -111,14 +111,14 @@ fn windows_of_minutes_are_named_by_their_length() {
 const HRRR: &str = include_str!("../../../testdata/hrrr-subhourly/hrrr.t00z.wrfsubhf01.grib2.idx");
 
 /// Every number here is counted in the raw file, not taken from the parser:
-/// 49 records a step, ten of them on levels it does not know.
+/// 49 records a step, one of them over a layer it does not know.
 #[test]
 fn a_real_sub_hourly_index_is_read_at_its_quarter_hours() {
     let parsed = wgrib2_index::parse_wgrib2(HRRR).unwrap();
     let steps = [15, 30, 45, 60].map(Step::minutes);
     for step in steps {
         let of_step = || parsed.messages.iter().filter(|m| m.nominal_step == step);
-        assert_eq!(of_step().count(), 39, "{step}");
+        assert_eq!(of_step().count(), 48, "{step}");
         let windows = of_step().filter(|m| m.step_kind != wgrib2_index::StepKind::Instant);
         let mut names: Vec<_> = windows
             .map(|m| m.step_kind.parameter_name(&m.short_name))
@@ -139,7 +139,7 @@ fn a_real_sub_hourly_index_is_read_at_its_quarter_hours() {
             "{step}"
         );
     }
-    assert_eq!(parsed.messages.len(), 4 * 39);
+    assert_eq!(parsed.messages.len(), 4 * 48);
 }
 
 /// The published file holds four steps, so it is refused, by name and with
@@ -171,7 +171,7 @@ fn a_real_sub_hourly_index_is_refused_whole_and_served_when_cut_by_step() {
     assert_eq!(folder.times(), [15, 30, 45, 60].map(time));
     let catalog = folder.engine.catalog();
     let half = &catalog.runs[&run].steps[&Step::minutes(30)];
-    assert_eq!(half.messages.len(), 39);
+    assert_eq!(half.messages.len(), 48);
     let bytes = |name: &str, level| {
         let message = half.find_message(name, level).unwrap();
         (message.offset, message.length)

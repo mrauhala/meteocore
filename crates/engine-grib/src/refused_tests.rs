@@ -5,6 +5,7 @@
 use super::passed_over_tests::{at, Folder, RUN};
 use super::*;
 use crate::test_support::store::mirror;
+use ds_storage::test_util::{paused_runtime, run_as_time_passes, ThrottledBucket};
 
 fn minutes(n: i64) -> DateTime<Utc> {
     at(1) + chrono::Duration::minutes(n)
@@ -116,4 +117,36 @@ fn an_index_cut_short_under_an_unchanged_listing_is_read_once_it_settles() {
     assert_eq!(scan(&folder, minutes(11)).0, ["cut.idx"]);
     assert_eq!(folder.times(), [at(0)]);
     assert_eq!(scan(&folder, minutes(30)), quiet());
+}
+
+/// A GET its host held back until the scan gave up on it was no answer: the
+/// file is a failed read, made again at the next poll, not a refused file
+/// that waits `RETRY_AFTER`.
+#[test]
+fn an_index_whose_read_was_never_sent_is_read_at_the_next_poll() {
+    let runtime = paused_runtime();
+    let _entered = runtime.enter();
+    let mut folder = Folder::new(None, None);
+    let bucket = ThrottledBucket::new("s3.test/unsent");
+    Arc::get_mut(&mut folder.engine.source).unwrap().store = bucket.store(folder.store.clone());
+    drop(_entered);
+    put(&folder, "a.idx", &index(&[("TMP", "anl")]));
+    put(&folder, "b.idx", &index(&[("TMP", "3 hour fcst")]));
+    let held = "b.idx".to_owned();
+    folder.store.reads.lock().unwrap().unsent.insert(held);
+
+    bucket.slow_down();
+    let (read, warnings) = run_as_time_passes(&runtime, || scan(&folder, minutes(0)));
+    assert_eq!(read, ["a.idx"]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let expected = ["failed to read index file b.idx", "not sent"];
+    assert!(expected.iter().all(|part| warnings[0].contains(part)));
+    assert_eq!(folder.times(), [at(0)]);
+    assert_eq!(folder.engine.source.refused.lock().unwrap().len(), 0);
+
+    bucket.quiet();
+    folder.store.reads.lock().unwrap().unsent.clear();
+    let (read, warnings) = run_as_time_passes(&runtime, || scan(&folder, minutes(1)));
+    assert_eq!((read, warnings), (vec!["b.idx".to_owned()], vec![]));
+    assert_eq!(folder.times(), [at(0), at(3)]);
 }

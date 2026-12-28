@@ -566,8 +566,18 @@ pub fn format_level_qualifier(surface_type: u8, value: Option<f64>) -> Option<St
         (200, _) => "entire atmosphere".to_string(),
         (201, _) => "entire ocean".to_string(),
         (204, _) => "highest tropospheric freezing level".to_string(),
+        (211, _) => "boundary layer cloud layer".to_string(),
+        (212, _) => "low cloud bottom".to_string(),
+        (213, _) => "low cloud top".to_string(),
+        (214, _) => "low cloud layer".to_string(),
+        (215, _) => "cloud ceiling".to_string(),
         (220, _) => "planetary boundary layer".to_string(),
-        (234, _) => "bottom of wet bulb zero".to_string(),
+        (222, _) => "middle cloud bottom".to_string(),
+        (223, _) => "middle cloud top".to_string(),
+        (224, _) => "middle cloud layer".to_string(),
+        (232, _) => "high cloud bottom".to_string(),
+        (233, _) => "high cloud top".to_string(),
+        (234, _) => "high cloud layer".to_string(),
         (235, Some(v)) => format!("{} K ocean isothermal", fmt_num(v)),
         (242, _) => "convective cloud bottom".to_string(),
         (243, _) => "convective cloud top".to_string(),
@@ -1172,6 +1182,19 @@ mod tests {
     #[test]
     fn qualifier_missing_surface_type_is_none() {
         assert_eq!(format_level_qualifier(255, None), None);
+    }
+
+    /// NCEP's local cloud surfaces, as wgrib2's `src/Level.c` names them.
+    #[test]
+    fn qualifier_names_the_cloud_layers() {
+        for (code, name) in [
+            (214, "low cloud layer"),
+            (215, "cloud ceiling"),
+            (223, "middle cloud top"),
+            (234, "high cloud layer"),
+        ] {
+            assert_eq!(format_level_qualifier(code, None).as_deref(), Some(name));
+        }
     }
 
     #[test]

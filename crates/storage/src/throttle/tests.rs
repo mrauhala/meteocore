@@ -21,6 +21,7 @@ use super::{
     QUIET_INTERVAL, RETRY_DELAY, WARN_INTERVAL,
 };
 use crate::test_store::{JsonLog, RangeServer};
+use crate::test_util::{paused_runtime, run_as_time_passes};
 use crate::{DataStore, FetchBudget, StorageError};
 
 /// The body of every object the scripted host serves.
@@ -1589,6 +1590,57 @@ async fn a_background_read_never_sent_is_unavailable() {
         "{answer:?}"
     );
     assert_eq!(host.sent().len(), 2);
+}
+
+/// The same of each batch read of whole objects, under either budget: every
+/// slot whose GET was never sent is `Unavailable`, not a timeout, an object
+/// over the cap or a failure of the batch.
+#[test]
+fn a_background_batch_never_sent_is_unavailable_in_every_slot() {
+    let runtime = paused_runtime();
+    // Held for good, however far the clock moves.
+    let host = Scripted::new(Duration::from_secs(1 << 30));
+    let (store, path) = {
+        let _entered = runtime.enter();
+        limited("http://batch.backoff.test/x", 2, &host)
+    };
+    let poll = store.clone().for_background();
+    // The share's only place, then the other permit.
+    for held in [poll.clone(), store.clone()] {
+        let path = path.clone();
+        runtime.spawn(async move { held.inner().head(&path).await });
+        runtime.block_on(tokio::task::yield_now());
+    }
+    assert_eq!(host.sent().len(), 2);
+
+    let paths = candidates(3);
+    let batches = run_as_time_passes(&runtime, || {
+        let capped = |budget| {
+            let read = poll.get_many_capped(&paths, 2, Some(1), budget);
+            let read = read.unwrap().into_iter();
+            read.map(|slot| slot.map(|_| Bytes::new())).collect()
+        };
+        let whole = |budget| poll.get_many_with_budget(&paths, 2, Some(1), budget);
+        let (request, background) = (FetchBudget::Request, FetchBudget::Background);
+        [
+            ("get_many", poll.get_many(&paths, 2, Some(1)).unwrap()),
+            ("with_budget, request", whole(request).unwrap()),
+            ("with_budget, background", whole(background).unwrap()),
+            ("capped, request", capped(request)),
+            ("capped, background", capped(background)),
+        ]
+    });
+    for (batch, slots) in batches {
+        assert_eq!(slots.len(), paths.len(), "{batch}");
+        for (path, slot) in paths.iter().zip(slots) {
+            assert!(
+                matches!(&slot, Err(DataServerError::Unavailable(e))
+                    if e.contains("not sent") && e.contains(path.as_ref())),
+                "{batch}: {slot:?}"
+            );
+        }
+    }
+    assert_eq!(host.sent().len(), 2, "none reached the host");
 }
 
 /// A host that refuses everything is not asked about every file of a poll:

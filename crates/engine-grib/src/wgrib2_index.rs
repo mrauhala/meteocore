@@ -91,6 +91,9 @@ pub struct WgribIndexResult {
 ///
 /// Returns `(canonical_levtype, Option<level_value>)` or `None` if the
 /// descriptor is not recognised.
+///
+/// The texts are those of wgrib2's `level1` and `level2` (its `src/Level.c`),
+/// with NCEP's local surfaces.
 pub fn level_desc_to_canonical(desc: &str) -> Option<(Cow<'static, str>, Option<u32>)> {
     let lower = desc.trim().to_ascii_lowercase();
 
@@ -112,6 +115,24 @@ pub fn level_desc_to_canonical(desc: &str) -> Option<(Cow<'static, str>, Option<
         "cloud ceiling" => return Some(("cloud_ceiling".into(), None)),
         "0c isotherm" => return Some(("zero_isotherm".into(), None)),
         "highest tropospheric freezing level" => return Some(("highest_freezing".into(), None)),
+        "cloud base" => return Some(("cloud_base".into(), None)),
+        "cloud top" => return Some(("cloud_top".into(), None)),
+        "level of adiabatic condensation from sfc" => {
+            return Some(("adiabatic_condensation".into(), None))
+        }
+        "top of atmosphere" => return Some(("top_of_atmosphere".into(), None)),
+        "level of free convection" => return Some(("free_convection".into(), None)),
+        "boundary layer cloud layer" => return Some(("boundary_layer_cloud".into(), None)),
+        "low cloud bottom level" => return Some(("low_cloud_bottom".into(), None)),
+        "low cloud top level" => return Some(("low_cloud_top".into(), None)),
+        "low cloud layer" => return Some(("low_cloud".into(), None)),
+        "middle cloud bottom level" => return Some(("middle_cloud_bottom".into(), None)),
+        "middle cloud top level" => return Some(("middle_cloud_top".into(), None)),
+        "middle cloud layer" => return Some(("middle_cloud".into(), None)),
+        "high cloud bottom level" => return Some(("high_cloud_bottom".into(), None)),
+        "high cloud top level" => return Some(("high_cloud_top".into(), None)),
+        "high cloud layer" => return Some(("high_cloud".into(), None)),
+        "equilibrium level" => return Some(("equilibrium".into(), None)),
         _ => {}
     }
 
@@ -148,12 +169,16 @@ pub fn level_desc_to_canonical(desc: &str) -> Option<(Cow<'static, str>, Option<
         return None;
     }
 
-    // "{N} K level" (isentropic). Use case-insensitive match on the "K".
+    // "{N} K isentropic level": surface type 107, a potential temperature.
+    if let Some(rest) = lower.strip_suffix(" k isentropic level") {
+        return Some(("iso".into(), Some(parse_nonneg_float_to_u32(rest)?)));
+    }
+
+    // "{N} K level": surface type 20, the height where the air has that
+    // temperature, such as HRRR's reflectivity at 263 K. A layer between two
+    // ("261 K level - 256 K level") does not parse as a number.
     if let Some(rest) = lower.strip_suffix(" k level") {
-        if let Some(n) = parse_nonneg_float_to_u32(rest) {
-            return Some(("iso".into(), Some(n)));
-        }
-        return None;
+        return Some(("isothermal".into(), Some(parse_nonneg_float_to_u32(rest)?)));
     }
 
     // Soil layers need both exact boundaries in their identity. The numeric
@@ -533,6 +558,25 @@ mod tests {
             ("cloud ceiling", "cloud_ceiling"),
             ("0c isotherm", "zero_isotherm"),
             ("highest tropospheric freezing level", "highest_freezing"),
+            ("cloud base", "cloud_base"),
+            ("cloud top", "cloud_top"),
+            (
+                "level of adiabatic condensation from sfc",
+                "adiabatic_condensation",
+            ),
+            ("top of atmosphere", "top_of_atmosphere"),
+            ("level of free convection", "free_convection"),
+            ("boundary layer cloud layer", "boundary_layer_cloud"),
+            ("low cloud bottom level", "low_cloud_bottom"),
+            ("low cloud top level", "low_cloud_top"),
+            ("low cloud layer", "low_cloud"),
+            ("middle cloud bottom level", "middle_cloud_bottom"),
+            ("middle cloud top level", "middle_cloud_top"),
+            ("middle cloud layer", "middle_cloud"),
+            ("high cloud bottom level", "high_cloud_bottom"),
+            ("high cloud top level", "high_cloud_top"),
+            ("high cloud layer", "high_cloud"),
+            ("equilibrium level", "equilibrium"),
         ];
         let mut identities = std::collections::HashSet::new();
         for (descriptor, expected) in cases {
@@ -617,11 +661,17 @@ mod tests {
     }
 
     #[test]
-    fn level_isentropic() {
-        assert_eq!(
-            level_desc_to_canonical("315 K level"),
-            Some(("iso".into(), Some(315)))
-        );
+    fn isentropic_and_isothermal_levels_are_told_apart() {
+        for (desc, expected) in [
+            ("315 K isentropic level", Some(("iso", 315))),
+            ("263 K level", Some(("isothermal", 263))),
+            ("263.5 K level", None),
+            ("261 K level - 256 K level", None),
+            ("300-320 K isentropic layer", None),
+        ] {
+            let expected = expected.map(|(levtype, level)| (levtype.into(), Some(level)));
+            assert_eq!(level_desc_to_canonical(desc), expected, "{desc}");
+        }
     }
 
     #[test]

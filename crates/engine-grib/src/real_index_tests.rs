@@ -24,6 +24,10 @@ fn at(time: &str) -> DateTime<Utc> {
     time.parse().unwrap()
 }
 
+fn name(file: &str) -> &str {
+    file.rsplit('/').next().unwrap()
+}
+
 /// The parse of `file` under its published name, and what it logged at INFO
 /// and above.
 fn parse(format: IndexFormat, file: &str) -> (Option<IndexResult>, Vec<serde_json::Value>) {
@@ -88,25 +92,30 @@ struct Ecmwf {
     step: u32,
     lines: usize,
     /// Lines at pressure levels, on single levels and in soil layers, of
-    /// the file's own step, a 0 h file's `10fg` not counted
-    /// ([`is_0_h_gust`]).
+    /// the file's own step.
     kept: [usize; 3],
-    /// Lines of another step, by parameter and step.
+    /// The lines left out, by parameter and step: those of another step,
+    /// and a maximum at step 0.
     left_out: &'static [(&'static str, &'static str)],
     /// The parameters whose name carries a window of hours, or the gust,
     /// whose name does where ECMWF publishes it so.
     windowed: &'static [&'static str],
 }
 
-/// The placeholders of a run's 0 h file.
-const EXTREMES_OF_3_H: &[(&str, &str)] = &[("mx2t3", "3"), ("mn2t3", "3")];
+/// The placeholders of a run's 0 h file: maxima and minima over no time,
+/// constant fields of 0 (`testdata/ecmwf-open-data/README.md`).
+const PLACEHOLDERS: &[(&str, &str)] = &[("10fg", "0"), ("mn2t3", "3"), ("mx2t3", "3")];
+/// Accumulations since the start of the run.
+const ACCUMULATED: [&str; 12] = [
+    "cp", "ewss", "nsss", "ro", "rowe", "sf", "ssr", "ssrd", "str", "strd", "tp", "ttr",
+];
 const RUN: &str = "2026-12-28T00:00:00Z";
 const SCDA_RUN: &str = "2026-04-05T06:00:00Z";
 
 #[rustfmt::skip]
 const ECMWF: &[Ecmwf] = &[
     Ecmwf { file: "ecmwf-open-data/20261228000000-0h-oper-fc.index", run: RUN, step: 0,
-        lines: 194, kept: [140, 43, 8], left_out: EXTREMES_OF_3_H, windowed: &[] },
+        lines: 194, kept: [140, 43, 8], left_out: PLACEHOLDERS, windowed: &[] },
     Ecmwf { file: "ecmwf-open-data/20261228000000-3h-oper-fc.index", run: RUN, step: 3,
         lines: 191, kept: [140, 43, 8], left_out: &[], windowed: &["10fg", "mn2t3", "mx2t3"] },
     Ecmwf { file: "ecmwf-open-data/20261228000000-6h-oper-fc.index", run: RUN, step: 6,
@@ -116,7 +125,7 @@ const ECMWF: &[Ecmwf] = &[
     Ecmwf { file: "ecmwf-open-data/20261228000000-240h-oper-fc.index", run: RUN, step: 240,
         lines: 191, kept: [140, 43, 8], left_out: &[], windowed: &["10fg", "mn2t6", "mx2t6"] },
     Ecmwf { file: "ecmwf-open-data/ifs-0p1/20261228000000-0h-oper-fc-sfc.index", run: RUN, step: 0,
-        lines: 54, kept: [0, 43, 8], left_out: EXTREMES_OF_3_H, windowed: &[] },
+        lines: 54, kept: [0, 43, 8], left_out: PLACEHOLDERS, windowed: &[] },
     Ecmwf { file: "ecmwf-open-data/ifs-0p1/20261228000000-0h-oper-fc-pl.index", run: RUN, step: 0,
         lines: 140, kept: [140, 0, 0], left_out: &[], windowed: &[] },
     Ecmwf { file: "ecmwf-open-data/ifs-0p1/20261228000000-3h-oper-fc-sfc.index", run: RUN, step: 3,
@@ -128,7 +137,7 @@ const ECMWF: &[Ecmwf] = &[
     Ecmwf { file: "ecmwf-open-data/aifs-single/20261228000000-6h-oper-fc.index", run: RUN, step: 6,
         lines: 122, kept: [97, 21, 4], left_out: &[], windowed: &[] },
     Ecmwf { file: "ecmwf-open-data/20260405060000-0h-scda-fc.index", run: SCDA_RUN, step: 0,
-        lines: 164, kept: [117, 36, 8], left_out: EXTREMES_OF_3_H, windowed: &[] },
+        lines: 164, kept: [117, 36, 8], left_out: PLACEHOLDERS, windowed: &[] },
     Ecmwf { file: "ecmwf-open-data/20260405060000-3h-scda-fc.index", run: SCDA_RUN, step: 3,
         lines: 161, kept: [117, 36, 8], left_out: &[], windowed: &["10fg", "mn2t3", "mx2t3"] },
     Ecmwf { file: "ecmwf-open-data/20261228000000-3h-wave-fc.index", run: RUN, step: 3,
@@ -136,12 +145,6 @@ const ECMWF: &[Ecmwf] = &[
     Ecmwf { file: "ecmwf-open-data/20261228000000-6h-enfo-ef.index", run: RUN, step: 6,
         lines: 354, kept: [252, 86, 16], left_out: &[], windowed: &["10fg", "mn2t3", "mx2t3"] },
 ];
-
-/// A 0 h file's `10fg` is not held to being catalogued: like the `mx2t3`
-/// beside it, it is a 224-byte placeholder of zeros, not a gust.
-fn is_0_h_gust(step: u32, param: &str) -> bool {
-    step == 0 && param == "10fg"
-}
 
 #[test]
 fn ecmwf_files_are_catalogued_at_their_step_with_every_line_of_it() {
@@ -160,11 +163,19 @@ fn ecmwf_files_are_catalogued_at_their_step_with_every_line_of_it() {
         assert_eq!(lines.len(), case.lines, "{file}");
         let text = |line: &serde_json::Value, key: &str| line[key].as_str().unwrap().to_owned();
         let own_step = case.step.to_string();
-        let (own, other): (Vec<_>, Vec<_>) = lines
-            .iter()
-            .partition(|line| line["step"] == own_step.as_str());
+        let (own, other): (Vec<_>, Vec<_>) = lines.iter().partition(|line| {
+            line["step"] == own_step.as_str() && (case.step > 0 || line["param"] != "10fg")
+        });
 
-        // What is left out is what the table names, and said once, at INFO.
+        // What is left out is what the table names, said once, at INFO, and
+        // no line of it could hold a field: a message of 224 bytes is its
+        // headers. Lines as short are kept: what has accumulated at step 0.
+        assert!(other.iter().all(|line| line["_length"] == 224), "{file}");
+        let short = own.iter().filter(|line| line["_length"] == 224);
+        for param in short.map(|line| line["param"].as_str().unwrap()) {
+            assert!(ACCUMULATED.contains(&param), "{file}: {param}");
+            assert_eq!(case.step, 0, "{file}: {param}");
+        }
         let mut left_out: Vec<_> = other
             .iter()
             .map(|line| (text(line, "param"), text(line, "step")))
@@ -181,13 +192,19 @@ fn ecmwf_files_are_catalogued_at_their_step_with_every_line_of_it() {
         for line in &log {
             assert_eq!(line["level"], "INFO", "{file}: {line}");
             let message = line["message"].as_str().unwrap();
-            assert!(message.contains("of another step"), "{file}: {message}");
+            for part in [
+                name(file),
+                "2 message(s) of another step",
+                "1 maximum",
+                "'10fg'",
+            ] {
+                assert!(message.contains(part), "{file}: {message}");
+            }
         }
 
         // Every line of the step is a message with its own bytes.
         let published: Vec<_> = own
             .iter()
-            .filter(|line| !is_0_h_gust(case.step, line["param"].as_str().unwrap()))
             .map(|line| {
                 let level = line.get("levelist").map(|l| l.as_str().unwrap());
                 (
@@ -202,7 +219,6 @@ fn ecmwf_files_are_catalogued_at_their_step_with_every_line_of_it() {
         let kept: Vec<_> = parsed
             .messages
             .iter()
-            .filter(|m| !is_0_h_gust(case.step, &m.param))
             .map(|m| {
                 (
                     m.param.clone(),
@@ -347,8 +363,7 @@ fn a_scanned_ifs_run_has_each_window_at_the_steps_that_publish_it() {
         assert_eq!(steps_with(&engine, param), [240], "{param}");
     }
     assert_eq!(steps_with(&engine, "10fg3"), [144]);
-    let gusts = steps_with(&engine, "10fg");
-    assert!(gusts.ends_with(&[3, 6, 240]), "{gusts:?}");
+    assert_eq!(steps_with(&engine, "10fg"), [3, 6, 240]);
     for param in ["2t", "tp", "z", "vsw"] {
         assert_eq!(steps_with(&engine, param), [0, 3, 6, 144, 240], "{param}");
     }
@@ -362,6 +377,7 @@ fn a_scanned_ifs_run_has_each_window_at_the_steps_that_publish_it() {
     assert_eq!(hours("mx2t3"), Some(vec![3, 6, 144]));
     assert_eq!(hours("mx2t6"), Some(vec![240]));
     assert_eq!(hours("10fg3"), Some(vec![144]));
+    assert_eq!(hours("10fg"), Some(vec![3, 6, 240]));
     assert_eq!(hours("2t"), None, "at every step");
 
     // The 3 h maximum is the 3 h file's field, not the 0 h placeholder.
@@ -392,11 +408,7 @@ fn a_scan_joins_the_surface_and_pressure_files_of_an_0p1_step() {
     let catalog = engine.catalog();
     for step in [0, 3] {
         let file = &catalog.latest_run().unwrap().steps[&Step::hours(step)];
-        let messages: Vec<_> = file
-            .messages
-            .iter()
-            .filter(|m| !is_0_h_gust(step, &m.param))
-            .collect();
+        let messages: Vec<_> = file.messages.iter().collect();
         assert_eq!(messages.len(), 140 + 43 + 8, "{step} h");
         for message in messages {
             let kind = if message.levtype == "pl" { "pl" } else { "sfc" };
@@ -456,7 +468,7 @@ struct Noaa {
 
 const GFS_RUN: &str = "2026-04-08T00:00:00Z";
 
-/// Left out of every GFS file, the analysis included.
+/// Left out of every GFS file, the analysis and the forecasts alike.
 #[rustfmt::skip]
 const GFS_LEFT_OUT: &[(&str, usize)] = &[
     ("fractional mb", 80),
@@ -468,20 +480,7 @@ const GFS_LEFT_OUT: &[(&str, usize)] = &[
     ("3000-0 m above ground", 1), ("6000-0 m above ground", 2),
     ("30-0 mb above ground", 5), ("90-0 mb above ground", 2),
     ("180-0 mb above ground", 2), ("255-0 mb above ground", 3),
-    ("low cloud layer", 1), ("middle cloud layer", 1), ("high cloud layer", 1),
 ];
-
-/// Left out of a GFS forecast besides: the cloud layers' averages and
-/// boundaries, and the fluxes at the top of the atmosphere.
-#[rustfmt::skip]
-const GFS_FORECAST_LEFT_OUT: &[(&str, usize)] = &[
-    ("low cloud layer", 1), ("middle cloud layer", 1), ("high cloud layer", 1),
-    ("low cloud bottom level", 1), ("middle cloud bottom level", 1), ("high cloud bottom level", 1),
-    ("low cloud top level", 2), ("middle cloud top level", 2), ("high cloud top level", 2),
-    ("boundary layer cloud layer", 1), ("top of atmosphere", 2),
-];
-
-const GFS_FORECAST: &[&[(&str, usize)]] = &[GFS_LEFT_OUT, GFS_FORECAST_LEFT_OUT];
 
 #[rustfmt::skip]
 const GFS_LEVELS: &[(&str, usize)] = &[
@@ -489,6 +488,10 @@ const GFS_LEVELS: &[(&str, usize)] = &[
     ("atmosphere", 3), ("atmosphere_layer", 5), ("tropopause", 7), ("max_wind", 6), ("pbl", 3),
     ("cloud_ceiling", 1), ("convective_cloud_bottom", 1), ("convective_cloud_top", 1),
     ("convective_cloud", 1), ("zero_isotherm", 2), ("highest_freezing", 2),
+    ("low_cloud", 2), ("middle_cloud", 2), ("high_cloud", 2),
+    ("low_cloud_bottom", 1), ("middle_cloud_bottom", 1), ("high_cloud_bottom", 1),
+    ("low_cloud_top", 2), ("middle_cloud_top", 2), ("high_cloud_top", 2),
+    ("boundary_layer_cloud", 1), ("top_of_atmosphere", 2),
 ];
 
 /// Left out of every HRRR file, the analysis included.
@@ -498,72 +501,77 @@ const HRRR_LEFT_OUT: &[(&str, usize)] = &[
     ("0-500 m above ground", 1), ("0-1000 m above ground", 2), ("0-3000 m above ground", 2),
     ("0-6000 m above ground", 4), ("1000-0 m above ground", 1), ("3000-0 m above ground", 1),
     ("90-0 mb above ground", 2), ("180-0 mb above ground", 3), ("255-0 mb above ground", 3),
-    ("low cloud layer", 1), ("middle cloud layer", 1), ("high cloud layer", 1),
-    ("boundary layer cloud layer", 1), ("cloud base", 2), ("cloud top", 3),
-    ("top of atmosphere", 6), ("equilibrium level", 1), ("level of free convection", 1),
-    ("level of adiabatic condensation from sfc", 1),
+];
+
+/// The named clouds and convective levels of every HRRR file.
+#[rustfmt::skip]
+const HRRR_NAMED_LEVELS: &[(&str, usize)] = &[
+    ("low_cloud", 1), ("middle_cloud", 1), ("high_cloud", 1), ("boundary_layer_cloud", 1),
+    ("cloud_base", 2), ("cloud_top", 3), ("top_of_atmosphere", 6), ("equilibrium", 1),
+    ("free_convection", 1), ("adiabatic_condensation", 1),
 ];
 
 #[rustfmt::skip]
 const NOAA: &[Noaa] = &[
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f000.idx", run: GFS_RUN, step: 0,
-        records: 696, kept: 566, left_out: &[GFS_LEFT_OUT],
+        records: 696, kept: 569, left_out: &[GFS_LEFT_OUT],
         levels: &[
             ("pl", 462), ("ml", 7), ("hag", 25), ("sfc", 31), ("msl", 2), ("sol", 12),
             ("atmosphere", 2), ("atmosphere_layer", 4), ("tropopause", 7), ("max_wind", 6),
             ("pbl", 3), ("cloud_ceiling", 1), ("zero_isotherm", 2), ("highest_freezing", 2),
+            ("low_cloud", 1), ("middle_cloud", 1), ("high_cloud", 1),
         ],
         accumulations: &[], averages: None, extrema: None },
     // Two records each of APCP and ACPCP over the same window: `0-3 hour`
     // is both the last three hours and the whole run.
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f003.idx", run: GFS_RUN, step: 3,
-        records: 743, kept: 598, left_out: GFS_FORECAST, levels: GFS_LEVELS,
+        records: 743, kept: 616, left_out: &[GFS_LEFT_OUT], levels: GFS_LEVELS,
         accumulations: &[
             ("ACPCP_acc_3h", 0, 3), ("ACPCP_acc_3h", 0, 3),
             ("APCP_acc_3h", 0, 3), ("APCP_acc_3h", 0, 3), ("WATR_acc_3h", 0, 3),
         ],
-        averages: Some((0, 3, 20)), extrema: Some((0, 3, 2)) },
+        averages: Some((0, 3, 35)), extrema: Some((0, 3, 2)) },
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f006.idx", run: GFS_RUN, step: 6,
-        records: 743, kept: 598, left_out: GFS_FORECAST, levels: GFS_LEVELS,
+        records: 743, kept: 616, left_out: &[GFS_LEFT_OUT], levels: GFS_LEVELS,
         accumulations: &[
             ("ACPCP_acc_6h", 0, 6), ("ACPCP_acc_6h", 0, 6),
             ("APCP_acc_6h", 0, 6), ("APCP_acc_6h", 0, 6), ("WATR_acc_6h", 0, 6),
         ],
-        averages: Some((0, 6, 20)), extrema: Some((0, 6, 2)) },
+        averages: Some((0, 6, 35)), extrema: Some((0, 6, 2)) },
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f009.idx", run: GFS_RUN, step: 9,
-        records: 743, kept: 598, left_out: GFS_FORECAST, levels: GFS_LEVELS,
+        records: 743, kept: 616, left_out: &[GFS_LEFT_OUT], levels: GFS_LEVELS,
         accumulations: &[
             ("ACPCP_acc_3h", 6, 9), ("ACPCP_acc_9h", 0, 9),
             ("APCP_acc_3h", 6, 9), ("APCP_acc_9h", 0, 9), ("WATR_acc_3h", 6, 9),
         ],
-        averages: Some((6, 9, 20)), extrema: Some((6, 9, 2)) },
+        averages: Some((6, 9, 35)), extrema: Some((6, 9, 2)) },
     // `0-1 day acc fcst`.
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f024.idx", run: GFS_RUN, step: 24,
-        records: 743, kept: 598, left_out: GFS_FORECAST, levels: GFS_LEVELS,
+        records: 743, kept: 616, left_out: &[GFS_LEFT_OUT], levels: GFS_LEVELS,
         accumulations: &[
             ("ACPCP_acc_24h", 0, 24), ("ACPCP_acc_6h", 18, 24),
             ("APCP_acc_24h", 0, 24), ("APCP_acc_6h", 18, 24), ("WATR_acc_6h", 18, 24),
         ],
-        averages: Some((18, 24, 20)), extrema: Some((18, 24, 2)) },
+        averages: Some((18, 24, 35)), extrema: Some((18, 24, 2)) },
     // `0-16 day acc fcst`.
     Noaa { file: "gfs/gfs.t00z.pgrb2.0p25.f384.idx", run: "2026-09-19T00:00:00Z", step: 384,
-        records: 743, kept: 598, left_out: GFS_FORECAST, levels: GFS_LEVELS,
+        records: 743, kept: 616, left_out: &[GFS_LEFT_OUT], levels: GFS_LEVELS,
         accumulations: &[
             ("ACPCP_acc_384h", 0, 384), ("ACPCP_acc_6h", 378, 384),
             ("APCP_acc_384h", 0, 384), ("APCP_acc_6h", 378, 384), ("WATR_acc_6h", 378, 384),
         ],
-        averages: Some((378, 384, 20)), extrema: Some((378, 384, 2)) },
+        averages: Some((378, 384, 35)), extrema: Some((378, 384, 2)) },
     // The analysis prints its windows as `0-0 day`: nothing was aggregated.
     Noaa { file: "hrrr/hrrr.t00z.wrfsfcf00.grib2.idx", run: "2026-12-27T00:00:00Z", step: 0,
-        records: 170, kept: 103, left_out: &[HRRR_LEFT_OUT, &[("empty window", 27)]],
+        records: 170, kept: 121, left_out: &[HRRR_LEFT_OUT, &[("empty window", 27)]],
         levels: &[
             ("pl", 29), ("hag", 14), ("sfc", 38), ("msl", 1), ("atmosphere", 8),
             ("atmosphere_layer", 3), ("cloud_ceiling", 1), ("zero_isotherm", 3),
-            ("highest_freezing", 3),
+            ("highest_freezing", 3), ("isothermal", 3), ("iso", 0),
         ],
         accumulations: &[], averages: None, extrema: None },
     Noaa { file: "hrrr/hrrr.t00z.wrfsfcf06.grib2.idx", run: "2026-12-27T00:00:00Z", step: 6,
-        records: 173, kept: 121,
+        records: 173, kept: 139,
         left_out: &[HRRR_LEFT_OUT, &[
             ("0.1 sigma level", 1), ("0.5-0.8 sigma layer", 1), ("100-1000 mb above ground", 2),
             ("1000-0 m above ground", 1), ("2000-0 m above ground", 3),
@@ -572,7 +580,7 @@ const NOAA: &[Noaa] = &[
         levels: &[
             ("pl", 29), ("hag", 18), ("sfc", 49), ("msl", 1), ("atmosphere", 9),
             ("atmosphere_layer", 4), ("cloud_ceiling", 1), ("zero_isotherm", 3),
-            ("highest_freezing", 3),
+            ("highest_freezing", 3), ("isothermal", 4), ("iso", 0),
         ],
         accumulations: &[
             ("APCP_acc_1h", 5, 6), ("APCP_acc_6h", 0, 6), ("ASNOW_acc_6h", 0, 6),
@@ -583,10 +591,10 @@ const NOAA: &[Noaa] = &[
         averages: None, extrema: Some((5, 6, 8)) },
 ];
 
-/// GFS's averages at a level the parser reads. Fifteen more, of the cloud
-/// layers and the top of the atmosphere, are left out by their level.
-const GFS_AVERAGES: &str = "ALBDO CFRZR CICEP CPRAT CRAIN CSNOW CWORK DLWRF DSWRF GFLUX LHTFL \
-                            PRATE SHTFL TCDC U-GWD UFLX ULWRF USWRF V-GWD VFLX";
+/// GFS's averages, once for each level it prints them at.
+const GFS_AVERAGES: &str = "ALBDO CFRZR CICEP CPRAT CRAIN CSNOW CWORK DLWRF DSWRF GFLUX HCDC \
+                            LCDC LHTFL MCDC PRATE PRES PRES PRES PRES PRES PRES SHTFL TCDC \
+                            TCDC TMP TMP TMP U-GWD UFLX ULWRF ULWRF USWRF USWRF V-GWD VFLX";
 
 /// One record as printed: offset, parameter, level and forecast time.
 fn records(raw: &str) -> Vec<(u64, &str, &str, &str)> {
@@ -631,7 +639,7 @@ fn noaa_files_keep_the_supported_records_and_their_windows() {
             };
             let next = records.get(i + 1).map(|r| r.0);
             assert_eq!(message.length, next.map(|next| next - offset), "{file}");
-            assert!(message.length.is_some_and(|l| l > 0), "{file}: {param}");
+            assert!(message.length != Some(0), "{file}: {param}");
             // A parameter wgrib2 has no name for is printed as its codes.
             if !param.starts_with("var ") {
                 assert!(
@@ -647,6 +655,8 @@ fn noaa_files_keep_the_supported_records_and_their_windows() {
                 assert_eq!((&*message.levtype, message.level), ("hag", number));
             } else if level.ends_with(" hybrid level") {
                 assert_eq!((&*message.levtype, message.level), ("ml", number));
+            } else if level.ends_with(" K level") {
+                assert_eq!((&*message.levtype, message.level), ("isothermal", number));
             }
         }
         assert!(messages.next().is_none(), "{file}: a message of no record");
@@ -656,7 +666,12 @@ fn noaa_files_keep_the_supported_records_and_their_windows() {
         }
         assert_eq!(left_out, expected, "{file}");
 
-        for &(levtype, count) in case.levels {
+        let hrrr = if file.starts_with("hrrr") {
+            HRRR_NAMED_LEVELS
+        } else {
+            &[]
+        };
+        for &(levtype, count) in case.levels.iter().chain(hrrr) {
             let found = parsed
                 .messages
                 .iter()
@@ -751,4 +766,33 @@ fn a_scanned_hrrr_run_has_no_window_at_its_analysis() {
     ] {
         assert_eq!(steps_with(&engine, param), expected, "{param}");
     }
+}
+
+/// Newly read levels add parameters and take none from the level it was
+/// served at: a flux at the surface stays that, beside the one at the top of
+/// the atmosphere. Isothermal levels belong to no level view.
+#[test]
+fn named_cloud_levels_are_single_levels_behind_the_surface() {
+    let engine = scan(IndexFormat::Wgrib2, &["gfs/gfs.t00z.pgrb2.0p25.f006.idx"]);
+    let catalog = engine.catalog();
+    let keys = catalog.parameter_keys(&at(GFS_RUN)).unwrap();
+    for (param, levtype) in [
+        ("LCDC", "low_cloud"),
+        ("TMP_avg_6h", "high_cloud_top"),
+        ("TCDC_avg_6h", "atmosphere"),
+        ("ULWRF_avg_6h", "sfc"),
+        ("USWRF_avg_6h", "sfc"),
+    ] {
+        assert_eq!(keys[param].levtype, levtype, "{param}");
+    }
+
+    let hrrr = parse(IndexFormat::Wgrib2, "hrrr/hrrr.t00z.wrfsfcf06.grib2.idx");
+    let messages = hrrr.0.unwrap().messages;
+    let mut isothermal = messages.iter().filter(|m| m.levtype == "isothermal");
+    assert!(isothermal.all(|m| m.level_type().is_none()));
+    let top = messages.iter().find(|m| m.levtype == "cloud_top").unwrap();
+    assert_eq!(
+        top.level_type(),
+        Some(ds_core::config::GribLevelType::Single)
+    );
 }

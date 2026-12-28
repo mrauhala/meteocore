@@ -8,7 +8,6 @@ describes.
   from [NOAA's public HRRR bucket](https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20261227/conus/hrrr.t00z.wrfsubhf01.grib2.idx).
   196 records, 49 each at 15, 30, 45 and 60 minutes, in that order; per step
   41 instants (`15 min fcst`), three accumulations and two averages over
-  15 minutes and three averages over 5. Ten records of each step are on
-  levels the parser does not know: cloud base, cloud top, top of atmosphere
-  and `5000-2000 m above ground`.
+  15 minutes and three averages over 5. One record of each step is over a
+  layer the parser does not know, `5000-2000 m above ground`.
 - **Licence:** NOAA data, a work of the US government in the public domain.
