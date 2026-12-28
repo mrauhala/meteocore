@@ -47,6 +47,8 @@ mod prewarm;
 mod publication;
 mod readahead;
 pub mod reader;
+#[cfg(test)]
+mod real_index_tests;
 mod refused;
 #[cfg(test)]
 mod refused_tests;

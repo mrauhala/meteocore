@@ -170,6 +170,21 @@ unlike GeoTIFF's one band per collection.
   compares the old full-decode probes with header probes using a real global
   ECMWF field and simulated GET latency (`--ignored --nocapture`).
 
+## Real index files
+
+`real_index_tests.rs` parses and scans index files as published, in
+`testdata/ecmwf-open-data`, `testdata/gfs` and `testdata/hrrr`: the step,
+the messages kept with their byte ranges, the lines left out and why, the
+windows, and the files that must be refused. Synthetic lines alone passed
+while real files failed: every IFS 0 h index was refused once (#1667).
+
+- A parser change keeps these tests green. Change a number only after
+  counting it in the raw file, never by copying what the parser returns.
+- A new provider, product or index feature adds a real file here, whole or
+  cut by a rule its README states, with its URL, fetch date and licence.
+- Where the parser is known to be wrong, leave the fact out with a comment
+  instead of pinning it, such as `10fg` at 0 h, a placeholder of zeros.
+
 ## Level collections
 
 - Optional `level_types = ["single", "pressure", "model"]` expands a source
