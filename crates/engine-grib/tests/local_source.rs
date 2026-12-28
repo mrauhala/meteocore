@@ -14,7 +14,7 @@ use engine_grib::GribEngine;
 fn local_config() -> GribConfig {
     GribConfig {
         level_types: None,
-        data_path: Some("../../testdata/grib-local".to_string()),
+        data_path: Some("../../testdata/grib-local".into()),
         endpoint: None,
         bucket: None,
         azure: None,
@@ -206,7 +206,7 @@ fn invalid_discovery_settings_fail_at_load() {
 
     let s3 = |prefix: &str| GribConfig {
         data_path: None,
-        endpoint: Some("https://s3.example.com".to_string()),
+        endpoint: Some("https://s3.example.com".into()),
         bucket: Some("models".to_string()),
         prefix_pattern: Some(prefix.to_string()),
         ..local_config()

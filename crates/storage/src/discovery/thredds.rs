@@ -69,6 +69,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use object_store::path::Path as ObjectPath;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -428,7 +429,6 @@ struct WalkStats {
 }
 
 /// The catalogs from the root down to the directories checked.
-#[derive(Debug)]
 struct Walk {
     label: String,
     root: Url,
@@ -447,6 +447,16 @@ struct Walk {
     /// Whether a catalog listing a planned file's name at another key was
     /// reported (once).
     warned_elsewhere: bool,
+}
+
+/// The root catalog without the credentials its URL may carry (#1609).
+impl std::fmt::Debug for Walk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Walk")
+            .field("label", &self.label)
+            .field("root", &redact::url(self.root.as_str()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Walk {
@@ -551,19 +561,20 @@ impl Walk {
                 .map(|_| Err(DataServerError::Storage(why.clone())))
                 .collect()
         };
+        let shown = redact::url(url.as_str());
         let kind = self.service.service_type();
         let Some(base) = catalog.service_base(self.service) else {
             return fail(format!(
-                "catalog {url} names no {kind} service: its files cannot be read through one"
+                "catalog {shown} names no {kind} service: its files cannot be read through one"
             ));
         };
         let base = match url.join(base) {
             Ok(base) => base,
-            Err(e) => return fail(format!("catalog {url}: {kind} base `{base}`: {e}")),
+            Err(e) => return fail(format!("catalog {shown}: {kind} base `{base}`: {e}")),
         };
         if base.origin() != self.files {
             return fail(format!(
-                "catalog {url} serves its files from {}, not from data_path's {}",
+                "catalog {shown} serves its files from {}, not from data_path's {}",
                 base.origin().ascii_serialization(),
                 self.files.ascii_serialization()
             ));
@@ -602,7 +613,7 @@ impl Walk {
             if let Some((key, found)) = elsewhere {
                 self.warned_elsewhere = true;
                 tracing::warn!(
-                    "[{}] catalog {url} lists `{found}`, not `{key}`: does data_path name \
+                    "[{}] catalog {shown} lists `{found}`, not `{key}`: does data_path name \
                      the {} directory of catalog_url?",
                     self.label,
                     self.service.service_type()
@@ -679,7 +690,8 @@ impl Walk {
             )?;
             stats.fetched += dirs.len();
             for ((dir, url), body) in dirs.iter().zip(&urls).zip(bodies) {
-                tracing::debug!("[{}] read catalog {url}", self.label);
+                let shown = redact::url(url.as_str());
+                tracing::debug!("[{}] read catalog {shown}", self.label);
                 let waiting: Vec<String> = cursor
                     .iter()
                     .filter(|(_, at)| *at == dir)
@@ -692,7 +704,7 @@ impl Walk {
                         if !dir.is_empty() {
                             self.forget(dir);
                         }
-                        let why = format!("catalog {url}: {e}");
+                        let why = format!("catalog {shown}: {e}");
                         for target in waiting {
                             cursor.remove(&target);
                             fail(&mut answers, &targets[&target], &why);
@@ -775,23 +787,24 @@ impl CatalogProber {
     ) -> Result<Self, DataServerError> {
         let invalid =
             |why: String| DataServerError::Config(format!("[{}] catalog_url: {why}", spec.label));
-        let root = Url::parse(catalog_url).map_err(|e| invalid(format!("`{catalog_url}`: {e}")))?;
+        let shown = redact::url(catalog_url);
+        let root = Url::parse(catalog_url).map_err(|e| invalid(format!("`{shown}`: {e}")))?;
         if !matches!(root.scheme(), "http" | "https") || root.host_str().is_none() {
-            return Err(invalid(format!("`{catalog_url}` is not an http(s) URL")));
+            return Err(invalid(format!("`{shown}` is not an http(s) URL")));
         }
         if root.query().is_some() || root.fragment().is_some() {
             return Err(invalid(format!(
-                "`{catalog_url}` has a query or fragment; name the catalog.xml itself"
+                "`{shown}` has a query or fragment; name the catalog.xml itself"
             )));
         }
         let path = decoded_path(&root);
         if !path.ends_with(".xml") {
             return Err(invalid(format!(
-                "`{catalog_url}` is not a catalog's .xml (the .html page is for browsers)"
+                "`{shown}` is not a catalog's .xml (the .html page is for browsers)"
             )));
         }
         let files = Url::parse(files_url)
-            .map_err(|e| invalid(format!("data_path `{files_url}`: {e}")))?
+            .map_err(|e| invalid(format!("data_path `{}`: {e}", redact::url(files_url))))?
             .origin();
         let root_dir = match path.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/"),

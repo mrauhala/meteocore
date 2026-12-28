@@ -403,13 +403,25 @@ pending a privacy decision (#995).
   logged, or put in an error, through `ds_core::redact::url`: scheme, host,
   port and path, never userinfo or query. A reqwest error names its URL, so
   log it `.without_url()`.
-- A struct holding a secret has a hand-written `Debug` that destructures
-  `Self` exhaustively (`ServerSettings`, `PostgisConfig`, `Wis2Config`,
+- A setting that takes a URL is a `ds_core::redact::SourceUrl`: it reads as
+  the `str` it holds and its `Debug` is redacted, so its struct derives
+  `Debug`. It has no `Display`, so a message must choose `redact::url`.
+- A struct holding a password, token or DSN has a hand-written `Debug` that
+  destructures `Self` exhaustively (`ServerSettings`, `McpConfig`,
+  `PostgisConfig`, `Wis2Config`, `ds_wis2::SubscriberOptions`,
   `engine_postgis::PostgisEngineConfig`, whose DSN goes through
   `redact_db_url`): a new field does not compile until it is shown or
-  redacted. The engine source tables (`GribConfig`, `CollectionConfig`, …)
-  still derive it and print their URLs as written: never log one with
-  `{:?}`.
+  redacted. A field naming a variable (`token_env`) shows only what can be
+  one.
+- `ds_core`'s `config/redaction_tests.rs` plants a secret in every string
+  field serde knows of `ServerConfig` and fails on one its `Debug` prints. A
+  new string setting is a `SourceUrl` or goes on the test's list of plain
+  text.
+- A TOML error is shown by `redact::toml_error`: file, line, column, table
+  and key, never the line. toml's own `Display` quotes it.
+- An error that may name URLs, as object_store's does, is shown through
+  `redact::text`. `ds_storage` does so where it turns one into a
+  `StorageError`, and ds-wis2 names a notification's link by `redact::url`.
 
 ## Render admission and deadlines
 

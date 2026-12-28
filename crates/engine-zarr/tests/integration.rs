@@ -313,7 +313,7 @@ fn area_query_caps_variables_per_request() {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     write_grid_store(dir.path(), &[52.0, 51.0], &[10.0, 11.0], &refs);
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("many", &cfg).unwrap();
@@ -344,7 +344,7 @@ fn area_query_budgets_the_native_read() {
     let lons: Vec<f64> = (0..1100).map(|i| -100.0 + i as f64 * 0.1).collect();
     write_grid_store(dir.path(), &lats, &lons, &["t"]);
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("fine", &cfg).unwrap();
@@ -377,7 +377,7 @@ fn area_query_wider_than_256_cells_answers_at_native_resolution() {
     let lons: Vec<f64> = (0..600).map(|i| 0.0625 + i as f64 * 0.125).collect();
     write_grid_store(dir.path(), &lats, &lons, &["t"]);
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("wide", &cfg).unwrap();
@@ -438,7 +438,7 @@ fn zstd_v3_store_opens_and_decodes_through_the_engine() {
     std::fs::write(array.join("c/0/0/0"), compressor.compress(&raw).unwrap()).unwrap();
 
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("zstd", &cfg).expect("open a zstd store");
@@ -476,7 +476,7 @@ fn area_query_across_the_antimeridian_reads_both_sides() {
     let dir = tempfile::tempdir().unwrap();
     write_seam_store(dir.path());
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("seam", &cfg).unwrap();
@@ -528,7 +528,7 @@ fn forecast_uses_latest_run_with_lead_as_time() {
     let dir = tempfile::tempdir().unwrap();
     write_forecast_store(dir.path());
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         path: None,
@@ -601,7 +601,7 @@ fn forecast_runs_are_instances_and_selectable() {
     let dir = tempfile::tempdir().unwrap();
     write_forecast_store(dir.path());
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let e = ZarrEngine::new("fc", &cfg).unwrap();
@@ -788,7 +788,7 @@ fn forecast_runs_are_instances_and_selectable() {
 
 fn config(parameters: Option<Vec<String>>) -> ZarrConfig {
     ZarrConfig {
-        data_path: Some(fixture_dir().to_string_lossy().into_owned()),
+        data_path: Some(fixture_dir().to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         path: None,
@@ -1489,7 +1489,7 @@ fn area_reports_a_single_step_on_a_t_axis() {
     let dir = tempfile::tempdir().unwrap();
     write_grid_store(dir.path(), &[52.0, 51.0], &[10.0, 11.0], &["t"]);
     let cfg = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         ..config(None)
     };
     let one = ZarrEngine::new("one-step", &cfg).unwrap();

@@ -2,8 +2,12 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use crate::redact::SourceUrl;
+
 mod cache_size;
 mod period;
+#[cfg(test)]
+mod redaction_tests;
 mod station_grid;
 mod where_clause;
 pub use cache_size::{resolve as resolve_cache_size, CacheSize};
@@ -521,6 +525,13 @@ where
     Ok(Option::<String>::deserialize(d)?.map(|s| s.trim().to_string()))
 }
 
+/// [`de_trimmed_opt_string`] for a URL.
+fn de_trimmed_opt_url<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SourceUrl>, D::Error> {
+    Ok(de_trimmed_opt_string(d)?.map(SourceUrl::from))
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CollectionConfig {
     pub id: String,
@@ -544,7 +555,7 @@ pub struct CollectionConfig {
     /// Path or URL to the data source. Required for csv/geojson engines.
     /// Optional for geotiff when endpoint+bucket are specified in [geotiff].
     #[serde(default)]
-    pub data_path: Option<String>,
+    pub data_path: Option<SourceUrl>,
     #[serde(default = "default_apis")]
     pub apis: Vec<String>,
     #[serde(default = "default_engine_type")]
@@ -802,7 +813,7 @@ pub struct NowcastConfig {
 /// resolvable token is a load error rather than an open endpoint — the
 /// opposite default would let a typo publish an unauthenticated tool surface
 /// that can read every collection.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct McpConfig {
     /// Serve `/mcp` at all. Off unless explicitly set.
     #[serde(default)]
@@ -829,6 +840,25 @@ pub struct McpConfig {
     /// the derived default is what most deployments should use.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+}
+
+/// Prints `token_env` only when it names a variable, never a token (#1609).
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            enabled,
+            token_env,
+            rate_limit_per_min,
+            allowed_hosts,
+        } = self;
+        f.debug_struct("McpConfig")
+            .field("enabled", enabled)
+            .field("token_env", &shown_env_var(token_env))
+            .field("rate_limit_per_min", rate_limit_per_min)
+            .field("allowed_hosts", allowed_hosts)
+            .finish()
+    }
 }
 
 fn default_mcp_token_env() -> String {
@@ -1002,8 +1032,8 @@ pub struct LicenseConfig {
     /// load (like `title`) so the raw field is always clean.
     ///
     /// [`resolved_url`]: Self::resolved_url
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub url: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub url: Option<SourceUrl>,
     /// Media type of the document at `url` (`type` in TOML): the license
     /// link's `type`, which every OGC API link carries (EDR 1.2
     /// `/req/core/rc-collection-info-links` B). Absent, it is `text/html`,
@@ -1026,7 +1056,7 @@ impl LicenseConfig {
     pub fn resolved_url(&self) -> Option<String> {
         if let Some(url) = &self.url {
             // Already trimmed at load by `de_trimmed_opt_string`.
-            return Some(url.clone());
+            return Some(url.to_string());
         }
         // SPDX ids are short tokens of [A-Za-z0-9.+-] (e.g. "CC-BY-4.0",
         // "Apache-2.0"). Only synthesize for that shape so a free-text title
@@ -1837,17 +1867,17 @@ pub struct GeoTiffConfig {
 
     /// STAC API items endpoint URL. Mutually exclusive with `data_path` and
     /// `endpoint+bucket`. E.g. `"https://api.example.com/collections/radar/items"`
-    pub stac_url: Option<String>,
+    pub stac_url: Option<SourceUrl>,
     /// Asset key to extract from STAC items. Default: "data".
     #[serde(default = "default_stac_asset_key")]
     pub stac_asset_key: String,
     /// Required SSRF protection: list of allowed URL prefixes for asset URLs.
     /// E.g. `["https://thredds.met.no/"]`. Required when `stac_url` is set.
-    pub stac_asset_allowlist: Option<Vec<String>>,
+    pub stac_asset_allowlist: Option<Vec<SourceUrl>>,
 
     /// S3-compatible endpoint URL. When set with `bucket`, replaces `data_path`
     /// for remote access. E.g. `"https://s3.waw3-1.cloudferro.com"`
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket name. Required when `endpoint` is set.
     pub bucket: Option<String>,
     /// Object prefix pattern, optionally with strftime date templates.
@@ -1982,8 +2012,8 @@ pub struct BufrConfig {
     /// Directory or object-store prefix of BUFR files (`*.bufr`, `*.bufr4`,
     /// `*.bin`, `*.b`), re-listed every `poll_interval_secs`; only files not
     /// seen before are fetched. Mutually exclusive with `wis2`.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub data_path: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub data_path: Option<SourceUrl>,
     /// WIS2 subscription (typically
     /// `cache/a/wis2/<centre-id>/data/core/weather/surface-based-observations/synop`).
     /// Mutually exclusive with `data_path`. Only this mode snapshots its
@@ -2180,12 +2210,12 @@ pub struct SatelliteConfig {
     pub provider: String,
     /// Local directory holding the files (listed recursively). Mutually
     /// exclusive with `endpoint` + `bucket`.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub data_path: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub data_path: Option<SourceUrl>,
     /// S3 endpoint of a public bucket, e.g.
     /// `"https://s3.us-east-1.amazonaws.com"` (requests are unsigned).
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub endpoint: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket, e.g. `"noaa-goes19"`.
     #[serde(default, deserialize_with = "de_trimmed_opt_string")]
     pub bucket: Option<String>,
@@ -2690,8 +2720,8 @@ pub struct NetcdfConfig {
     /// (`prefix_pattern`, `filename_template`, `run_hours`, `leads`,
     /// `time_window`) and read in place by HTTP range, as MEPS on
     /// thredds.met.no's fileServer, which cannot be listed.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub data_path: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub data_path: Option<SourceUrl>,
     /// The files' names, as a strftime template with `{run}` for the run
     /// hour and `{lead}` for a two-digit lead, as MET Norway's
     /// `meps_sfc_{lead}_%Y%m%dT{run}Z.nc` (`ds_storage::discovery`'s
@@ -2776,8 +2806,8 @@ pub struct NetcdfConfig {
     /// required as without it; the settling rules are the same. Each file
     /// listed is HEADed once for its exact size, which a catalog rounds.
     /// Default: none, HEAD probing.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub catalog_url: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub catalog_url: Option<SourceUrl>,
     /// Remote only: how the files are read (#1264). `"http"` (the default):
     /// in place by HTTP range from a file server, `data_path` being its
     /// directory (`…/thredds/fileServer/…`). `"opendap"`: through OPeNDAP
@@ -3097,8 +3127,8 @@ pub const CAP_WIS2_MIN_POLL_INTERVAL_SECS: u64 = 5;
 /// them); only ever overridden for a private broker.
 pub const DEFAULT_WIS2_USERNAME: &str = "everyone";
 
-fn default_wis2_broker() -> String {
-    DEFAULT_WIS2_BROKER.to_string()
+fn default_wis2_broker() -> SourceUrl {
+    DEFAULT_WIS2_BROKER.into()
 }
 
 fn default_wis2_username() -> String {
@@ -3141,7 +3171,7 @@ fn default_wis2_degrade_after_secs() -> u64 {
 pub struct Wis2Config {
     /// Broker URL, `mqtts://host[:port]` (TLS, default) or `mqtt://host[:port]`.
     #[serde(default = "default_wis2_broker")]
-    pub broker: String,
+    pub broker: SourceUrl,
     /// MQTT username (default `everyone`).
     #[serde(default = "default_wis2_username")]
     pub username: String,
@@ -3178,7 +3208,7 @@ pub struct Wis2Config {
     /// recommended for `origin/` subscriptions, whose canonical links point at
     /// arbitrary producer servers rather than the Global Caches.
     #[serde(default)]
-    pub download_allowlist: Vec<String>,
+    pub download_allowlist: Vec<SourceUrl>,
     /// Cap on a single downloaded (or inline-decoded) payload in bytes
     /// (default 8 MiB).
     #[serde(default = "default_wis2_max_download_bytes")]
@@ -3232,7 +3262,7 @@ impl std::fmt::Debug for Wis2Config {
             warmup,
         } = self;
         f.debug_struct("Wis2Config")
-            .field("broker", &crate::redact::url(broker))
+            .field("broker", broker)
             .field("username", username)
             .field(
                 "password",
@@ -3241,7 +3271,7 @@ impl std::fmt::Debug for Wis2Config {
                     _ => &REDACTED,
                 },
             )
-            .field("password_env", password_env)
+            .field("password_env", &password_env.as_deref().map(shown_env_var))
             .field("topics", topics)
             .field("client_id_prefix", client_id_prefix)
             .field("session_expiry_secs", session_expiry_secs)
@@ -3325,7 +3355,7 @@ pub fn validate_wis2(
     if cfg.broker_parts().is_none() {
         return Err(Config(format!(
             "Collection '{id}': [{section}].broker must be mqtts://host[:port] or mqtt://host[:port] (got '{}')",
-            cfg.broker
+            crate::redact::url(&cfg.broker)
         )));
     }
     if cfg.username.trim().is_empty() {
@@ -3336,7 +3366,8 @@ pub fn validate_wis2(
     if let Some(env) = &cfg.password_env {
         if !is_valid_env_var_name(env) {
             return Err(Config(format!(
-                "Collection '{id}': [{section}].password_env '{env}' is not a valid environment variable name"
+                "Collection '{id}': [{section}].password_env is not a valid environment variable name; \
+                 it names the variable, never the password itself"
             )));
         }
     }
@@ -3389,7 +3420,8 @@ pub fn validate_wis2(
     for entry in &cfg.download_allowlist {
         if !entry.starts_with("https://") || !entry.ends_with('/') {
             return Err(Config(format!(
-                "Collection '{id}': [{section}].download_allowlist entry '{entry}' must be an https:// URL prefix ending with '/'"
+                "Collection '{id}': [{section}].download_allowlist entry '{}' must be an https:// URL prefix ending with '/'",
+                crate::redact::url(entry)
             )));
         }
     }
@@ -3430,12 +3462,12 @@ pub fn validate_wis2(
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CapConfig {
     /// Local directory of CAP `.xml` files. Mutually exclusive with `feed_url`.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub data_path: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub data_path: Option<SourceUrl>,
     /// Atom/RSS feed URL whose entries link to individual CAP documents.
     /// Mutually exclusive with `data_path`; must be `http(s)`.
-    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
-    pub feed_url: Option<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub feed_url: Option<SourceUrl>,
     /// Poll interval in seconds for re-scanning the directory / re-fetching the
     /// feed. Default: 300.
     #[serde(default = "default_cap_poll_interval")]
@@ -3485,7 +3517,7 @@ pub struct CapConfig {
     /// `https://cdn/cap/` must not also admit `https://cdn/cap-staging/`. Empty
     /// (default) ⇒ entry links must share the feed's origin.
     #[serde(default)]
-    pub feed_allowlist: Vec<String>,
+    pub feed_allowlist: Vec<SourceUrl>,
     /// Third source mode: a WIS2 Global Broker subscription (mutually
     /// exclusive with `data_path` / `feed_url`). Alerts are pushed as
     /// notifications, accumulated in memory, superseded/cancelled per CAP
@@ -3612,7 +3644,7 @@ pub struct OdimConfig {
     /// `http(s)://` URL selects an HTTP(S) object store (COMP only — the
     /// directory must be WebDAV/`PROPFIND`-listable; a plain Apache/nginx
     /// autoindex is not), and any other value is a local directory.
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket name. Required when `endpoint` is set.
     pub bucket: Option<String>,
     /// Object key prefix, optionally carrying strftime templates
@@ -3780,10 +3812,10 @@ pub struct AzureSourceConfig {
     /// URL a GET of which answers a SAS token for the container, as
     /// `{"token": "…", "msft:expiry": "…"}`, e.g.
     /// "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf".
-    pub token_url: String,
+    pub token_url: SourceUrl,
     /// Blob service URL. Default: `https://{account}.blob.core.windows.net`.
     /// Set it for a sovereign cloud or an emulator.
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
 }
 
 impl AzureSourceConfig {
@@ -3833,7 +3865,7 @@ impl AzureSourceConfig {
 #[serde(deny_unknown_fields)]
 pub struct GribFallbackConfig {
     /// S3-compatible endpoint URL.
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket name.
     pub bucket: Option<String>,
     /// Azure Blob container, `[grib.fallback.azure]`.
@@ -3905,9 +3937,9 @@ pub struct GribConfig {
     /// templating does not apply (it is used, if present, as a literal
     /// sub-prefix; default = the directory root). A remote URL
     /// (`s3://`/`http(s)://`) is also accepted here as a fixed-prefix source.
-    pub data_path: Option<String>,
+    pub data_path: Option<SourceUrl>,
     /// S3-compatible endpoint URL, e.g. "https://s3.amazonaws.com"
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket name. Required when endpoint is set.
     pub bucket: Option<String>,
     /// Azure Blob container, `[grib.azure]` (#1560), in place of
@@ -4002,7 +4034,7 @@ impl GribConfig {
     ) -> Self {
         GribConfig {
             level_types: None,
-            data_path: Some(data_path),
+            data_path: Some(data_path.into()),
             endpoint: None,
             bucket: None,
             azure: None,
@@ -4085,10 +4117,10 @@ pub struct ZarrConfig {
     /// Local path to the Zarr store root directory (the `.zarr` directory), or
     /// an `s3://` / `http(s)://` URL. Mutually exclusive with the S3
     /// `endpoint`/`bucket` source.
-    pub data_path: Option<String>,
+    pub data_path: Option<SourceUrl>,
     /// S3-compatible endpoint URL, e.g. "https://s3.eu-central-1.amazonaws.com".
     /// Required together with `bucket`.
-    pub endpoint: Option<String>,
+    pub endpoint: Option<SourceUrl>,
     /// S3 bucket name. Required when `endpoint` is set.
     pub bucket: Option<String>,
     /// Path of the Zarr store within the bucket (S3 source), e.g.
@@ -4130,7 +4162,7 @@ impl ZarrConfig {
     /// exposed, default poll/cache.
     pub fn auto_local(data_path: String) -> Self {
         ZarrConfig {
-            data_path: Some(data_path),
+            data_path: Some(data_path.into()),
             endpoint: None,
             bucket: None,
             path: None,
@@ -4257,13 +4289,7 @@ impl std::fmt::Debug for PostgisConfig {
             map,
         } = self;
         f.debug_struct("PostgisConfig")
-            .field(
-                "dsn_env",
-                &match is_valid_env_var_name(dsn_env) {
-                    true => dsn_env.as_str(),
-                    false => REDACTED,
-                },
-            )
+            .field("dsn_env", &shown_env_var(dsn_env))
             .field("pool_size", pool_size)
             .field("pool_label", pool_label)
             .field("metadata_refresh_secs", metadata_refresh_secs)
@@ -4990,6 +5016,15 @@ fn validate_stations_where_clause(id: &str, w: &str) -> Result<(), crate::error:
     })
 }
 
+/// An environment variable's name as `Debug` shows it: not when it cannot be
+/// one, as a secret pasted in its place.
+fn shown_env_var(name: &str) -> &str {
+    match is_valid_env_var_name(name) {
+        true => name,
+        false => REDACTED,
+    }
+}
+
 fn is_valid_env_var_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| match (i, b) {
@@ -5270,7 +5305,10 @@ impl ServerConfig {
             crate::error::DataServerError::Config(format!("Failed to read {path}: {e}"))
         })?;
         let mut config: Self = toml::from_str(&content).map_err(|e| {
-            crate::error::DataServerError::Config(format!("Failed to parse config: {e}"))
+            crate::error::DataServerError::Config(format!(
+                "Failed to parse config {path}: {}",
+                crate::redact::toml_error(&content, &e)
+            ))
         })?;
 
         let mut warnings = config.security_warnings();
@@ -5341,9 +5379,13 @@ impl ServerConfig {
                 crate::error::DataServerError::Config(format!("Failed to read {filename}: {e}"))
             })?;
 
-            let raw: toml::Table = toml::from_str(&content).map_err(|e| {
-                crate::error::DataServerError::Config(format!("Failed to parse {filename}: {e}"))
-            })?;
+            let invalid = |e: toml::de::Error| {
+                crate::error::DataServerError::Config(format!(
+                    "Failed to parse {filename}: {}",
+                    crate::redact::toml_error(&content, &e)
+                ))
+            };
+            let raw: toml::Table = toml::from_str(&content).map_err(invalid)?;
             // style_bundles and colormaps must live in config.toml; serde
             // silently drops them on CollectionConfig, which makes the later
             // "not defined" / "unknown colormap" error confusing.
@@ -5389,9 +5431,8 @@ impl ServerConfig {
                      files — set it in the top-level config.toml's [discovery]"
                 )));
             }
-            let collection: CollectionConfig = raw.try_into().map_err(|e| {
-                crate::error::DataServerError::Config(format!("Failed to parse {filename}: {e}"))
-            })?;
+            // From the text, not `raw`: its errors know their line.
+            let collection: CollectionConfig = toml::from_str(&content).map_err(invalid)?;
 
             // Warn if filename stem differs from collection id
             let stem = file_path.file_stem().unwrap_or_default().to_string_lossy();
@@ -5454,9 +5495,11 @@ impl ServerConfig {
         // downstream would notice.
         if let Some(mcp) = &self.mcp {
             if mcp.enabled {
-                if mcp.token_env.trim().is_empty() {
+                if !is_valid_env_var_name(&mcp.token_env) {
                     return Err(crate::error::DataServerError::Config(
-                        "[mcp] token_env must name an environment variable".into(),
+                        "[mcp] token_env must name an environment variable, never hold the \
+                         token itself"
+                            .into(),
                     ));
                 }
                 match std::env::var(&mcp.token_env) {
@@ -6194,8 +6237,9 @@ impl ServerConfig {
                     // letting a feed reach adjacent paths on a trusted host.
                     if !prefix.ends_with('/') {
                         return Err(crate::error::DataServerError::Config(format!(
-                            "Collection '{id}': cap 'feed_allowlist' entry '{prefix}' must end \
-                             with '/' (a path prefix) to avoid unintended prefix widening"
+                            "Collection '{id}': cap 'feed_allowlist' entry '{}' must end \
+                             with '/' (a path prefix) to avoid unintended prefix widening",
+                            crate::redact::url(prefix)
                         )));
                     }
                 }
@@ -10661,6 +10705,71 @@ time_col = "time"
         assert!(public.contains("password: \"everyone\""), "{public}");
         let unset = format!("{:?}", ServerConfig::default_for_auto());
         assert!(unset.contains("admin_token: None"), "{unset}");
+    }
+
+    /// A file that does not parse is named with the line and key at fault,
+    /// never with the line itself, which can hold a secret (#1609).
+    #[test]
+    fn a_parse_error_names_file_line_and_key_without_the_value() {
+        let tmp = TempDir::new().unwrap();
+        let main = "[server]\nhost = \"127.0.0.1\"\nport = 8000\n";
+        let load = |toml: &str| {
+            let path = write_config(tmp.path(), "config.toml", toml);
+            let error = ServerConfig::from_file(path.to_str().unwrap()).unwrap_err();
+            error.to_string()
+        };
+        let error = load(&format!("{main}admin_token = s3cret\n"));
+        assert!(error.contains("config.toml: line 4, column "), "{error}");
+        assert!(error.contains("`admin_token` in [server]"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+
+        let dir = tmp.path().join("collections.d");
+        std::fs::create_dir(&dir).unwrap();
+        let main = format!("{main}collections_dir = \"collections.d\"\n");
+        let head = "id = \"a\"\ntitle = \"t\"\ndescription = \"d\"\n";
+        for (rest, place) in [
+            (
+                "data_path = \"https://u:s3cret@h.example/x?sig=s3cret",
+                "`data_path`",
+            ),
+            (
+                "[grib]\nmax_runs = \"https://u:s3cret@h.example/x?sig=s3cret\"",
+                "line 5, column 12, `max_runs` in [grib]: invalid type",
+            ),
+            (
+                "[cap.wis2]\npassword = [\"s3cret\"]",
+                "`password` in [cap.wis2]: invalid type",
+            ),
+        ] {
+            write_config(&dir, "a.toml", &format!("{head}{rest}\n"));
+            let error = load(&main);
+            assert!(error.contains("a.toml: line "), "{error}");
+            assert!(error.contains(place), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+    }
+
+    /// `token_env` and `password_env` holding the secret itself are refused
+    /// without echoing it.
+    #[test]
+    fn a_secret_in_place_of_a_variable_name_is_not_in_the_error() {
+        let wis2 = Wis2Config {
+            password_env: Some("s3cret-token".into()),
+            topics: vec!["cache/a".into()],
+            ..Wis2Config::default()
+        };
+        let error = validate_wis2("a", "cap.wis2", &wis2)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("password_env"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+        let config: ServerConfig = toml::from_str(
+            "[server]\nhost = \"h\"\nport = 1\n[mcp]\nenabled = true\ntoken_env = \"s3cret-token\"\n",
+        )
+        .unwrap();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("token_env"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
     }
 
     /// A `dsn_env` holding a connection string is refused without echoing it.

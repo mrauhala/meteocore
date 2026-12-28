@@ -41,7 +41,7 @@ fn engine(stalled: &Arc<StalledBody>) -> Arc<SatelliteEngine> {
     let dir = tempfile::tempdir().unwrap();
     let config = SatelliteConfig {
         provider: "goes-r".into(),
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         time_window: None,

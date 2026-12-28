@@ -7,7 +7,7 @@ use ds_core::map_engine::{MapEngine, OutputCrs};
 fn engine() -> ZarrEngine {
     let config = ZarrConfig {
         data_path: Some(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/zarr-era5-t2m").to_string(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/zarr-era5-t2m").into(),
         ),
         endpoint: None,
         bucket: None,

@@ -17,6 +17,7 @@ use quick_xml::{Reader, XmlVersion};
 use url::Url;
 
 use ds_core::error::DataServerError;
+use ds_core::redact::SourceUrl;
 use ds_core::temp_files;
 use ds_storage::bytes::Bytes;
 use ds_storage::object_store::path::Path as ObjectPath;
@@ -68,7 +69,7 @@ pub enum Source {
         feed_url: String,
         /// SSRF allowlist of extra URL prefixes (the feed's own origin is always
         /// allowed); see [`CapConfig::feed_allowlist`](ds_core::config::CapConfig).
-        allowlist: Vec<String>,
+        allowlist: Vec<SourceUrl>,
     },
     /// WIS2 Global Broker subscription: alerts pushed as notifications and
     /// accumulated in memory (see [`crate::wis2`]). `load()` is a snapshot of
@@ -86,7 +87,7 @@ impl Source {
         collection_id: &str,
         data_path: Option<&str>,
         feed_url: Option<&str>,
-        feed_allowlist: &[String],
+        feed_allowlist: &[SourceUrl],
     ) -> Result<Self, DataServerError> {
         match (data_path, feed_url) {
             (Some(path), None) => {
@@ -203,7 +204,7 @@ fn load_feed(
     index_store: &DataStore,
     index_path: &ObjectPath,
     feed_url: &str,
-    allowlist: &[String],
+    allowlist: &[SourceUrl],
     cache: &Mutex<DocumentCache>,
 ) -> Result<SourceLoad, DataServerError> {
     // Both index and document fetches use ds-storage's no-redirect HTTP
@@ -543,8 +544,8 @@ fn origin_of(u: &Url) -> String {
 /// origin (compared as origin strings, never a prefix — `https://feed` must not
 /// admit `https://feed.evil.com`) or starts with a configured allowlist prefix
 /// (the operator's explicit opt-in, mirroring STAC's allowlist semantics).
-fn is_allowed_entry(u: &Url, feed_origin: &str, allowlist: &[String]) -> bool {
-    origin_of(u) == feed_origin || allowlist.iter().any(|p| u.as_str().starts_with(p))
+fn is_allowed_entry(u: &Url, feed_origin: &str, allowlist: &[SourceUrl]) -> bool {
+    origin_of(u) == feed_origin || allowlist.iter().any(|p| u.as_str().starts_with(p.as_str()))
 }
 
 /// Extract candidate CAP-document links from an Atom/RSS feed index.
@@ -895,7 +896,7 @@ mod tests {
     #[test]
     fn ssrf_filter_allows_feed_origin_and_allowlist_only() {
         let feed_origin = "https://feeds.example.org";
-        let allow = vec!["https://cdn.example.net/cap/".to_string()];
+        let allow = ["https://cdn.example.net/cap/".into()];
         let chk = |u: &str| is_allowed_entry(&Url::parse(u).unwrap(), feed_origin, &allow);
         // Same origin as the feed → allowed.
         assert!(chk("https://feeds.example.org/alerts/1.xml"));

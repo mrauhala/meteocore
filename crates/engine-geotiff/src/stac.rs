@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ds_core::error::DataServerError;
-use ds_core::redact;
+use ds_core::redact::{self, SourceUrl};
 use url::Url;
 
 use crate::reader;
@@ -64,7 +64,7 @@ impl Default for BodyLimits {
 #[derive(Debug, Clone)]
 pub struct StacItem {
     pub datetime: DateTime<Utc>,
-    pub asset_url: String,
+    pub asset_url: SourceUrl,
     pub file_size: Option<u64>,
     pub item_id: String,
     pub bbox: Option<[f64; 4]>,
@@ -92,7 +92,6 @@ impl Default for ListingLimits {
 /// How far a listing has read: where it starts, or where a request's
 /// deadline stopped it ([`StacListing::Paused`]) and a later request goes on
 /// (#1418). The page and time caps count over all of its requests.
-#[derive(Debug)]
 pub struct ListingProgress {
     /// The items read so far, in the host's order.
     items: Vec<StacItem>,
@@ -102,6 +101,18 @@ pub struct ListingProgress {
     pages: u32,
     /// The time spent listing so far, not counting the time between requests.
     spent: Duration,
+}
+
+/// The next page without the token its URL may carry (#1609).
+impl std::fmt::Debug for ListingProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListingProgress")
+            .field("items", &self.items.len())
+            .field("next", &redact::url(self.next.as_str()))
+            .field("pages", &self.pages)
+            .field("spent", &self.spent)
+            .finish()
+    }
 }
 
 impl ListingProgress {
@@ -114,7 +125,7 @@ impl ListingProgress {
     pub(crate) fn for_test(items: usize) -> Self {
         let item = StacItem {
             datetime: DateTime::UNIX_EPOCH,
-            asset_url: String::new(),
+            asset_url: SourceUrl::default(),
             file_size: None,
             item_id: String::new(),
             bbox: None,
@@ -231,7 +242,6 @@ pub struct StacExtent {
 /// Uses an async reqwest::Client internally, bridged to sync via `block_in_place`.
 /// This avoids the "cannot drop runtime in async context" panic that occurs with
 /// `reqwest::blocking::Client` when used inside a tokio runtime.
-#[derive(Debug)]
 pub struct StacClient {
     items_url: Url,
     /// Collection URL (items_url with `/items` stripped).
@@ -243,6 +253,23 @@ pub struct StacClient {
     body_limits: BodyLimits,
 }
 
+/// The endpoint and allowlist without the credentials or tokens their URLs
+/// may carry (#1609).
+impl std::fmt::Debug for StacClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let allowed: Vec<_> = self
+            .asset_allowlist
+            .iter()
+            .map(|entry| redact::url(entry.as_str()))
+            .collect();
+        f.debug_struct("StacClient")
+            .field("items_url", &redact::url(self.items_url.as_str()))
+            .field("asset_key", &self.asset_key)
+            .field("asset_allowlist", &allowed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl StacClient {
     /// Create a new STAC client.
     ///
@@ -251,7 +278,7 @@ impl StacClient {
     pub fn new(
         items_url: &str,
         asset_key: &str,
-        asset_allowlist: Vec<String>,
+        asset_allowlist: Vec<SourceUrl>,
     ) -> Result<Self, DataServerError> {
         let parsed_url = Url::parse(items_url).map_err(|e| {
             DataServerError::Engine(format!(
@@ -804,7 +831,7 @@ impl StacClient {
 
         Some(StacItem {
             datetime,
-            asset_url: asset_url.to_string(),
+            asset_url: asset_url.into(),
             file_size,
             item_id,
             bbox,
@@ -997,7 +1024,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1025,12 +1052,42 @@ mod tests {
         assert_eq!(item.file_size, Some(1048576));
     }
 
+    /// The client, its items and their catalog entries print no signature or
+    /// credentials of their URLs (#1609).
+    #[test]
+    fn debug_output_has_no_url_secrets() {
+        let client = StacClient::new(
+            "https://u:s3cret@stac.example.com/items?token=s3cret",
+            "data",
+            vec!["https://data.example.com/?sig=s3cret".into()],
+        )
+        .unwrap();
+        let item = StacItem {
+            datetime: DateTime::UNIX_EPOCH,
+            asset_url: "https://data.example.com/a.tif?sig=s3cret".into(),
+            file_size: None,
+            item_id: "a".into(),
+            bbox: None,
+        };
+        let entry = crate::catalog::FileEntry::stac_stub(
+            item.asset_url.as_str().into(),
+            0,
+            crate::catalog::StacStub {
+                bbox: None,
+                asset_url: item.asset_url.clone(),
+            },
+        );
+        let shown = format!("{client:?} {item:?} {entry:?}");
+        assert!(shown.contains("https://data.example.com/a.tif"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+
     #[test]
     fn ssrf_blocked() {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1104,7 +1161,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1127,7 +1184,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1238,8 +1295,8 @@ mod tests {
             "https://api.example.com/items",
             "data",
             vec![
-                "https://thredds.met.no/".to_string(),
-                "https://cdn.example.com/data/".to_string(),
+                "https://thredds.met.no/".into(),
+                "https://cdn.example.com/data/".into(),
             ],
         )
         .unwrap();
@@ -1274,7 +1331,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1302,7 +1359,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/items",
             "data",
-            vec!["https://example.com/".to_string()],
+            vec!["https://example.com/".into()],
         )
         .unwrap();
 
@@ -1317,7 +1374,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1342,7 +1399,7 @@ mod tests {
         let result = StacClient::new(
             "https://api.example.com/items",
             "data",
-            vec!["not-a-url".to_string()],
+            vec!["not-a-url".into()],
         );
         assert!(result.is_err());
     }
@@ -1352,11 +1409,7 @@ mod tests {
     #[test]
     fn an_allowlist_entry_must_be_a_path_prefix() {
         let client = |entry: &str| {
-            StacClient::new(
-                "https://api.example.com/items",
-                "data",
-                vec![entry.to_string()],
-            )
+            StacClient::new("https://api.example.com/items", "data", vec![entry.into()])
         };
         let error = client("https://cdn.example.com/data?token=s3cret")
             .unwrap_err()
@@ -1377,7 +1430,7 @@ mod tests {
         let result = StacClient::new(
             "https://api.example.com/items",
             "data",
-            vec!["ftp://files.example.com/".to_string()],
+            vec!["ftp://files.example.com/".into()],
         );
         assert!(result.is_err());
     }
@@ -1387,7 +1440,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1416,7 +1469,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/collections/radar/items",
             "data",
-            vec!["https://thredds.example.com/".to_string()],
+            vec!["https://thredds.example.com/".into()],
         )
         .unwrap();
 
@@ -1443,7 +1496,7 @@ mod tests {
         let client = StacClient::new(
             "https://api.example.com/items",
             "data",
-            vec!["https://data.example.com/".to_string()],
+            vec!["https://data.example.com/".into()],
         );
         assert!(client.is_ok());
     }

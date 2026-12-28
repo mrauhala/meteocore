@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use ds_core::redact;
 use futures::StreamExt;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -240,20 +241,22 @@ impl Fetcher {
     }
 
     async fn get_bounded(&self, url: &Url) -> Result<Bytes, Wis2Error> {
+        // The link may be signed: messages leave out its query (#1609).
+        let shown = redact::url(url.as_str());
         let resp = self
             .client
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| Wis2Error::Download(format!("'{url}': {e}")))?;
+            .map_err(|e| Wis2Error::Download(format!("'{shown}': {}", e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(Wis2Error::Download(format!("'{url}': HTTP {status}")));
+            return Err(Wis2Error::Download(format!("'{shown}': HTTP {status}")));
         }
         if let Some(len) = resp.content_length() {
             if len > self.max_bytes {
                 return Err(Wis2Error::TooLarge(format!(
-                    "'{url}': Content-Length {len} exceeds cap {}",
+                    "'{shown}': Content-Length {len} exceeds cap {}",
                     self.max_bytes
                 )));
             }
@@ -261,10 +264,12 @@ impl Fetcher {
         let mut buf = BytesMut::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| Wis2Error::Download(format!("'{url}': body: {e}")))?;
+            let chunk = chunk.map_err(|e| {
+                Wis2Error::Download(format!("'{shown}': body: {}", e.without_url()))
+            })?;
             if (buf.len() + chunk.len()) as u64 > self.max_bytes {
                 return Err(Wis2Error::TooLarge(format!(
-                    "'{url}': body exceeds cap {}",
+                    "'{shown}': body exceeds cap {}",
                     self.max_bytes
                 )));
             }
@@ -307,6 +312,42 @@ mod tests {
             Arc::new(Status::new()),
         )
         .unwrap()
+    }
+
+    /// A failed download names its link without the signature (#1609),
+    /// whichever part of the exchange failed.
+    #[tokio::test]
+    async fn a_failed_download_does_not_repeat_the_links_signature() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut fetcher = fetcher();
+        fetcher.client = reqwest::Client::new();
+        fetcher.max_bytes = 4;
+        for answer in [
+            None,
+            Some("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
+            Some("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n"),
+            // The body ends early.
+            Some("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab"),
+            Some("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nabcdef"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let served = tokio::spawn(async move {
+                // Without an answer the connection just closes.
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if let Some(answer) = answer {
+                    let _ = socket.read(&mut [0; 4096]).await;
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            let url = Url::parse(&format!("http://{address}/x.bufr?sig=s3cret")).unwrap();
+            let error = fetcher.get_bounded(&url).await.unwrap_err().to_string();
+            served.abort();
+            assert!(
+                error.contains(&format!("'http://{address}/x.bufr'")) && !error.contains("s3cret"),
+                "{answer:?}: {error}"
+            );
+        }
     }
 
     #[tokio::test]

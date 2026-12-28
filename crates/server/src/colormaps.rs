@@ -113,7 +113,10 @@ fn load_colormaps_dir(registry: &mut PaletteRegistry, dir: &Path) -> Result<(), 
             "toml" => {
                 let text = read(path)?;
                 let def: ColormapDef = toml::from_str(&text).map_err(|e| {
-                    DataServerError::Config(format!("colormaps_dir {filename}: {e}"))
+                    DataServerError::Config(format!(
+                        "colormaps_dir {filename}: {}",
+                        ds_core::redact::toml_error(&text, &e)
+                    ))
                 })?;
                 let name = def.name.clone().unwrap_or_else(|| stem.to_string());
                 if def.name.is_some() && name != stem {

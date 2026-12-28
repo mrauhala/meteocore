@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use ds_cache::{ByteBoundedCache, CacheEntry};
 use ds_core::deadline;
 use ds_core::error::DataServerError;
+use ds_core::redact::{self, SourceUrl};
 use ds_storage::bytes::Bytes;
 use ds_storage::object_store::path::Path as ObjectPath;
 use ds_storage::{DataStore, ObjectVersion, RangeRead};
@@ -161,7 +162,7 @@ pub(crate) fn origin(url: &str) -> &str {
 /// replaced file never reads the old one's bytes.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileId {
-    pub url: String,
+    pub url: SourceUrl,
     pub version: ObjectVersion,
 }
 
@@ -397,7 +398,7 @@ impl RemoteFile {
             host,
             key: ObjectPath::from(key),
             id: Arc::new(FileId {
-                url: format!("{origin}/{key}"),
+                url: format!("{origin}/{key}").into(),
                 version,
             }),
             tuning,
@@ -526,7 +527,7 @@ impl RemoteFile {
                 self.failed.store(true, Ordering::Relaxed);
                 Err(ReadFailure::Failed(DataServerError::Storage(format!(
                     "{}: {} bytes read for a range of {wanted}",
-                    self.id.url,
+                    redact::url(&self.id.url),
                     bytes.len()
                 ))))
             }
@@ -571,7 +572,7 @@ pub(crate) fn forget_replaced(
     tracing::warn!(
         "{} is no longer the version opened ({} bytes, modified {:?}): dropping what was \
          read from it, to be read again",
-        file.url,
+        redact::url(&file.url),
         file.version.size,
         file.version.last_modified
     );
@@ -654,7 +655,7 @@ impl Storage for RemoteFile {
             return Err(hdf5_reader::error::Error::ResourceLimit(format!(
                 "{}: a read of {len} bytes at offset {offset} exceeds the \
                  {MAX_READ_BYTES}-byte limit of one remote read",
-                self.id.url
+                redact::url(&self.id.url)
             )));
         }
         if len == 0 {

@@ -927,3 +927,21 @@ fn snapshot_size_of_an_ecmwf_run() {
         &SourceRepr::of(&config, IndexFormat::EcmwfJson),
     );
 }
+
+/// The source a snapshot names prints no credentials of its URLs (#1609),
+/// while the snapshot keeps them as configured.
+#[test]
+fn a_snapshots_source_prints_no_url_secrets() {
+    let url = "https://u:s3cret@h.example/a?sig=s3cret";
+    let config = GribConfig::auto_local("x".into(), ".idx".into(), "".into(), None);
+    let mut source = SourceRepr::of(&config, IndexFormat::Wgrib2);
+    source.data_path = Some(url.into());
+    source.endpoint = Some(url.into());
+    source.azure = Some(url.into());
+    source.fallback = Some(url.into());
+    let shown = format!("{source:?}");
+    assert!(shown.contains("https://h.example/a"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+    let written = serde_json::to_value(&source).unwrap();
+    assert_eq!(written["data_path"], url);
+}

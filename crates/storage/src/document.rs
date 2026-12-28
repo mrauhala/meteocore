@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use ds_core::redact;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::client::{HttpErrorKind, HttpRequest, HttpRequestBody, HttpService};
 use object_store::path::Path;
@@ -71,12 +72,22 @@ pub(crate) struct Sent;
 
 /// The HTTP store `http`, sending GETs marked [`Document`] itself through
 /// `transport`, the store's own.
-#[derive(Debug)]
 pub(crate) struct Documents<S> {
     pub http: Arc<dyn ObjectStore>,
     pub transport: Throttled<S>,
     /// The store's base, which keys are appended to as object_store does.
     pub base_url: url::Url,
+}
+
+/// Its host and pace only: `http` and `base_url` hold a configured URL, with
+/// the credentials it may carry (#1609).
+impl<S: std::fmt::Debug> std::fmt::Debug for Documents<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Documents")
+            .field("base_url", &redact::url(self.base_url.as_str()))
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An object_store error of this layer.
@@ -114,7 +125,12 @@ impl<S: HttpService + Clone> Documents<S> {
     async fn document(&self, location: &Path, document: &Document) -> Result<GetResult> {
         let mut url = self.base_url.clone();
         url.path_segments_mut()
-            .map_err(|()| generic(format!("{} cannot have a path", self.base_url)))?
+            .map_err(|()| {
+                generic(format!(
+                    "{} cannot have a path",
+                    redact::url(self.base_url.as_str())
+                ))
+            })?
             .extend(location.parts());
         if let Some(query) = &document.query {
             let joined = match url.query() {
@@ -124,7 +140,7 @@ impl<S: HttpService + Clone> Documents<S> {
             url.set_query(Some(&joined));
         }
         // Messages leave out the query, which may hold a token (#1609).
-        let shown = ds_core::redact::url(url.as_str());
+        let shown = redact::url(url.as_str());
         let mut attempt = 1;
         loop {
             match self.attempt(location, &url, document.max_bytes).await {
@@ -133,6 +149,7 @@ impl<S: HttpService + Clone> Documents<S> {
                     error: e,
                     throttled,
                 }) if attempt < ATTEMPTS => {
+                    let e = crate::error::message(&e);
                     let wait = BACKOFF * 2u32.pow(attempt - 1);
                     if throttled {
                         // The back-off is the host's, not this `wait` (#1290).
@@ -162,7 +179,7 @@ impl<S: HttpService + Clone> Documents<S> {
         url: &url::Url,
         max_bytes: u64,
     ) -> std::result::Result<GetResult, Failure> {
-        let shown = ds_core::redact::url(url.as_str());
+        let shown = redact::url(url.as_str());
         let request: HttpRequest = http::Request::builder()
             .method(http::Method::GET)
             .uri(url.as_str())

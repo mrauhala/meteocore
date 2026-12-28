@@ -882,7 +882,8 @@ fn build_store(collection_id: &str, config: &ZarrConfig) -> Result<DsStore, Data
         let ds = ds_storage::build_s3_store_from_parts(endpoint, bucket).map_err(|e| {
             DataServerError::Config(format!(
                 "Collection '{collection_id}': failed to open S3 Zarr store \
-                 (endpoint={endpoint}, bucket={bucket}): {e}"
+                 (endpoint={}, bucket={bucket}): {e}",
+                ds_core::redact::url(endpoint)
             ))
         })?;
         return Ok(DsStore::new(

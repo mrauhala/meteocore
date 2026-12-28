@@ -275,7 +275,8 @@ impl Sources {
                 Ok(answer)
             }
             Err(e) => {
-                tracing::debug!("the fallback source failed as well: {e}");
+                let error = crate::error::message(&e);
+                tracing::debug!("the fallback source failed as well: {error}");
                 match (refused, why) {
                     (Some(refused), _) => Err(refused),
                     (None, Trouble::Throttled) => operation(self.primary.inner()).await,
@@ -286,7 +287,7 @@ impl Sources {
                             source: Box::new(BothDown {
                                 primary,
                                 fallback,
-                                error: e.to_string(),
+                                error,
                             }),
                         })
                     }
@@ -318,7 +319,9 @@ impl Sources {
                 switch.warned = true;
                 switch.warned_at = Some(now);
                 let (collection, store, fallback) = &key;
-                let why = refused.map(|e| format!(": {e}")).unwrap_or_default();
+                let why = refused
+                    .map(|e| format!(": {}", crate::error::message(e)))
+                    .unwrap_or_default();
                 let state = match trouble {
                     Trouble::Throttled => "throttles",
                     Trouble::Unreachable => "is unreachable",

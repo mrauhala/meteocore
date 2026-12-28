@@ -22,7 +22,7 @@ fn fixtures() -> PathBuf {
 
 fn config() -> BufrConfig {
     BufrConfig {
-        data_path: Some(fixtures().to_string_lossy().into_owned()),
+        data_path: Some(fixtures().to_string_lossy().into_owned().into()),
         wis2: None,
         poll_interval_secs: 60,
         // The fixtures are from 2026-09-12; keep them in-window whenever the

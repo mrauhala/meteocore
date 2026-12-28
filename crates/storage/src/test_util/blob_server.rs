@@ -87,8 +87,8 @@ impl BlobServer {
         AzureSourceConfig {
             account: "testaccount".into(),
             container: CONTAINER.into(),
-            token_url: format!("{}/token", self.url),
-            endpoint: Some(self.url.clone()),
+            token_url: format!("{}/token", self.url).into(),
+            endpoint: Some(self.url.clone().into()),
         }
     }
 
