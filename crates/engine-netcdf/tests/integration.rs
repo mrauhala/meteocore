@@ -371,8 +371,22 @@ fn the_newest_covering_run_is_drawn_and_older_runs_fill_in() {
 
 #[test]
 fn max_runs_and_max_files_keep_the_newest_runs() {
+    // Copies written hours ago: a fresh checkout's files are a run still
+    // arriving, kept on top of `max_runs` (#1564).
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(testdata("meps-netcdf")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "nc") {
+            let copy = dir.path().join(path.file_name().unwrap());
+            std::fs::write(&copy, std::fs::read(&path).unwrap()).unwrap();
+            let file = std::fs::File::options().write(true).open(&copy).unwrap();
+            let hours_ago = std::time::Duration::from_secs(6 * 3600);
+            file.set_modified(std::time::SystemTime::now() - hours_ago)
+                .unwrap();
+        }
+    }
     let newest_runs = |extra: &str| {
-        let engine = NetcdfEngine::new("meps", &config(&testdata("meps-netcdf"), extra)).unwrap();
+        let engine = NetcdfEngine::new("meps", &config(dir.path(), extra)).unwrap();
         engine.poll_once();
         let info = engine.raster_info();
         (info.reference_times, info.times.len())

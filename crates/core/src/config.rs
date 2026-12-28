@@ -2817,7 +2817,8 @@ pub struct NetcdfConfig {
     #[serde(default)]
     pub member: u32,
     /// Model runs kept, newest first (each one a WMS `reference_time`
-    /// value).
+    /// value). In a local directory the newest run is kept on top of them
+    /// while its files still arrive (#1564).
     #[serde(default = "default_netcdf_max_runs")]
     pub max_runs: usize,
     /// Most files kept open, over all runs: older runs, or without runs the

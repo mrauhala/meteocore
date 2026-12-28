@@ -21,6 +21,7 @@
 //! amount per step, differenced from two sampled fields of one run
 //! ([`catalog::PerStep`], #1165).
 
+mod arrivals;
 mod catalog;
 mod catalog_state;
 mod dap;
@@ -67,6 +68,7 @@ pub use remote::{
     block_cache_metrics, chunk_cache_metrics, resize_block_cache, resize_chunk_cache,
 };
 
+use arrivals::Arrivals;
 use catalog::{Catalog, Identity, Layout, OpenFile, Param, Run, RunKey, Selected, Step};
 use discover::{Listed, Names};
 use ingest::{Inspected, Wanted};
@@ -327,6 +329,9 @@ struct PollState {
     prewarmed: HashSet<(u64, usize, u32)>,
     /// Restored from the state snapshot, and no poll has answered since.
     restored: bool,
+    /// What a local directory's listings saw arrive (#1564); unused for a
+    /// remote source.
+    arrivals: Arrivals,
 }
 
 /// A listed file as the poll last left it.
@@ -457,6 +462,7 @@ impl NetcdfEngine {
                 content_version,
                 warned_mixed: false,
                 prewarmed: HashSet::new(),
+                arrivals: Arrivals::default(),
                 restored: false,
             }),
             decodes: Arc::new(AtomicU64::new(0)),
@@ -805,6 +811,9 @@ impl NetcdfEngine {
         }
         deferred += self.open_files(new, &mut state, limits, &tally);
 
+        if matches!(self.source, Source::Local { .. }) {
+            Self::observe_arrivals(&mut state, &listed);
+        }
         let keep = self.retained(&mut state);
         let mut closed = Vec::new();
         let paths: Vec<PathBuf> = state.known.keys().cloned().collect();
@@ -1548,9 +1557,29 @@ impl NetcdfEngine {
         Ok(())
     }
 
+    /// Tell the state's [`Arrivals`] what a local directory's scan `listed`
+    /// and opened, so [`Self::retained`] knows whether the newest run is
+    /// still arriving.
+    fn observe_arrivals(state: &mut PollState, listed: &[Listed]) {
+        let now = Utc::now();
+        state.arrivals.list(listed, now);
+        let run_of = |known: &Known| match known {
+            Known::Open(file) => file.run,
+            Known::Closed { .. } | Known::Skipped { .. } => None,
+        };
+        let newest = state.known.values().filter_map(run_of).max();
+        let paths = state
+            .known
+            .iter()
+            .filter(|(_, known)| run_of(known) == newest)
+            .map(|(path, _)| path.as_path());
+        state.arrivals.observe(newest, paths, now);
+    }
+
     /// The ingested files the catalog keeps: the newest `max_runs` runs
-    /// with an open file, as many of them, newest first, as `max_files`
-    /// holds; without runs, the `max_files` files with the newest times. A
+    /// with an open file, and one more while the newest run of a local
+    /// directory is still arriving ([`Arrivals`], #1564), as many of them,
+    /// newest first, as `max_files` holds; without runs, the `max_files` files with the newest times. A
     /// run counts once a file of it is open, so a run whose files are all
     /// closed never displaces a run that serves (#1290): one among the
     /// newest `max_runs` is kept after them, in the room they leave, for
@@ -1576,7 +1605,12 @@ impl NetcdfEngine {
                 self.collection_id
             );
         }
-        let limit = if has_runs { self.max_runs } else { 1 };
+        let limit = match has_runs {
+            true => self
+                .max_runs
+                .saturating_add(usize::from(state.arrivals.arriving())),
+            false => 1,
+        };
         let (mut serving, mut reopening) = (Vec::new(), Vec::new());
         for (newer, (open, files)) in groups.into_values().rev().enumerate() {
             if open && serving.len() < limit {

@@ -147,6 +147,7 @@ fn a_closed_run_never_displaces_one_that_serves() {
     let newer = fixture("meps_sfc_00_20261015T09Z.nc");
     let mut state = PollState {
         restored: false,
+        arrivals: Arrivals::default(),
         known: HashMap::from([
             (older.clone(), open("meps_sfc_00_20261015T06Z.nc", six)),
             (
@@ -172,4 +173,130 @@ fn a_closed_run_never_displaces_one_that_serves() {
         .known
         .insert(newer.clone(), open("meps_sfc_00_20261015T09Z.nc", nine));
     assert_eq!(engine.retained(&mut state), HashSet::from([newer]));
+}
+
+/// Put a fixture file under `name` in `dir`, its run moved from `from` to
+/// `to` and its valid times with it.
+fn shifted(dir: &Path, name: &str, source: &str, from: DateTime<Utc>, to: DateTime<Utc>) {
+    let mut bytes = std::fs::read(fixture(source)).unwrap();
+    let mut moved = 0;
+    // The run, and the valid time of leads 0 to 2.
+    for lead in 0..3 {
+        let hours = chrono::Duration::hours(lead);
+        let stored = ((from + hours).timestamp() as f64).to_le_bytes();
+        let wanted = ((to + hours).timestamp() as f64).to_le_bytes();
+        for i in 0..bytes.len() - 8 {
+            if bytes[i..i + 8] == stored {
+                bytes[i..i + 8].copy_from_slice(&wanted);
+                moved += 1;
+            }
+        }
+    }
+    assert_eq!(moved, 2, "the run and the valid time");
+    std::fs::write(dir.join(name), &bytes).unwrap();
+}
+
+/// With `max_runs = 2`, a third run's files arrive one by one (#1564): the
+/// oldest run, which has finished, is served until the new one has stopped
+/// arriving for the grace, however old the arriving files' modification
+/// times are.
+#[test]
+fn a_run_still_arriving_drops_no_finished_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let hour = |h: u32| at(&format!("2026-10-15T{h:02}:00:00Z"));
+    let (six, nine, twelve) = (hour(6), hour(9), hour(12));
+    let old = std::time::SystemTime::now() - Duration::from_secs(6 * 3600);
+    let backdate = |name: &str| {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    for name in [
+        "meps_sfc_00_20261015T06Z.nc",
+        "meps_sfc_01_20261015T06Z.nc",
+        "meps_sfc_02_20261015T06Z.nc",
+        "meps_sfc_03_20261015T06Z.nc",
+        "meps_sfc_00_20261015T09Z.nc",
+        "meps_sfc_01_20261015T09Z.nc",
+        "meps_sfc_02_20261015T09Z.nc",
+    ] {
+        std::fs::write(dir.path().join(name), std::fs::read(fixture(name)).unwrap()).unwrap();
+        backdate(name);
+    }
+    let config: NetcdfConfig = toml::from_str(&format!(
+        r#"data_path = {:?}
+           filename_template = "meps_sfc_{{lead}}_%Y%m%dT{{run}}Z.nc"
+           variables = ["air_temperature_2m"]
+           max_runs = 2"#,
+        dir.path().display().to_string()
+    ))
+    .unwrap();
+    let engine = NetcdfEngine::new("meps", &config).unwrap();
+    let version = engine.content_version();
+    let runs = || {
+        let runs = engine.raster_info().reference_times;
+        let instances: Vec<_> = ds_core::edr_engine::EdrEngine::get_instances(&engine)
+            .into_iter()
+            .map(|instance| instance.reference_time)
+            .collect();
+        assert_eq!(instances, runs, "EDR and maps list the same runs");
+        runs
+    };
+    let drawn = |time| engine.resolve_reference_time(time, None);
+    let age = |minutes| {
+        let mut state = engine.state.lock().unwrap();
+        state.arrivals.age(chrono::Duration::minutes(minutes));
+    };
+    assert_eq!(runs(), [six, nine]);
+
+    for lead in 0..3 {
+        // Each file starts the grace again.
+        age(29);
+        engine.poll_once();
+        let name = format!("meps_sfc_{lead:02}_20261015T12Z.nc");
+        let source = format!("meps_sfc_{lead:02}_20261015T09Z.nc");
+        shifted(dir.path(), &name, &source, nine, twelve);
+        backdate(&name);
+        engine.poll_once();
+        assert_eq!(runs(), [six, nine, twelve], "lead {lead}");
+        // The default is the newest run; a time only the oldest spans is
+        // still drawn from it, and it can be pinned.
+        assert_eq!(drawn(None), Some(twelve));
+        assert_eq!(drawn(Some(hour(7))), Some(six));
+        assert_eq!(engine.resolve_reference_time(None, Some(six)), Some(six));
+    }
+
+    age(29);
+    engine.poll_once();
+    assert_eq!(runs(), [six, nine, twelve]);
+    age(1);
+    engine.poll_once();
+    assert_eq!(runs(), [nine, twelve]);
+
+    // The finished run written again opens no dropped run again.
+    let name = "meps_sfc_02_20261015T12Z.nc";
+    shifted(
+        dir.path(),
+        name,
+        "meps_sfc_02_20261015T09Z.nc",
+        nine,
+        twelve,
+    );
+    engine.poll_once();
+    assert_eq!(runs(), [nine, twelve]);
+    assert!(engine.content_version() > version, "the file written again");
+
+    // A restart finds the directory settled, or a run arriving.
+    let restarted = NetcdfEngine::new("meps", &config).unwrap();
+    assert_eq!(
+        restarted.raster_info().reference_times,
+        [six, nine, twelve],
+        "a file written just now"
+    );
+    backdate(name);
+    let restarted = NetcdfEngine::new("meps", &config).unwrap();
+    assert_eq!(restarted.raster_info().reference_times, [nine, twelve]);
 }
