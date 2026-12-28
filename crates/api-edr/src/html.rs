@@ -1912,7 +1912,7 @@ mod tests {
     }
 
     /// A Section's composite axis spreads over its coordinates, one row
-    /// per (node, level), and the foreign member is listed.
+    /// per (level, node), and the foreign member is listed.
     #[test]
     fn composite_ranges_are_rows_per_domain_position() {
         let doc = json!({
@@ -1924,13 +1924,13 @@ mod tests {
                 "referencing": [],
                 "meteocore:beamCoverage": {"floor": [120.5, 340.25]}},
             "parameters": {},
-            "ranges": {"DBZH": {"type": "NdArray", "dataType": "float", "axisNames": ["composite", "z"],
-                "shape": [2, 2], "values": [1.5, null, 3.5, 4.5]}}
+            "ranges": {"DBZH": {"type": "NdArray", "dataType": "float", "axisNames": ["z", "composite"],
+                "shape": [2, 2], "values": [1.5, 3.5, null, 4.5]}}
         });
         let html = coverage_html(&doc, &page(), None);
         assert!(
             html.contains(
-                "<td>2026-01-01T00:00:00Z</td><td>25.5</td><td>60.75</td><td>1000</td><td>4.5</td>"
+                "<td>1000</td><td>2026-01-01T00:00:00Z</td><td>25.5</td><td>60.75</td><td>4.5</td>"
             ),
             "{html}"
         );
@@ -2220,7 +2220,7 @@ mod tests {
                 },
                 coverage_floor: Some(vec![10.0, 20.0]),
             },
-            vec![("a", range(vec![2, 2], &["composite", "z"]))],
+            vec![("a", range(vec![2, 2], &["z", "composite"]))],
         );
         let trajectory = coverage(
             D::Trajectory {

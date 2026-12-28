@@ -181,7 +181,11 @@ contributes nothing, and a list where no id has data is a 204.
   at 250 000 nodes and 1 million values.
 - **Radar cross-section** (ODIM PVOL sites). A 2-D `LINESTRING` becomes a
   vertical `Section` whose domain carries the `meteocore:beamCoverage`
-  foreign member (the lowest beam's height per node). `z` selects sweeps by
+  foreign member (the lowest beam's height per node). Each range's
+  `axisNames` are `["z", "composite"]`, the order CoverageJSON 1.0 §9.10
+  asks for, so `values` lists the whole path at the bottom level, then at
+  the next one up. Before #1438 they were `["composite", "z"]`: a client
+  should index by `axisNames`, not by a fixed order. `z` selects sweeps by
   elevation angle.
 - `MULTILINESTRING` is not supported.
 

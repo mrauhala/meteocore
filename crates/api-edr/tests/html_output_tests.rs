@@ -304,9 +304,9 @@ impl EdrEngine for Section {
                 },
                 coverage_floor: Some(vec![120.5, 340.25]),
             },
-            &["composite", "z"],
+            &["z", "composite"],
             &[2, 2],
-            &[11.0, 12.0, 13.0, 14.0],
+            &[11.0, 13.0, 12.0, 14.0],
         )))
     }
 
@@ -922,9 +922,11 @@ async fn the_page_lists_every_value_escaped() {
     )
     .await;
     assert!(
-        body.contains("<td>25.5</td><td>60.75</td><td>1000</td><td>14</td>"),
+        body.contains("<td>25.5</td><td>60.75</td><td>14</td>"),
         "{body}"
     );
+    // A row per level and node, the level first.
+    assert_eq!(body.matches("<tr><td>1000</td>").count(), 2, "{body}");
     assert!(body.contains("meteocore:beamCoverage") && body.contains("340.25"));
 }
 

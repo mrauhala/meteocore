@@ -1891,11 +1891,12 @@ fn pvol_edr_query_trajectory_returns_section() {
     );
 
     let dbzh = qr.ranges.get("DBZH").expect("DBZH range");
-    assert_eq!(dbzh.shape, vec![nodes.len(), z.values.len()]);
+    // CoverageJSON 1.0 §9.10: z before composite (#1438).
+    assert_eq!(dbzh.shape, vec![z.values.len(), nodes.len()]);
     assert_eq!(dbzh.precision, ValuePrecision::F32);
     assert_eq!(
         dbzh.axis_names,
-        vec!["composite".to_string(), "z".to_string()]
+        vec!["z".to_string(), "composite".to_string()]
     );
     let non_none = dbzh.values.iter().filter(|v| v.is_some()).count();
     assert!(

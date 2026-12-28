@@ -303,7 +303,10 @@ and never under an instance.
   wrapper's 400. `data_queries.area`/`.radius` describe it when the
   engine's `coarsens_areas()` is true.
 - Cross-section responses (`query_trajectory`, ODIM PVOL) are CoverageJSON
-  `Section` with a composite `[t,x,y]` axis + numeric `z` axis. When the
+  `Section` with a composite `[t,x,y]` axis + numeric `z` axis, ranges
+  `["z", "composite"]` (CoverageJSON §9.10's order, #1438);
+  `plot_convert::section_columns` turns one into the heatmap's
+  `[node][level]`. When the
   domain carries `coverage_floor` (#514), the JSON emits it as the
   `meteocore:beamCoverage` **foreign member** on the domain (raw metres,
   one per node) — NOT an axis (the schema forbids extra axes) and NOT a

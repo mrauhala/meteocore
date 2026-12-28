@@ -851,8 +851,8 @@ fn section_coverage_validates_against_schema() {
     ranges.insert(
         "DBZH".to_string(),
         NdArray {
-            shape: vec![nodes.len(), heights.len()],
-            axis_names: vec!["composite".to_string(), "z".to_string()],
+            shape: vec![heights.len(), nodes.len()],
+            axis_names: vec!["z".to_string(), "composite".to_string()],
             values,
             precision: ValuePrecision::F64,
         },
@@ -915,8 +915,8 @@ fn section_coverage_floor_foreign_member_validates() {
     ranges.insert(
         "DBZH".to_string(),
         NdArray {
-            shape: vec![nodes.len(), heights.len()],
-            axis_names: vec!["composite".to_string(), "z".to_string()],
+            shape: vec![heights.len(), nodes.len()],
+            axis_names: vec!["z".to_string(), "composite".to_string()],
             values: vec![Some(1.0); nodes.len() * heights.len()],
             precision: ValuePrecision::F64,
         },
