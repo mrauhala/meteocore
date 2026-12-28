@@ -26,6 +26,9 @@ apply here.
   footprint bounds latitude only (`map_read::footprint_window`). LCC 2SP
   takes its origin from the false-origin GeoKeys (3084-3087), the
   natural-origin ones (3080-3083) only as a fallback.
+- **Raster type:** `GeoTransform`'s origin is a corner, so a file whose
+  `GTRasterTypeGeoKey` (1025) is 2, RasterPixelIsPoint, has half a pixel
+  taken off its tiepoint or matrix origin (`reader::is_pixel_is_point`).
 - **Reprojection:** `bbox_to_pixels()` samples 20 points per edge to capture
   projection curvature.
 - **Data sources (mutually exclusive):** local directory (`data_path`), S3

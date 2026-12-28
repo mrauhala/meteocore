@@ -120,7 +120,12 @@ skipped with a warning in the log.
   Convert with `gdal_translate -of COG -co COMPRESS=DEFLATE in.tif
   out.tif`; overviews keep zoomed-out maps cheap.
 - **Georeferencing:** ModelTiepoint + ModelPixelScale, or an axis-aligned
-  ModelTransformation. Rotated or skewed rasters are rejected.
+  ModelTransformation. Rotated or skewed rasters are rejected. The
+  tiepoint or matrix gives the corner of a pixel, or its centre when the
+  file's `GTRasterTypeGeoKey` is RasterPixelIsPoint (`AREA_OR_POINT=Point`
+  in `gdalinfo`), as in GDAL. Releases up to 0.16.0 ignored that key and
+  drew and queried a point-registered file half a pixel too far east and
+  south.
 - **CRS:** geographic (read as WGS84 lon/lat, as is a file without
   GeoKeys), Transverse Mercator, Lambert Conformal Conic 2SP and Lambert
   Azimuthal Equal Area, each on the earth figure the GeoKeys state: the
@@ -260,7 +265,10 @@ grid), `tests/fixtures/laea-polar/` (a polar LAEA grid around the North
 Pole on the EASE-Grid sphere), `tests/fixtures/tm_airy.tif` (a TM grid on
 Airy 1830 by its axes), `tests/fixtures/laea_bessel_code.tif` (a LAEA
 grid on Bessel 1841 by its EPSG ellipsoid code alone) and
-`tests/fixtures/mask-cog/` (a COG with an internal mask and overviews). Remote and STAC paths run against in-memory object stores and
+`tests/fixtures/mask-cog/` (a COG with an internal mask and overviews).
+`tests/fixtures/pixel_is_point.tif` and `pixel_is_point_matrix.tif` hold one
+point-registered grid by its tiepoint and by its matrix.
+Remote and STAC paths run against in-memory object stores and
 in-process HTTP servers. The ignored tests (`-- --ignored`) call the public
 MET Norway STAC API or measure a COG named by an environment variable.
 Benchmarks run with `cargo bench -p engine-geotiff`; the

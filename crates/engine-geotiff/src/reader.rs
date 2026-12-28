@@ -3221,6 +3221,10 @@ fn parse_geo_transform(
     let (crs, epsg) = parse_crs(decoder)?;
     tracing::debug!("Parsed CRS: {:?}", crs);
 
+    // How far, in pixels, the georeferenced point of a pixel lies from its
+    // top-left corner, which is what `GeoTransform`'s origin is.
+    let anchor = if is_pixel_is_point(decoder) { 0.5 } else { 0.0 };
+
     // Try ModelTiepointTag (33922) + ModelPixelScaleTag (33550) first — the common case
     let tiepoint_result = decoder.get_tag(Tag::Unknown(33922));
     let pixelscale_result = decoder.get_tag(Tag::Unknown(33550));
@@ -3237,8 +3241,8 @@ fn parse_geo_transform(
             ));
         }
 
-        let origin_x = tp[3] - tp[0] * ps[0];
-        let origin_y = tp[4] + tp[1] * ps[1];
+        let origin_x = tp[3] - (tp[0] + anchor) * ps[0];
+        let origin_y = tp[4] + (tp[1] + anchor) * ps[1];
 
         return Ok((
             GeoTransform {
@@ -3260,7 +3264,11 @@ fn parse_geo_transform(
             .ok_or_else(|| DataServerError::Engine("Cannot parse ModelTransformationTag".into()))?;
 
         return GeoTransform::from_transformation_matrix(&matrix, width, height, crs)
-            .map(|gt| (gt, epsg))
+            .map(|mut gt| {
+                gt.origin_x -= anchor * gt.pixel_width;
+                gt.origin_y += anchor * gt.pixel_height;
+                (gt, epsg)
+            })
             .map_err(DataServerError::Engine);
     }
 
@@ -3269,6 +3277,31 @@ fn parse_geo_transform(
          ModelPixelScaleTag (33550), or ModelTransformationTag (34264)"
             .into(),
     ))
+}
+
+/// Whether the file's `GTRasterTypeGeoKey` (1025) is RasterPixelIsPoint (2):
+/// raster position (0, 0) is then the first pixel's centre and not its
+/// top-left corner (OGC 19-008r4, B.2.2), as GDAL reads it too. An absent
+/// key, or any other value, is RasterPixelIsArea, the default.
+fn is_pixel_is_point(decoder: &mut DecoderWrapper) -> bool {
+    let Some(geokeys) = decoder
+        .get_tag(Tag::Unknown(34735))
+        .ok()
+        .and_then(|v| extract_shorts(&v))
+    else {
+        return false;
+    };
+    // A four-value header, whose last is the number of keys, then
+    // [id, tag, count, value] per key; tag 0 holds the value itself.
+    let [_, _, _, num_keys, entries @ ..] = geokeys.as_slice() else {
+        return false;
+    };
+    entries
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(usize::from(*num_keys))
+        .any(|key| key[0] == 1025 && key[1] == 0 && key[3] == 2)
 }
 
 /// Parse the CRS from GeoTIFF GeoKey Directory, with the EPSG code the
@@ -5842,6 +5875,43 @@ mod tests {
         let (lon, lat) = gt.pixel_to_world(0, 0);
         assert!((lon - 13.463229343).abs() < 1e-6, "lon {lon}");
         assert!((lat - 63.966371701).abs() < 1e-6, "lat {lat}");
+    }
+
+    /// A RasterPixelIsPoint file georeferences pixel centres: its extent
+    /// starts half a pixel outside the tiepoint, or the matrix's
+    /// translation. Both 8 × 8 fixtures hold the 0.25° grid whose first
+    /// centre is 20.125°E, 59.875°N, so its corner is 20°E, 60°N, the origin
+    /// `gdalinfo` 3.13 reports for each. The first is written by GDAL with
+    /// `AREA_OR_POINT=Point`, the second has a ModelTransformationTag set by
+    /// `geotifcp -g`. The same bytes stating RasterPixelIsArea place the
+    /// corner on the tiepoint.
+    #[test]
+    fn a_pixel_is_point_file_georeferences_pixel_centres() {
+        for name in ["pixel_is_point.tif", "pixel_is_point_matrix.tif"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let mut bytes = std::fs::read(path).unwrap();
+            let transform = |bytes: &[u8]| {
+                TiffMetadata::from_source(&DataSource::from_bytes(bytes.to_vec()))
+                    .unwrap()
+                    .geo_transform
+            };
+            let gt = transform(&bytes);
+            assert_eq!((gt.origin_x, gt.origin_y), (20.0, 60.0), "{name}");
+            assert_eq!((gt.pixel_width, gt.pixel_height), (0.25, 0.25), "{name}");
+            assert_eq!(gt.pixel_to_world(0, 0), (20.125, 59.875), "{name}");
+            assert_eq!(gt.bbox(), [20.0, 58.0, 22.0, 60.0], "{name}");
+
+            let entry = [1025u16, 0, 1, 2].map(u16::to_le_bytes).concat();
+            let at = bytes
+                .windows(entry.len())
+                .position(|w| w == entry)
+                .expect("GTRasterTypeGeoKey");
+            bytes[at + 6] = 1; // RasterPixelIsArea
+            let gt = transform(&bytes);
+            assert_eq!((gt.origin_x, gt.origin_y), (20.125, 59.875), "{name}");
+        }
     }
 
     /// A COG with an internal mask renders zoomed out from its image
