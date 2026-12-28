@@ -79,9 +79,13 @@ Derivation rules (hard-won from production timeouts):
   The bbox form across the antimeridian is written as its two halves, a
   `MULTIPOLYGON`, as `footprint_wkt` writes a pick across it. Never map
   PostGIS's `XX000` to a 400: it also covers real server faults.
-  `stations.where_clause` is config-time only, validated against a
-  blocklist (DML/DDL verbs, `UNION`/`EXECUTE`/`CALL`/`PERFORM`, `;`,
-  comments) — for richer filtering, create a SQL VIEW.
+- **`stations.where` (`where_clause`) is config-time only and accepted by a
+  grammar, not a blocklist (#1617):** `ds_core::config`'s `where_clause.rs`
+  parses `column OP literal`, `IN (literal, …)`, `IS [NOT] NULL`, `AND`/`OR`
+  and parentheses, and config load refuses the rest, naming the place and
+  pointing to a SQL VIEW. No function call (`current_user` included),
+  subquery, cast or comment can be written in it. Widen it only with a
+  production of its own and cases in `refuses_everything_else`.
 - **Session limits come from the role, not the engine:**
   `statement_timeout`, `lock_timeout`, `default_transaction_read_only` are
   set via `ALTER ROLE meteocore_ro SET ...` (crate README). The engine uses
@@ -126,14 +130,22 @@ Derivation rules (hard-won from production timeouts):
   own deadline (`get_or_insert_with_until`, `DeadlineExceeded`). The grace
   needs a call whose statements run one at a time on one connection (a
   wait it ends early drops no running statement): never give it to a
-  fan-out. A station grid's analysis reads run on its compute pool, without
-  a deadline.
+  fan-out. Both reads stream (`query_raw`): `maps::collect_strikes` converts
+  each row to a `Strike` as it arrives and ends at the first row past
+  `MAX_WINDOW_STRIKES`, so a fill holds at most 200 000 strikes of 32 B
+  (#1617). Never collect a window's `Row`s. A station grid's analysis reads
+  run on its compute pool, without a deadline.
 - **Per-URL pool** shared across collections on the same
   `(host, port, db, user, sslmode)` tuple; first-caller-wins on size;
   `HARD_POOL_CAP = 32`. A checkout waits at most `pool::POOL_WAIT_TIMEOUT`
   (30 s, the longest request deadline) for a free connection; past it the
   checkout is `ResourceExhausted` (`pool::checkout_error`), so a call
   without a deadline (the metadata refresh) never waits without bound.
+  Opening a connection is bounded too (#1617): the TCP connect by the DSN's
+  `connect_timeout` or `pool::CONNECT_TIMEOUT` (5 s), and the whole of it,
+  login included, by deadpool's `create_timeout` (a connect timeout per DSN
+  host plus 5 s); past either the checkout is the opaque 500 of an
+  unreachable database.
   Across incremental reloads (#574) a reused engine keeps its pool, and `PoolRegistry::seed` pre-registers those pools into
   each load so rebuilt collections on the same DSN join them — DSN sharing
   is a standing invariant, not load-time-only.

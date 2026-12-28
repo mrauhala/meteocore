@@ -606,7 +606,7 @@ pub(crate) fn openapi_components(name: ComponentName) -> Value {
                 "style": "form",
                 "explode": false,
                 "schema": {"type": "string"},
-                "description": "RFC 3339 datetime or interval (start/end, ../end, start/..)"
+                "description": "RFC 3339 datetime or interval (start/end, ../end, start/..; the double dots may be left out: /end, start/)"
             }),
         ),
         // `crs` and `bbox-crs` reproduced verbatim from OGC API - Features
