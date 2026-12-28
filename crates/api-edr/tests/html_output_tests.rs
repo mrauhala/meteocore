@@ -753,7 +753,7 @@ fn router() -> axum::Router {
         styles: HashMap::new(),
         feature_engines,
         base_url: "https://example.org".to_string(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }

@@ -42,6 +42,10 @@ const MAX_RASTER_DIMENSION: u32 = 100_000;
 const MAX_DECODED_TILE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 const MAX_IFD_LEVELS: usize = 256;
 
+/// The NewSubfileType bit (TIFF 6.0, tag 254) of an IFD that holds a
+/// transparency mask for another image of the file.
+const SUBFILE_MASK: u32 = 4;
+
 /// Compute tile index with overflow protection.
 fn safe_tile_index(
     tile_row: u32,
@@ -395,7 +399,7 @@ impl DataSource {
             DataSource::LocalFile { path, .. } => path.display().to_string(),
             DataSource::InMemory(_) => "<in-memory>".to_string(),
             DataSource::Remote { path, .. } => format!("<remote:{}>", path),
-            DataSource::HttpDirect { url, .. } => format!("<http:{}>", url),
+            DataSource::HttpDirect { url, .. } => format!("<http:{}>", ds_core::redact::url(url)),
         }
     }
 
@@ -837,8 +841,13 @@ impl TiffMetadata {
                 break;
             }
             if let Ok((ov_width, ov_height)) = decoder.dimensions() {
+                // A transparency mask (bit 4 of NewSubfileType) is no image:
+                // a COG with an internal mask holds one per overview, of the
+                // same size, after the image's.
+                let is_mask =
+                    read_tag_u32(decoder, Tag::NewSubfileType).unwrap_or(0) & SUBFILE_MASK != 0;
                 // Overview must be smaller than full resolution
-                if ov_width < width && ov_height < height {
+                if !is_mask && ov_width < width && ov_height < height {
                     if let (Some(ov_tw), Some(ov_th)) = (
                         read_tag_u32(decoder, Tag::TileWidth),
                         read_tag_u32(decoder, Tag::TileLength),
@@ -986,7 +995,9 @@ impl TiffMetadata {
             .header(reqwest::header::RANGE, format!("bytes=0-{}", range.end - 1))
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP header read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
         }
@@ -1005,7 +1016,10 @@ impl TiffMetadata {
             )));
         }
         Ok(
-            match Self::parse_header(header_bytes, format!("<http:{}>", url)) {
+            match Self::parse_header(
+                header_bytes,
+                format!("<http:{}>", ds_core::redact::url(url)),
+            ) {
                 Some(header) => HttpHeaderRead::Cog(Box::new(header)),
                 None => HttpHeaderRead::NotCog,
             },
@@ -1714,7 +1728,9 @@ fn read_http_range_answer(
             .header(reqwest::header::RANGE, &range_header)
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP range read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
         }
@@ -1803,7 +1819,7 @@ pub(crate) async fn read_body_within(
     }
     // At most `limit`, checked above.
     let mut data = Vec::with_capacity(stated.map_or(0, |n| n as usize));
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if chunk.len() > limit - data.len() {
             return Ok(None);
         }
@@ -5896,6 +5912,64 @@ mod tests {
             let gt = transform(&bytes);
             assert_eq!((gt.origin_x, gt.origin_y), (20.125, 59.875), "{name}");
         }
+    }
+
+    /// A COG with an internal mask renders zoomed out from its image
+    /// overviews, locally and by range reads. GDAL appends the mask's
+    /// overviews (NewSubfileType 5) after the image's (1), at the same
+    /// sizes, so the last of each size used to be a 1-bit mask, which no
+    /// read decodes. The fixture is 256 × 256 bytes of 7 at 20..36°E,
+    /// 54..70°N, its west quarter masked out, written by GDAL 3.13's COG
+    /// driver with `GDAL_TIFF_INTERNAL_MASK=YES`, `COMPRESS=DEFLATE`,
+    /// `BLOCKSIZE=128`, `OVERVIEW_COUNT=2`.
+    #[test]
+    fn a_mask_ifd_is_not_an_overview() {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mask-cog");
+        let name = "mask_20260101T0000Z.tif";
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let config: ds_core::config::GeoTiffConfig = serde_json::from_value(serde_json::json!({
+            "filename_template": "mask_%Y%m%dT%H%MZ.tif", "parameter": "p", "unit": "1"
+        }))
+        .unwrap();
+        let store = Arc::new(ds_storage::object_store::memory::InMemory::new());
+        futures::executor::block_on(ds_storage::object_store::ObjectStoreExt::put(
+            &*store,
+            &format!("cog/{name}").into(),
+            bytes.clone().into(),
+        ))
+        .unwrap();
+        let store = ds_storage::DataStore::new(store);
+        let engines = [
+            crate::GeoTiffEngine::new("mask-local", dir.to_str(), &config).unwrap(),
+            crate::GeoTiffEngine::remote_for_test("mask-remote", &config, store, "cog").unwrap(),
+        ];
+        for engine in &engines {
+            for size in [256, 128, 100, 64, 32] {
+                let tile = engine
+                    .get_raster_tile(
+                        [20.0, 54.0, 36.0, 70.0],
+                        size,
+                        size,
+                        None,
+                        &OutputCrs::Wgs84,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("{size} px: {e}"));
+                let centre = (size * size / 2 + size / 2) as usize;
+                assert_eq!(tile.values.value_at(centre), Some(7.0), "{size} px");
+            }
+        }
+
+        let meta = TiffMetadata::from_source(&DataSource::from_bytes(bytes)).unwrap();
+        let levels: Vec<_> = meta
+            .overviews
+            .iter()
+            .map(|o| (o.ifd_index, o.width))
+            .collect();
+        assert_eq!(levels, [(2, 128), (3, 64)]);
     }
 
     /// `lcc_sphere.tif` with the directory entry of its `key` GeoKey, which

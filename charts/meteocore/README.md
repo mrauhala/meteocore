@@ -230,15 +230,18 @@ it.
 
 `ingress` creates an Ingress, and `httpRoute` a Gateway API HTTPRoute with
 `parentRefs` to your Gateway. Behind either, set `[server] base_url`, or
-`trust_proxy_headers = true` when the proxy sends `Forwarded` or
-`X-Forwarded-Proto` and `X-Forwarded-Host`,
-so that links in responses point at the public address.
+`trust_proxy_headers = "x-forwarded"` when the proxy sends
+`X-Forwarded-Proto` and `X-Forwarded-Host`, or `"forwarded"` when it sends
+`Forwarded`, so that links in responses point at the public address.
 
-With `trust_proxy_headers`, the server takes `Forwarded` before the
-`X-Forwarded-*` headers. Many proxies, Traefik and ingress-nginx among them,
-overwrite `X-Forwarded-*` but pass a client's own `Forwarded` through, and a
-client could then choose the links in its responses. Unless the proxy itself
-sets `Forwarded`, remove it on every route: on an HTTPRoute, a
+The server ignores the headers of the family you did not name. Many proxies,
+Traefik and ingress-nginx among them, overwrite `X-Forwarded-*` but pass a
+client's own `Forwarded` through: use `"x-forwarded"` behind them.
+
+The older `trust_proxy_headers = true`, deprecated, takes `Forwarded` before
+the `X-Forwarded-*` headers, so a client could choose the links in its
+responses. Server releases that know only `true` need `Forwarded` removed on
+every route, unless the proxy itself sets it: on an HTTPRoute, a
 `RequestHeaderModifier` filter in each of `httpRoute.rules`:
 
 ```yaml
@@ -269,7 +272,8 @@ route must set or remove the header, as for the others, since a client's own
 value otherwise passes through.
 
 Every path is routed, `/metrics` and `/admin/*` included. The admin endpoints
-answer 403 without `ADMIN_TOKEN` and need its bearer token with it.
+answer 403 without `ADMIN_TOKEN` and need its bearer token with it. After 60
+failed attempts in a minute they answer 429, though never to the right token.
 `/metrics` has no authentication: block it at the proxy if it should not be
 public.
 

@@ -199,7 +199,7 @@ fn router_with_styles(engine: Arc<dyn EdrEngine>, styles: StyleLayers) -> axum::
         collections,
         styles,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }

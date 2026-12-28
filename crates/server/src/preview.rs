@@ -1199,7 +1199,7 @@ mod tests {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1209,7 +1209,7 @@ mod tests {
             collections: HashMap::new(),
             discovery: Default::default(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             vector_tileset_ids: Default::default(),
             collection_pages: Default::default(),
         }
@@ -1225,7 +1225,7 @@ mod tests {
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1238,7 +1238,7 @@ mod tests {
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             map_tileset_ids: Default::default(),
         }
     }
@@ -1255,7 +1255,7 @@ mod tests {
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
             collection_pages: HashMap::new(),
             content_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1322,6 +1322,7 @@ mod tests {
             reload_lock: Default::default(),
             learned_records: Default::default(),
             admin_token: None,
+            admin_failures: crate::admin::admin_failure_budget(),
             style_fingerprint: std::sync::atomic::AtomicU64::new(0),
             last_collections: RwLock::new(HashMap::new()),
             engine_handles: RwLock::new(HashMap::new()),
@@ -1554,7 +1555,7 @@ mod tests {
         // — this is the /preview/manifest.json endpoint that was initially missed.
         let mut tiles = empty_tiles();
         tiles.base_url = "http://127.0.0.1:8000".into();
-        tiles.trust_proxy_headers = true;
+        tiles.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
         let raster: Arc<dyn MapEngine> = Arc::new(RasterMock {
             default_time: None,
             spatial_extent: Some([-180.0, -85.0, 180.0, 85.0]),
@@ -3217,7 +3218,7 @@ mod tests {
     async fn index_urls_follow_the_forwarded_prefix() {
         let mut tiles = empty_tiles();
         tiles.base_url = "http://127.0.0.1:8000".into();
-        tiles.trust_proxy_headers = true;
+        tiles.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
         let state = make_state(
             empty_edr(),
             empty_features(),

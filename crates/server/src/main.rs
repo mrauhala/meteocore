@@ -686,6 +686,7 @@ async fn serve(cli: CliArgs) {
         reload_lock: Default::default(),
         learned_records,
         admin_token,
+        admin_failures: admin::admin_failure_budget(),
         style_fingerprint: std::sync::atomic::AtomicU64::new(style_fingerprint),
         // Diff basis + reuse pool for the first incremental reload (#574):
         // the EFFECTIVE startup config (post --collections filter and

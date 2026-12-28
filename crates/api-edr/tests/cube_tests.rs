@@ -227,7 +227,7 @@ fn app(engines: &[(&str, Arc<CubeMock>)]) -> axum::Router {
         styles: HashMap::new(),
         feature_engines: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     };
     api_edr::router(Arc::new(ArcSwap::from_pointee(state)))

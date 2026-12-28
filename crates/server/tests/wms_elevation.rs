@@ -114,7 +114,7 @@ where
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 
@@ -417,7 +417,7 @@ fn a_maps_elevation_between_levels_keys_the_nearest_level() {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids: Default::default(),
     })));
     serve(async move {
@@ -481,7 +481,7 @@ fn a_tiles_elevation_between_levels_keys_the_nearest_level() {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     serve(async move {
         // The WebMercatorQuad tile (row 8, column 17 at level 5) over

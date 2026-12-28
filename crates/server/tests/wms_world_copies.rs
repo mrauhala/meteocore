@@ -112,7 +112,7 @@ fn wms(
         rendered_cache: Arc::new(RenderedCache::new(0)),
         tile_cache: tiles.clone(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     Wms { app, tiles }
 }

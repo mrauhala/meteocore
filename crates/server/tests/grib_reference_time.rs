@@ -206,7 +206,7 @@ fn maps(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids: Default::default(),
     })))
 }
@@ -223,7 +223,7 @@ fn tiles(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 
@@ -236,7 +236,7 @@ fn edr(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         },
     )))
 }
@@ -542,7 +542,7 @@ fn wms(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 

@@ -592,8 +592,9 @@ fn build_source(
             };
             validate_prefix_pattern(&prefix_pattern, time_window.as_ref())?;
             tracing::info!(
-                "[{collection_id}] PVOL S3 source: endpoint={endpoint} bucket={bucket} \
-                 prefix='{prefix_pattern}'"
+                "[{collection_id}] PVOL S3 source: endpoint={} bucket={bucket} \
+                 prefix='{prefix_pattern}'",
+                ds_core::redact::url(endpoint)
             );
             Ok(Source::Remote {
                 store,
@@ -628,7 +629,10 @@ fn source_label(source: &Source) -> String {
             bucket,
             prefix_pattern,
             ..
-        } => format!("s3 {endpoint}/{bucket}/{prefix_pattern}"),
+        } => format!(
+            "s3 {}/{bucket}/{prefix_pattern}",
+            ds_core::redact::url(endpoint)
+        ),
     }
 }
 

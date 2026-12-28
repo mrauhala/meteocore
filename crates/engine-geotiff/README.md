@@ -139,6 +139,9 @@ skipped with a warning in the log.
   when read. A multi-band file serves one band (`band`). Value = raw ×
   scale + offset; nodata is null. Float32 samples are compared with the
   nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
+- **Internal masks are not applied.** A file with a transparency mask is
+  read from its image and image overviews, and a masked pixel draws the
+  value stored under it. Set nodata where the mask matters.
 - **Remote compression:** range reads decode uncompressed, LZW and Deflate
   tiles. Any other compression, sample type or predictor falls back to a
   whole-file download.
@@ -260,8 +263,9 @@ Fixtures: `testdata/radar/` (WGS84 radar COGs), `testdata/radar-tm35fin/`
 (an EPSG:3067 COG), `tests/fixtures/lcc_sphere.tif` (a spherical LCC
 grid), `tests/fixtures/laea-polar/` (a polar LAEA grid around the North
 Pole on the EASE-Grid sphere), `tests/fixtures/tm_airy.tif` (a TM grid on
-Airy 1830 by its axes) and `tests/fixtures/laea_bessel_code.tif` (a LAEA
-grid on Bessel 1841 by its EPSG ellipsoid code alone).
+Airy 1830 by its axes), `tests/fixtures/laea_bessel_code.tif` (a LAEA
+grid on Bessel 1841 by its EPSG ellipsoid code alone) and
+`tests/fixtures/mask-cog/` (a COG with an internal mask and overviews).
 `tests/fixtures/pixel_is_point.tif` and `pixel_is_point_matrix.tif` hold one
 point-registered grid by its tiepoint and by its matrix.
 Remote and STAC paths run against in-memory object stores and

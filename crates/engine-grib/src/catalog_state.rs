@@ -96,7 +96,7 @@ const FORMAT: &str = "meteocore/grib-catalog";
 /// Bump on any non-additive change to this file's types, and when a parser
 /// change gives an index file other entries: an unchanged file is taken from
 /// the snapshot and never parsed again.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Refuse to inflate a snapshot past this: a corrupt or foreign file must
 /// not exhaust memory before it is rejected. Three runs of a GFS 0.25°
@@ -136,6 +136,11 @@ pub(crate) struct SourceRepr {
     data_path: Option<String>,
     endpoint: Option<String>,
     bucket: Option<String>,
+    /// The Azure container's blob service URL and name (#1560). Not its
+    /// token endpoint, which names no other files. Absent, as it was before
+    /// Azure sources, for any other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    azure: Option<String>,
     index_format: String,
     index_suffix: String,
     data_suffix: String,
@@ -149,6 +154,10 @@ impl SourceRepr {
             data_path: config.data_path.clone(),
             endpoint: config.endpoint.clone(),
             bucket: config.bucket.clone(),
+            azure: config
+                .azure
+                .as_ref()
+                .map(|azure| format!("{}/{}", azure.blob_endpoint(), azure.container)),
             index_format: match format {
                 IndexFormat::EcmwfJson => "ecmwf-json",
                 IndexFormat::Wgrib2 => "wgrib2",

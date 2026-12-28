@@ -2,8 +2,8 @@
 //!
 //! `quote_ident` wraps config-supplied identifiers in `"..."` with proper
 //! escaping (PostgreSQL double-quote style). `redact_db_url` strips the
-//! password from a postgres:// DSN before logging so credentials cannot
-//! leak into logs, metrics, or error messages.
+//! password from a DSN so credentials cannot leak into logs, metrics, error
+//! messages or `Debug` output.
 
 use thiserror::Error;
 
@@ -49,40 +49,59 @@ pub fn quote_ident(s: &str) -> Result<String, QuoteError> {
     Ok(out)
 }
 
-/// Redact the password from a `postgres://` DSN for safe logging.
+/// DSN parameters whose value is shown: none of them is a secret.
+const SHOWN_PARAMS: [&str; 7] = [
+    "application_name",
+    "connect_timeout",
+    "dbname",
+    "host",
+    "port",
+    "sslmode",
+    "user",
+];
+
+/// Redact the password from a DSN for logs and `Debug` output, wherever
+/// tokio-postgres takes one from: a URL's userinfo, up to the last `@`
+/// before its `?` since a raw `/` or `@` may stand in it, or a `password`
+/// parameter. A parameter not known to be harmless is `<redacted>`.
 ///
-/// Idempotent when no password is present. For inputs that don't contain
-/// `://` (treated as malformed), logs a warning and returns the input
-/// unchanged so callers never panic on log paths.
+/// Anything else, a `key=value` connection string or a URL with a raw `?`
+/// in its password, is `<redacted>` whole.
 pub fn redact_db_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        tracing::warn!("redact_db_url: input does not contain '://'; returning unchanged");
-        return url.to_string();
+    const REDACTED: &str = "<redacted>";
+    let Some((scheme, rest)) = url
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "postgres" | "postgresql"))
+    else {
+        return REDACTED.to_string();
     };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-
-    let Some(at_pos) = authority.rfind('@') else {
-        return url.to_string();
+    let (server, params) = match rest.split_once('?') {
+        Some((server, params)) => (server, Some(params)),
+        None => (rest, None),
     };
-    let userinfo = &authority[..at_pos];
-    let Some(colon_pos) = userinfo.find(':') else {
-        return url.to_string();
+    let server = match server.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split(':').next().unwrap_or_default();
+            format!("{user}@{host}")
+        }
+        // The parser takes the credentials up to the first `@` anywhere, so
+        // here they run past the `?`.
+        None if params.is_some_and(|params| params.contains('@')) => {
+            return format!("{scheme}://{REDACTED}")
+        }
+        None => server.to_string(),
     };
-    let user = &userinfo[..colon_pos];
-
-    let mut out = String::with_capacity(url.len());
-    out.push_str(&url[..authority_start]);
-    // SAFETY: `user` is the userinfo fragment of a pre-parsed URL, not
-    // a config- or request-derived value; this file builds log strings,
-    // never SQL. The `// nosqlcheck` marker narrows the tripwire
-    // exemption to this single line instead of the whole file.
-    out.push_str(user); // nosqlcheck
-    out.push_str(&rest[at_pos..]);
-    out
+    let params = params.map(|params| {
+        let shown: Vec<&str> = params
+            .split('&')
+            .map(|param| match param.split_once('=') {
+                Some((key, _)) if SHOWN_PARAMS.contains(&key) => param,
+                _ => REDACTED,
+            })
+            .collect();
+        format!("?{}", shown.join("&"))
+    });
+    format!("{scheme}://{server}{}", params.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -164,10 +183,28 @@ mod tests {
         );
     }
 
+    /// Every place tokio-postgres reads a password from, raw characters a
+    /// URL should escape included.
     #[test]
-    fn redact_malformed_url_unchanged() {
-        let url = "not-a-url";
-        assert_eq!(redact_db_url(url), url);
+    fn redact_never_shows_a_password() {
+        for (dsn, expected) in [
+            ("host=h user=u password=s3cret", "<redacted>"),
+            ("s3cret", "<redacted>"),
+            ("mysql://u:s3cret@h/db", "<redacted>"),
+            (
+                "postgres://u@h/db?password=s3cret&sslmode=require",
+                "postgres://u@h/db?<redacted>&sslmode=require",
+            ),
+            (
+                "postgres://u@h/db?pass%77ord=s3cret",
+                "postgres://u@h/db?<redacted>",
+            ),
+            ("postgres://u:s3/cret@h/db", "postgres://u@h/db"),
+            ("postgres://u:s3@cret@h/db", "postgres://u@h/db"),
+            ("postgres://u:s3?cret@h/db", "postgres://<redacted>"),
+        ] {
+            assert_eq!(redact_db_url(dsn), expected, "{dsn}");
+        }
     }
 
     #[test]

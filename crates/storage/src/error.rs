@@ -17,7 +17,8 @@ pub enum StorageError {
 
     /// The store kept refusing the request through all of object_store's
     /// retries, its last answer a 429, 502, 503 or 504 ([`unavailable`]):
-    /// an upstream that throttles or is down for now (#1355).
+    /// an upstream that throttles or is down for now (#1355). Or an Azure
+    /// container whose SAS token could not be had or was refused (#1560).
     #[error("Storage unavailable: {0}")]
     Unavailable(String),
 
@@ -95,7 +96,15 @@ pub fn is_unavailable_status(status: u16) -> bool {
 /// [`is_unavailable_status`]. object_store retries each of them with
 /// back-off, so one that reaches an error outlasted every retry.
 fn unavailable(err: &object_store::Error) -> bool {
-    http_status(err).is_some_and(is_unavailable_status)
+    http_status(err).is_some_and(is_unavailable_status) || lacks_sas_token(err)
+}
+
+/// Whether a request failed for want of a SAS token its Azure container
+/// takes ([`crate::azure::SasError`], #1560): the endpoint issues another,
+/// so the source is unavailable for now, like one that throttles.
+fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |err| err.source())
+        .any(|err| err.is::<crate::azure::SasError>())
 }
 
 impl From<object_store::Error> for StorageError {
