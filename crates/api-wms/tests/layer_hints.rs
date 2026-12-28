@@ -67,6 +67,50 @@ impl MapEngine for Grid {
     }
 }
 
+/// An engine that lists no parameters, with a default one, over `extent`
+/// (`None`: its catalog is still empty). Records the parameter of each render.
+struct Unlisted {
+    extent: Option<[f64; 4]>,
+    drawn: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+impl MapEngine for Unlisted {
+    fn get_raster_tile(
+        &self,
+        bbox: [f64; 4],
+        width: u32,
+        height: u32,
+        time: Option<DateTime<Utc>>,
+        output_crs: &OutputCrs,
+        parameter: Option<&str>,
+        z: Option<f64>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<RasterTile, DataServerError> {
+        self.drawn
+            .lock()
+            .unwrap()
+            .push(parameter.map(str::to_string));
+        Grid(Vec::new()).get_raster_tile(
+            bbox,
+            width,
+            height,
+            time,
+            output_crs,
+            parameter,
+            z,
+            reference_time,
+        )
+    }
+
+    fn raster_info(&self) -> RasterInfo {
+        RasterInfo {
+            spatial_extent: self.extent,
+            parameter: "2t".into(),
+            ..Grid(Vec::new()).raster_info()
+        }
+    }
+}
+
 fn collection(id: &str) -> CollectionConfig {
     serde_json::from_value(serde_json::json!({
         "id": id, "title": id, "description": id, "apis": ["wms"], "engine_type": "grib",
@@ -103,11 +147,15 @@ fn router() -> axum::Router {
         ("big", big),
         ("radar", Vec::new()),
     ];
+    router_over(collections.map(|(id, parameters)| (id, Arc::new(Grid(parameters)) as _)))
+}
+
+fn router_over<const N: usize>(collections: [(&str, Arc<dyn MapEngine>); N]) -> axum::Router {
     let mut engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::new();
     let mut configs = HashMap::new();
     let mut styles = HashMap::new();
-    for (id, parameters) in collections {
-        engines.insert(id.to_string(), Arc::new(Grid(parameters)));
+    for (id, engine) in collections {
+        engines.insert(id.to_string(), engine);
         configs.insert(id.to_string(), collection(id));
         styles.insert(id.to_string(), default_style());
     }
@@ -323,6 +371,33 @@ async fn get_legend_graphic_serves_the_layers_get_map_draws() {
             expected,
             "GetLegendGraphic {layer}"
         );
+    }
+}
+
+/// The `/name` of an engine that lists no parameters selects nothing, so it
+/// is dropped and mints no cached image (#1479). An engine with no extent
+/// yet may be a GRIB catalog before its first scan, which lists parameters
+/// by the time it renders: there the name is what it draws.
+#[tokio::test]
+async fn an_unlisted_name_is_dropped_only_once_the_engine_has_data() {
+    for (extent, expected) in [
+        (Some([10.0, 50.0, 30.0, 60.0]), vec![None]),
+        (None, vec![None, Some("msl".to_string())]),
+    ] {
+        let drawn = Arc::default();
+        let app = router_over([(
+            "radar",
+            Arc::new(Unlisted {
+                extent,
+                drawn: Arc::clone(&drawn),
+            }) as _,
+        )]);
+        for layer in ["radar", "radar/msl"] {
+            let request = Request::builder().uri(get_map(layer)).body(Body::empty());
+            let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{layer}");
+        }
+        assert_eq!(*drawn.lock().unwrap(), expected, "{extent:?}");
     }
 }
 

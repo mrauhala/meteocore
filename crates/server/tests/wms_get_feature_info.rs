@@ -305,6 +305,53 @@ async fn a_geotiff_pixel_reads_the_edr_position_value() {
     assert_eq!(info.value, Value::Null);
 }
 
+/// An engine that lists no parameters draws its one quantity whatever the
+/// `/name` after the collection is. GetCapabilities lists none of those
+/// names (#1479), so each is the collection's layer: one cached image, one
+/// value and one legend, never an entry or a query of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_under_a_geotiff_layer_is_that_layer() {
+    let Apis { wms, .. } = radar();
+    let (lon, lat) = RADAR_PIXEL;
+    let d = 0.003;
+    let crs84 = format!("{},{},{},{}", lon - d, lat - d, lon + d, lat + d);
+    // CRS:84 renders directly, EPSG:3857 through meta-tiles.
+    let mercator = "1200000,10600000,1300000,10700000".to_string();
+    let map = |layer: &str, crs: &str, bbox: &str| {
+        format!(
+            "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=&CRS={crs}\
+             &BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/png"
+        )
+    };
+    let legend =
+        |layer: &str| format!("/?REQUEST=GetLegendGraphic&LAYER={layer}&FORMAT=application/json");
+    let named = ["radar/reflectivity", "radar/foo", "radar/"];
+
+    for (crs, bbox) in [("CRS:84", &crs84), ("EPSG:3857", &mercator)] {
+        let own = get(&wms, &map("radar", crs, bbox)).await;
+        assert_eq!((own.status, own.x_cache.as_str()), (StatusCode::OK, "MISS"));
+        for layer in named {
+            let reply = get(&wms, &map(layer, crs, bbox)).await;
+            assert_eq!(reply.status, StatusCode::OK, "{crs} {layer}");
+            assert_eq!(reply.x_cache, "HIT", "{crs} {layer}");
+            assert_eq!(reply.body, own.body, "{crs} {layer}");
+        }
+    }
+
+    let own = feature_info(&wms, "radar", "CRS:84", &crs84, (3, 3), (1, 1), "").await;
+    let own_legend = json(&get(&wms, &legend("radar")).await);
+    assert_eq!(own_legend["parameter"], "reflectivity");
+    for layer in named {
+        let info = feature_info(&wms, layer, "CRS:84", &crs84, (3, 3), (1, 1), "").await;
+        assert_eq!(info.value, own.value, "{layer}");
+        assert_eq!(
+            json(&get(&wms, &legend(layer)).await),
+            own_legend,
+            "{layer}"
+        );
+    }
+}
+
 /// A TIME between frames snaps to the frame the engine draws, latest not
 /// after it: GetMap keys that frame, and GetFeatureInfo reports and reads
 /// it.
