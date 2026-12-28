@@ -31,6 +31,7 @@
 //! server serves, so keep it writable only by trusted principals.
 
 use ds_core::config::{CollectionConfig, GribConfig, QueryDataConfig, ZarrConfig};
+use ds_core::redact::SourceUrl;
 use ds_core::temp_files;
 use std::path::Path;
 
@@ -390,7 +391,7 @@ fn mk_collection(
         id,
         keywords: Vec::new(),
         license: None,
-        data_path,
+        data_path: data_path.map(SourceUrl::from),
         apis,
         engine_type: engine_type.to_string(),
         geotiff: None,

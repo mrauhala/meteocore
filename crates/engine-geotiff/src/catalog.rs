@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact::SourceUrl;
 use ds_storage::discovery::{self, FilenameMatcher, PendingFile, RemoteFile, RemoteScan, ScanSpec};
 use ds_storage::object_store::path::Path as ObjectPath;
 use ds_storage::object_store::ObjectMeta;
@@ -15,7 +16,7 @@ use crate::reader::{DataSource, ObjectHealth, TiffMetadata};
 #[derive(Debug, Clone)]
 pub struct StacStub {
     pub bbox: Option<[f64; 4]>,
-    pub asset_url: String,
+    pub asset_url: SourceUrl,
 }
 
 /// The loading state of a file entry.
@@ -40,12 +41,17 @@ pub enum FileState {
     },
 }
 
+/// `path` as a message may show it, a STAC asset's URL without its query.
+pub(crate) fn shown_path(path: &Path) -> String {
+    ds_core::redact::url(&path.to_string_lossy())
+}
+
 /// An entry in the file catalog: one GeoTIFF file with a parsed timestamp.
 ///
 /// `metadata` and `source` are wrapped in `Arc` so that cloning the catalog's
 /// `BTreeMap` (required for COW semantics with `ArcSwap`) is cheap — just
 /// pointer bumps instead of deep-cloning potentially large `DataSource` buffers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub file_size: u64,
@@ -69,7 +75,35 @@ pub struct FileEntry {
     pub state: FileState,
 }
 
+/// A STAC entry's path is its asset's URL, which may be signed (#1609).
+impl std::fmt::Debug for FileEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            path: _,
+            file_size,
+            mtime,
+            inode,
+            listed,
+            state,
+        } = self;
+        f.debug_struct("FileEntry")
+            .field("path", &self.shown_path())
+            .field("file_size", file_size)
+            .field("mtime", mtime)
+            .field("inode", inode)
+            .field("listed", listed)
+            .field("state", state)
+            .finish()
+    }
+}
+
 impl FileEntry {
+    /// The path as a message may show it: a STAC entry's is its asset's URL.
+    pub fn shown_path(&self) -> String {
+        shown_path(&self.path)
+    }
+
     /// Create a fully loaded entry (local or remote scan).
     pub fn loaded(
         path: PathBuf,
@@ -999,7 +1033,7 @@ pub fn merge_stac_range(
             continue;
         }
 
-        let pseudo_path = PathBuf::from(&item.asset_url);
+        let pseudo_path = PathBuf::from(item.asset_url.as_str());
         let file_size = item.file_size.unwrap_or(0);
 
         entries.insert(
@@ -1070,7 +1104,7 @@ pub fn poll_stac_latest(
         if entries.contains_key(&item.datetime) {
             continue;
         }
-        let pseudo_path = PathBuf::from(&item.asset_url);
+        let pseudo_path = PathBuf::from(item.asset_url.as_str());
         let file_size = item.file_size.unwrap_or(0);
         entries.insert(
             item.datetime,
@@ -1210,7 +1244,7 @@ mod tests {
         let path = PathBuf::from("https://example.com/radar/file.tif");
         let stub = StacStub {
             bbox: Some([10.0, 55.0, 30.0, 72.0]),
-            asset_url: "https://example.com/radar/file.tif".to_string(),
+            asset_url: "https://example.com/radar/file.tif".into(),
         };
         let entry = FileEntry::stac_stub(path.clone(), 2048, stub);
 
@@ -1237,7 +1271,7 @@ mod tests {
         let stub_path = PathBuf::from("https://example.com/file.tif");
         let stub = StacStub {
             bbox: None,
-            asset_url: "https://example.com/file.tif".to_string(),
+            asset_url: "https://example.com/file.tif".into(),
         };
         let unloaded = FileEntry::stac_stub(stub_path, 0, stub);
         assert!(!unloaded.is_loaded());
@@ -1712,7 +1746,7 @@ mod tests {
                 size,
                 StacStub {
                     bbox: None,
-                    asset_url: href.to_string(),
+                    asset_url: href.into(),
                 },
             )
         };
@@ -1753,7 +1787,7 @@ mod tests {
                 size,
                 StacStub {
                     bbox: None,
-                    asset_url: href.to_string(),
+                    asset_url: href.into(),
                 },
             )
         };

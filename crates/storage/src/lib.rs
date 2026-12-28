@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use object_store::path::Path as ObjectPath;
 // `get` / `head` / `get_range` are convenience wrappers over `get_opts`, and
 // object_store 0.14 moved them out of the `ObjectStore` trait itself into this
@@ -2011,12 +2012,17 @@ fn s3_store_from_parts(
             .build()
             .map_err(|e| {
                 DataServerError::Storage(format!(
-                    "Cannot create S3 store for endpoint={endpoint} bucket={bucket}: {e}"
+                    "Cannot create S3 store for endpoint={} bucket={bucket}: {}",
+                    redact::url(endpoint),
+                    redact::text(&e.to_string())
                 ))
             })?;
         Ok(Arc::new(store))
     })?;
-    tracing::info!("S3 store: endpoint={endpoint}, bucket={bucket}");
+    tracing::info!(
+        "S3 store: endpoint={}, bucket={bucket}",
+        redact::url(endpoint)
+    );
     Ok(store)
 }
 
@@ -2040,10 +2046,18 @@ fn is_s3_http_url(value: &str) -> bool {
 fn build_local_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServerError> {
     let abs_path = std::path::Path::new(data_path)
         .canonicalize()
-        .map_err(|e| DataServerError::Storage(format!("Cannot resolve path {data_path}: {e}")))?;
+        .map_err(|e| {
+            DataServerError::Storage(format!(
+                "Cannot resolve path {}: {e}",
+                redact::url(data_path)
+            ))
+        })?;
 
     let store = object_store::local::LocalFileSystem::new_with_prefix(&abs_path).map_err(|e| {
-        DataServerError::Storage(format!("Cannot create local store at {data_path}: {e}"))
+        DataServerError::Storage(format!(
+            "Cannot create local store at {}: {e}",
+            redact::url(data_path)
+        ))
     })?;
 
     Ok((DataStore::new(Arc::new(store)), ObjectPath::from("")))
@@ -2080,7 +2094,8 @@ fn build_s3_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServer
             .build()
             .map_err(|e| {
                 DataServerError::Storage(format!(
-                    "Cannot create S3 store for bucket '{bucket}': {e}"
+                    "Cannot create S3 store for bucket '{bucket}': {}",
+                    redact::text(&e.to_string())
                 ))
             })?;
         Ok(Arc::new(store))
@@ -2122,8 +2137,9 @@ impl S3Url {
     /// CloudFerro documents both forms, `s3.waw3-1.cloudferro.com` and
     /// `%(bucket)s.s3.fra1-3.cloudferro.com`.
     fn parse(data_path: &str) -> Result<Self, DataServerError> {
-        let url = url::Url::parse(data_path)
-            .map_err(|e| DataServerError::Config(format!("Invalid URL {data_path}: {e}")))?;
+        let url = url::Url::parse(data_path).map_err(|e| {
+            DataServerError::Config(format!("Invalid URL {}: {e}", redact::url(data_path)))
+        })?;
         let scheme = url.scheme();
         let host = url.host_str().unwrap_or("");
         let path = url.path().trim_start_matches('/');
@@ -2408,8 +2424,9 @@ fn limited_http_store(
     };
     if host.limit != max_requests {
         tracing::warn!(
-            "{base_url} is already limited to {} concurrent requests; \
+            "{} is already limited to {} concurrent requests; \
              keeping that limit, not {max_requests}",
+            redact::url(base_url.as_str()),
             host.limit
         );
     }
@@ -2488,8 +2505,9 @@ fn http_label(base_url: &url::Url) -> String {
 /// fragment) and the path within it.
 fn http_base(data_path: &str) -> Result<(url::Url, ObjectPath), DataServerError> {
     // For HTTP, the URL up to the last '/' is the base, the rest is prefix
-    let url = url::Url::parse(data_path)
-        .map_err(|e| DataServerError::Storage(format!("Invalid URL {data_path}: {e}")))?;
+    let url = url::Url::parse(data_path).map_err(|e| {
+        DataServerError::Storage(format!("Invalid URL {}: {e}", redact::url(data_path)))
+    })?;
 
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(DataServerError::Config(
@@ -2546,7 +2564,11 @@ fn throttled_http_store<S: object_store::client::HttpService + Clone>(
         .with_http_connector(connector)
         .build()
         .map_err(|e| {
-            DataServerError::Storage(format!("Cannot create HTTP store for {base_url}: {e}"))
+            DataServerError::Storage(format!(
+                "Cannot create HTTP store for {}: {}",
+                redact::url(base_url.as_str()),
+                redact::text(&e.to_string())
+            ))
         })?;
     // Documents without `Content-Length` go through the same transport
     // (`DataStore::get_documents`, #1170).

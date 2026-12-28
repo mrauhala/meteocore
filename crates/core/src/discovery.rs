@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::CollectionConfig;
+use crate::redact::SourceUrl;
 
 /// The vocabulary of a collection's topic concepts: the WIS2 Topic
 /// Hierarchy from its earth-system-discipline level down.
@@ -355,14 +356,17 @@ impl std::fmt::Display for RecordId {
 
 /// Why a catalogue base URL is not one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("[discovery] catalogue '{0}' must be an http(s) URL with a host and no query or fragment")]
-pub struct CatalogueError(String);
+#[error(
+    "[discovery] catalogue '{shown}' must be an http(s) URL with a host and no query or fragment",
+    shown = crate::redact::url(&.0)
+)]
+pub struct CatalogueError(SourceUrl);
 
 /// The base URL of a WIS2 Global Discovery Catalogue (an OGC API - Records
 /// service), without a trailing slash.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
-pub struct Catalogue(String);
+pub struct Catalogue(SourceUrl);
 
 impl Catalogue {
     pub fn parse(url: &str) -> Result<Self, CatalogueError> {
@@ -390,7 +394,7 @@ impl Catalogue {
     pub fn record_url(&self, record: &RecordId) -> String {
         format!(
             "{}/collections/wis2-discovery-metadata/items/{}",
-            self.0,
+            self.as_str(),
             path_segment(record.as_str())
         )
     }

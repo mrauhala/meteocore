@@ -123,6 +123,33 @@ fn config(dir: &std::path::Path) -> ZarrConfig {
     config
 }
 
+/// Icechunk names the URL of a request that failed: an error shows none of
+/// the endpoint's secrets (#1609).
+#[test]
+fn a_failed_open_shows_no_secret_of_the_endpoint() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = socket.write_all(
+                b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    let mut config = config(std::path::Path::new("unused"));
+    config.data_path = None;
+    config.endpoint = Some(format!("http://user:s3cret@{address}").into());
+    config.bucket = Some("bucket".into());
+    config.path = Some("repo".into());
+    let error = Source::open("signed", &config).err().unwrap();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains(&address.to_string()), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blosc_maps_reject_oversized_inner_frames_and_recover_after_refresh() {
     use zarrs::{

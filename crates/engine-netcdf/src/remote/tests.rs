@@ -670,6 +670,34 @@ fn reads_run_on_the_poll_runtime_render_jobs_and_async_workers() {
     assert_eq!(gets(&server.take()).len(), 2, "one chunk per field");
 }
 
+/// A restored file that does not open is named without the credentials its
+/// source URL may carry (#1609).
+#[test]
+fn a_restored_file_that_does_not_open_shows_no_url_secret() {
+    let server = TestServer::new();
+    let body = vec![7u8; 4096];
+    let version = ObjectVersion::sized(body.len() as u64);
+    server.put("nc/broken.nc", body, old());
+    let (host, _) = host("remote-secret", &format!("{}/nc/", server.url)).unwrap();
+    let address = server.url.strip_prefix("http://").unwrap();
+    let remote = Arc::new(RemoteFile::new(
+        host,
+        &format!("http://user:s3cret@{address}"),
+        "nc/broken.nc",
+        version,
+        0,
+        TUNING,
+        Arc::default(),
+    ));
+    let reader = crate::source::Reader::Restored(crate::source::RestoredNc::new(remote));
+    let error = reader.variables().err().unwrap();
+    assert!(
+        error.contains(&format!("http://{address}/nc/broken.nc")),
+        "{error}"
+    );
+    assert!(!error.contains("s3cret"), "{error}");
+}
+
 /// A read longer than [`MAX_READ_BYTES`], as a chunk index or a heap in a
 /// file's metadata may state, is refused before any GET: here of a file
 /// listed larger than the cap, so the listed size alone would not refuse

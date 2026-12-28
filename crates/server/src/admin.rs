@@ -11808,7 +11808,7 @@ mod tests {
     /// A geotiff source collection over the committed TM35FIN fixture.
     fn tm35_source_collection(id: &str) -> CollectionConfig {
         let mut c = nowcast_test_collection(id, "geotiff", None);
-        c.data_path = Some("../../testdata/radar-tm35fin".to_string());
+        c.data_path = Some("../../testdata/radar-tm35fin".into());
         c.geotiff = Some(ds_core::config::GeoTiffConfig {
             filename_template: Some("radar_tm35_%Y%m%dT%H%MZ.tif".to_string()),
             filename_pattern: None,
@@ -12166,7 +12166,8 @@ mod tests {
         collection.data_path = Some(
             root.join("testdata/ecmwf-kenya")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         );
         let id = "ecmwf-kenya";
         let loaded = load_with_reuse(
@@ -12862,7 +12863,7 @@ prewarm_sweeps = 0
         ))
         .unwrap();
         let mut csv = nowcast_test_collection("weather", "csv", None);
-        csv.data_path = Some("../../testdata/weather.csv".to_string());
+        csv.data_path = Some("../../testdata/weather.csv".into());
         csv.apis = ["edr", "features"].map(String::from).to_vec();
         let mut nc = nowcast_test_collection("nc", "nowcast", Some("radar"));
         nc.apis = ["wms", "maps", "tiles", "features", "edr"]
@@ -12908,7 +12909,7 @@ prewarm_sweeps = 0
     /// A CSV station collection and a station grid over it (#1082).
     fn station_grid_collections(source: &str) -> Vec<CollectionConfig> {
         let mut csv = nowcast_test_collection("weather", "csv", None);
-        csv.data_path = Some("../../testdata/weather.csv".to_string());
+        csv.data_path = Some("../../testdata/weather.csv".into());
         csv.apis = vec!["features".to_string()];
         let mut grid = nowcast_test_collection("t2m", "station-grid", None);
         grid.description = "Analysed temperature.".to_string();
@@ -13116,7 +13117,7 @@ prewarm_sweeps = 0
     /// 23:15–23:35) and a rain accumulation over them (#1379).
     fn period_collections(source: &str) -> Vec<CollectionConfig> {
         let mut radar = tm35_source_collection("radar");
-        radar.data_path = Some("../../testdata/radar".to_string());
+        radar.data_path = Some("../../testdata/radar".into());
         radar.geotiff.as_mut().unwrap().filename_template =
             Some("radar_%Y%m%dT%H%MZ.tif".to_string());
         let mut rain = nowcast_test_collection("rain", "period", None);
@@ -13838,7 +13839,7 @@ prewarm_sweeps = 0
         let mut collection = nowcast_test_collection("goes19-reload", "satellite", None);
         collection.satellite = Some(ds_core::config::SatelliteConfig {
             provider: "goes-r".into(),
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             endpoint: None,
             bucket: None,
             time_window: None,
@@ -13981,7 +13982,8 @@ prewarm_sweeps = 0
         collection.zarr.as_mut().unwrap().data_path = Some(
             root.join("testdata/zarr-era5-t2m")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         );
         let id = "zarr-era5-t2m-local";
         let loaded = load_with_reuse(&[collection], super::EngineReuse::default());
@@ -14046,7 +14048,8 @@ prewarm_sweeps = 0
         collection.netcdf.as_mut().unwrap().data_path = Some(
             root.join("testdata/meps-netcdf")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         );
         let loaded = load_with_reuse(&[collection], super::EngineReuse::default());
         let styles = &loaded.wms_state.styles;
@@ -14140,7 +14143,8 @@ prewarm_sweeps = 0
         collection.netcdf.as_mut().unwrap().data_path = Some(
             root.join("testdata/meps-netcdf-pl")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         );
         let id = "meps-netcdf-pl-local";
         let loaded = load_with_reuse(&[collection], super::EngineReuse::default());
@@ -14208,7 +14212,8 @@ prewarm_sweeps = 0
         collection.netcdf.as_mut().unwrap().data_path = Some(
             root.join("testdata/meps-netcdf-pl")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         );
         let id = "meps-netcdf-pl-local";
         collection.derive_geopotential_height = Some(false);
@@ -15228,7 +15233,18 @@ prewarm_sweeps = 0
             &config_path,
             "[server]\nhost = \"127.0.0.1\"\nport = 8000\n\
              [[collections]]\nid = \"signed\"\ntitle = \"t\"\ndescription = \"d\"\n\
-             data_path = \"https://user:hunter2@files.invalid:8443/obs.csv?sig=hunter2\"\n",
+             data_path = \"https://user:hunter2@files.invalid:8443/obs.csv?sig=hunter2\"\n\
+             [[collections]]\nid = \"feed\"\ntitle = \"t\"\ndescription = \"d\"\n\
+             engine_type = \"cap\"\napis = [\"features\"]\n[collections.cap]\n\
+             feed_url = \"https://user:hunter2@files.invalid/atom?sig=hunter2\"\n\
+             feed_allowlist = [\"https://user:hunter2@files.invalid/cap/\"]\n\
+             [[collections]]\nid = \"items\"\ntitle = \"t\"\ndescription = \"d\"\n\
+             engine_type = \"geotiff\"\napis = [\"maps\"]\n[collections.geotiff]\n\
+             parameter = \"p\"\nunit = \"1\"\n\
+             stac_url = \"https://user:hunter2@files.invalid/items?sig=hunter2\"\n\
+             [[collections]]\nid = \"objects\"\ntitle = \"t\"\ndescription = \"d\"\n\
+             engine_type = \"zarr\"\napis = [\"maps\"]\n[collections.zarr]\n\
+             data_path = \"https://user:hunter2@files.invalid/a.zarr?sig=hunter2\"\n",
         )
         .unwrap();
         tracing::subscriber::with_default(subscriber, || {
@@ -15239,6 +15255,9 @@ prewarm_sweeps = 0
             log.contains("'signed' (csv) from https://files.invalid:8443/obs.csv"),
             "{log}"
         );
+        for id in ["feed", "items", "objects"] {
+            assert!(log.contains(id), "nothing logged of '{id}': {log}");
+        }
         assert!(!log.contains("hunter2"), "{log}");
     }
 
@@ -16424,7 +16443,7 @@ colormap = "grayscale"
     fn csv_and_bufr_station_layers_wire_into_the_map_apis() {
         let testdata = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata");
         let mut csv = nowcast_test_collection("weather", "csv", None);
-        csv.data_path = Some(format!("{testdata}/weather.csv"));
+        csv.data_path = Some(format!("{testdata}/weather.csv").into());
         csv.apis = ["edr", "wms", "maps", "tiles"].map(String::from).to_vec();
         let mut plain = csv.clone();
         plain.id = "weather-plain".into();

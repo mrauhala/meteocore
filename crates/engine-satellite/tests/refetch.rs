@@ -33,7 +33,7 @@ async fn evicted_scans_are_fetched_from_async_and_blocking_workers() {
     .unwrap();
     let config = SatelliteConfig {
         provider: "goes-r".into(),
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         time_window: None,
@@ -124,7 +124,7 @@ async fn a_query_needing_many_downloads_is_refused_up_front() {
 fn ir_config(dir: &Path) -> SatelliteConfig {
     SatelliteConfig {
         provider: "goes-r".into(),
-        data_path: Some(dir.to_string_lossy().into_owned()),
+        data_path: Some(dir.to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         time_window: None,

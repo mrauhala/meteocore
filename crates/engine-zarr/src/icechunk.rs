@@ -25,6 +25,7 @@ use zarrs_icechunk::AsyncIcechunkStore;
 
 use ds_core::config::{IcechunkConfig, ZarrConfig};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 
 use crate::{
     decoded::ColdRange,
@@ -96,7 +97,12 @@ impl Source {
                 .authorize_virtual_chunk_access(HashMap::new())
                 .execute()
                 .await
-                .map_err(|e| cfg_err(format!("failed to open Icechunk repository: {e}")))
+                .map_err(|e| {
+                    cfg_err(format!(
+                        "failed to open Icechunk repository: {}",
+                        redact::text(&e.to_string())
+                    ))
+                })
         })?;
         Ok(Self {
             repo,
@@ -118,7 +124,12 @@ impl Source {
                 .repo
                 .resolve_version(&self.version)
                 .await
-                .map_err(|e| DataServerError::Storage(format!("resolve Icechunk version: {e}")))?;
+                .map_err(|e| {
+                    DataServerError::Storage(format!(
+                        "resolve Icechunk version: {}",
+                        redact::text(&e.to_string())
+                    ))
+                })?;
             let revision = snapshot.to_string();
             if published == Some(revision.as_str()) {
                 return Ok(None);
@@ -129,7 +140,12 @@ impl Source {
                 .repo
                 .readonly_session(&VersionInfo::SnapshotId(snapshot))
                 .await
-                .map_err(|e| DataServerError::Storage(format!("open Icechunk snapshot: {e}")))?;
+                .map_err(|e| {
+                    DataServerError::Storage(format!(
+                        "open Icechunk snapshot: {}",
+                        redact::text(&e.to_string())
+                    ))
+                })?;
             Ok(Some(Arc::new(EngineStore::icechunk(
                 Store(AsyncIcechunkStore::new(session), self.meter.clone()),
                 revision,
@@ -238,12 +254,7 @@ where
     F: std::future::Future<Output = Result<T, StorageError>> + Send,
     T: Send,
 {
-    runtime::run(async {
-        future
-            .await
-            .map_err(|e| DataServerError::Storage(e.to_string()))
-    })
-    .map_err(io_err)
+    runtime::run(async { future.await.map_err(storage_error) }).map_err(io_err)
 }
 
 impl ReadableStorageTraits for Store {
@@ -355,8 +366,9 @@ impl ReadableStorageTraits for Store {
     }
 }
 
+/// Without the credentials or query of a URL the error names (#1609).
 fn storage_error(error: StorageError) -> DataServerError {
-    DataServerError::Storage(error.to_string())
+    DataServerError::Storage(redact::text(&error.to_string()))
 }
 
 fn range_length(
@@ -449,7 +461,12 @@ async fn build_storage(
             Vec::new(),
         )
         .await
-        .map_err(|e| cfg_err(format!("failed to build Icechunk S3 storage: {e}")))
+        .map_err(|e| {
+            cfg_err(format!(
+                "failed to build Icechunk S3 storage: {}",
+                redact::text(&e.to_string())
+            ))
+        })
     } else if let Some(data_path) = config.data_path.as_deref() {
         // The local backend is a real directory only. A URL in `data_path`
         // (which plain Zarr accepts) is not supported for Icechunk — use
@@ -458,7 +475,7 @@ async fn build_storage(
             return Err(cfg_err(format!(
                 "icechunk 'data_path' must be a local directory, not a URL ('{}'); \
                  use 'endpoint'+'bucket' for an S3 repo",
-                ds_core::redact::url(data_path)
+                redact::url(data_path)
             )));
         }
         let root = match &config.path {

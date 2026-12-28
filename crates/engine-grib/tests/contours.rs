@@ -53,7 +53,7 @@ fn engine() -> GribEngine {
         "gfs-contours",
         &GribConfig {
             level_types: None,
-            data_path: Some(dir.to_string_lossy().into_owned()),
+            data_path: Some(dir.to_string_lossy().into_owned().into()),
             endpoint: None,
             bucket: None,
             azure: None,

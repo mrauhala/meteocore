@@ -657,7 +657,7 @@ fn multi_zone_area_renders_the_union_of_its_per_feature_hints() {
     std::fs::write(dir.path().join("fi.xml"), &xml).unwrap();
     let mut feed_cfg = config(Some("en"), false);
     feed_cfg.wis2 = None;
-    feed_cfg.data_path = Some(dir.path().to_string_lossy().into_owned());
+    feed_cfg.data_path = Some(dir.path().to_string_lossy().into_owned().into());
     feed_cfg.geocode_geometry = Some(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../testdata/cap/emma-fi.geojson")

@@ -530,7 +530,7 @@ async fn http_header_read_tells_a_failed_read_and_a_refusal_from_a_non_cog() {
     let client = crate::stac::StacClient::new(
         &format!("{base}/collections/radar/items"),
         "data",
-        vec![base.clone()],
+        vec![base.as_str().into()],
     )
     .unwrap();
     for code in [429, 502, 503, 504, 500] {

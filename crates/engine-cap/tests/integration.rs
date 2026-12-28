@@ -17,7 +17,7 @@ fn fixtures_dir() -> PathBuf {
 
 fn config_for(dir: &str, language: Option<&str>) -> CapConfig {
     CapConfig {
-        data_path: Some(dir.to_string()),
+        data_path: Some(dir.into()),
         feed_url: None,
         poll_interval_secs: 300,
         language: language.map(String::from),

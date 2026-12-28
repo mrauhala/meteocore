@@ -136,7 +136,7 @@ pub(crate) const WRITE_POLICY: WritePolicy = WritePolicy {
 /// The settings that decide what a listed index file's entries are. A
 /// snapshot written under others is not used: its entries could name
 /// another store's files, or lack parameters the filter now keeps.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SourceRepr {
     data_path: Option<String>,
     endpoint: Option<String>,
@@ -156,6 +156,36 @@ pub(crate) struct SourceRepr {
     parameters: Option<Vec<String>>,
 }
 
+/// The locations without the credentials their URLs may carry (#1609).
+impl std::fmt::Debug for SourceRepr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            data_path,
+            endpoint,
+            bucket,
+            azure,
+            fallback,
+            index_format,
+            index_suffix,
+            data_suffix,
+            parameters,
+        } = self;
+        let shown = |url: &Option<String>| url.as_deref().map(ds_core::redact::url);
+        f.debug_struct("SourceRepr")
+            .field("data_path", &shown(data_path))
+            .field("endpoint", &shown(endpoint))
+            .field("bucket", bucket)
+            .field("azure", &shown(azure))
+            .field("fallback", &shown(fallback))
+            .field("index_format", index_format)
+            .field("index_suffix", index_suffix)
+            .field("data_suffix", data_suffix)
+            .field("parameters", parameters)
+            .finish()
+    }
+}
+
 impl SourceRepr {
     pub(crate) fn of(config: &GribConfig, format: IndexFormat) -> Self {
         let (index_suffix, data_suffix) = crate::suffixes(config);
@@ -163,8 +193,8 @@ impl SourceRepr {
             format!("{}/{}", azure.blob_endpoint(), azure.container)
         };
         SourceRepr {
-            data_path: config.data_path.clone(),
-            endpoint: config.endpoint.clone(),
+            data_path: config.data_path.as_deref().map(str::to_string),
+            endpoint: config.endpoint.as_deref().map(str::to_string),
             bucket: config.bucket.clone(),
             azure: config.azure.as_ref().map(container),
             fallback: config.fallback.as_ref().map(|fallback| {

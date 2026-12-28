@@ -1864,7 +1864,7 @@ mod tests {
             offset: None,
             poll_interval_secs: 30,
             max_files: None,
-            endpoint: endpoint.map(str::to_string),
+            endpoint: endpoint.map(Into::into),
             bucket: bucket.map(str::to_string),
             prefix_pattern: prefix_pattern.map(str::to_string),
             time_window: time_window.map(str::to_string),

@@ -456,9 +456,9 @@ fn stac_engine_with(
         nodata: None,
         scale: None,
         offset: None,
-        stac_url: Some(items_url),
+        stac_url: Some(items_url.into()),
         stac_asset_key: "data".to_string(),
-        stac_asset_allowlist: Some(vec![allowlist]),
+        stac_asset_allowlist: Some(vec![allowlist.into()]),
         endpoint: None,
         bucket: None,
         prefix_pattern: None,
@@ -1931,7 +1931,7 @@ async fn a_stac_item_republished_under_its_timestep_loads_afresh() {
             std::fs::metadata(file).unwrap().len(),
             catalog::StacStub {
                 bbox: None,
-                asset_url: href,
+                asset_url: href.into(),
             },
         )
     };

@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use bytes::Bytes;
 use ds_core::error::DataServerError;
 use ds_core::model::ValuePrecision;
+use ds_core::redact::SourceUrl;
 use ds_storage::{RangeAnswer, RangeRefusal};
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
@@ -266,7 +267,7 @@ pub enum DataSource {
     /// Remote file accessed via raw HTTP range reads (reqwest).
     /// Used for STAC assets where object_store URL-encodes path components.
     HttpDirect {
-        url: String,
+        url: SourceUrl,
         http: Arc<reqwest::Client>,
         tile_info: RemoteTileInfo,
         health: ObjectHealth,
@@ -291,7 +292,7 @@ impl DataSource {
     /// A COG at a URL read by direct HTTP range requests.
     pub fn http(url: String, http: Arc<reqwest::Client>, tile_info: RemoteTileInfo) -> Self {
         DataSource::HttpDirect {
-            url,
+            url: url.into(),
             http,
             tile_info,
             health: ObjectHealth::default(),

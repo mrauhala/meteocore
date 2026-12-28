@@ -1627,7 +1627,7 @@ mod tests {
     fn ir_engine(id: &str, dir: &Path) -> super::SatelliteEngine {
         let config = SatelliteConfig {
             provider: "goes-r".into(),
-            data_path: Some(dir.to_string_lossy().into_owned()),
+            data_path: Some(dir.to_string_lossy().into_owned().into()),
             endpoint: None,
             bucket: None,
             time_window: None,
@@ -1929,7 +1929,7 @@ mod tests {
         };
         let config = SatelliteConfig {
             provider: "goes-r".into(),
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             endpoint: None,
             bucket: None,
             time_window: None,

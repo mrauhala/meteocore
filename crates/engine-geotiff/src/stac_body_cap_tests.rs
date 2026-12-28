@@ -110,7 +110,7 @@ async fn stac_bodies_are_read_at_most_to_their_caps() {
         let mut client = StacClient::new(
             &format!("{base}/collections/radar/items"),
             "data",
-            vec![base.clone()],
+            vec![base.as_str().into()],
         )
         .unwrap();
         if let Some(limits) = limits {

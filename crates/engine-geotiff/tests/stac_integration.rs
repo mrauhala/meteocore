@@ -51,7 +51,7 @@ fn met_norway_stac_fetch_items() {
     let client = StacClient::new(
         "https://radar-stacapi.met.no/v1/collections/Mosaic-Norway-v1/items",
         "data",
-        vec!["https://thredds.met.no/".to_string()],
+        vec!["https://thredds.met.no/".into()],
     )
     .expect("StacClient creation should succeed");
 
@@ -68,7 +68,7 @@ fn met_norway_stac_fetch_items() {
         assert!(
             item.asset_url.starts_with("https://thredds.met.no/"),
             "asset URL '{}' should start with https://thredds.met.no/",
-            item.asset_url
+            item.asset_url.as_str()
         );
 
         assert!(!item.item_id.is_empty(), "item_id should not be empty");
@@ -81,7 +81,7 @@ fn met_norway_asset_urls_accessible() {
     let client = StacClient::new(
         "https://radar-stacapi.met.no/v1/collections/Mosaic-Norway-v1/items",
         "data",
-        vec!["https://thredds.met.no/".to_string()],
+        vec!["https://thredds.met.no/".into()],
     )
     .expect("StacClient creation should succeed");
 
@@ -97,7 +97,7 @@ fn met_norway_asset_urls_accessible() {
         .unwrap();
 
     let resp = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(http.head(&items[0].asset_url).send())
+        tokio::runtime::Handle::current().block_on(http.head(items[0].asset_url.as_str()).send())
     })
     .expect("HEAD request should succeed");
 
@@ -105,7 +105,7 @@ fn met_norway_asset_urls_accessible() {
         resp.status().as_u16(),
         200,
         "asset URL should be accessible: {}",
-        items[0].asset_url
+        items[0].asset_url.as_str()
     );
 }
 
@@ -116,8 +116,8 @@ fn met_norway_asset_urls_accessible() {
 #[test]
 fn stac_url_with_data_path_is_error() {
     let mut config = base_config();
-    config.stac_url = Some("https://api.example.com/collections/radar/items".to_string());
-    config.stac_asset_allowlist = Some(vec!["https://example.com/".to_string()]);
+    config.stac_url = Some("https://api.example.com/collections/radar/items".into());
+    config.stac_asset_allowlist = Some(vec!["https://example.com/".into()]);
 
     let err = expect_err(GeoTiffEngine::new("test", Some("/some/path"), &config));
     assert!(
@@ -130,9 +130,9 @@ fn stac_url_with_data_path_is_error() {
 #[test]
 fn stac_url_with_endpoint_is_error() {
     let mut config = base_config();
-    config.stac_url = Some("https://api.example.com/collections/radar/items".to_string());
-    config.stac_asset_allowlist = Some(vec!["https://example.com/".to_string()]);
-    config.endpoint = Some("https://s3.example.com".to_string());
+    config.stac_url = Some("https://api.example.com/collections/radar/items".into());
+    config.stac_asset_allowlist = Some(vec!["https://example.com/".into()]);
+    config.endpoint = Some("https://s3.example.com".into());
     config.bucket = Some("my-bucket".to_string());
 
     let err = expect_err(GeoTiffEngine::new("test", None, &config));
@@ -146,7 +146,7 @@ fn stac_url_with_endpoint_is_error() {
 #[test]
 fn stac_url_without_allowlist_is_error() {
     let mut config = base_config();
-    config.stac_url = Some("https://api.example.com/collections/radar/items".to_string());
+    config.stac_url = Some("https://api.example.com/collections/radar/items".into());
     config.stac_asset_allowlist = None;
 
     let err = expect_err(GeoTiffEngine::new("test", None, &config));
@@ -160,7 +160,7 @@ fn stac_url_without_allowlist_is_error() {
 #[test]
 fn stac_url_with_empty_allowlist_is_error() {
     let mut config = base_config();
-    config.stac_url = Some("https://api.example.com/collections/radar/items".to_string());
+    config.stac_url = Some("https://api.example.com/collections/radar/items".into());
     config.stac_asset_allowlist = Some(vec![]);
 
     let err = expect_err(GeoTiffEngine::new("test", None, &config));
@@ -177,8 +177,8 @@ fn valid_stac_config_no_filename_template() {
     // Engine creation may succeed (empty catalog) or fail with a network error,
     // but should NOT fail with a config validation error.
     let mut config = base_config();
-    config.stac_url = Some("https://api.example.com/collections/radar/items".to_string());
-    config.stac_asset_allowlist = Some(vec!["https://example.com/".to_string()]);
+    config.stac_url = Some("https://api.example.com/collections/radar/items".into());
+    config.stac_asset_allowlist = Some(vec!["https://example.com/".into()]);
 
     let result = GeoTiffEngine::new("test", None, &config);
     match result {
@@ -206,7 +206,7 @@ fn stac_client_invalid_url_scheme() {
     let result = StacClient::new(
         "ftp://example.com/items",
         "data",
-        vec!["https://example.com/".to_string()],
+        vec!["https://example.com/".into()],
     );
     assert!(result.is_err(), "ftp:// scheme should be rejected");
     let err = result.unwrap_err().to_string();
@@ -219,11 +219,7 @@ fn stac_client_invalid_url_scheme() {
 
 #[test]
 fn stac_client_invalid_url_format() {
-    let result = StacClient::new(
-        "not-a-url",
-        "data",
-        vec!["https://example.com/".to_string()],
-    );
+    let result = StacClient::new("not-a-url", "data", vec!["https://example.com/".into()]);
     assert!(result.is_err(), "invalid URL should be rejected");
 }
 
@@ -232,7 +228,7 @@ fn stac_client_fetch_from_nonexistent_endpoint() {
     let client = StacClient::new(
         "http://127.0.0.1:1/nonexistent",
         "data",
-        vec!["http://127.0.0.1/".to_string()],
+        vec!["http://127.0.0.1/".into()],
     )
     .expect("client creation should succeed even with unreachable URL");
 

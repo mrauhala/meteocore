@@ -56,9 +56,9 @@ async fn main() {
         .init();
     let args = Args::parse();
     let cfg = Wis2Config {
-        broker: args.broker.clone(),
+        broker: args.broker.clone().into(),
         topics: args.topic.clone(),
-        download_allowlist: args.allow.clone(),
+        download_allowlist: args.allow.iter().map(|a| a.as_str().into()).collect(),
         ..Wis2Config::default()
     };
     ds_core::config::validate_wis2("tap", "wis2", &cfg).expect("config");
@@ -82,7 +82,7 @@ async fn main() {
                             Some(pl) => println!(
                                 "{} | {} | {} bytes {} verified={:?} | {}",
                                 n.topic, n.data_id, pl.bytes.len(),
-                                match &pl.source { PayloadSource::Inline => "inline".to_string(), PayloadSource::Downloaded(u) => format!("from {u}") },
+                                match &pl.source { PayloadSource::Inline => "inline".to_string(), PayloadSource::Downloaded(u) => format!("from {}", u.as_str()) },
                                 pl.verified,
                                 n.wigos_station_identifier.as_deref().unwrap_or("-")
                             ),

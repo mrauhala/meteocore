@@ -77,6 +77,12 @@ impl HeapSize for String {
     }
 }
 
+impl HeapSize for crate::redact::SourceUrl {
+    fn heap_size(&self) -> usize {
+        self.0.heap_size()
+    }
+}
+
 impl HeapSize for Box<str> {
     fn heap_size(&self) -> usize {
         self.len()

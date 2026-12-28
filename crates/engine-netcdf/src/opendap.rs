@@ -44,6 +44,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use ds_storage::object_store::path::Path as ObjectPath;
 use ds_storage::{DocumentRequest, FetchedDocument, ObjectVersion};
 use netcdf_reader::{NcSliceInfo, NcType, NcVariable};
@@ -127,7 +128,7 @@ impl DapFile {
             host,
             key: key.to_string(),
             id: Arc::new(FileId {
-                url: format!("{origin}/{key}"),
+                url: format!("{origin}/{key}").into(),
                 version,
             }),
             ingest,
@@ -184,7 +185,7 @@ impl DapFile {
             host,
             key: key.to_string(),
             id: Arc::new(FileId {
-                url: format!("{origin}/{key}"),
+                url: format!("{origin}/{key}").into(),
                 version,
             }),
             ingest,
@@ -418,7 +419,10 @@ impl DapFile {
                 .iter()
                 .position(|v| v.name == name)
                 .ok_or_else(|| {
-                    DataServerError::Storage(format!("{}: no variable '{name}'", self.id.url))
+                    DataServerError::Storage(format!(
+                        "{}: no variable '{name}'",
+                        redact::url(&self.id.url)
+                    ))
                 })?;
             let projection = &self.metadata.projections[position];
             constraints.push(dap::constraint(projection, selection));
@@ -427,7 +431,8 @@ impl DapFile {
             found.push((position, projection));
         }
         let constraint = constraints.join(",");
-        let invalid = |e: String| DataServerError::Storage(format!("{}: {e}", self.id.url));
+        let invalid =
+            |e: String| DataServerError::Storage(format!("{}: {e}", redact::url(&self.id.url)));
         let reply = remote::dap_reply(&self.id, &constraint, || {
             let mut reply = self.fetch(&[(".dods", Some(constraint.clone()))], max)?;
             let bytes = reply.remove(0).bytes;

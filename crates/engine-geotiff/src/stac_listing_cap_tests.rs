@@ -291,7 +291,7 @@ async fn a_poll_installs_a_cut_listing_and_the_next_goes_on_after_it() {
             0,
             catalog::StacStub {
                 bbox: None,
-                asset_url: href.clone(),
+                asset_url: href.clone().into(),
             },
         ),
     );
