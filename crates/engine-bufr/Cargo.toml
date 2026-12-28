@@ -27,5 +27,6 @@ tracing = "0.1"
 thiserror = "2"
 
 [dev-dependencies]
+ds-storage = { path = "../storage", features = ["test-util"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 tempfile = "3"

@@ -130,6 +130,7 @@ fn make_edr_state(engine: Arc<dyn EdrEngine>) -> Arc<ArcSwap<EdrState>> {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );

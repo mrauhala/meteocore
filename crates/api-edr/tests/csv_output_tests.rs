@@ -324,6 +324,7 @@ fn config(id: &str, title: &str) -> CollectionConfig {
         derive_geopotential_height: None,
         discovery: None,
         derive_humidity: None,
+        allow_insecure_http: false,
         expected_interval: None,
     }
 }

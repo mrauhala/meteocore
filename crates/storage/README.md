@@ -3,7 +3,8 @@
 Generic HTTP/HTTPS sources do not follow redirects, including same-origin
 redirects. Configure the final object/feed URL directly. A 3xx response is a
 storage error, not a missing object. GET, HEAD, range reads, batched reads and documents
-share this policy. Explicit `http://` sources are allowed; HTTPS sources remain
+share this policy. Explicit `http://` sources are allowed, with a WARN at load
+unless the collection sets `allow_insecure_http` (#1613); HTTPS sources remain
 HTTPS-only. Certificate validation and the process's proxy environment apply.
 
 The HTTP connector disables transparent content decompression so object byte
@@ -152,6 +153,49 @@ A matcher may read a forecast lead as well as a timestamp: a template's
 file per (timestamp, lead), and `max_files` counts timestamps, each keeping
 all its leads. MET Norway's `meps_sfc_{lead}_%Y%m%dT{run}Z.nc` reads lead 5
 of the 06 UTC run from `meps_sfc_05_20261017T06Z.nc`.
+
+## The listing ceiling
+
+A LIST is collected before a scan's filters see it, so a remote listing has
+ceilings (#1613, `listing.rs`), one constant per kind:
+
+| Constant | Bounds | Value |
+|---|---|---|
+| `MAX_LISTED_ENTRIES` | entries of one listing, counted as its pages arrive | 1 000 000 |
+| `MAX_PROPFIND_BYTES` | the one reply that lists an HTTP (WebDAV) prefix | 64 MiB |
+| `MAX_PAGED_BYTES` | the pages of one S3 or Azure listing together | 512 MiB |
+| `discovery::thredds::MAX_CATALOG_BYTES` | one THREDDS catalog | 16 MiB |
+
+Measured on 2026-12-27, the largest prefix a shipped collection lists is
+FMI's polar volumes for one day, 3456 keys; a GFS run holds 2827. Whole days
+wider than any shipped collection asks for held 209 152 (Himawari-9 tiles),
+80 184 (FMI's radar GeoTIFFs) and 71 468 (GFS) keys. An S3 reply takes 325 to
+395 bytes a key and an entry about 250 in memory, so a listing at the ceiling
+holds about 250 MB, and eight listed at once about 2 GB. Its pages, up to
+377 MiB in all, are read one at a time and not held. The 30-second budget of
+a LIST still applies and may end a long one first: a million keys are 1000
+pages in turn. Apache's
+mod_dav takes 770 bytes a file: about 87 000 files reach `MAX_PROPFIND_BYTES`.
+There is no setting: a prefix near a ceiling wants a dated `prefix_pattern`.
+
+- The bytes are counted in the transport while the reply streams, and a
+  declared `Content-Length` over the ceiling is refused unread.
+- A listing over a ceiling is an **error, never cut short**: S3 lists in key
+  order, so a truncated listing of dated names would lack the newest files
+  and look complete. It is not retried and does not fail over to a fallback
+  source. Its prefix fails like any failed LIST, and the engine keeps what it
+  serves from it: GRIB, CAP, BUFR and satellite collections keep their
+  catalog, ODIM and GeoTIFF ones the entries below that prefix.
+- The first refusal logs one WARN with the collection, store, prefix and
+  ceiling, and the next only once the prefix has listed again. Each is
+  counted: `refused_listings()`, for the server's
+  `storage_listings_refused_total{collection,store,limit}`. An engine's own
+  line about a failed scan is still logged by each poll.
+- `list_dir` reads every page before it answers, so there only the bytes
+  stop a listing early.
+- A local directory has no ceiling. Neither has a listing by a library with
+  its own client (Icechunk).
+- `test_util::listing_ceiling` lowers a store's ceilings in a test.
 
 # Template discovery
 

@@ -32,6 +32,8 @@ percent-encoding = "2"
 # The request of a document GET (`document.rs`), sent through the host's
 # own transport.
 http = "1"
+# The reply of a listing request, capped while it streams (`listing.rs`).
+http-body = "1"
 
 # The SAS token document an Azure token endpoint answers (`azure.rs`, #1560).
 serde = { version = "1", features = ["derive"] }

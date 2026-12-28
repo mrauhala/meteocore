@@ -107,6 +107,11 @@ apply here.
   starts after it, and the files left over, the oldest, wait for the next
   poll. A group of downloads that started runs to its end. Engine
   construction's initial scan is the same pass.
+- **A failed prefix keeps its frames (#1613):** on a dated `prefix_pattern`
+  source a prefix whose LIST fails, one over ds-storage's listing ceiling
+  included, keeps the entries the replaced catalog has below it inside the
+  window (`Catalog::keep_unlisted`), before the `max_files` trim. The poll
+  still counts as failed.
 - **Poll back-off (#1584):** only a failed poll backs `poll_loop` off
   (`poll_delay`: 2×, 4×, 8×, then `MAX_POLL_BACKOFF`, 16× the interval):
   a scan that errs, or one that catalogued nothing where the catalog held

@@ -37,6 +37,7 @@ use object_store::client::{HttpClient, HttpConnector, ReqwestConnector};
 use object_store::{ClientOptions, ObjectStore};
 
 use crate::gauge::{Gauged, HostGauges, HostRequests};
+use crate::listing::Bounded;
 use crate::retryable::{Client, Counted};
 use crate::throttle::{AdaptiveLimit, HostThrottle, Kind, Limited, Throttled};
 
@@ -179,7 +180,7 @@ impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let client = ReqwestConnector::default().connect(options)?;
         Ok(HttpClient::new(Throttled {
-            inner: Counted(Client(client)),
+            inner: Counted(Bounded(Client(client))),
             host: self.0.clone(),
         }))
     }

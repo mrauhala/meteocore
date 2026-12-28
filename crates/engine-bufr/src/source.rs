@@ -245,4 +245,26 @@ mod tests {
         got.sort();
         assert_eq!(got, ["2026/m001.bufr", "m000.bufr"]);
     }
+
+    /// #1613: a listing over the ceiling fails the scan, which the engine
+    /// answers by keeping its store and showing degraded, and forgets no
+    /// file it has read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_listing_fails_the_scan_and_forgets_nothing() {
+        let id = "bufr-refused";
+        let _ceiling = ds_storage::test_util::listing_ceiling(id, 1, u64::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture("synop_se-smhi_20260912T0800Z.bufr");
+        std::fs::write(dir.path().join("a.bufr"), &bytes).unwrap();
+        let mut src = LocalSource::new(id, dir.path().to_str().unwrap()).unwrap();
+        src.store = DataStore::remote(src.store.inner().clone(), id);
+        assert_eq!(src.scan(|_| {}).unwrap(), 1);
+
+        let second = dir.path().join("b.bufr");
+        std::fs::write(&second, &bytes).unwrap();
+        assert!(src.scan(|_| panic!("nothing is read")).is_err());
+
+        std::fs::remove_file(second).unwrap();
+        assert_eq!(src.scan(|_| {}).unwrap(), 0, "still known");
+    }
 }

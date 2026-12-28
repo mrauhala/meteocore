@@ -25,7 +25,8 @@ which back off as an S3 bucket does, #1560: never log or format a token;
 `fallback.rs` makes one store of a primary and a fallback source
 (`DataStore::with_fallback`, #1560): failover belongs there, never in an
 engine;
-THREDDS catalog
+`listing.rs` bounds what one remote listing may return, refusing it whole,
+never cut short, #1613; THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with
 `DataStore::get_documents`, never a second client: object_store's GET fails
@@ -602,6 +603,10 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `server/src/admin.rs`, including the `engine_type → supported_apis`
    allowlist.
 6. Wire it into the appropriate registries per the collection's `apis`.
+   A remote URL it reads from is listed in
+   `CollectionConfig::remote_sources`, for the plain-http WARN (#1613). A
+   LIST that fails, one over the listing ceiling included, says nothing of
+   the prefix's files: keep what the catalog holds below it.
 7. Obey the Performance & Concurrency rules — especially: spawn the poll loop
    on the background runtime, and never project per output pixel.
    **A `MapEngine` returns `Err` for a deadline or a failed read** —
@@ -1604,6 +1609,10 @@ apis = ["edr", "wms", "maps", "tiles"]
 derive_wind = false     # opt out (default on); a load error on other engines
 # derive_geopotential_height = false   # likewise; querydata rejects it
 # derive_humidity = false              # likewise
+# allow_insecure_http = true           # any engine: accept http:// and mqtt://
+                                       # sources (#1613); without it each is a WARN
+                                       # at load, a load error in a future release.
+                                       # Loopback hosts need none
 [collections.grib]
 data_path = "testdata/grib-local"
 

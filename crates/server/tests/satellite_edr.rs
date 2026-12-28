@@ -106,6 +106,7 @@ fn router(engine: Arc<SatelliteEngine>, dir: &Path) -> axum::Router {
         derive_geopotential_height: None,
         discovery: None,
         derive_humidity: None,
+        allow_insecure_http: false,
         expected_interval: None,
     };
     let state = Arc::new(ArcSwap::from_pointee(api_edr::handlers::EdrState {

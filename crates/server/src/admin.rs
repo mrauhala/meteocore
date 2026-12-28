@@ -94,6 +94,7 @@ fn prune_collection_series(removed: &HashSet<&str>) {
     counter_state.forget(removed);
     ds_storage::forget_retryable_responses(removed.iter().copied());
     ds_storage::forget_failovers(removed.iter().copied());
+    ds_storage::forget_refused_listings(removed.iter().copied());
     for (_, prune) in COLLECTION_FAMILIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1206,6 +1207,19 @@ static STORAGE_RETRYABLE_RESPONSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
              per attempt, by the collection whose request it answered (#1336)",
         ),
         &["collection", "host", "status"],
+    )
+    .unwrap();
+    per_collection(counter)
+});
+// One series per collection, store and ceiling, of two, that has had one.
+static STORAGE_LISTINGS_REFUSED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "storage_listings_refused_total",
+            "Remote listings refused for being over a ceiling, by which: its entries or its \
+             reply's bytes (#1613). The collection keeps what it serves from the prefix",
+        ),
+        &["collection", "store", "limit"],
     )
     .unwrap();
     per_collection(counter)
@@ -8158,7 +8172,7 @@ pub(crate) fn do_reload(state: &AdminState) -> Result<ReloadOutcome, ReloadError
     for warning in config.style_key_warnings() {
         tracing::warn!("{warning}");
     }
-    // As are CAP and STAC upstreams read over plain http (#1613).
+    // As are remote sources read over plain http (#1613).
     for warning in config.plain_http_warnings() {
         tracing::warn!("{warning}");
     }
@@ -10601,13 +10615,14 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             .with_label_values(&label)
             .inc_by(throttled);
     }
-    // Every remote store's retryable answers (#1336), S3 and HTTP, and the
-    // operations a fallback source served (#1560). Only the
-    // accepted config's collections, and the stores no engine named: a
-    // request a removed collection still had in flight cannot bring its
-    // pruned series back. Each series follows its cumulative count, which
-    // only a reload removing its collection resets, together with the
-    // series and under this lock (`prune_collection_series`).
+    // Every remote store's retryable answers (#1336), S3 and HTTP, the
+    // operations a fallback source served (#1560) and the listings refused
+    // for their size (#1613). Only the accepted config's collections, and
+    // the stores no engine named: a request a removed collection still had
+    // in flight cannot bring its pruned series back. Each series follows its
+    // cumulative count, which only a reload removing its collection resets,
+    // together with the series and under this lock
+    // (`prune_collection_series`).
     let live = state
         .last_collections
         .read()
@@ -10637,6 +10652,18 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             failovers.reason,
         ]);
         series.inc_by(failovers.count.saturating_sub(series.get()));
+    }
+    for refused in ds_storage::refused_listings() {
+        let collection = refused.collection.as_deref();
+        if collection.is_some_and(|id| !live.contains_key(id)) {
+            continue;
+        }
+        let series = STORAGE_LISTINGS_REFUSED.with_label_values(&[
+            collection.unwrap_or_default(),
+            &refused.store,
+            refused.limit,
+        ]);
+        series.inc_by(refused.count.saturating_sub(series.get()));
     }
     drop(live);
     let satellite_engines = state
@@ -11801,6 +11828,7 @@ mod tests {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         }
     }
@@ -16082,6 +16110,62 @@ prewarm_sweeps = 0
         std::fs::write(&config_path, config(&[kept])).unwrap();
         super::do_reload(&state).unwrap();
         read(kept);
+        let text = scrape(&state).await;
+        assert!(!text.contains(&format!("collection=\"{gone}\"")), "{text}");
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&2.0));
+    }
+
+    /// #1613: the listings refused for their size are on `/metrics` by
+    /// collection, store and ceiling, until a reload removes the collection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_listings_are_counted_per_collection_and_pruned_on_reload() {
+        use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+
+        let radar = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/radar-tm35fin");
+        let config = |ids: &[&str]| {
+            let mut config = "[server]\nhost = \"127.0.0.1\"\nport = 8000\n".to_string();
+            for id in ids {
+                config += &format!(
+                    "[[collections]]\nid = \"{id}\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                     data_path = \"{radar}\"\nengine_type = \"geotiff\"\napis = [\"wms\"]\n\
+                     [collections.geotiff]\nfilename_template = \"radar_tm35_%Y%m%dT%H%MZ.tif\"\n\
+                     parameter = \"reflectivity\"\nunit = \"dBZ\"\n"
+                );
+            }
+            config
+        };
+        let (kept, gone) = ("refused-kept", "refused-gone");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, config(&[kept, gone])).unwrap();
+        let state = crate::watcher::tests::build_state(&config_path);
+
+        let _ceiling = ds_storage::test_util::listing_ceiling("refused.test", 0, u64::MAX);
+        let objects = Arc::new(InMemory::new());
+        let path = ds_storage::object_store::path::Path::from("d/1");
+        objects.put(&path, "x".into()).await.unwrap();
+        let list = |collection: &str| {
+            let store = ds_storage::DataStore::remote(objects.clone(), "refused.test")
+                .for_collection(collection);
+            assert!(store.list(&"d".into()).is_err());
+        };
+        let line = |id: &str| {
+            format!(
+                "storage_listings_refused_total{{collection=\"{id}\",limit=\"entries\",\
+                 store=\"refused.test\"}}"
+            )
+        };
+        list(kept);
+        list(gone);
+        list(gone);
+        let text = scrape(&state).await;
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&1.0));
+        assert_eq!(series_of(&text, gone).get(&line(gone)), Some(&2.0));
+
+        std::fs::write(&config_path, config(&[kept])).unwrap();
+        super::do_reload(&state).unwrap();
+        list(kept);
+        list(gone);
         let text = scrape(&state).await;
         assert!(!text.contains(&format!("collection=\"{gone}\"")), "{text}");
         assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&2.0));

@@ -444,7 +444,7 @@ pub fn build_azure_store(source: &AzureSourceConfig) -> Result<DataStore, DataSe
     let store = crate::bucket::store(&label, kind, |throttle| {
         let connector = Signed {
             inner: Throttled {
-                inner: Counted(client),
+                inner: Counted(crate::listing::Bounded(client)),
                 host: throttle.clone(),
             },
             tokens: tokens.clone(),

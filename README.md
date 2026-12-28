@@ -1237,6 +1237,7 @@ changes a size silently. The
 | `derive_wind` | no | on | `grib`, `querydata`, `zarr` and `netcdf` only: serve wind speed and direction derived from u/v components (see [Derived wind](#derived-wind-speed-and-direction)). `false` opts out; the key on any other engine type is a load error. |
 | `derive_geopotential_height` | no | on | `grib`, `zarr` and `netcdf` only: serve geopotential height derived from geopotential where the collection has none at that level (see [Derived geopotential height](#derived-geopotential-height)). `false` opts out; the key on any other engine type is a load error. |
 | `derive_humidity` | no | on | `grib`, `querydata`, `zarr` and `netcdf` only: serve relative humidity and dew point derived from their ingredients where the collection has none at that level (see [Derived relative humidity and dew point](#derived-relative-humidity-and-dew-point)). `false` opts out; the key on any other engine type is a load error. |
+| `allow_insecure_http` | no | `false` | Accept this collection's remote sources over plain `http://`, or a WIS2 broker over `mqtt://`: what they send is neither encrypted nor authenticated on the way (#1613). Without it each such setting logs a WARN at every load, and in a future release is to be a load error. Loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) need none; hosts on a private network do. |
 | `expected_interval` | no | measured | `geotiff`, `querydata`, `bufr`, `satellite`, `netcdf` and `nowcast` only: how often the collection's data arrives, an ISO 8601 duration such as `"PT6H"`. `collection_expected_interval_seconds` reports it in place of the measured spacing, which a staleness alert compares the data age with (see [Alerting](#alerting)): for an irregular feed, or one that keeps a single timestep or run. Not for a feed that arrives late: the alert allows for its measured delivery delay, `collection_expected_delay_seconds`. The key on any other engine type is a load error. |
 
 ### Discovery: WIS2 topics and WCMP2 records
@@ -1515,7 +1516,7 @@ The engine can discover GeoTIFF files via a STAC API instead of directory listin
 
 **Security:**
 - `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix, and each prefix's path must end in `/`, so that `https://host/data` cannot also admit `https://host/data-staging/`; an entry without the `/` is a load error.
-- A plain `http://` `stac_url` or allowlist entry loads with a WARN naming it.
+- A plain `http://` `stac_url` or allowlist entry loads with a WARN naming it, unless the collection sets `allow_insecure_http = true`.
 - HTTP redirects disabled (prevents redirect-based SSRF).
 - Pagination `next` links must be same-origin as the items URL.
 - Only `http://` and `https://` asset URLs are accepted.

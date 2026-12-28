@@ -236,3 +236,45 @@ fn a_run_of_empty_polls_logs_on_the_polls_a_backed_off_run_makes() {
         "the first ERROR"
     );
 }
+
+/// #1613: a dated prefix over the listing ceiling keeps the frame the
+/// catalog held below it, and the other prefix's new one is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_prefix_keeps_its_frames() {
+    let id = "refused-prefix";
+    let _ceiling = ds_storage::test_util::listing_ceiling(id, 2, u64::MAX);
+    let day = |back: i64| {
+        let day = Utc::now() - chrono::Duration::days(back);
+        day.format("%Y%m%d").to_string()
+    };
+    let (yesterday, today) = (day(1), day(0));
+    let store = FlakyStore::with_object(std::fs::read(FIXTURE).unwrap());
+    store.delete(KEY);
+    let held = format!("{yesterday}/radar_20260324T2315Z.tif");
+    let new = format!("{today}/radar_20260324T2320Z.tif");
+    store.put(&held, std::fs::read(FIXTURE).unwrap());
+    let config: GeoTiffConfig = serde_json::from_value(serde_json::json!({
+        "filename_template": "radar_%Y%m%dT%H%MZ.tif",
+        "parameter": "reflectivity",
+        "unit": "dBZ",
+        "tile_cache_mb": 0,
+    }))
+    .unwrap();
+    let remote = DataStore::remote(store.clone(), id);
+    let mut engine =
+        GeoTiffEngine::remote_for_test(id, &config, remote.clone(), &yesterday).unwrap();
+    engine.store_mode = StoreMode::RemoteDynamic {
+        store: remote,
+        prefix_pattern: "%Y%m%d/".to_string(),
+        scan_days: 2,
+        time_window: None,
+    };
+    engine.poll_once();
+    assert_eq!(catalogued(&engine), [held.as_str()]);
+
+    store.put(&format!("{yesterday}/a.txt"), b"x".to_vec());
+    store.put(&format!("{yesterday}/b.txt"), b"x".to_vec());
+    store.put(&new, std::fs::read(LATE_FIXTURE).unwrap());
+    engine.poll_once();
+    assert_eq!(catalogued(&engine), [held, new]);
+}

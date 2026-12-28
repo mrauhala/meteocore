@@ -1636,6 +1636,40 @@ mod tests {
         assert!(persist::decode(&bytes, "cap-wis2").is_ok());
     }
 
+    /// #1613: a listing over the ceiling fails the refresh: the catalog
+    /// stays, and `/health` shows the collection degraded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_listing_keeps_the_alerts() {
+        let id = "cap-refused";
+        let _ceiling = ds_storage::test_util::listing_ceiling(id, 1, u64::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/cap");
+        let copy = |name: &str| {
+            std::fs::copy(fixtures.join("helsinki-flood.xml"), dir.path().join(name)).unwrap();
+        };
+        copy("a.xml");
+        let config = serde_json::from_value(serde_json::json!({"data_path": dir.path()})).unwrap();
+        let mut engine = CapEngine::new(&config, id).unwrap();
+        let (store, base) = ds_storage::build_store(dir.path().to_str().unwrap()).unwrap();
+        engine.source = Arc::new(Source::Local {
+            store: ds_storage::DataStore::remote(store.inner().clone(), id),
+            base,
+            cache: Default::default(),
+        });
+        engine.refresh().unwrap();
+        assert_eq!(engine.live_health(), Some(LiveStatus::Ready));
+        let served = engine.snapshot().records.len();
+        assert!(served > 0);
+
+        copy("b.xml");
+        assert!(engine.refresh().is_err());
+        assert_eq!(engine.snapshot().records.len(), served);
+        assert!(matches!(
+            engine.live_health(),
+            Some(LiveStatus::Degraded { .. })
+        ));
+    }
+
     #[test]
     fn unwritable_state_dir_never_fails_the_engine() {
         let dir = tempfile::tempdir().unwrap();

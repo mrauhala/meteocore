@@ -694,8 +694,10 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   (#817): prefixes listed concurrently (at most `MAX_CONCURRENT_LISTS`),
   window, one entry per timestamp (greatest key or path wins, logged), cap.
   The local scan follows symlinks to files (`Symlinks::Follow`). The engine
-  keeps only its error policy: all prefixes failing with nothing kept is an
-  error, some failing is a WARN.
+  keeps only its error policy: no file listed and a prefix failing is an
+  error, some failing is a WARN, and the replaced catalog's entries below a
+  failed prefix stay (`held`, #1613): a failed or refused LIST says nothing
+  of them. The volume scan does the same (`keep_unlisted`).
 - COMP `discovery = "template"` (#287) runs the shared
   `ds_storage::discovery::TemplateProber` (#1067), configured by
   `template_prober` in `src/engine.rs`: `Schedule::Cadence` of
@@ -750,10 +752,10 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   freeze. It is the version as read, so a file rewritten while kept is read
   once it is trimmed; while kept it stays frozen in the parse cache, as ever.
   A file no longer listed is forgotten, so memory follows the listing, unless
-  a prefix failed to list (`Listing::incomplete`): an entry is only consulted
+  a prefix failed to list (`Listing::unlisted`): an entry is only consulted
   through a listed file, so a stale one is harmless, and a clean listing
-  forgets it. The kept files of the failed prefix are read again, as their
-  parse-cache entries are not kept.
+  forgets it. The catalog's own volumes below the failed prefix stay served,
+  with their parse-cache entries, so none is read again (#1613).
 - **A remembered file's failed remote read ends the passes (Critical Rule
   9).** No further left-out volume is read in that scan, and the rest stay
   remembered, the one that failed too. Walking the memory a few files per pass

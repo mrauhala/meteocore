@@ -206,6 +206,7 @@ fn build_state_with_engine_and_wms(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -287,6 +288,7 @@ fn build_router_with_tilesets(apis: Vec<String>, map_tilesets: bool) -> axum::Ro
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -417,6 +419,7 @@ async fn fetch_collection_json(engine: Arc<dyn MapEngine>, id: &str, apis: Vec<S
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -478,6 +481,7 @@ fn router_with(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -1670,6 +1674,7 @@ fn build_empty_router() -> axum::Router {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -1813,6 +1818,7 @@ fn build_multi_param_router() -> axum::Router {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -2535,6 +2541,7 @@ mod searchable {
                     derive_geopotential_height: None,
                     discovery: None,
                     derive_humidity: None,
+                    allow_insecure_http: false,
                     expected_interval: None,
                 },
             );
@@ -3159,6 +3166,7 @@ fn build_router_with_engine_and_styles(
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         },
     );
@@ -4350,6 +4358,7 @@ mod composites {
             derive_geopotential_height: None,
             discovery: None,
             derive_humidity: None,
+            allow_insecure_http: false,
             expected_interval: None,
         };
         let state = Arc::new(ArcSwap::from_pointee(MapsState {

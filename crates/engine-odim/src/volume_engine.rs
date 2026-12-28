@@ -79,8 +79,8 @@ use ds_poll::{FirstTick, Shutdown};
 
 use ds_storage::bytes::Bytes;
 use ds_storage::discovery::{
-    expand_prefix_for_range, expand_prefix_pattern, list_prefixes, validate_prefix_pattern,
-    TimeWindow,
+    below_prefix, expand_prefix_for_range, expand_prefix_pattern, list_prefixes,
+    validate_prefix_pattern, TimeWindow,
 };
 use ds_storage::{ObjectVersion, RangeRefusal, ReadAnswer};
 
@@ -2439,8 +2439,9 @@ struct Listing {
     pending: Vec<PendingFile>,
     /// The inclusive range a `time_window` implies, resolved against now.
     time_filter: Option<TimeRange>,
-    /// A prefix failed to list, so a file not in `pending` may still exist.
-    incomplete: bool,
+    /// The prefixes that failed to list: a file below one that is not in
+    /// `pending` may still exist.
+    unlisted: Vec<ds_storage::object_store::path::Path>,
 }
 
 /// Where a [`PendingFile`]'s bytes come from.
@@ -2469,7 +2470,8 @@ const FETCH_CONCURRENCY: usize = 12;
 ///
 /// `cells_after` is the catalog a poll replaces: a downloaded volume newer
 /// than every volume it holds for the site gets its `CELLS` cell set built
-/// from the bytes in hand (#1155). `None` at construction.
+/// from the bytes in hand (#1155). Its volumes below a prefix that fails to
+/// list stay (#1613). `None` at construction.
 ///
 /// Each scan is counted in `cache`'s [`ScanCounts`], with its duration
 /// (#193).
@@ -2550,7 +2552,7 @@ fn list_and_build(
             Listing {
                 pending,
                 time_filter,
-                incomplete: false,
+                unlisted: Vec::new(),
             }
         }
         Source::Remote {
@@ -2616,11 +2618,34 @@ fn list_and_build(
     // A failed LIST says nothing of the files it would have listed, so what
     // is remembered of them stays. An entry is only ever consulted through a
     // listed file, so a stale one is harmless; a clean listing forgets it.
-    if listing.incomplete {
+    // Nor of the volumes held below that prefix: they stay served (#1613).
+    if !listing.unlisted.is_empty() {
         left_out.extend(remembered);
+        keep_unlisted(&mut by_site, &listing.unlisted, cells_after, time_filter);
     }
     *cache.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
     Ok(derive_catalog(by_site, cache, max_files))
+}
+
+/// Add to `by_site` the volumes `held`, the catalog the scan replaces, has
+/// inside the window below the `unlisted` prefixes, whose LIST failed.
+fn keep_unlisted(
+    by_site: &mut HashMap<String, Vec<VolumeEntry>>,
+    unlisted: &[ds_storage::object_store::path::Path],
+    held: Option<&Catalog>,
+    filter: Option<TimeRange>,
+) {
+    let below = |id: &str| unlisted.iter().any(|prefix| below_prefix(prefix, id));
+    for (nod, volumes) in held.iter().flat_map(|held| &held.by_site) {
+        let kept: Vec<VolumeEntry> = volumes
+            .iter()
+            .filter(|entry| below(&entry.id) && time_within(entry.volume.time, filter))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            by_site.entry(nod.clone()).or_default().extend(kept);
+        }
+    }
 }
 
 /// The remembered volumes that rank among their site's newest `max_files`
@@ -2836,8 +2861,9 @@ fn stream_key(key: &str) -> String {
 /// timestamp, so it does not use the matcher scan's dedup and cap.
 ///
 /// A prefix that fails to `list` (e.g. a date partition that doesn't
-/// exist yet) is logged and skipped. If *every* prefix fails the call
-/// errors rather than silently returning an empty catalog. Mirrors
+/// exist yet), one over the listing ceiling included (#1613), is logged and
+/// skipped, and the volumes held below it stay. If *every* prefix fails the
+/// call errors rather than silently returning an empty catalog. Mirrors
 /// `catalog::scan_remote`'s error tolerance.
 fn enumerate_remote(
     collection_id: &str,
@@ -2875,12 +2901,14 @@ fn enumerate_remote(
     let listings = list_prefixes(store, &object_prefixes)?;
     let mut candidates: Vec<(String, Option<DateTime<Utc>>, ObjectVersion)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut unlisted = Vec::new();
 
     for ((prefix, object_prefix), listed) in prefixes.iter().zip(&object_prefixes).zip(listings) {
         let listed = match listed {
             Ok(objects) => objects,
             Err(e) => {
                 errors.push(format!("'{prefix}': {e}"));
+                unlisted.push(object_prefix.clone());
                 continue;
             }
         };
@@ -2975,7 +3003,7 @@ fn enumerate_remote(
     Ok(Listing {
         pending,
         time_filter,
-        incomplete: !errors.is_empty(),
+        unlisted,
     })
 }
 
@@ -15358,6 +15386,57 @@ mod tests {
             7,
             "the clean listing forgot the one removed"
         );
+    }
+
+    /// #1613: a poll whose LIST of one prefix fails, one over the listing
+    /// ceiling included, keeps the volumes the catalog held below it, and
+    /// neither reads nor drops them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_list_keeps_the_volumes_held_below_its_prefix() {
+        let now = Utc::now();
+        let at =
+            |back: i64, i: i64| now - chrono::Duration::days(back) + chrono::Duration::minutes(i);
+        let prefix = |back: i64| at(back, 0).format("%Y%m%d").to_string();
+        let key = |back: i64, i: i64| format!("{}/{}", prefix(back), stamped("sita", at(back, i)));
+        let rig = CountedRig::new("%Y%m%d/", Some("-P3D"), 3);
+        rig.put(&key(2, 0), at(2, 0)).await;
+        rig.put(&key(1, 0), at(1, 0)).await;
+        rig.put(&key(1, 1), at(1, 1)).await;
+        let poll = |held: Option<&Catalog>| {
+            scan_source(
+                "counted-rig",
+                &rig.source,
+                &rig.cache,
+                Some(rig.max_files),
+                ScanDepth::Full,
+                &Prewarm::default_quantity(0),
+                held,
+            )
+            .unwrap()
+        };
+        let ids = |catalog: &Catalog| -> Vec<String> {
+            let volumes = &catalog.by_site["sita"];
+            volumes.iter().map(|volume| volume.id.clone()).collect()
+        };
+        let held = poll(None);
+        assert_eq!(ids(&held), [key(2, 0), key(1, 0), key(1, 1)]);
+
+        let failing = prefix(1);
+        rig.counted
+            .failing_lists
+            .lock()
+            .unwrap()
+            .insert(failing.clone());
+        rig.put(&key(2, 1), at(2, 1)).await;
+        let during = poll(Some(&held));
+        assert_eq!(ids(&during), [key(2, 1), key(1, 0), key(1, 1)]);
+        let parsed = || rig.cache.counts.snapshot(0, 0).parsed;
+        assert_eq!(parsed(), 4, "only the new one read");
+
+        rig.counted.failing_lists.lock().unwrap().remove(&failing);
+        rig.delete(&key(1, 1)).await;
+        let after = poll(Some(&during));
+        assert_eq!(ids(&after), [key(2, 0), key(2, 1), key(1, 0)]);
     }
 
     /// #1398: a remembered volume outside the window waits there and returns
