@@ -340,10 +340,15 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   one is left out with a WARN, a wgrib2 index is skipped.
 - An index file is catalogued at one forecast step. In an ECMWF index a
   range such as `"0-24"` is its end. A file whose lines give different steps
-  or one that cannot be read is skipped with a WARN naming it, at every scan
-  that lists it. ECMWF's ensemble folders (`enfo`, `waef`) hold such files:
-  the probabilities and ensemble means `…-240h-enfo-ep` and `…-360h-enfo-ep`
-  carry every step in one file and are not served. Set `filename_contains`,
+  is catalogued at the step of more than half of them; the others are left
+  out, and an INFO line counts them. ECMWF's 0 h files are such: they hold
+  placeholders of the 3-hour extremes `mx2t3` and `mn2t3` at step 3, whose
+  fields come from the 3 h file. A file is skipped with a WARN naming it, at
+  every scan that lists it, when no step has more than half of its lines,
+  when its name (`…-6h-oper-fc.index`) gives another step than most of its
+  lines, or when a step cannot be read. ECMWF's ensemble folders (`enfo`,
+  `waef`) hold files that are skipped: the probabilities and ensemble means
+  `…-240h-enfo-ep` and `…-360h-enfo-ep` carry every step in one file and are not served. Set `filename_contains`,
   such as `"-enfo-ef"`, to leave them out without the warning.
 - Without `max_runs` or `time_window` no run is evicted. A parameter
   dropped from later runs stays listed until its last run is evicted.
@@ -381,6 +386,8 @@ cargo run --release -p engine-grib --example bench_grid_cache  # grid memory
 
 - `testdata/grib-local`: one global 0.25° ECMWF message (specific humidity
   at 150 hPa) with its JSON-lines index.
+- `testdata/ecmwf-open-data`: the real 0 h index of an IFS run, without its
+  data file (ECMWF open data, CC-BY-4.0).
 - `testdata/gfs`: real GFS wgrib2 sidecars (f000, f003, f006, f384) only.
 - `testdata/grib-arpege-wind`: a Météo-France ARPEGE subset with 10 m u/v
   and native speed and direction, to check derived wind.
