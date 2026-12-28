@@ -164,7 +164,7 @@ impl GribEngine {
         let runs: Vec<_> = subset.x_runs().collect();
         let mask = if runs.len() > 1 && polygon.is_rectangle() {
             // A rectangle keeps cells by their footprints, halfway to each
-            // neighbour, and across the gap between two runs there is no
+            // neighbour, and across the step between two runs there is no
             // neighbour: mask each run alone.
             let masks: Vec<_> = runs
                 .iter()
