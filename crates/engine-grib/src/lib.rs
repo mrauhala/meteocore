@@ -48,6 +48,8 @@ mod publication;
 mod readahead;
 pub mod reader;
 #[cfg(test)]
+mod real_index_tests;
+#[cfg(test)]
 mod retained_runs_tests;
 #[cfg(test)]
 mod run_eviction_tests;

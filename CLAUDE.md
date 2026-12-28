@@ -316,6 +316,19 @@ Results live in GitHub's Security → Code scanning tab. Triage the initial
 baseline before configuring required merge checks; keep the RustSec audit gate
 for dependency advisories. Dependabot updates the pinned CodeQL action.
 
+### Render benchmarks in CI
+
+`.github/workflows/render-bench.yml` runs on PRs that touch the render path
+(or `Cargo.lock`, which holds the PNG and deflate crates) and compares every
+Criterion bench of `ds-render`, `ds-core` and `api-wms` with the PR's base, on
+one x86-64 runner. The table is in the job summary. It fails when a bench is
+slower by more than `MAX_SLOWDOWN` in `scripts/compare_benches.py`; it is not a
+required check. A new bench is picked up by itself and listed as `new`, with
+nothing to compare until it is on `main`: add the bench in a PR of its own,
+before the change it should judge. Judge a render change by this table, not by
+an arm64 laptop: #1645 was faster on one and slower in production. Locally:
+`python3 scripts/compare_benches.py --base <checkout> --head .`
+
 ## Project Tracking
 
 Backlog is in GitHub Issues: https://github.com/mrauhala/meteocore/issues
@@ -1383,7 +1396,10 @@ port = 8000
                                  # (gzip JSON, ~8 MB global), across restarts; a GRIB collection
                                  # its catalog in <id>.grib.state (gzip JSON, ~1.2 MB for three
                                  # IFS runs, flushed at shutdown too), so a restart fetches no
-                                 # index file it lists unchanged.
+                                 # index file it lists unchanged; a remote NetCDF
+                                 # collection its open files in <id>.netcdf.state
+                                 # (gzip JSON, a few KB per MEPS run), so a restart
+                                 # serves them before the source answers a request.
                                  # Other file-fed sources re-read their files instead. Relative =
                                  # to the config file's dir;
                                  # created at boot; needs a WRITABLE mount (a failed write is
