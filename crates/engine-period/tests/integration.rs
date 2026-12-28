@@ -33,6 +33,7 @@ fn radar() -> Arc<GeoTiffEngine> {
         band: 1,
         max_files: None,
         nodata: None,
+        undetect: None,
         scale: None,
         offset: None,
         exclude_patterns: vec![],

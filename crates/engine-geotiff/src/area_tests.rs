@@ -1707,3 +1707,121 @@ fn a_near_global_raster_answers_both_sides_of_the_seam_bbox() {
     let whole = plan(&gt, [-180.0, -10.0, 180.0, 10.0]);
     assert_eq!(whole.windows(), &[(0, 320, 1439, 400)][..]);
 }
+
+/// #1437: a raw value configured as `undetect`, a radar's "no echo", is null
+/// in an EDR position and area answer, as from engine-odim, and only it is;
+/// maps draw it as before. The byte fixture has a scale and offset; the
+/// float32 one names its raw by the shortest text of the float.
+#[test]
+fn an_undetect_raw_is_null_in_edr_and_drawn_on_maps() {
+    use ds_core::map_engine::{MapEngine, OutputCrs};
+    let engine = |dir: &str, template: &str, extra: serde_json::Value| {
+        let mut config = serde_json::json!({
+            "filename_template": template, "parameter": "value", "unit": "dBZ",
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let config: ds_core::config::GeoTiffConfig = serde_json::from_value(config).unwrap();
+        GeoTiffEngine::new("radar", Some(&format!("../../testdata/{dir}")), &config)
+    };
+    for (dir, template, scaling, bbox) in [
+        (
+            "radar-tm35fin",
+            "radar_tm35_%Y%m%dT%H%MZ.tif",
+            serde_json::json!({"scale": 0.5, "offset": -32.0}),
+            None,
+        ),
+        (
+            "radar",
+            "radar_%Y%m%dT%H%MZ.tif",
+            serde_json::json!({}),
+            Some([13.0, 68.5, 15.0, 69.5]),
+        ),
+    ] {
+        let plain = engine(dir, template, scaling.clone()).unwrap();
+        let info = plain.raster_info();
+        // The small projected fixture whole.
+        let bbox = bbox.or(info.spatial_extent).unwrap();
+        let time = *info.times.last().unwrap();
+        let area = |engine: &GeoTiffEngine| {
+            engine
+                .query_bbox(bbox[0], bbox[1], bbox[2], bbox[3], Some((time, time)), None)
+                .unwrap()
+        };
+        let before = area(&plain);
+        let floor = values(&before).iter().flatten().copied().next().unwrap();
+        let raw = if dir == "radar" {
+            (floor as f32).to_string().parse::<f64>().unwrap()
+        } else {
+            (floor + 32.0) / 0.5
+        };
+        let mut extra = scaling;
+        extra["undetect"] = raw.into();
+        let marked = engine(dir, template, extra).unwrap();
+
+        let after = area(&marked);
+        let expected: Vec<Option<f64>> = values(&before)
+            .iter()
+            .map(|v| v.filter(|&v| v != floor))
+            .collect();
+        assert_ne!(values(&before), &expected[..], "{dir}: holds no-echo cells");
+        assert!(expected.iter().any(Option::is_some), "{dir}: holds echoes");
+        assert_eq!(values(&after), &expected[..], "{dir}");
+
+        let (x, y) = axes(&before);
+        let cell = |wanted: &dyn Fn(f64) -> bool| {
+            let k = values(&before)
+                .iter()
+                .position(|v| v.is_some_and(wanted))
+                .unwrap();
+            format!("POINT({} {})", x[k % x.len()], y[k / x.len()])
+        };
+        let at = |engine: &GeoTiffEngine, point: &str| {
+            let CoverageResponse::Single(answer) = engine
+                .query_position(point, Some((time, time)), None, None, None)
+                .unwrap()
+            else {
+                panic!("expected one coverage");
+            };
+            values(&answer)[0]
+        };
+        let no_echo = cell(&|v| v == floor);
+        assert_eq!(at(&plain, &no_echo), Some(floor), "{dir}");
+        assert_eq!(at(&marked, &no_echo), None, "{dir}");
+        let echo = cell(&|v| v != floor);
+        assert_eq!(at(&marked, &echo), at(&plain, &echo), "{dir}");
+        assert!(at(&marked, &echo).is_some(), "{dir}");
+
+        let map = |engine: &GeoTiffEngine| {
+            let tile = engine
+                .get_raster_tile(
+                    bbox,
+                    64,
+                    64,
+                    Some(time),
+                    &OutputCrs::Wgs84,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            (0..64 * 64)
+                .map(|i| tile.values.value_at(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(map(&marked), map(&plain), "{dir}: maps are unchanged");
+    }
+
+    // Not a value a sample can hold.
+    let mut config: ds_core::config::GeoTiffConfig = serde_json::from_value(serde_json::json!({
+        "filename_template": "radar_%Y%m%dT%H%MZ.tif", "parameter": "value", "unit": "dBZ",
+    }))
+    .unwrap();
+    config.undetect = Some(f64::NAN);
+    let error = GeoTiffEngine::new("radar", Some("../../testdata/radar"), &config)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("undetect"), "{error}");
+}

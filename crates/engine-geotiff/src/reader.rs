@@ -1049,6 +1049,21 @@ impl TiffMetadata {
         }
     }
 
+    /// Whether `value`, a physical value this file gave, is its raw
+    /// `undetect` ("no echo", #1437). `undetect` takes the arithmetic a
+    /// sample took, rounded first to float32 where the samples are, so equal
+    /// raws compare equal.
+    pub(crate) fn is_undetect(&self, value: f64, undetect: Option<f64>) -> bool {
+        undetect.is_some_and(|raw| {
+            let raw = if self.sample_type == Some(SampleType::F32) {
+                f64::from(raw as f32)
+            } else {
+                raw
+            };
+            value == self.to_physical(raw)
+        })
+    }
+
     /// Check if a raw value is nodata (before scale/offset).
     ///
     /// GDAL_NODATA is text, parsed to f64, and need not be the exact value of

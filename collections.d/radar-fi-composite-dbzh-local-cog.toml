@@ -14,6 +14,8 @@ unit = "dBZ"
 # Raw Byte 1..254 → dBZ via value = raw*0.5 - 32 (raw 255 = nodata). The file
 # carries no GDAL scale/offset tags, so they are applied here.
 nodata = 255
+# Raw 0 is "no echo": null in EDR instead of -32 dBZ, maps unchanged.
+undetect = 0
 scale = 0.5
 offset = -32
 poll_interval_secs = 30

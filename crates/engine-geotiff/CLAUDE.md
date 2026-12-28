@@ -642,6 +642,15 @@ GetMap, Maps and Tiles drew:
 
 Position + area queries. Nearest-neighbour sampling of the source grid.
 
+**No echo (#1437):** `[geotiff] undetect` names the raw "no echo" value, by
+config only: no GeoTIFF tag states it, and neither a parameter's name nor a
+frequent value is evidence of it. EDR maps it to null after the read
+(`TiffMetadata::is_undetect`, in `query_point` and `query_grid`), as
+engine-odim answers `undetect`. The map reads never see it, so a rendered
+image and an engine wrapping the `MapEngine` (nowcast, period, whose sums
+need a measured zero apart from nodata) are unchanged. Never fold it into
+`nodata`, which would mask it on maps too.
+
 Area (and radius) answers the grid `area::AreaGrid` gives the polygon's bbox
 on the first matching entry's grid (#1435), at native resolution: no
 `QueryPolygon::fit_grid` coarsening (#1436), which would need overview

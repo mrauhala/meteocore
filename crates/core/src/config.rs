@@ -1930,6 +1930,12 @@ pub struct GeoTiffConfig {
     /// Override nodata value. Takes precedence over the file's GDAL_NODATA tag.
     /// Use when files lack a nodata tag (e.g., SMHI radar uses 255 but doesn't declare it).
     pub nodata: Option<f64>,
+    /// Raw value the source writes where it measured and found nothing, such
+    /// as a radar composite's "no echo" (ODIM's `undetect`). GeoTIFF has no
+    /// tag for it, so it is stated here. EDR answers null for it, as the ODIM
+    /// engine does (#1437); maps draw it as the value it scales to. Unset,
+    /// it is a value like any other.
+    pub undetect: Option<f64>,
     /// Override scale factor. Takes precedence over the file's GDAL_METADATA SCALE.
     /// Physical value = raw * scale + offset.
     pub scale: Option<f64>,
