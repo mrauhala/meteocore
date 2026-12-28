@@ -279,6 +279,8 @@ cargo audit                          # exactly what CI enforces
   direct ones. Most of #584 was `cargo update` alone.
 - Adding an `ignore` entry is the last resort. Each one needs the reachability
   analysis *and* a tracking issue written in the comment above it (#594).
+- The `audit` job also runs `python3 scripts/check_audit_ignores.py`, which
+  fails on an `ignore` entry no advisory for Cargo.lock needs: delete it.
 - CI additionally runs `cargo metadata --locked` — a Cargo.lock that disagrees
   with the manifests would make the audit meaningless, since it reads the lock.
 - Dependabot (`.github/dependabot.yml`) proposes weekly bumps for direct
