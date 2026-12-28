@@ -165,7 +165,9 @@ A named source that is missing or of the wrong kind fails the collection.
   `impact` 1.5, `flash_rate` 0.5, `positive_cg` 0.6, `vil` 0.7, `echo_top`
   0.5 and `beam_coverage` 0.4 over the terms a cell has data for; bonuses
   `intensifying` 0.5, `deviant_mover` 0.4 and `lightning_jump` 0.9; and
-  discounts `weakening` −0.15 and `clutter` −0.9 (the fraction removed). An
+  discounts `weakening` −0.15 and `clutter` −0.9 (the fraction removed).
+  `positive_cg` has its full weight from 10 CG flashes of known polarity
+  (`cg_polarity_known`), less below that, and none at 2 or fewer. An
   unknown name, or `severity`, `max_dbz` and `area` all 0, fails the load.
 
 ## Operations

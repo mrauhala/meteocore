@@ -303,6 +303,15 @@ const JUMP_SIGMA_CEILING: f64 = 6.0;
 /// for fractions that essentially never occur.
 const POSITIVE_CG_FLOOR: f64 = 0.05;
 const POSITIVE_CG_CEILING: f64 = 0.5;
+/// How many polarity-classified CG flashes the share needs before it counts
+/// (#634). At or below the floor the term is absent; above it the term's
+/// weight grows linearly to its full value at `POSITIVE_CG_EVIDENCE_FULL`.
+///
+/// Set from the sampling error of a share, not from storm data: with an
+/// ordinary 15 % background, a half-positive sample comes up by chance in 15 %
+/// of cells with one flash and 28 % with two, but in 1 % with ten.
+const POSITIVE_CG_EVIDENCE_FLOOR: u32 = 2;
+const POSITIVE_CG_EVIDENCE_FULL: u32 = 10;
 
 /// Speed below which an echo is "not going anywhere" (m/s).
 ///
@@ -394,7 +403,9 @@ pub const DEFAULT_CELL_WEIGHTS: &[(&str, f64)] = &[
     ("lightning_jump", 0.9),
     ("flash_rate", 0.5),
     // A high positive-CG share is a well-established severe-storm signal,
-    // independent of how MUCH lightning there is.
+    // independent of how MUCH lightning there is. This is its weight from
+    // POSITIVE_CG_EVIDENCE_FULL (10) polarity-classified CG flashes: a share
+    // over fewer weighs less, and over one or two nothing (#634).
     ("positive_cg", 0.6),
     ("vil", 0.7),
     ("echo_top", 0.5),
@@ -473,10 +484,20 @@ impl SignificanceTerms for CellFactSheet {
                 // Ramped like every other term: the raw fraction would let an
                 // ordinary 10% background share carry real weight while a 50%
                 // share — already the severe signature — scored only half.
-                terms.push(Term::new(
-                    "positive_cg",
-                    ramp(frac, POSITIVE_CG_FLOOR, POSITIVE_CG_CEILING),
-                ));
+                // Its WEIGHT follows the sample size: 1 of 1 is no evidence
+                // of a positive-CG storm, nor 0 of 1 of an ordinary one.
+                let known = lightning.cg_polarity_known.unwrap_or(0);
+                terms.push(
+                    Term::new(
+                        "positive_cg",
+                        ramp(frac, POSITIVE_CG_FLOOR, POSITIVE_CG_CEILING),
+                    )
+                    .with_evidence(ramp(
+                        f64::from(known),
+                        f64::from(POSITIVE_CG_EVIDENCE_FLOOR),
+                        f64::from(POSITIVE_CG_EVIDENCE_FULL),
+                    )),
+                );
             }
             // An unmeasured rate drops the term, like an unreported
             // positive-CG share: scoring it as 0.0 would rank an unknown as
@@ -608,7 +629,7 @@ mod tests {
         full.lightning = Some(LightningFacts {
             cg_count: Some(8),
             ic_count: Some(4),
-            cg_polarity_known: None,
+            cg_polarity_known: Some(8),
             positive_cg_fraction: Some(0.25),
             flash_count: 12,
             flash_rate_per_min: Some(4.0),
@@ -1038,7 +1059,7 @@ mod tests {
             jump_sigma: Some(0.5),
             cg_count: Some(20),
             ic_count: Some(0),
-            cg_polarity_known: None,
+            cg_polarity_known: Some(20),
             positive_cg_fraction: Some(0.05),
             first_flash: None,
         };
@@ -1046,7 +1067,6 @@ mod tests {
         ordinary.lightning = Some(base);
         let mut anomalous = cell(2);
         anomalous.lightning = Some(LightningFacts {
-            cg_polarity_known: None,
             positive_cg_fraction: Some(0.75),
             ..base
         });
@@ -1126,7 +1146,7 @@ mod tests {
                 jump_sigma: None,
                 cg_count: Some(20),
                 ic_count: Some(0),
-                cg_polarity_known: None,
+                cg_polarity_known: Some(20),
                 positive_cg_fraction: Some(frac),
                 first_flash: None,
             });
@@ -1148,6 +1168,60 @@ mod tests {
         assert_eq!(term(&facts(0.9)), 1.0);
         // Midpoint of the ramp, not of 0..1.
         assert!((term(&facts(0.275)) - 0.5).abs() < 1e-9);
+    }
+
+    /// A cell with `known` polarity-classified CG flashes, `positive` of them
+    /// positive, and everything else equal.
+    fn cell_with_cg_polarity(known: u32, positive: u32) -> CellFactSheet {
+        let mut c = cell(1);
+        c.lightning = Some(LightningFacts {
+            flash_count: 400,
+            flash_rate_per_min: Some(8.0),
+            flash_density_per_km2: Some(0.5),
+            jump: Some(false),
+            jump_sigma: None,
+            cg_count: Some(known),
+            ic_count: Some(400 - known),
+            cg_polarity_known: Some(known),
+            positive_cg_fraction: (known > 0).then(|| f64::from(positive) / f64::from(known)),
+            first_flash: None,
+        });
+        c
+    }
+
+    #[test]
+    fn a_single_positive_cg_flash_is_not_scored_as_a_positive_cg_storm() {
+        // #634: 1 of 1 and 300 of 300 are the same fraction, and scored the
+        // same. One flash says nothing about a share, whichever way it went:
+        // the cell scores exactly as one with no classified CG flash.
+        let s = scorer();
+        let none = s.score_one(&cell_with_cg_polarity(0, 0));
+        let storm = s.score_one(&cell_with_cg_polarity(300, 300));
+        assert!(storm.score > none.score);
+        for positive in [1, 0] {
+            let one = s.score_one(&cell_with_cg_polarity(1, positive));
+            assert_eq!(one.score, none.score, "{positive} of 1");
+            assert!(
+                !one.contributions.iter().any(|c| c.term == "positive_cg"),
+                "a term with too little evidence is absent, not zero"
+            );
+        }
+    }
+
+    #[test]
+    fn a_positive_cg_share_weighs_more_the_more_flashes_it_is_over() {
+        let s = scorer();
+        let score = |known, positive| s.score_one(&cell_with_cg_polarity(known, positive)).score;
+        // Every further flash from the first that counts to the last adds
+        // weight, up for an all-positive cell and down for an all-negative one.
+        for n in POSITIVE_CG_EVIDENCE_FLOOR..POSITIVE_CG_EVIDENCE_FULL {
+            assert!(score(n + 1, n + 1) > score(n, n), "{n} positive");
+            assert!(score(n + 1, 0) < score(n, 0), "{n} negative");
+        }
+        // From there the share alone decides.
+        let full = POSITIVE_CG_EVIDENCE_FULL;
+        assert_eq!(score(full, full), score(300, 300));
+        assert_eq!(score(full, 0), score(300, 0));
     }
 
     #[test]
