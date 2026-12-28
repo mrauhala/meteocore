@@ -53,7 +53,9 @@ use ds_core::error::DataServerError;
 use ds_core::geo::{outside_projection_domain, projected_output_crs, wgs84_envelope};
 use ds_core::map_engine::{OutputCrs, RasterTile};
 
+use crate::background::Background;
 use crate::colorize;
+use crate::encode::{encode_png_rgba, IndexedImage};
 use crate::{ColorMap, CompositeSpec, ContourPlan, ContourStyle, ImageFormat};
 
 /// Tile edge length in pixels (WebMercatorQuad standard).
@@ -401,7 +403,9 @@ pub struct MetaTileStats {
     pub engine: Duration,
     /// Of `tile_loop`, the time colorizing the misses that had data.
     pub colorize: Duration,
-    /// Time assembling the mosaic into the output (nearest-neighbour resample).
+    /// Time assembling the mosaic into the output (nearest-neighbour
+    /// resample). For a view not assembled yet ([`MetaTilePixels::Image`]),
+    /// the time mapping its axes.
     pub assemble: Duration,
     /// Time encoding the final image (PNG/JPEG/WebP). 0 for an all-nodata render.
     pub encode: Duration,
@@ -428,37 +432,154 @@ pub enum MetaTile {
 
 /// Outcome of a meta-tiled view before encoding, from [`assemble_metatiled`]
 /// and [`assemble_metatiled_composite`]: what [`MetaTile`] is made of. A WMS
-/// GetMap of several layers draws each layer's assembled pixels over the
+/// GetMap of one layer encodes the view ([`MetaTileView::encode`]); one of
+/// several draws each layer's pixels ([`MetaTileView::into_rgba`]) over the
 /// last and encodes the result once (#1181).
 pub enum MetaTilePixels {
-    /// The assembled `width × height` RGBA view, with no background, and
-    /// the phase timing (`encode` is 0: nothing is encoded yet).
-    Image { rgba: Vec<u8>, stats: MetaTileStats },
+    /// The view, with no background, and the phase timing so far (`encode`
+    /// is 0: nothing is encoded yet).
+    Image {
+        view: MetaTileView,
+        stats: MetaTileStats,
+    },
     /// Every covered pixel is nodata, as [`MetaTile::Empty`].
     Empty { stats: MetaTileStats },
     /// Meta-tiling declined, as [`MetaTile::Fallback`].
     Fallback,
 }
 
+/// A meta-tiled view: its covering tiles, and which texel each output pixel
+/// takes from them. Its pixels are copied out when it is encoded or drawn.
+///
+/// A PNG is assembled a line at a time into the encoder's palette scan, so
+/// the RGBA view, 4 bytes a pixel, is never held. Built whole, a view past
+/// the allocator's reuse limit is fresh zero pages on every request, and a
+/// mostly transparent one leaves most of them untouched until the encoder
+/// reads them: a page fault per 4 KiB, which cost more than the palette scan.
+pub struct MetaTileView {
+    width: u32,
+    height: u32,
+    tiles: Mosaic,
+    runs: Vec<ColumnRun>,
+    /// The global texel row of each output line.
+    rows: Vec<i64>,
+}
+
+/// An encoded [`MetaTileView`], and what copying its pixels out of the tiles
+/// and encoding them took.
+pub struct EncodedView {
+    pub bytes: Vec<u8>,
+    pub assemble: Duration,
+    pub encode: Duration,
+}
+
+impl MetaTileView {
+    /// The `width × height` RGBA pixels, with no background.
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba()
+    }
+
+    fn rgba(&self) -> Vec<u8> {
+        // usize arithmetic throughout: `width * height * 4` overflows `u32`
+        // past ~46 340 px/side. Callers must keep `width * height` within a
+        // sane bound (the WMS handler enforces MAX_MAP_PIXELS = 64M,
+        // MAX_MAP_DIMENSION = 8000).
+        let line_len = self.width as usize * 4;
+        let mut out = vec![0u8; line_len * self.height as usize];
+        for (line, &row) in out.chunks_exact_mut(line_len).zip(&self.rows) {
+            self.tiles.copy_line(&self.runs, row, line);
+        }
+        out
+    }
+
+    /// The view encoded in `format`, first composited over `background` when
+    /// one is given: the bytes [`crate::encode_rgba`] gives for
+    /// [`Self::into_rgba`].
+    pub fn encode(
+        self,
+        format: ImageFormat,
+        background: Option<[u8; 3]>,
+    ) -> Result<EncodedView, DataServerError> {
+        let (width, height) = (self.width, self.height);
+        let mut assemble = Duration::ZERO;
+        let mut encode = Duration::ZERO;
+        if format == ImageFormat::Png {
+            if let Some(image) = self.indexed(background, &mut assemble, &mut encode) {
+                let start = Instant::now();
+                let bytes = image.encode()?;
+                encode += start.elapsed();
+                return Ok(EncodedView {
+                    bytes,
+                    assemble,
+                    encode,
+                });
+            }
+        }
+        let start = Instant::now();
+        let mut rgba = self.rgba();
+        assemble += start.elapsed();
+        let start = Instant::now();
+        let bytes = if format == ImageFormat::Png {
+            // Over 256 colours, as the lines showed: no second palette scan.
+            Background::from(background).paint(&mut rgba, width, None);
+            encode_png_rgba(&rgba, width, height)?
+        } else {
+            crate::encode_rgba(&mut rgba, width, height, format, background)?
+        };
+        encode += start.elapsed();
+        Ok(EncodedView {
+            bytes,
+            assemble,
+            encode,
+        })
+    }
+
+    /// The view as a palette image over `background`, or `None` when it has
+    /// more than 256 colours.
+    fn indexed(
+        &self,
+        background: Option<[u8; 3]>,
+        assemble: &mut Duration,
+        encode: &mut Duration,
+    ) -> Option<IndexedImage> {
+        let background = Background::from(background);
+        let mut image = IndexedImage::new(self.width, self.height);
+        let mut line = vec![0u8; self.width as usize * 4];
+        let mut start = Instant::now();
+        for &row in &self.rows {
+            line.fill(0);
+            self.tiles.copy_line(&self.runs, row, &mut line);
+            let copied = Instant::now();
+            *assemble += copied - start;
+            background.paint(&mut line, self.width, None);
+            let fits = image.push(&line);
+            start = Instant::now();
+            *encode += start - copied;
+            if !fits {
+                return None;
+            }
+        }
+        Some(image)
+    }
+}
+
 impl MetaTilePixels {
     /// The view encoded in `format`, first composited over `background`
-    /// when one is given, its encode time in the stats.
+    /// when one is given, its assembly and encode time in the stats.
     fn encode(
         self,
-        width: u32,
-        height: u32,
         format: ImageFormat,
         background: Option<[u8; 3]>,
     ) -> Result<MetaTile, DataServerError> {
         Ok(match self {
-            MetaTilePixels::Image {
-                mut rgba,
-                mut stats,
-            } => {
-                let t_encode = Instant::now();
-                let bytes = crate::encode_rgba(&mut rgba, width, height, format, background)?;
-                stats.encode = t_encode.elapsed();
-                MetaTile::Image { bytes, stats }
+            MetaTilePixels::Image { view, mut stats } => {
+                let encoded = view.encode(format, background)?;
+                stats.assemble += encoded.assemble;
+                stats.encode = encoded.encode;
+                MetaTile::Image {
+                    bytes: encoded.bytes,
+                    stats,
+                }
             }
             MetaTilePixels::Empty { stats } => MetaTile::Empty { stats },
             MetaTilePixels::Fallback => MetaTile::Fallback,
@@ -504,11 +625,11 @@ where
         cache,
         render_tile,
     )?
-    .encode(width, height, format, background)
+    .encode(format, background)
 }
 
-/// [`render_metatiled`]'s view before encoding: the assembled RGBA pixels,
-/// with no background, from the same cached tiles.
+/// [`render_metatiled`]'s view before encoding, with no background, from the
+/// same cached tiles.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_metatiled<F>(
     bbox_deg: [f64; 4],
@@ -578,7 +699,7 @@ where
         cache,
         render_bands,
     )?
-    .encode(width, height, format, background)
+    .encode(format, background)
 }
 
 /// [`render_metatiled_composite`]'s view before encoding: the assembled
@@ -932,26 +1053,26 @@ where
     let to_global_x = |x_m: f64| (x_m - anchor_x) / span * TILE_PX as f64;
     let to_global_y = |y_m: f64| (origin_y - y_m) / span * TILE_PX as f64;
 
-    // usize arithmetic throughout: `width * height * 4` overflows `u32` past
-    // ~46 340 px/side. Callers must keep `width * height` within a sane bound
-    // (the WMS handler enforces MAX_MAP_PIXELS = 64M, MAX_MAP_DIMENSION = 8000).
-    let (w_us, h_us) = (width as usize, height as usize);
     let t_assemble = Instant::now();
     // A pixel's column depends on its x alone and its row on its y alone, so
     // each axis is mapped once, not once per pixel.
     let cols: Vec<i64> = (0..width)
         .map(|px| to_global_x(west_m + (px as f64 + 0.5) * res_x).floor() as i64)
         .collect();
-    let runs = tiles.column_runs(&cols);
-    let mut out = vec![0u8; w_us * h_us * 4];
-    for (py, line) in out.chunks_exact_mut(w_us * 4).enumerate() {
-        let y_m = north_m - (py as f64 + 0.5) * res_y;
-        tiles.copy_line(&runs, to_global_y(y_m).floor() as i64, line);
-    }
+    let rows = (0..height)
+        .map(|py| to_global_y(north_m - (py as f64 + 0.5) * res_y).floor() as i64)
+        .collect();
+    let view = MetaTileView {
+        width,
+        height,
+        runs: tiles.column_runs(&cols),
+        tiles,
+        rows,
+    };
     let assemble = t_assemble.elapsed();
 
     Ok(MetaTilePixels::Image {
-        rgba: out,
+        view,
         stats: MetaTileStats {
             tiles: tiles_count,
             misses,
@@ -1417,7 +1538,7 @@ mod tests {
             .unwrap() else {
                 panic!("expected an image");
             };
-            let MetaTilePixels::Image { mut rgba, stats } = assemble_metatiled(
+            let MetaTilePixels::Image { view, stats } = assemble_metatiled(
                 bbox,
                 &OutputCrs::WebMercator,
                 300,
@@ -1430,12 +1551,78 @@ mod tests {
             .unwrap() else {
                 panic!("expected pixels");
             };
+            let mut rgba = view.into_rgba();
             assert_eq!(rgba.len(), 300 * 200 * 4);
             assert_eq!(stats.encode, Duration::ZERO, "nothing encoded yet");
             assert_eq!(
                 crate::encode_rgba(&mut rgba, 300, 200, ImageFormat::Png, background).unwrap(),
                 bytes
             );
+        }
+    }
+
+    /// A view encoded from its tiles gives the bytes of its whole RGBA
+    /// buffer encoded at once: with a nodata tile, lines above the cover,
+    /// colours that first appear on a later line, 257 colours or more (the
+    /// RGBA fallback), every format, and a background.
+    #[test]
+    fn a_view_encodes_from_its_tiles_as_its_whole_buffer_does() {
+        let view = |colours: u32| {
+            let tile = |seed: u32| -> Option<Arc<[u8]>> {
+                let texels: Vec<u8> = (0..TILE_PX * TILE_PX)
+                    .flat_map(|i| {
+                        let (x, y) = (i % TILE_PX, i / TILE_PX);
+                        match (x / 9 + y / 40 * 29 + seed) % colours {
+                            0 => [0; 4],
+                            c => [
+                                c as u8,
+                                (c >> 8) as u8,
+                                77,
+                                if c % 5 == 0 { 128 } else { 255 },
+                            ],
+                        }
+                    })
+                    .collect();
+                Some(Arc::from(texels))
+            };
+            let tiles = Mosaic {
+                col0: 0,
+                row0: 0,
+                ncols: 3,
+                nrows: 2,
+                tiles: vec![tile(0), None, tile(5), None, tile(90), tile(200)],
+            };
+            let cols: Vec<i64> = (0..601).map(|px| (px as f64 * 1.27) as i64).collect();
+            let rows: Vec<i64> = (-2..399)
+                .map(|py| (py as f64 * 1.27).floor() as i64)
+                .collect();
+            MetaTileView {
+                width: 601,
+                height: rows.len() as u32,
+                runs: tiles.column_runs(&cols),
+                tiles,
+                rows,
+            }
+        };
+        for (colours, colour_type) in [(40, 3u8), (1000, 6)] {
+            for background in [None, Some([0x33, 0x66, 0x99])] {
+                for format in [
+                    ImageFormat::Png,
+                    ImageFormat::Jpeg { quality: 80 },
+                    ImageFormat::Webp { quality: 100 },
+                ] {
+                    let whole = view(colours);
+                    let (width, height) = (whole.width, whole.height);
+                    let mut rgba = whole.into_rgba();
+                    let want =
+                        crate::encode_rgba(&mut rgba, width, height, format, background).unwrap();
+                    let got = view(colours).encode(format, background).unwrap().bytes;
+                    assert!(got == want, "{colours} colours, {format:?}, {background:?}");
+                    if format == ImageFormat::Png {
+                        assert_eq!(got[25], colour_type, "the PNG's colour type");
+                    }
+                }
+            }
         }
     }
 
@@ -2190,10 +2377,13 @@ mod tests {
                 render,
             )
             .unwrap();
-            let MetaTilePixels::Image { rgba, .. } = pixels else {
+            let MetaTilePixels::Image { view, .. } = pixels else {
                 panic!("{bbox:?}: no image");
             };
-            (rgba, std::mem::take(&mut *requested.lock().unwrap()))
+            (
+                view.into_rgba(),
+                std::mem::take(&mut *requested.lock().unwrap()),
+            )
         };
         let zoom_5 = 512.0 * Z0_RES / 32.0;
         for (case, view, level) in [
