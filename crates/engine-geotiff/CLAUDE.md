@@ -26,12 +26,17 @@ apply here.
   footprint bounds latitude only (`map_read::footprint_window`). LCC 2SP
   takes its origin from the false-origin GeoKeys (3084-3087), the
   natural-origin ones (3080-3083) only as a fallback.
+- **Raster type:** `GeoTransform`'s origin is a corner, so a file whose
+  `GTRasterTypeGeoKey` (1025) is 2, RasterPixelIsPoint, has half a pixel
+  taken off its tiepoint or matrix origin (`reader::is_pixel_is_point`).
 - **Reprojection:** `bbox_to_pixels()` samples 20 points per edge to capture
   projection curvature.
 - **Data sources (mutually exclusive):** local directory (`data_path`), S3
   (`endpoint` + `bucket` + `prefix_pattern`), or STAC (`stac_url` +
   `stac_asset_allowlist`).
 - **STAC security:** `stac_asset_allowlist` is mandatory (SSRF protection).
+  Each entry's path must end in `/` (a bare host's is `/`), else a load
+  error: `https://host/data` would admit `https://host/data-staging/` (#1613).
   HTTP redirects disabled. Pagination origin-checked.
 - **Filename → timestamp:** the shared `ds_storage::discovery::FilenameMatcher`
   (#817), built once by `resolve_filename_config` (none in STAC mode) and
@@ -545,6 +550,10 @@ depends on the kind:
 
 ## Rendering gotchas (hard-won)
 
+- **Mask IFDs are not overviews.** GDAL puts the overviews of an internal
+  mask (NewSubfileType bit 4) after the image's, at the same sizes, so the
+  metadata reader skips them; the mask itself is not applied. Fixture:
+  `tests/fixtures/mask-cog/`.
 - **Overview selection:** pick overviews with bounded upscale
   (`select_overview`, `MIN_OVERVIEW_FRACTION = 0.5`) — selecting full-res
   just above the largest overview caused 36 MP decodes for desktop WMS.

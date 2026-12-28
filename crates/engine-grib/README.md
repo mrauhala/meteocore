@@ -23,7 +23,9 @@ level type) exposes every parameter; each retained run is an EDR instance.
   listed again, so a poll with nothing new lists only the newest run and
   the newer prefixes still empty; for `data_path`, one fixed prefix.
   Older runs are re-listed hourly to catch late steps. The sidecars of a
-  run `max_runs` evicted are not read again while listed unchanged.
+  run `max_runs` evicted are not read again while listed unchanged, nor
+  is one holding none of the `parameters`, nor one whose step is outside
+  `time_window`, until the step enters it.
   Temporary names and hidden folders are skipped. New
   sidecars are fetched eight at a time; the data file is the index path
   with `index_suffix` replaced by `data_suffix`, and files of one run and
@@ -39,7 +41,8 @@ level type) exposes every parameter; each retained run is an EDR instance.
   before and reads only the index files it lists new or with another size
   or last-modified time: no GET for a file the snapshot holds, so a store
   refusing GETs while a run publishes no longer leaves the collection
-  without runs. A file the store no longer lists is dropped. A missing,
+  without runs. The snapshot also holds the files with none of the
+  `parameters`; those of steps outside `time_window` are read once more. A file the store no longer lists is dropped. A missing,
   corrupt or older-format snapshot, or one written under another store,
   index format or `parameters` list, is logged at INFO and the scan reads
   every index file, as without `state_dir`. The boot log gives the
@@ -203,13 +206,14 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `data_path` | – | Local directory, or `s3://` / `http(s)://` URL, holding data files and sidecars. Excludes `endpoint`/`bucket` and `[grib.azure]`. An `s3://` URL uses AWS credentials from the environment. |
 | `endpoint`, `bucket` | – | Remote store, both required. Requests are unsigned, so the bucket must allow anonymous reads. An AWS or CloudFerro endpoint is read as S3, any other as plain HTTP. |
 | `[grib.azure]` | – | Azure Blob container read with a SAS token, in place of `endpoint`/`bucket`; see below. |
+| `[grib.fallback]` | – | Second remote source of the same files, read while the first throttles or cannot be reached; see below. |
 | `prefix_pattern` | – | Required with `endpoint` or `[grib.azure]`: strftime date fields plus `{run}` (each run hour, two digits). `%H` and braces other than `{run}` are rejected. With `data_path`: optional literal sub-prefix. |
 | `run_hours` | `[0, 6, 12, 18]` | Hours substituted into `{run}`, each 0–23. |
 | `index_format` | `"ecmwf-json"` | `"ecmwf-json"` (JSON lines, `_offset`/`_length`) or `"wgrib2"` (colon-separated text). |
 | `index_suffix` | `".index"` | Suffix of index files. |
 | `data_suffix` | `".grib2"` | Replaces `index_suffix` to name the data file; `""` for GFS names. |
 | `filename_contains` | – | Keep only index paths containing this substring. |
-| `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). |
+| `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). A step with none of them, such as the analysis of a precipitation-only collection, is not advertised. |
 | `level_types` | – | Non-empty list of `"single"`, `"pressure"`, `"model"`. |
 | `poll_interval_secs` | `600` | Poll cadence, > 0. |
 | `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a restart one more run is listed and kept for 30 minutes, since a restart cannot tell whether the newest run still publishes; its index files are read unless the catalog snapshot holds them. Unset keeps every run found. |
@@ -247,6 +251,36 @@ account = "ai4edataeuwest"
 container = "ecmwf"
 token_url = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
 ```
+
+`[grib.fallback]` names a second source for a remote collection, either
+`endpoint` and `bucket` or a `[grib.fallback.azure]` table with the fields
+above. It must hold byte-identical files under the same keys, since an index
+read from one source gives the byte ranges read from the other.
+
+```toml
+[collections.grib.fallback]
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+bucket = "ecmwf-forecasts"
+```
+
+- Scans and reads use the first source. They use the fallback while the
+  first backs off from throttling, and for a read the first failed through
+  all its retries: throttled, no connection, timed out, a 5xx, or no valid
+  SAS token. A missing file does not switch.
+- After three failed attempts in a row the first source is down: reads skip
+  it for 30 s, then one read at a time tries it until it answers. If it
+  drops packets instead of refusing connections, the first few map requests
+  still run into their deadline.
+- Each source keeps its own request limit, back-off and metrics. The switch
+  is logged as a WARN and every operation the fallback served counts in
+  `storage_failovers_total{collection,store,fallback,reason}`, the reason
+  `throttled` or `unreachable`.
+- A mirror may get files later than the first source. While it does, steps
+  it lacks appear once either source lists them.
+- An index file rewritten in place is recognised by its size only.
+
+`collections.d/ecmwf-ifs-azure.toml.disabled` reads ECMWF's IFS forecast from
+Azure with AWS as the fallback.
 
 With `level_types`, the collection id names a source, and the server
 registers one view per enabled family once data for it is found:
@@ -299,6 +333,18 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 - The engine never builds indexes: a data file without a sidecar is not
   seen. Forecast steps are whole hours. An index is read once per path, so
   a file rewritten in place under the same name is not picked up.
+- An index file over 16 MiB is not read until it is listed with another
+  size or time; a WARN names the first such file and counts the others. The
+  largest public one seen, a step of ECMWF's 0.25° ensemble, is 2.1 MB. A
+  message longer than 1 GiB is never fetched: an ECMWF index entry naming
+  one is left out with a WARN, a wgrib2 index is skipped.
+- An index file is catalogued at one forecast step. In an ECMWF index a
+  range such as `"0-24"` is its end. A file whose lines give different steps
+  or one that cannot be read is skipped with a WARN naming it, at every scan
+  that lists it. ECMWF's ensemble folders (`enfo`, `waef`) hold such files:
+  the probabilities and ensemble means `…-240h-enfo-ep` and `…-360h-enfo-ep`
+  carry every step in one file and are not served. Set `filename_contains`,
+  such as `"-enfo-ef"`, to leave them out without the warning.
 - Without `max_runs` or `time_window` no run is evicted. A parameter
   dropped from later runs stays listed until its last run is evicted.
   A run once judged finished stays so until a newer run appears: steps

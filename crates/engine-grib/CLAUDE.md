@@ -26,6 +26,10 @@ unlike GeoTIFF's one band per collection.
   `data_path`, `prefix_pattern` is optional and literal (no date templating),
   appended to the URL's object prefix (or the local store root);
   index/data files must share a basename (`X.index` ↔ `X.grib2`).
+- `[grib.fallback]` (#1560) is a second remote source, joined to the first
+  by `DataStore::with_fallback`: the engine has one store and must not
+  choose between sources. With one, an index's listed version is its size
+  only, since the copies' modification times differ.
 - **Run prefixes** (remote) come from the shared
   `ds_storage::discovery::expand_run_prefixes` (#817), never a local copy:
   every run of today and yesterday (`SCAN_DAYS`) up to now, each day's
@@ -41,6 +45,18 @@ unlike GeoTIFF's one band per collection.
 - **Index formats** via `index_format`: `"ecmwf-json"` (default, JSON-lines
   as shipped by ECMWF open data) and `"wgrib2"` (colon-separated text as
   shipped by NOAA GFS).
+- An index is one forecast step (`IndexResult::step`). An ECMWF range step
+  (`"0-24"`) is its end; lines that disagree, or a step that cannot be read,
+  refuse the file with a WARN naming it, never step 0. The `enfo-ep` and
+  `waef-ep` files hold every step in one file and are refused: read by their
+  first line, 1480 fields of the 240 h one were served at 75 h.
+  A parser change that gives an index other entries must bump
+  `catalog_state::VERSION`, or restored files keep the old ones.
+- Both parsers refuse a step past `catalog::MAX_STEP_HOURS` (100 years):
+  wgrib2 skips the record, ECMWF JSON the file, with a WARN. Compute a
+  step's valid time with `catalog::step_time`, never `reference_time +
+  Duration::hours(step)`, which panics past chrono's last date, at every
+  poll that reads the index again.
 - Wgrib2 indexes carry only byte offsets. A message ends where the next
   record of the index starts, a record the parser skips (fractional-mb
   levels, PV surfaces) included: measured to the next record kept, GFS
@@ -48,6 +64,18 @@ unlike GeoTIFF's one band per collection.
   missed its deadline (#1390). The last record's length is
   resolved via `DataStore::head()` on a full-field fetch. A failed HEAD/read is not cached
   and remains retryable; scanning does not issue a HEAD per index.
+- No length is taken on trust (#1613). `catalog::MAX_MESSAGE_LEN` (1 GiB)
+  bounds every message: ECMWF JSON leaves the entry out with one WARN per
+  file, wgrib2 refuses the file, a catalog snapshot holding a longer one is
+  rejected whole, and `fetch_message_bytes` refuses a last record's length
+  after its HEAD, before the GET. A new way for a length to enter holds it
+  too. Sum lengths with `saturating_add`. `MAX_INDEX_BYTES` (16 MiB) bounds
+  an index file: one listed over it is never read and is remembered with its
+  listed version in `evicted_indexes` (not `passed_over`, whose files were
+  read and have a run and step), so one WARN per scan that first finds
+  some names the first and counts them; one the listing understates is
+  refused by `get_many`'s cap before its body, a failed read like any other,
+  tried again at the next listing.
 - Fetch new indexes through `DataStore::get_many` in chunks of at most eight.
   Bound the chunk as well as concurrency so raw sidecar bodies do not collect
   for the entire scan. Read and merge the newest run's first (its prefix's
@@ -279,8 +307,17 @@ unchanged: a fixed-prefix source, or a remote day's prefix holding
 several runs, lists them on every poll, which read them all again. One
 written again is read again, since a sync may reuse a file name for a
 newer run. Each is forgotten `EVICTED_MEMORY` (`SCAN_DAYS`) after a scan
-last listed it. A file the time window dropped is not remembered: a step
-past the window's end enters it later. Pinned by
+last listed it. An index read and not catalogued is remembered apart, in
+`passed_over` (memory, `passed_over.rs`), by the version it was read at:
+one the `parameters` filter emptied (#1604), or one whose step was outside
+`time_window`, which is read again once that step enters the window. It is
+in neither the catalog nor `known_indexes`. An entry goes when a full
+listing of its prefix lacks the file, or `EVICTED_MEMORY` after a scan
+last listed it. A step gets its `StepFile` from its first file with a kept
+message, so one the filter empties is on no axis: it was advertised, and
+its default map was a 500. An emptied file read into the newest run still
+counts as that run publishing. Pinned by `passed_over_tests.rs`, and the
+quiet polls and evicted runs by
 `quiet_polls_after_a_restart_list_only_the_kept_runs` and
 `a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll`
 (`run_eviction_tests.rs`, over a `TestStore` counting LISTs and index
@@ -335,12 +372,16 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - **What a snapshot holds**: per index file its path, listed size and
   last-modified time, run, step and messages after the `parameters`
   filter, derived from the catalog and `known_indexes` at write time; no
-  copy of the entries is kept in memory. A snapshot is rejected whole,
+  copy of the entries is kept in memory. A file the filter emptied is an
+  entry without messages (#1604), from `passed_over`: a restart takes it
+  into `passed_over` again, never into the catalog. A snapshot is rejected whole,
   logged at INFO, never a load error, when its format, version,
   collection or source settings (`SourceRepr`: store, index format and
   suffixes, `parameters`) differ, or it is malformed: the first scan then
   reads every index file. Bump `VERSION` on any non-additive change.
-- **Not in it**: `evicted_indexes` (#1567), the publication state (#1562),
+- **Not in it**: `evicted_indexes` (#1567), the files `time_window`
+  dropped (read once more after a restart; an entry without messages would
+  keep one unread when its step enters the window), the publication state (#1562),
   the settled prefixes and the deferred reads (#1530). A restart rebuilds
   them as a cold start does: it still lists, reads and keeps one run more
   than `max_runs` for the grace when the snapshot lacks that run, and a

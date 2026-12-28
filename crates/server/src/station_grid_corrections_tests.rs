@@ -108,7 +108,7 @@ fn load(collections: &[CollectionConfig]) -> super::LoadResult {
         collections,
         &[],
         "http://x",
-        false,
+        Default::default(),
         &Default::default(),
         crate::memory_caches::RenderCacheSizes::mb(0, ds_core::config::DEFAULT_RENDERED_CACHE_MB),
         super::ReusableCaches::default(),

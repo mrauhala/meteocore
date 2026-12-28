@@ -22,6 +22,9 @@ bucket for every store on it; `DataStore::back_off` tells an engine its
 source is backing off, #1530); `azure.rs` is the one home for Azure Blob
 containers read with a SAS token, fetched, renewed and shared per container,
 which back off as an S3 bucket does, #1560: never log or format a token;
+`fallback.rs` makes one store of a primary and a fallback source
+(`DataStore::with_fallback`, #1560): failover belongs there, never in an
+engine;
 THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with
@@ -925,6 +928,8 @@ one never implies the other.
 | `ds_executor::budget::RENDER_MEMORY` | output px × 32 B, every WMS/Maps/Tiles cache miss; an RGB composite adds 16 B per band plane past the first (`acquire_raster_planes`); a WMS GetMap of several layers adds 4 B for the image below, once (`acquire_layered_raster`) | `[memory.caches] render_budget`, 1024 MiB ⇒ 33 554 432 px; unset in `[memory] mode = "auto"`, the plan's 10 % of the total, 128 MiB–4 GiB (128 MiB ⇒ 4 194 304 px) | 503 "Server busy, try again later" + `Retry-After: 1`: after queueing to the deadline, or at once if larger than the whole budget |
 | engine-period `max_pixels` (`geometry::MAX_CELLS` cap) | cells of a period collection's working grid, 6 B each per window | 40 M default (a 4963 × 7316 composite stays native, 218 MB per window), 64 M cap | never at serve time: past it the source grid is halved along the longer axis at load; outside 65 536..=64 M a load error |
 | `engine_geotiff::reader::MAX_MAP_PIXELS` | native source px of one full-resolution map read | 64 M | Maps/Tiles 400 "Invalid parameter: Map render source area N pixels exceeds maximum 64000000."; WMS red error tile, HTTP 200 `x-cache: ERROR` |
+| `engine_grib::catalog::MAX_MESSAGE_LEN` | bytes of one GRIB2 message as an index, a catalog snapshot or a HEAD states them, before any GET (#1613) | 1 GiB (the largest seen is 3.8 MB) | never at serve time for an indexed length: the entry (ECMWF JSON) or the file (wgrib2) is left out with a WARN. A wgrib2 index's last record: a `Storage` error, as a failed read |
+| `engine_grib::MAX_INDEX_BYTES` | bytes of one GRIB index file a scan reads, eight at once | 16 MiB (the largest seen is 2.1 MB) | never at serve time: the file is skipped with a WARN until it is listed changed |
 | `engine_grib::reader::MAX_GRID_NODES` | nodes of one GRIB2 message's grid (Section 3), before anything is decoded | 64 M (a global 0.1° grid has 6.5 M) | never for a request, which cannot change it: the message is undecodable data, an `Engine` error as for an unsupported grid (WMS red tile, 500 elsewhere, a null EDR position field) |
 | `engine_geotiff::decode_budget::BUDGET` (a `ByteBudget`) | bytes per source tile fetched or decoded | `[memory.caches] geotiff_decode`, 1024 MiB | 503 in every API |
 | engine-zarr `read_budget::BUDGET` (over a `ByteBudget`) | bytes of native reads + conversion buffers | `[memory.caches] zarr_read`, 1024 MiB | 503 |
@@ -1351,9 +1356,11 @@ one never implies the other.
 host = "0.0.0.0"
 port = 8000
 # base_url = "https://api.example.com"  # optional, static fallback for absolute links behind a proxy
-# trust_proxy_headers = true            # optional, per-request link base from proxy headers, incl. a
-                                        # stripped X-Forwarded-Prefix (default false). The proxy must
-                                        # set or remove every one of them, X-Forwarded-Prefix included
+# trust_proxy_headers = "x-forwarded"   # optional, per-request link base from the headers the proxy
+                                        # sets: "x-forwarded" (incl. a stripped X-Forwarded-Prefix) or
+                                        # "forwarded" (RFC 7239); the other family is ignored (default
+                                        # false; true = both, deprecated, #1609). The proxy must set or
+                                        # remove every header of the family, X-Forwarded-Prefix included
 # collections_dir = "collections.d"     # optional, directory of per-collection .toml files
 # watch_collections_dir = true          # optional, auto-reload on collections_dir + colormaps_dir changes (default false)
 # watch_debounce_ms = 500               # optional, coalesce-window for the watcher (default 500)
@@ -1402,7 +1409,8 @@ token_env = "MCP_TOKEN"     # env var holding the bearer token (never inline)
                             # base_url must be correct or nothing works.
 rate_limit_per_min = 60     # PER BUCKET — authenticated requests and failed
                             # auth attempts are budgeted separately, so the
-                            # endpoint total is up to 2x this. 0 disables both.
+                            # endpoint total is up to 2x this. 0 lifts only the
+                            # first: failed attempts keep 60 a minute.
 # A reload can turn MCP OFF (a disabled endpoint 404s) and back on again, but
 # cannot introduce it on a server that started without it — the route is built
 # at boot. Enabling for the first time, and changing token_env or

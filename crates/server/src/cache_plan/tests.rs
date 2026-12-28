@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
 use ds_core::config::{ServerConfig, DEFAULT_METATILE_CACHE_MB};
 
 use super::*;
@@ -1398,10 +1398,7 @@ async fn the_endpoint_needs_the_admin_token_and_lists_live_collections() {
         }
         handler(State(state.clone()), headers)
     };
-    let status = |result: Result<Json<Value>, (StatusCode, Json<Value>)>| match result {
-        Ok(_) => StatusCode::OK,
-        Err((status, _)) => status,
-    };
+    let status = |response: Response| response.status();
     assert_eq!(status(call(&state, Some("t")).await), StatusCode::FORBIDDEN);
     Arc::get_mut(&mut state).unwrap().admin_token = Some("secret".into());
     assert_eq!(status(call(&state, None).await), StatusCode::UNAUTHORIZED);
@@ -1409,7 +1406,12 @@ async fn the_endpoint_needs_the_admin_token_and_lists_live_collections() {
         status(call(&state, Some("wrong")).await),
         StatusCode::UNAUTHORIZED
     );
-    let Json(plan) = call(&state, Some("secret")).await.unwrap();
+    let served = call(&state, Some("secret")).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let plan: Value = serde_json::from_slice(&body).unwrap();
     let tile_caches: Vec<&str> = plan["caches"]
         .as_array()
         .unwrap()

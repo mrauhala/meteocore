@@ -109,7 +109,7 @@ fn apis(store: Arc<FailingReads>) -> Apis {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         },
     )));
     let wms = api_wms::router(Arc::new(ArcSwap::from_pointee(api_wms::WmsState {
@@ -121,7 +121,7 @@ fn apis(store: Arc<FailingReads>) -> Apis {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     let maps = api_maps::router(Arc::new(ArcSwap::from_pointee(api_maps::MapsState {
         engines: HashMap::from([(ID.to_string(), map_engine)]),
@@ -132,7 +132,7 @@ fn apis(store: Arc<FailingReads>) -> Apis {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     Apis { edr, wms, maps }
 }

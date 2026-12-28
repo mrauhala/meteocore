@@ -123,6 +123,8 @@ impl<S: HttpService + Clone> Documents<S> {
             };
             url.set_query(Some(&joined));
         }
+        // Messages leave out the query, which may hold a token (#1609).
+        let shown = ds_core::redact::url(url.as_str());
         let mut attempt = 1;
         loop {
             match self.attempt(location, &url, document.max_bytes).await {
@@ -135,12 +137,12 @@ impl<S: HttpService + Clone> Documents<S> {
                     if throttled {
                         // The back-off is the host's, not this `wait` (#1290).
                         tracing::info!(
-                            "retrying document GET of {url} after the host's 429 back-off \
+                            "retrying document GET of {shown} after the host's 429 back-off \
                              (attempt {attempt} of {ATTEMPTS}): {e}"
                         );
                     } else {
                         tracing::info!(
-                            "retrying document GET of {url} in {} ms (attempt {attempt} of \
+                            "retrying document GET of {shown} in {} ms (attempt {attempt} of \
                              {ATTEMPTS}): {e}",
                             wait.as_millis()
                         );
@@ -160,6 +162,7 @@ impl<S: HttpService + Clone> Documents<S> {
         url: &url::Url,
         max_bytes: u64,
     ) -> std::result::Result<GetResult, Failure> {
+        let shown = ds_core::redact::url(url.as_str());
         let request: HttpRequest = http::Request::builder()
             .method(http::Method::GET)
             .uri(url.as_str())
@@ -190,13 +193,13 @@ impl<S: HttpService + Clone> Documents<S> {
         ) {
             return Err(Failure::Fail(object_store::Error::NotFound {
                 path: location.to_string(),
-                source: format!("{url} answered {status}").into(),
+                source: format!("{shown} answered {status}").into(),
             }));
         }
         if !status.is_success() {
             // object_store's own wording, which `error::http_status` reads.
             let e = generic(format!(
-                "Server returned non-2xx status code: {status}: {url}"
+                "Server returned non-2xx status code: {status}: {shown}"
             ));
             let throttled = status == StatusCode::TOO_MANY_REQUESTS;
             return Err(if throttled || status.is_server_error() {
@@ -214,7 +217,7 @@ impl<S: HttpService + Clone> Documents<S> {
             .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
         let over = |bytes: u64| {
             Failure::Fail(generic(format!(
-                "document {url} is {bytes} bytes or more, over the {max_bytes}-byte limit"
+                "document {shown} is {bytes} bytes or more, over the {max_bytes}-byte limit"
             )))
         };
         if let Some(declared) = declared.filter(|&declared| declared > max_bytes) {

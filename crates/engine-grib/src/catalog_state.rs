@@ -29,8 +29,9 @@
 //!
 //! **Not in the snapshot**, each rebuilt by the first scan as on a cold
 //! start: the index files of runs `max_runs` evicted (`evicted_indexes`,
-//! #1567), whether the newest run still publishes (#1562), the settled run
-//! prefixes and the files a back-off left unread (#1530). The evicted
+//! #1567), those of steps outside `time_window` (`passed_over`), whether
+//! the newest run still publishes (#1562), the settled run prefixes and the
+//! files a back-off left unread (#1530). The evicted
 //! files stay out because a restart is where the catalog is rebuilt from
 //! what the store holds: were the runs kept gone from the store, a restart
 //! that still skipped the older runs as evicted would serve nothing, where
@@ -50,7 +51,8 @@
 //! filter), then one entry per index file, sorted by path: its listed size
 //! and last-modified time, its run and step, and its messages after the
 //! `parameters` filter, each `[param, levtype, level, offset, length,
-//! kind]`. An offset is `null` where the message starts where the one
+//! kind]`; none when the filter dropped them all (#1604), which keeps a
+//! restart from reading the file and gives the catalog no step. An offset is `null` where the message starts where the one
 //! before it ends, as in every ECMWF and wgrib2 index; `kind` is `null` for
 //! an instant. A snapshot whose `format`, `version`, `collection` or
 //! `source` does not match, or that is malformed in any way, is rejected
@@ -83,8 +85,9 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Catalog, MessageEntry, StepFile};
+use crate::catalog::{Catalog, MessageEntry, StepFile, MAX_MESSAGE_LEN};
 use crate::index::{IndexFormat, IndexResult};
+use crate::passed_over::PassedOver;
 use crate::publication::Version;
 use crate::wgrib2_index::StepKind;
 use crate::GribEngine;
@@ -96,7 +99,7 @@ const FORMAT: &str = "meteocore/grib-catalog";
 /// Bump on any non-additive change to this file's types, and when a parser
 /// change gives an index file other entries: an unchanged file is taken from
 /// the snapshot and never parsed again.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 4;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Refuse to inflate a snapshot past this: a corrupt or foreign file must
 /// not exhaust memory before it is rejected. Three runs of a GFS 0.25°
@@ -141,6 +144,10 @@ pub(crate) struct SourceRepr {
     /// Azure sources, for any other source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     azure: Option<String>,
+    /// The fallback source, named alike (#1560): with one, an index's
+    /// version is its size only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback: Option<String>,
     index_format: String,
     index_suffix: String,
     data_suffix: String,
@@ -150,14 +157,24 @@ pub(crate) struct SourceRepr {
 impl SourceRepr {
     pub(crate) fn of(config: &GribConfig, format: IndexFormat) -> Self {
         let (index_suffix, data_suffix) = crate::suffixes(config);
+        let container = |azure: &ds_core::config::AzureSourceConfig| {
+            format!("{}/{}", azure.blob_endpoint(), azure.container)
+        };
         SourceRepr {
             data_path: config.data_path.clone(),
             endpoint: config.endpoint.clone(),
             bucket: config.bucket.clone(),
-            azure: config
-                .azure
-                .as_ref()
-                .map(|azure| format!("{}/{}", azure.blob_endpoint(), azure.container)),
+            azure: config.azure.as_ref().map(container),
+            fallback: config.fallback.as_ref().map(|fallback| {
+                match (&fallback.azure, &fallback.endpoint, &fallback.bucket) {
+                    (Some(azure), _, _) => container(azure),
+                    (None, endpoint, bucket) => format!(
+                        "{}/{}",
+                        endpoint.as_deref().unwrap_or_default(),
+                        bucket.as_deref().unwrap_or_default()
+                    ),
+                }
+            }),
             index_format: match format {
                 IndexFormat::EcmwfJson => "ecmwf-json",
                 IndexFormat::Wgrib2 => "wgrib2",
@@ -272,8 +289,10 @@ impl<'a> IndexOut<'a> {
 }
 
 /// The snapshot of `catalog`, whose index files are `known` (each with
-/// its version as listed), and of the `restored` entries no scan has
-/// taken yet. Returns the bytes and how many index files they hold.
+/// its version as listed), of the files the `parameters` filter emptied,
+/// each without messages (`passed_over`, #1604), and of the `restored`
+/// entries no scan has taken yet. Returns the bytes and how many index
+/// files they hold.
 ///
 /// An index file's entries are the catalog's messages from its data file
 /// (`path` with `index_suffix` replaced by `data_suffix`) at its run and
@@ -284,6 +303,7 @@ pub(crate) fn encode(
     source: &SourceRepr,
     catalog: &Catalog,
     known: &HashMap<String, Version>,
+    passed_over: &PassedOver,
     restored: &Restored,
     written_at: DateTime<Utc>,
 ) -> Result<(Vec<u8>, usize), String> {
@@ -306,6 +326,11 @@ pub(crate) fn encode(
         };
         let messages = file.messages.iter().filter(|m| file.message_url(m) == data);
         indexes.push(IndexOut::new(path, version, run, step, messages));
+    }
+    for (path, version, run, step) in passed_over.filtered() {
+        // Never a known file too: a scan forgets it before reading it again.
+        let none = std::iter::empty();
+        indexes.push(IndexOut::new(path, version, run, step, none));
     }
     for (path, (version, parsed)) in &restored.indexes {
         // A path both read and restored is never both: taking removes it.
@@ -445,6 +470,13 @@ pub(crate) fn decode(
                     index.path
                 )
             })?;
+            // Written before the index parsers held every length to the limit.
+            if let Some(length) = length.filter(|&length| length > MAX_MESSAGE_LEN) {
+                return Err(format!(
+                    "{}: '{param}' is {length} bytes long, over the {MAX_MESSAGE_LEN}-byte limit",
+                    index.path
+                ));
+            }
             end = length.and_then(|length| offset.checked_add(length));
             messages.push(MessageEntry {
                 source_url: None,
@@ -612,13 +644,20 @@ impl GribEngine {
 
     /// What the catalog snapshot's write policy compares: moves when the
     /// catalog does (its content fingerprint, which covers every message
-    /// and data file) or the restored entries do.
+    /// and data file), the files the filter emptied or the restored entries
+    /// do.
     fn state_revision(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         self.source.catalog.load().content_version.hash(&mut hasher);
         self.source
             .restored
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation()
+            .hash(&mut hasher);
+        self.source
+            .passed_over
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .generation()
@@ -656,12 +695,18 @@ impl GribEngine {
                 .restored
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let source = SourceRepr::of(&self.source.config, self.source.index_format);
             let (bytes, count) = encode(
                 &self.collection_id,
                 &source,
                 &catalog,
                 &known,
+                &passed_over,
                 &restored,
                 Utc::now(),
             )

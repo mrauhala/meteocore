@@ -120,7 +120,12 @@ skipped with a warning in the log.
   Convert with `gdal_translate -of COG -co COMPRESS=DEFLATE in.tif
   out.tif`; overviews keep zoomed-out maps cheap.
 - **Georeferencing:** ModelTiepoint + ModelPixelScale, or an axis-aligned
-  ModelTransformation. Rotated or skewed rasters are rejected.
+  ModelTransformation. Rotated or skewed rasters are rejected. The
+  tiepoint or matrix gives the corner of a pixel, or its centre when the
+  file's `GTRasterTypeGeoKey` is RasterPixelIsPoint (`AREA_OR_POINT=Point`
+  in `gdalinfo`), as in GDAL. Releases up to 0.16.0 ignored that key and
+  drew and queried a point-registered file half a pixel too far east and
+  south.
 - **CRS:** geographic (read as WGS84 lon/lat, as is a file without
   GeoKeys), Transverse Mercator, Lambert Conformal Conic 2SP and Lambert
   Azimuthal Equal Area, each on the earth figure the GeoKeys state: the
@@ -134,6 +139,9 @@ skipped with a warning in the log.
   when read. A multi-band file serves one band (`band`). Value = raw ×
   scale + offset; nodata is null. Float32 samples are compared with the
   nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
+- **Internal masks are not applied.** A file with a transparency mask is
+  read from its image and image overviews, and a masked pixel draws the
+  value stored under it. Set nodata where the mask matters.
 - **Remote compression:** range reads decode uncompressed, LZW and Deflate
   tiles. Any other compression, sample type or predictor falls back to a
   whole-file download.
@@ -185,7 +193,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `scan_days` | `2` | days of date prefixes to list when there is no `time_window` |
 | `stac_url` | – | STAC items endpoint |
 | `stac_asset_key` | `"data"` | asset to read from each item |
-| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match |
+| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match, each path ending in `/` |
 
 Process-wide settings: `[memory.caches]` keys in `config.toml` (#1313; their `MC_…_MB` variables are deprecated) and environment variables:
 
@@ -255,8 +263,12 @@ Fixtures: `testdata/radar/` (WGS84 radar COGs), `testdata/radar-tm35fin/`
 (an EPSG:3067 COG), `tests/fixtures/lcc_sphere.tif` (a spherical LCC
 grid), `tests/fixtures/laea-polar/` (a polar LAEA grid around the North
 Pole on the EASE-Grid sphere), `tests/fixtures/tm_airy.tif` (a TM grid on
-Airy 1830 by its axes) and `tests/fixtures/laea_bessel_code.tif` (a LAEA
-grid on Bessel 1841 by its EPSG ellipsoid code alone). Remote and STAC paths run against in-memory object stores and
+Airy 1830 by its axes), `tests/fixtures/laea_bessel_code.tif` (a LAEA
+grid on Bessel 1841 by its EPSG ellipsoid code alone) and
+`tests/fixtures/mask-cog/` (a COG with an internal mask and overviews).
+`tests/fixtures/pixel_is_point.tif` and `pixel_is_point_matrix.tif` hold one
+point-registered grid by its tiepoint and by its matrix.
+Remote and STAC paths run against in-memory object stores and
 in-process HTTP servers. The ignored tests (`-- --ignored`) call the public
 MET Norway STAC API or measure a COG named by an environment variable.
 Benchmarks run with `cargo bench -p engine-geotiff`; the

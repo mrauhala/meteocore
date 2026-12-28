@@ -33,7 +33,11 @@ as a property.
   `FETCH_CHUNK` (8), each parsed and dropped before the next is fetched:
   `get_many` holds a whole batch's bodies until it returns, so the chunk,
   not the feed's or the directory's length, bounds the bytes held at once
-  (`fetch_and_parse_with`). Each source keeps its last successfully parsed copy per
+  (`fetch_in_chunks`). Links with a query string go the same way (#1613),
+  through `DataStore::get_query_documents`, grouped by origin, at most 64 a
+  poll (`MAX_QUERY_ENTRIES`); no chunk of them starts `QUERY_LINKS_BUDGET`
+  (120 s) after the first, and the rest count as failed documents. Never
+  fetch links one blocking call each. Each source keeps its last successfully parsed copy per
   document URL/path. Failed downloads/parses keep that copy while successful
   documents update normally; a document absent from a successfully read index
   is removed. Partial refreshes publish usable data and return an error, with

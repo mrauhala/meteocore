@@ -54,7 +54,7 @@ impl LocalSource {
         Ok(LocalSource {
             store: store.for_collection(collection_id),
             base,
-            label: data_path.to_string(),
+            label: ds_core::redact::url(data_path),
             seen: HashMap::new(),
             seen_order: std::collections::VecDeque::new(),
         })

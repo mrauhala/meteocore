@@ -9,6 +9,7 @@ mod bucket;
 pub mod discovery;
 mod document;
 mod error;
+mod fallback;
 mod gauge;
 mod retryable;
 #[cfg(test)]
@@ -34,6 +35,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 pub use azure::build_azure_store;
 pub use bytes;
 pub use error::{is_unavailable_status, StorageError};
+pub use fallback::{failovers, forget_failovers, Failovers};
 pub use gauge::HostRequests;
 pub use object_store;
 pub use retryable::{forget_retryable_responses, retryable_responses, RetryableResponses};
@@ -223,6 +225,10 @@ pub struct DataStore {
     inner: Arc<dyn ObjectStore>,
     /// `None` for a local or in-memory store, whose `inner` has no span.
     remote: Option<Arc<Remote>>,
+    /// The two sources of a store with a fallback
+    /// ([`DataStore::with_fallback`]): `inner` is this, and `remote` is
+    /// `None`, each source having its own.
+    sources: Option<Arc<fallback::Sources>>,
     bytes_read: Arc<AtomicU64>,
 }
 
@@ -298,6 +304,7 @@ impl DataStore {
             return Self {
                 inner: base,
                 remote: None,
+                sources: None,
                 bytes_read,
             };
         };
@@ -308,8 +315,41 @@ impl DataStore {
                 labels,
                 throttle,
             })),
+            sources: None,
             bytes_read,
         }
+    }
+
+    /// This store, with `fallback` holding the same objects under the same
+    /// keys (#1560): an operation this one cannot serve for now, since its
+    /// host or bucket throttles or cannot be reached, goes to `fallback`.
+    /// `fallback.rs` has the rules.
+    ///
+    /// Each source keeps its span, limits and back-off, and the methods
+    /// that change a store ([`Self::for_collection`],
+    /// [`Self::for_background`], [`Self::with_request_limit`]) change
+    /// both. Not for reads that compare versions
+    /// ([`Self::get_range_if_unmodified`]): the copies have their own.
+    #[must_use]
+    pub fn with_fallback(self, fallback: DataStore) -> DataStore {
+        let bytes_read = self.bytes_read.clone();
+        Self::paired(fallback::Sources::new(self, fallback), bytes_read)
+    }
+
+    fn paired(sources: fallback::Sources, bytes_read: Arc<AtomicU64>) -> Self {
+        let sources = Arc::new(sources);
+        Self {
+            inner: sources.clone(),
+            remote: None,
+            sources: Some(sources),
+            bytes_read,
+        }
+    }
+
+    /// Whether this store has a fallback ([`Self::with_fallback`]). An
+    /// object's modification time then depends on which source listed it.
+    pub fn has_fallback(&self) -> bool {
+        self.sources.is_some()
     }
 
     /// The throttle of this store's host or bucket, if it has one.
@@ -320,8 +360,21 @@ impl DataStore {
     /// What this store's host, or its S3 bucket, has asked for with its
     /// throttling answers, shared by every store on it (#1530): `None` for
     /// a local or in-memory store, or one built elsewhere. O(1): a counter
-    /// and the host's back-off state, no I/O.
+    /// and the host's back-off state, no I/O. A store with a fallback backs
+    /// off while each of its sources does or cools down after an outage:
+    /// until then one of them serves.
     pub fn back_off(&self) -> Option<HostBackOff> {
+        if let Some(sources) = &self.sources {
+            let (primary, fallback) = (sources.primary.back_off()?, sources.fallback.back_off()?);
+            return Some(HostBackOff {
+                throttled: primary.throttled + fallback.throttled,
+                backing_off: [(&sources.primary, primary), (&sources.fallback, fallback)]
+                    .iter()
+                    .all(|(store, host)| {
+                        host.backing_off || store.throttle().is_some_and(|host| host.cooling_down())
+                    }),
+            });
+        }
         let throttle = self.throttle()?;
         Some(HostBackOff {
             throttled: throttle.answers(),
@@ -348,6 +401,10 @@ impl DataStore {
     /// in-memory store has no span and is returned as it is.
     #[must_use]
     pub fn for_collection(self, id: &str) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(|store| store.for_collection(id));
+            return Self::paired(sources, self.bytes_read);
+        }
         let Some(remote) = &self.remote else {
             return self;
         };
@@ -375,6 +432,10 @@ impl DataStore {
     /// host limits, is returned as it is.
     #[must_use]
     pub fn for_background(self) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(DataStore::for_background);
+            return Self::paired(sources, self.bytes_read);
+        }
         let Some(remote) = &self.remote else {
             return self;
         };
@@ -395,6 +456,10 @@ impl DataStore {
     /// built for one host do, and so does a store and the result of
     /// [`Self::for_collection`] on it.
     pub fn same_store(&self, other: &DataStore) -> bool {
+        if let (Some(ours), Some(theirs)) = (&self.sources, &other.sources) {
+            return ours.primary.same_store(&theirs.primary)
+                && ours.fallback.same_store(&theirs.fallback);
+        }
         Arc::ptr_eq(self.base(), other.base())
     }
 
@@ -1153,13 +1218,28 @@ impl DataStore {
                 query: None,
             })
             .collect();
-        let documents = self.documents(None, &requests, concurrency, max_bytes, budget)?;
+        self.get_query_documents(&requests, concurrency, max_bytes, budget)
+    }
+
+    /// [`Self::get_documents`] of `requests`, each with its own query
+    /// string (#1613): one batch of the documents a feed links to by URLs
+    /// that differ in their query. A missing document (404) is an error, as
+    /// there; see [`Self::get_documents_on`] for the stores that send one.
+    #[allow(clippy::type_complexity)]
+    pub fn get_query_documents(
+        &self,
+        requests: &[DocumentRequest],
+        concurrency: usize,
+        max_bytes: u64,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<Bytes, DataServerError>>, DataServerError> {
+        let documents = self.documents(None, requests, concurrency, max_bytes, budget)?;
         Ok(documents
             .into_iter()
-            .zip(paths)
-            .map(|(document, path)| match document {
+            .zip(requests)
+            .map(|(document, request)| match document {
                 Ok(Some(document)) => Ok(document.bytes),
-                Ok(None) => Err(StorageError::NotFound(path.to_string()).into()),
+                Ok(None) => Err(StorageError::NotFound(request.path.to_string()).into()),
                 Err(e) => Err(e),
             })
             .collect())
@@ -1495,6 +1575,10 @@ impl DataStore {
     /// the request itself. The byte counter and the `storage` span's labels
     /// are this store's.
     pub fn with_request_limit(&self, max_requests: usize) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(|store| store.with_request_limit(max_requests));
+            return Self::paired(sources, self.bytes_read.clone());
+        }
         let base = Arc::new(object_store::limit::LimitStore::new(
             self.base().clone(),
             max_requests.max(1),

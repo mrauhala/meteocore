@@ -235,7 +235,7 @@ fn make_edr_state(engine: Arc<dyn EdrEngine>) -> Arc<ArcSwap<EdrState>> {
         collections,
         styles: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }
@@ -272,10 +272,11 @@ async fn get_status(uri: &str) -> (StatusCode, Option<Value>) {
 
 mod proxy_headers {
     use super::*;
+    use ds_core::proxy::TrustedProxyHeaders;
 
     /// Build a router whose state has an explicit fallback base URL and a
-    /// configurable `trust_proxy_headers` flag.
-    fn router_with(base_url: &str, trust_proxy_headers: bool) -> axum::Router {
+    /// configurable `trust_proxy_headers`.
+    fn router_with(base_url: &str, trust_proxy_headers: TrustedProxyHeaders) -> axum::Router {
         let engine: Arc<dyn EdrEngine> = Arc::new(MockEngine);
         let state = make_edr_state(engine);
         let cur = state.load();
@@ -314,7 +315,7 @@ mod proxy_headers {
     #[tokio::test]
     async fn x_forwarded_headers_rewrite_links_when_trusted() {
         let href = self_href(
-            router_with("http://127.0.0.1:8000", true),
+            router_with("http://127.0.0.1:8000", TrustedProxyHeaders::Any),
             &[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -327,7 +328,7 @@ mod proxy_headers {
     #[tokio::test]
     async fn forwarded_header_rewrites_links_when_trusted() {
         let href = self_href(
-            router_with("http://127.0.0.1:8000", true),
+            router_with("http://127.0.0.1:8000", TrustedProxyHeaders::Any),
             &[(
                 "forwarded",
                 "for=192.0.2.1;host=proxy.example.com;proto=https",
@@ -341,7 +342,7 @@ mod proxy_headers {
     async fn headers_ignored_when_not_trusted() {
         // The default: a client cannot spoof the base URL.
         let href = self_href(
-            router_with("http://127.0.0.1:8000", false),
+            router_with("http://127.0.0.1:8000", TrustedProxyHeaders::Off),
             &[
                 ("x-forwarded-host", "evil.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -353,7 +354,11 @@ mod proxy_headers {
 
     #[tokio::test]
     async fn falls_back_without_headers() {
-        let href = self_href(router_with("http://127.0.0.1:8000", true), &[]).await;
+        let href = self_href(
+            router_with("http://127.0.0.1:8000", TrustedProxyHeaders::Any),
+            &[],
+        )
+        .await;
         assert_eq!(href, "http://127.0.0.1:8000/edr/");
     }
 }
@@ -2323,7 +2328,7 @@ mod metadata_extras {
             collections,
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         }))
     }

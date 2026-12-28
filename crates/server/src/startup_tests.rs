@@ -228,7 +228,7 @@ async fn one_load(config_path: &Path) -> (Vec<CollectionHealth>, admin::LoadResu
                     &config.collections,
                     &[],
                     "http://x",
-                    false,
+                    Default::default(),
                     &Default::default(),
                     crate::memory_caches::RenderCacheSizes::mb(
                         0,
@@ -269,6 +269,21 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Wait until `id`'s load is published in full. Its health entry changes
+/// last, so an engine in one registry says nothing yet about the others or
+/// about `/health`.
+async fn wait_until_published(state: &AdminState, id: &str) {
+    wait_until(&format!("'{id}' to be published"), || {
+        state
+            .health
+            .read()
+            .unwrap()
+            .iter()
+            .any(|h| h.id == id && h.status != CollectionStatus::Loading)
+    })
+    .await;
 }
 
 async fn get(router: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -335,10 +350,7 @@ async fn a_slow_collection_holds_only_itself() {
 
     let loads = gated(&["slow"], &[]);
     let load = start(&state, loads.loader.clone());
-    wait_until("the fast collection", || {
-        state.edr.load().engines.contains_key("fast")
-    })
-    .await;
+    wait_until_published(&state, "fast").await;
 
     let (status, body) = get(&health, "/health").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -444,7 +456,7 @@ async fn a_derived_collection_waits_for_its_source() {
         &config.collections,
         &[],
         "http://x",
-        false,
+        Default::default(),
         &Default::default(),
         crate::memory_caches::RenderCacheSizes::mb(0, ds_core::config::DEFAULT_RENDERED_CACHE_MB),
         admin::ReusableCaches::default(),
@@ -656,12 +668,10 @@ async fn readiness_waits_for_the_load_only_as_long_as_its_grace() {
     let health = health_router(&state);
     let loads = gated(&["slow"], &[]);
     let load = start(&state, loads.loader.clone());
-    let (status, body) = get(&health, "/health?loaded").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    wait_until("the grace and the fast collection", || {
-        state.startup.grace_elapsed() && state.edr.load().engines.contains_key("fast")
-    })
-    .await;
+    // The 503 before the grace is `a_slow_collection_holds_only_itself`'s,
+    // whose grace of minutes cannot run out under it.
+    wait_until_published(&state, "fast").await;
+    wait_until("the grace", || state.startup.grace_elapsed()).await;
     let (status, body) = get(&health, "/health?loaded").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["loaded"], "grace elapsed, 1 still loading");
@@ -702,10 +712,7 @@ async fn a_watched_change_during_the_load_is_applied_once_it_settles() {
         Duration::from_millis(50),
     )
     .unwrap();
-    wait_until("the fast collection", || {
-        state.edr.load().engines.contains_key("fast")
-    })
-    .await;
+    wait_until_published(&state, "fast").await;
     std::fs::write(
         collections_d.join("added.toml"),
         csv("added", true).replace("[[collections]]\n", ""),
@@ -720,10 +727,8 @@ async fn a_watched_change_during_the_load_is_applied_once_it_settles() {
     load.await.unwrap();
     // As `main` does once the steps after the load have run.
     state.startup.settle();
-    wait_until("the added collection", || {
-        state.edr.load().engines.contains_key("added")
-    })
-    .await;
+    wait_until_published(&state, "added").await;
+    assert!(state.edr.load().engines.contains_key("added"));
     assert!(state.edr.load().engines.contains_key("slow"));
     assert!(state.edr.load().engines.contains_key("fast"));
     assert!(state
@@ -746,6 +751,7 @@ async fn a_colliding_id_keeps_the_owner_one_load_gives_it() {
     let state = booting(dir.path(), &body);
     let loads = gated(&["pvol-test"], &[]);
     let load = start(&state, loads.loader.clone());
+    wait_until("the first load to start", || !loads.started().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(loads.started(), ["pvol-test"]);
     loads.release("pvol-test");
@@ -763,6 +769,7 @@ async fn a_colliding_id_keeps_the_owner_one_load_gives_it() {
     let state = booting(dir.path(), &body);
     let loads = gated(&["pvol"], &[]);
     let load = start(&state, loads.loader.clone());
+    wait_until("the first load to start", || !loads.started().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(loads.started(), ["pvol"]);
     loads.release("pvol");

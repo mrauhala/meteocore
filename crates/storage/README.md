@@ -107,7 +107,7 @@ the GET itself: a GET advertising more is refused before any of its body is
 read, whatever an earlier HEAD or listing said, and no HEAD is sent for it.
 A caller passes the limit its listings already apply: the ODIM engines
 64 MiB, GeoTIFF's whole downloads 50 MiB, CAP documents 8 MiB, BUFR files
-16 MiB. `get_opt_admitted` collects the same way, after its caller admits
+16 MiB, GRIB index files 16 MiB. `get_opt_admitted` collects the same way, after its caller admits
 the advertised size.
 
 # Catalog discovery
@@ -242,7 +242,9 @@ host's limit, with no redirect followed and nothing decompressed. The body is re
 whole with a size cap checked against a declared length first and then
 while it streams, never after; a 429, a 5xx or a failed connection is
 retried twice, within the request deadline or the fetch budget. Any other
-store answers a plain GET, capped the same way.
+store answers a plain GET, capped the same way. `get_query_documents` reads
+documents whose URLs carry a query string in the same way, such as a CAP
+feed's links (#1613); log lines and errors leave the query out.
 
 # Range reads of files read in place
 
@@ -477,6 +479,45 @@ a query; http is taken to a loopback address only.
 
 `test_util::BlobServer` is such a container and its token endpoint on
 127.0.0.1, for tests.
+
+## A fallback source
+
+`primary.with_fallback(fallback)` makes one store of two that hold the same
+objects under the same keys (`fallback.rs`, #1560). An operation goes to the
+primary, and to the fallback when:
+
+- the primary's host or bucket backs off from throttling, unless the
+  fallback is in trouble too;
+- the primary is down: three attempts in a row, retries included, had no
+  usable answer (connection refused, reset or timed out, no DNS, a 5xx that
+  is no throttling) from any store on that host or bucket. For 30 s it gets
+  no read. Then one read at a time tries it, moving to the fallback at its
+  first failure or after 1.5 s; an answer ends the outage
+  (`throttle/outage.rs`);
+- the primary failed the operation through all its retries, by throttling it
+  or without a usable answer, a missing SAS token included.
+
+An operation waiting for the primary's first answer moves over as soon as the
+trouble starts, so it does not spend a request's deadline on retries. A host
+that swallows packets fails nothing that early: an operation dropped at its
+deadline after 2 s or more, the host silent to all others too, counts as a
+failed attempt, so the first few requests of such an outage time out.
+
+A 404 or any other 4xx but 429 stands. When the fallback fails too, or lacks
+the object, the operation has the primary's failure; for a primary that is
+down it is `Unavailable` at once.
+
+- Each source keeps its span, back-off, limits and gauges. `back_off()`
+  reports a back-off only while both sources back off or cool down.
+- A listing is read whole from one source, never half from each. A GET body
+  that fails part-way is not continued on the fallback.
+- The two copies of an object have their own modification times and ETags,
+  so a caller that compares them must not read through a pair
+  (`has_fallback()`).
+- `failovers()` counts the operations the fallback served by collection,
+  pair of sources and reason, `throttled` or `unreachable`, for the server's
+  `storage_failovers_total{collection,store,fallback,reason}`. The switch logs a
+  WARN, at most one a minute per store, and the return an INFO.
 
 # The storage span
 

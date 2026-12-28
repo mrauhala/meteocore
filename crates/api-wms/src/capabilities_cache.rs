@@ -22,7 +22,8 @@
 //!   document is served for at most [`CAPABILITIES_TTL`] after its slot was
 //!   made, which is when its build started or earlier.
 //! - **Bound.** At most [`MAX_BASE_URLS`] documents, the oldest dropped
-//!   first, and at most [`BUILD_PERMITS`] builds at once. A deployment has
+//!   first but never the static base URL's (#1609), and at most
+//!   [`BUILD_PERMITS`] builds at once. A deployment has
 //!   one base URL, or a few behind proxies; forged forwarding headers can
 //!   cycle the slots and queue for the permits, never hold more documents
 //!   or run more builds. The bound is on documents, not bytes: every link
@@ -168,9 +169,14 @@ impl CapabilitiesCache {
             return Arc::clone(&slot.document);
         }
         if slots.len() >= MAX_BASE_URLS {
+            // The configured base's slot is never the one dropped: only
+            // bases from request headers compete for the others (#1609). As
+            // the resolver returns it, without a trailing slash.
+            let configured = state.base_url.trim_end_matches('/');
             let oldest = slots
                 .iter()
                 .enumerate()
+                .filter(|(_, slot)| slot.base_url != configured)
                 .min_by_key(|(_, slot)| slot.since)
                 .map(|(i, _)| i);
             if let Some(oldest) = oldest {
@@ -435,7 +441,7 @@ mod tests {
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         })
     }
 
@@ -605,6 +611,25 @@ mod tests {
         let slots = cache.slots.lock().unwrap();
         assert_eq!(slots.len(), 1);
         assert!(std::ptr::eq(slots[0].state.as_ptr(), Arc::as_ptr(&new)));
+    }
+
+    /// The configured base's document outlasts any stream of other bases
+    /// inside its window (#1609), though its slot is the oldest.
+    #[tokio::test]
+    async fn the_static_base_url_keeps_its_slot() {
+        let mut state = state(slow(Duration::ZERO));
+        Arc::get_mut(&mut state).unwrap().base_url = format!("{BASE}/");
+        let cache = CapabilitiesCache::new(Duration::from_secs(60));
+        let first = cache.document(&state, BASE.into()).await.unwrap();
+        for i in 0..3 * MAX_BASE_URLS {
+            let url = format!("http://host{i}.example");
+            cache.document(&state, url).await.unwrap();
+            assert!(cache.slots.lock().unwrap().len() <= MAX_BASE_URLS);
+        }
+        let builds = cache.builds();
+        let again = cache.document(&state, BASE.into()).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(cache.builds(), builds);
     }
 
     /// Each base URL has its own document, and at most `MAX_BASE_URLS` are

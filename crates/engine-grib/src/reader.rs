@@ -14,7 +14,7 @@ use grib::def::grib2::{template::Template5_200, DataRepresentationTemplate};
 use grib::{Grib2SubmessageDecoder, GridDefinitionTemplateValues, GridPointIndex};
 
 use crate::cache::{DecodedGrid, Lattice};
-use crate::catalog::MessageEntry;
+use crate::catalog::{MessageEntry, MAX_MESSAGE_LEN};
 use crate::message_cache::MessageKey;
 
 /// The most nodes a grid may have, checked from Section 3 before anything
@@ -204,7 +204,7 @@ impl Undecodable {
 /// If it is `None` (the last record in a wgrib2 index file whose tail length
 /// has not been resolved yet), this function issues a HEAD request on the
 /// data file, computes the length as `file_size - offset`, and then fetches
-/// the bytes.
+/// the bytes. A length over [`MAX_MESSAGE_LEN`] is an error before the GET.
 pub fn read_message(
     store: &DataStore,
     path: &ds_storage::object_store::path::Path,
@@ -241,6 +241,15 @@ pub(crate) fn fetch_message_bytes(
             file_size - entry.offset
         }
     };
+    // An indexed length is held to the limit when the index is read; this
+    // is the last record's, which only the HEAD gives.
+    if length > MAX_MESSAGE_LEN {
+        return Err(DataServerError::Storage(format!(
+            "GRIB message {} in {path} would be {length} bytes, over the \
+             {MAX_MESSAGE_LEN}-byte limit",
+            entry.param
+        )));
+    }
 
     let range = entry
         .offset

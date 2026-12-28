@@ -44,12 +44,21 @@
 //! [`BUCKET_TRIGGER_WINDOW`], it is backed off exactly as a 429 backs off
 //! an HTTP host; a stray `SlowDown` is only counted. Requests to another
 //! host, a credential endpoint, pass by.
+//!
+//! The throttle also knows whether its host can be reached at all, for a
+//! store with a fallback source (`outage.rs`, #1560).
 
 mod limit;
+mod outage;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use limit::{AdaptiveLimit, Limited};
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use outage::OUTAGE_TRIGGER;
+#[cfg(test)]
+pub(crate) use outage::TRIAL_PATIENCE;
+pub(crate) use outage::{Trouble, COOL_DOWN};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +148,7 @@ pub(crate) struct Timing {
     pub pace_floor: Duration,
     pub pace_cap: Duration,
     pub retry_delay: Duration,
+    pub cool_down: Duration,
 }
 
 impl Timing {
@@ -146,6 +156,7 @@ impl Timing {
         pace_floor: PACE_FLOOR,
         pace_cap: PACE_CAP,
         retry_delay: RETRY_DELAY,
+        cool_down: COOL_DOWN,
     };
 }
 
@@ -265,6 +276,9 @@ pub(crate) struct HostThrottle {
     /// Told when the first waiter for a turn under the pace may have
     /// changed: one took its turn or gave up.
     turns: Notify,
+    /// Told of every answer that backs the host off, and of its outages
+    /// ([`Self::trouble_begins`]).
+    troubles: Notify,
 }
 
 #[derive(Debug)]
@@ -299,6 +313,7 @@ struct HostState {
     waiting: BTreeSet<u64>,
     /// The next ticket.
     next_ticket: u64,
+    outage: outage::Outage,
 }
 
 impl HostThrottle {
@@ -320,9 +335,11 @@ impl HostThrottle {
                 refused: HashMap::new(),
                 waiting: BTreeSet::new(),
                 next_ticket: 0,
+                outage: Default::default(),
             }),
             answers: AtomicU64::new(0),
             turns: Notify::new(),
+            troubles: Notify::new(),
         }
     }
 
@@ -544,6 +561,7 @@ impl HostThrottle {
             let paced = raised.then_some(state.pace);
             (state.limits.clone(), paced)
         };
+        self.troubles.notify_waiters();
         let mut cut = false;
         let mut sum = None;
         for limit in &limits {
@@ -670,9 +688,19 @@ impl<S: HttpService> HttpService for Throttled<S> {
         }
         let key = request_key(&request);
         self.host.wait(key).await;
-        let response = self.inner.call(request).await?;
+        let response = self
+            .inner
+            .call(request)
+            .await
+            .inspect_err(|_| self.host.failed())?;
         let status = response.status();
-        if self.host.kind.refuses(status) {
+        let refused = self.host.kind.refuses(status);
+        if status.is_server_error() && !refused {
+            self.host.failed();
+        } else {
+            self.host.answered();
+        }
+        if refused {
             let wait = retry_after(response.headers(), SystemTime::now());
             self.host.throttled(status, wait, key);
         }

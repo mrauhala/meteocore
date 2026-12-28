@@ -39,7 +39,7 @@ pub struct MapsState {
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// Collections the Tiles service renders as map tiles. The `tilesets-map`
     /// link is advertised only for these, so it never names a tileset list
     /// that does not exist (`apis` alone cannot tell, #789).

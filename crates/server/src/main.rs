@@ -530,6 +530,10 @@ async fn serve(cli: CliArgs) {
     for warning in config.style_key_warnings() {
         tracing::warn!("{warning}");
     }
+    // As are CAP and STAC upstreams read over plain http (#1613).
+    for warning in config.plain_http_warnings() {
+        tracing::warn!("{warning}");
+    }
 
     // The WCMP2 records WIS2-fed collections learn (#1356): one registry
     // for the process, which every load and engine shares.
@@ -686,6 +690,7 @@ async fn serve(cli: CliArgs) {
         reload_lock: Default::default(),
         learned_records,
         admin_token,
+        admin_failures: admin::admin_failure_budget(),
         style_fingerprint: std::sync::atomic::AtomicU64::new(style_fingerprint),
         // Diff basis + reuse pool for the first incremental reload (#574):
         // the EFFECTIVE startup config (post --collections filter and

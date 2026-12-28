@@ -680,7 +680,7 @@ impl ObjectStore for FailingReads {
 /// What [`quick_backoff`] returns: the host keeps the shorter times while
 /// this lives.
 #[derive(Debug)]
-pub struct QuickBackoff(#[allow(dead_code)] Arc<crate::throttle::HostThrottle>);
+pub struct QuickBackoff(#[allow(dead_code)] pub(crate) Arc<crate::throttle::HostThrottle>);
 
 /// Back off from the host of `url` with times a hundredth of the real
 /// ones (#1290): its pace from 2.5 ms up to 20 ms, a request it refuses
@@ -720,11 +720,12 @@ pub fn quick_container_backoff(source: &ds_core::config::AzureSourceConfig) -> Q
 
 /// Back `host` off on a hundredth of the real times.
 fn quicken(host: &crate::throttle::HostThrottle) {
-    use crate::throttle::{Timing, PACE_CAP, PACE_FLOOR, RETRY_DELAY};
+    use crate::throttle::{Timing, COOL_DOWN, PACE_CAP, PACE_FLOOR, RETRY_DELAY};
     host.set_timing(Timing {
         pace_floor: PACE_FLOOR / 100,
         pace_cap: PACE_CAP / 100,
         retry_delay: RETRY_DELAY / 100,
+        cool_down: COOL_DOWN / 100,
     });
 }
 
@@ -863,6 +864,13 @@ impl ThrottledBucket {
         for request in 0..crate::throttle::BUCKET_TRIGGER as u64 {
             self.0
                 .throttled(reqwest::StatusCode::SERVICE_UNAVAILABLE, None, request);
+        }
+    }
+
+    /// The bucket gives no usable answer as often as makes it down.
+    pub fn go_down(&self) {
+        for _ in 0..crate::throttle::OUTAGE_TRIGGER {
+            self.0.failed();
         }
     }
 

@@ -3,6 +3,7 @@
 //! no longer lists, and treats a snapshot it cannot use as no snapshot.
 
 use super::*;
+use crate::passed_over::Why;
 use crate::publication::PUBLISHING_GRACE;
 use crate::test_support::log::capture;
 use crate::test_support::store::{mirror, poll_reads, TestStore};
@@ -338,6 +339,11 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
     };
     let mut filtered = bucket.config.clone();
     filtered.parameters = Some(vec!["TMP".into()]);
+    let too_long = {
+        let mut snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        snapshot["indexes"][0]["messages"][0][4] = ((1u64 << 30) + 1).into();
+        snapshot.to_string()
+    };
 
     let cases: Vec<(&str, Option<Vec<u8>>, &GribConfig, &str)> = vec![
         ("none", None, &bucket.config, "no GRIB catalog snapshot"),
@@ -355,7 +361,7 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         ),
         (
             "another version",
-            Some(gzip(json.replacen("\"version\":2,", "\"version\":1,", 1))),
+            Some(gzip(json.replacen("\"version\":4,", "\"version\":1,", 1))),
             &bucket.config,
             "snapshot version 1",
         ),
@@ -364,6 +370,12 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
             Some(gzip(json.replacen(ID, "other", 1))),
             &bucket.config,
             "snapshot of collection 'other'",
+        ),
+        (
+            "a message over the length limit",
+            Some(gzip(too_long)),
+            &bucket.config,
+            "over the 1073741824-byte limit",
         ),
         (
             "other source settings",
@@ -394,6 +406,88 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
             "{case}: {lines:#?}"
         );
     }
+}
+
+/// A snapshot naming no fallback, as every one written before
+/// `[grib.fallback]` (#1560), restores a collection without one. Once a
+/// fallback is configured it is another source's: every index file is read.
+#[test]
+fn a_snapshot_naming_no_fallback_restores_only_a_collection_without_one() {
+    let bucket = three_runs();
+    let boot = t("2026-04-06T12:00:00Z");
+    assert!(written(bucket.start(boot).write_state(false)));
+    poll_reads(&bucket.store);
+    let good = bucket.snapshot();
+    let mut json = String::new();
+    GzDecoder::new(&good[..]).read_to_string(&mut json).unwrap();
+    assert!(json.contains("\"version\":4,"));
+    assert!(!json.contains("fallback"));
+
+    let restarted = bucket.start(boot + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+    assert_eq!(runs(&restarted).len(), 3);
+
+    let mut config = bucket.config.clone();
+    config.fallback = Some(ds_core::config::GribFallbackConfig {
+        endpoint: Some("https://s3.example.com".into()),
+        bucket: Some("mirror".into()),
+        azure: None,
+    });
+    let source = SourceRepr::of(&config, IndexFormat::Wgrib2);
+    let refused = decode(&good, ID, &source).err().unwrap();
+    assert!(refused.contains("other source settings"), "{refused}");
+    let rebuilt = bucket.start_over(&config, bucket.store.clone(), boot + minutes(10));
+    assert_eq!(poll_reads(&bucket.store).1.len(), 15);
+    assert_eq!(runs(&rebuilt).len(), 3);
+}
+
+/// An index file whose messages the `parameters` filter all drops is in
+/// the snapshot too (#1604): a restart does not read it, nor a poll after.
+#[test]
+fn a_restart_reads_no_index_file_the_filter_emptied() {
+    let mut bucket = Bucket::new(2);
+    bucket.config.parameters = Some(vec!["TMP".into()]);
+    bucket.write(R00, 0, "DPT");
+    bucket.write(R00, 6, "TMP");
+    let boot = t("2026-04-06T12:00:00Z");
+    let cold = bucket.start(boot);
+    assert_eq!(poll_reads(&bucket.store).1.len(), 2);
+    assert!(written(cold.write_state(false)));
+    // An entry as any other, without messages: what a snapshot of version
+    // 4 already held for such a file when its step had no other.
+    let mut json = Vec::new();
+    GzDecoder::new(&bucket.snapshot()[..])
+        .read_to_end(&mut json)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let fields = |i: usize| -> Vec<&String> {
+        let entry = json["indexes"][i].as_object().unwrap();
+        entry.keys().collect()
+    };
+    assert_eq!(json["version"], 4);
+    assert_eq!(json["indexes"][0]["path"], "20260406/00/f000.idx");
+    assert_eq!(json["indexes"][0]["messages"], serde_json::json!([]));
+    assert_eq!(fields(0), fields(1));
+
+    let restarted = bucket.start(boot + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+    let steps = |engine: &GribEngine| -> Vec<u32> {
+        engine.catalog().runs[&reference(R00)]
+            .steps
+            .keys()
+            .copied()
+            .collect()
+    };
+    assert_eq!(steps(&restarted), [6]);
+    restarted.scan_at(boot + minutes(10)).unwrap();
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+
+    // Written back by the restarted server, and read when written again.
+    assert!(written(restarted.write_state(true)));
+    bucket.write(R00, 0, "TMP");
+    let again = bucket.start(boot + minutes(15));
+    assert_eq!(poll_reads(&bucket.store).1, ["20260406/00/f000.idx"]);
+    assert_eq!(steps(&again), [0, 6]);
 }
 
 /// A fixed-prefix source holding more runs than `max_runs` keeps reads,
@@ -554,38 +648,37 @@ fn the_snapshot_round_trips_every_entry() {
         run,
         crate::catalog::ForecastRun {
             reference_time: run,
-            steps: BTreeMap::from([
-                (
-                    6,
-                    StepFile {
-                        grib_url: sfc.into(),
-                        messages,
-                    },
-                ),
-                (
-                    12,
-                    StepFile {
-                        grib_url: "r/f012.grib2".into(),
-                        messages: Vec::new(),
-                    },
-                ),
-            ]),
+            steps: BTreeMap::from([(
+                6,
+                StepFile {
+                    grib_url: sfc.into(),
+                    messages,
+                },
+            )]),
         },
     );
     let known = HashMap::from([
         ("r/f006.idx".to_string(), (1, modified)),
         ("r/f006-pl.idx".to_string(), (2, modified)),
-        ("r/f012.idx".to_string(), (3, modified)),
         // Its data file is not catalogued: left out.
         ("r/f018.idx".to_string(), (4, modified)),
     ]);
+    let mut passed_over = PassedOver::default();
+    for (path, version, step, why) in [
+        ("r/f012.idx", (3, modified), 12, Why::Filter),
+        // It is read again when its step enters the window: left out.
+        ("r/f240.idx", (5, modified), 240, Why::Window),
+    ] {
+        passed_over.insert(path.into(), version, (run, step), why, modified);
+    }
     let config = GribConfig::auto_local("x".into(), ".idx".into(), ".grib2".into(), None);
     let source = SourceRepr::of(&config, IndexFormat::Wgrib2);
     let none = Restored::default();
-    let (bytes, count) = encode(ID, &source, &catalog, &known, &none, modified).unwrap();
+    let (bytes, count) =
+        encode(ID, &source, &catalog, &known, &passed_over, &none, modified).unwrap();
     assert_eq!(count, 3);
     // Same state, same bytes.
-    let again = encode(ID, &source, &catalog, &known, &none, modified);
+    let again = encode(ID, &source, &catalog, &known, &passed_over, &none, modified);
     assert_eq!(again.unwrap().0, bytes);
 
     let decoded = decode(&bytes, ID, &source).unwrap();
@@ -631,7 +724,16 @@ fn snapshot_size_of_an_ecmwf_run() {
     ) {
         let none = Restored::default();
         let started = Instant::now();
-        let (bytes, count) = encode(ID, source, catalog, known, &none, Utc::now()).unwrap();
+        let (bytes, count) = encode(
+            ID,
+            source,
+            catalog,
+            known,
+            &PassedOver::default(),
+            &none,
+            Utc::now(),
+        )
+        .unwrap();
         let encoded = started.elapsed();
         let started = Instant::now();
         let decoded = decode(&bytes, ID, source).unwrap();
