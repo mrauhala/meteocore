@@ -1,6 +1,10 @@
 //! What one cold inner chunk reserves, against what decoding it allocates,
 //! and how many concurrent map tiles that lets in.
 use super::*;
+
+#[path = "peak_tests.rs"]
+mod peak;
+
 use zarrs::{
     array::{
         codec::{
@@ -38,6 +42,8 @@ fn blosc(blocksize: Option<usize>) -> Codecs {
 struct ChargedStore {
     inner: Arc<EngineStore>,
     scratch: AtomicUsize,
+    /// Everything the C codecs allocate: that scratch and their contexts.
+    native: AtomicUsize,
     latency: Duration,
     gate: Option<Gate>,
 }
@@ -60,6 +66,19 @@ impl ChargedStore {
         if bytes.len() > 16 && bytes[0] == 2 && word(12) == bytes.len() {
             let scratch = 3 * word(8) + 4 * bytes[3] as usize;
             self.scratch.fetch_max(scratch, Ordering::SeqCst);
+            // The frame's compressor, in the header's top three flag bits:
+            // zlib and zstd allocate a context to decode with.
+            let context = match bytes[2] >> 5 {
+                3 => 48 << 10,
+                4 => zstd::zstd_safe::DCtx::create().sizeof(),
+                _ => 0,
+            };
+            self.native.fetch_max(scratch + context, Ordering::SeqCst);
+        }
+        // A zstd frame's magic number.
+        if bytes.len() > 4 && bytes[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+            let context = zstd::zstd_safe::DCtx::create().sizeof();
+            self.native.fetch_max(context, Ordering::SeqCst);
         }
         std::thread::sleep(self.latency);
         if let Some(gate) = &self.gate {
@@ -234,6 +253,7 @@ fn open(
     let store = Arc::new(ChargedStore {
         inner,
         scratch: AtomicUsize::new(0),
+        native: AtomicUsize::new(0),
         latency,
         gate,
     });
@@ -461,9 +481,17 @@ fn a_frames_own_block_size_is_reserved_or_refused_at_any_budget() {
 }
 
 /// The default 1 GiB budget holds 86 of ICON-EU's 11.9 MiB inner chunks
-/// (#777). Five tiles, each over four cold chunks, at the same proportion.
+/// (#777). Five tiles, each over four cold chunks, at the same proportion,
+/// whether or not the chunks compress: a tile's chunks beside its first never
+/// take what another tile's first needs.
 #[test]
 fn five_concurrent_cold_tiles_fit_the_default_budgets_proportion() {
+    for field in [Field::Smooth, Field::Noise] {
+        five_cold_tiles(field);
+    }
+}
+
+fn five_cold_tiles(field: Field) {
     const TILES: usize = 5;
     let _exclusive = GATED_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -474,7 +502,7 @@ fn five_concurrent_cold_tiles_fit_the_default_budgets_proportion() {
         transposed: false,
         inner: [4, 512, 512],
         shape: [4, 512, 2048],
-        field: Field::Smooth,
+        field,
         unstated_block: false,
     };
     let options = crate::catalog::single_threaded_opts();
@@ -537,10 +565,19 @@ fn five_concurrent_cold_tiles_fit_the_default_budgets_proportion() {
 
 /// The six tiles of #777's production burst over a store laid out as
 /// ICON-EU's, at the default budget and decoded cache, each chunk taking
-/// 50 ms to fetch. Counts the refused tiles of ten cold bursts.
+/// 50 ms to fetch. Counts the refused tiles of ten cold bursts, of a field
+/// that compresses to almost nothing and of one that hardly compresses:
+/// real ones lie between.
 #[test]
-#[ignore = "manual probe: writes a 320 MiB fixture; run with --release"]
+#[ignore = "manual probe: writes two 320 MiB fixtures; run with --release"]
 fn icon_eu_tile_burst_probe() {
+    for (name, field) in [("smooth", Field::Smooth), ("noise", Field::Noise)] {
+        println!("{name}:");
+        icon_eu_tile_bursts(field);
+    }
+}
+
+fn icon_eu_tile_bursts(field: Field) {
     const ROWS: u64 = 657;
     const COLUMNS: u64 = 1377;
     let dir = tempfile::tempdir().unwrap();
@@ -551,7 +588,7 @@ fn icon_eu_tile_burst_probe() {
         transposed: false,
         inner: [93, 219, 153],
         shape: [93, ROWS, COLUMNS],
-        field: Field::Smooth,
+        field,
         unstated_block: false,
     };
     let options = crate::catalog::single_threaded_opts();
@@ -584,6 +621,7 @@ fn icon_eu_tile_burst_probe() {
         shards.load(&array, &[0, 0, 0], &options).unwrap();
         let budget = Arc::new(Budget::new(1024 * MIB));
         let start = std::sync::Barrier::new(tiles.len());
+        let began = Instant::now();
         let refused = std::thread::scope(|scope| {
             let workers: Vec<_> = subsets
                 .iter()
@@ -607,9 +645,10 @@ fn icon_eu_tile_burst_probe() {
                 .count()
         });
         println!(
-            "{refused} of {} tiles refused, at most {} MiB reserved",
+            "{refused} of {} tiles refused, at most {} MiB reserved, {} ms",
             tiles.len(),
-            budget.take_peak() / MIB
+            budget.take_peak() / MIB,
+            began.elapsed().as_millis()
         );
     }
 }

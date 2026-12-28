@@ -9,7 +9,6 @@ use zarrs::array::{Array, ArrayBytes, ArrayShardedExt, ArraySubset, ChunkGrid, C
 use zarrs::storage::StoreKey;
 
 use crate::{
-    codec_limits::headroom::Estimate,
     read_budget::{workspace_bytes, Budget, Permit},
     store::EngineStore,
 };
@@ -295,7 +294,7 @@ impl DecodedArray {
                         err => err,
                     })?;
                     let headroom = if chunk.cached.is_some() {
-                        Some(Estimate::default())
+                        Some(0)
                     } else {
                         let encoded = self.stored_length(array, next, &chunk.source);
                         self.headroom.bytes(array, &chunk.source, encoded)
@@ -304,16 +303,17 @@ impl DecodedArray {
                     if serial && !batch.is_empty() {
                         break;
                     }
-                    let total = headroom
-                        .unwrap_or_default()
-                        .total()
-                        .and_then(|n| bytes.checked_add(n));
-                    let permit = total
-                        .map(|total| budget.try_reserve_bytes(total))
-                        .transpose()?
-                        .flatten();
+                    let credit = headroom.unwrap_or_default();
+                    // A chunk beside the first is fan-out this read can do
+                    // without. It never takes the half of the budget that
+                    // another request's first chunk needs (#777).
+                    let permit = match bytes.checked_add(credit) {
+                        Some(total) if batch.is_empty() => budget.try_reserve_bytes(total)?,
+                        Some(total) => budget.try_reserve_spare(total),
+                        None => None,
+                    };
                     if let Some(permit) = permit {
-                        chunk.credit = headroom.unwrap_or_default().credit;
+                        chunk.credit = credit;
                         Some(permit)
                     } else if !batch.is_empty() {
                         // Drop this unadmitted Arc before I/O. Retry its index
@@ -322,17 +322,9 @@ impl DecodedArray {
                     } else {
                         // Encoder bounds can greatly exceed actual compressed
                         // sizes. If only the native workspace fits, run one
-                        // chunk and admit its actual storage/codec sizes later;
-                        // the decoder's own state is never admitted there.
+                        // chunk and admit its actual storage/codec sizes later.
                         serial = true;
-                        Some(
-                            bytes
-                                .checked_add(headroom.unwrap_or_default().context)
-                                .map(|bytes| budget.try_reserve_bytes(bytes))
-                                .transpose()?
-                                .flatten()
-                                .ok_or_else(|| budget.reject())?,
-                        )
+                        Some(budget.reserve_bytes(bytes)?)
                     }
                 } else {
                     None
