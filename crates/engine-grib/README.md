@@ -18,8 +18,8 @@ level type) exposes every parameter; each retained run is an EDR instance.
 - **Discovery.** A poll loop on the server's background runtime lists the
   sidecars: for a remote source, the runs of today and yesterday (UTC)
   from `prefix_pattern`, newest first, until `max_runs` runs have files,
-  or one more while the newest run publishes and after a restart (see
-  `max_runs` below). The older runs a poll has listed count without being
+  or one more while the newest run publishes and after a start that
+  cannot tell whether it does (see `max_runs` below). The older runs a poll has listed count without being
   listed again, so a poll with nothing new lists only the newest run and
   the newer prefixes still empty; for `data_path`, one fixed prefix.
   Older runs are re-listed hourly to catch late steps. The sidecars of a
@@ -42,7 +42,9 @@ level type) exposes every parameter; each retained run is an EDR instance.
   or last-modified time: no GET for a file the snapshot holds, so a store
   refusing GETs while a run publishes no longer leaves the collection
   without runs. The snapshot also holds the files with none of the
-  `parameters`; those of steps outside `time_window` are read once more. A file the store no longer lists is dropped. A missing,
+  `parameters`; those of steps outside `time_window` are read once more.
+  It also says when the newest run has finished publishing: a restart then
+  does not read the run below the kept ones. A file the store no longer lists is dropped. A missing,
   corrupt or older-format snapshot, or one written under another store,
   index format or `parameters` list, is logged at INFO and the scan reads
   every index file, as without `state_dir`. The boot log gives the
@@ -216,7 +218,7 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). A step with none of them, such as the analysis of a precipitation-only collection, is not advertised. |
 | `level_types` | – | Non-empty list of `"single"`, `"pressure"`, `"model"`. |
 | `poll_interval_secs` | `600` | Poll cadence, > 0. |
-| `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a restart one more run is listed and kept for 30 minutes, since a restart cannot tell whether the newest run still publishes; its index files are read unless the catalog snapshot holds them. Unset keeps every run found. |
+| `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a start one more run is listed, read and kept for 30 minutes, since a start cannot tell whether the newest run still publishes, unless the catalog snapshot (`[server] state_dir`) says that run had finished and the store still lists its files unchanged. Unset keeps every run found. |
 | `time_window` | none | ISO 8601 duration relative to the current time: `-PT12H` keeps steps valid in the last 12 h, `P5D` in the next 5 days. |
 | `grid_cache_mb` | `256` | Decoded-grid cache per source; `0` disables it. An EDR query over more fields than it holds reads around it; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `message_cache_mb` | `0` | Compressed-message cache per source; `0` disables it; `{ min, max }` leaves it to the memory plan within those bounds. |
