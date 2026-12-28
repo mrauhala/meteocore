@@ -45,6 +45,9 @@ decides whether that retry gets to run, so a whole-object fetch names its
   scan, GeoTIFF full downloads). Room for the stalled attempt, its retry and
   one more. A request deadline in scope still applies.
 
+Either budget of a `for_background()` read starts when the read is sent
+(Host back-off, above).
+
 The budget says how long a fetch may take, not who waits on it: a read no
 request waits on is marked with `DataStore::for_background()` (Host
 back-off, below).
@@ -295,7 +298,8 @@ Every S3 store is under its bucket's adaptive limit (S3 buckets, below).
 `LimitStore`: at most `n` operations in flight, a GET holding its permit
 until its body is read. Limits stack, so a background share of 2 within a
 host's 8 is `host.with_request_limit(2)`. Waiting for a permit counts
-against the operation's budget and the request deadline.
+against the operation's budget and the request deadline, but for background
+work, whose wait is limited apart (next section).
 `build_http_store_limited(url, n)` gives every store built for the same
 scheme, host and port one shared limit, so collections reading one server
 stay under it together; the first limit named for a host is kept for the
@@ -337,11 +341,15 @@ retries included, and on a 429:
 - **Background work holds a share.** The reads of a store
   `DataStore::for_background()` made, polls, scans, ingest and pre-warms
   that no request waits on, hold or queue for at most half the limit now,
-  rounded down (`AdaptiveLimit::share`): none at a limit of 1, so a request
-  never waits behind a poll's read for the only permit. Their places in
+  rounded down (`AdaptiveLimit::share`). At a limit of 1 they go one at a
+  time while no request holds or waits for the permit, so a poll of a host
+  nothing else reads goes as fast as the pace allows. A request that comes
+  while a background read holds the only permit is lent another
+  (`AdaptiveLimit::lend`) and goes beside it, never behind it: two in
+  flight at most, and the next permit released pays it back. Their places in
   the share go first come, first served, and a read that has waited 30 s
-  (`BACKGROUND_PATIENCE`, a quarter of its budget) may hold one permit past
-  it, so background work is never starved. Within the share they queue
+  (`BACKGROUND_PATIENCE`) may hold one permit past it, so background
+  work is never starved. Within the share they queue
   for permits first come, first served with every other read: a satellite
   scan's sixteen tile reads take eight of a bucket's sixteen starting
   permits. After a cut, background reads keep the permits they hold until
@@ -353,6 +361,18 @@ retries included, and on a 429:
   header probes and its pre-warm, the GeoTIFF scan's header reads and
   downloads, the PVOL catalog scan and cell warm-up, the satellite ingest,
   NetCDF's ingest and prewarm share.
+- **Background work waits apart from its budget** (`throttle/queue.rs`).
+  The wait of a background read to be sent, for its place, its permit, a
+  `Retry-After` and its turn, has its own limit of 120 s (`QUEUE_LIMIT`),
+  and its budget starts when its first request is sent. Counted together,
+  a poll's HEADs spent their 30 s waiting at a host cut to one request and
+  failed unsent. A read never sent is `Unavailable`. The clock then runs
+  on, a refused request's retries included. A request's read, and a
+  background one under a request deadline, has one limit from the moment it
+  is asked for. The wait for a `with_request_limit` share is part of it.
+- **A poll stops at a host that refuses.** Once three HEADs in a row of a
+  background `head_many` have failed through their retries at a host
+  backing off, the keys left are `Unavailable`, unasked, for the next poll.
 - **The retry delay.** A request refused without `Retry-After` is retried 2 s
   (`RETRY_DELAY`) after the refusal, not 0.1 s, so its retry goes out
   under the cut limit and the raised pace. The retry waits for it, holding

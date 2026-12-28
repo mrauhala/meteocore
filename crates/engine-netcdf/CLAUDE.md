@@ -441,7 +441,9 @@ Read in place by HTTP range, never downloaded whole (decision 4).
   second to 2 s, halving per quiet 30 s, off below 250 ms. A 429 without
   `Retry-After` is retried after 2 s. Both are shared by every store on
   the host; `storage_host_throttled_total{host}` counts the 429s. Permit,
-  pace and `Retry-After` waits count against the deadline. Tests against
+  pace and `Retry-After` waits count against the deadline; a poll's reads
+  and HEADs without one wait up to 120 s to be sent before their budget
+  starts, and go one at a time on a host cut to 1. Tests against
   a throttling `TestServer` use `ds_storage::test_util::quick_backoff`. `ds_storage::host_requests` reports the current
   limit, in flight and queued per host.
 - **Blocks** (`BLOCKS`, `[memory.caches] netcdf_block`, default 64 MiB, floor
