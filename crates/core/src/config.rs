@@ -3608,6 +3608,109 @@ impl GribLevelType {
     }
 }
 
+/// An Azure Blob container read with a shared access signature (SAS) token
+/// from a public token endpoint (#1560), such as the Planetary Computer
+/// mirror of ECMWF's open data. The endpoint issues short-lived tokens
+/// without credentials; ds-storage fetches and renews them, so no secret is
+/// ever configured here.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AzureSourceConfig {
+    /// Storage account, e.g. "ai4edataeuwest".
+    pub account: String,
+    /// Blob container in the account, e.g. "ecmwf".
+    pub container: String,
+    /// URL a GET of which answers a SAS token for the container, as
+    /// `{"token": "…", "msft:expiry": "…"}`, e.g.
+    /// "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf".
+    pub token_url: String,
+    /// Blob service URL. Default: `https://{account}.blob.core.windows.net`.
+    /// Set it for a sovereign cloud or an emulator.
+    pub endpoint: Option<String>,
+}
+
+impl AzureSourceConfig {
+    /// The blob service URL, without a trailing `/`.
+    pub fn blob_endpoint(&self) -> String {
+        match &self.endpoint {
+            Some(endpoint) => endpoint.trim_end_matches('/').to_string(),
+            None => format!("https://{}.blob.core.windows.net", self.account),
+        }
+    }
+
+    /// Why this source cannot be read, if so. The names are Azure's, so
+    /// they can stand in a URL. Both URLs must be https, since the token
+    /// travels in them; http is allowed to a loopback address only, for an
+    /// emulator. Neither may carry credentials or a query.
+    pub fn check(&self) -> Result<(), String> {
+        let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        if !(3..=24).contains(&self.account.len()) || !self.account.chars().all(lower_alnum) {
+            return Err(format!(
+                "account '{}' must be 3 to 24 lowercase letters and digits",
+                self.account
+            ));
+        }
+        let name = &self.container;
+        if !(3..=63).contains(&name.len())
+            || !name.chars().all(|c| lower_alnum(c) || c == '-')
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || name.contains("--")
+        {
+            return Err(format!(
+                "container '{name}' must be 3 to 63 lowercase letters, digits and single hyphens"
+            ));
+        }
+        check_secret_bearing_url("token_url", &self.token_url)?;
+        if let Some(endpoint) = &self.endpoint {
+            check_secret_bearing_url("endpoint", endpoint)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why `url`, the setting `key`, may not be sent or answer a secret: not
+/// https (http to a loopback address excepted), no host, or credentials, a
+/// query or a fragment in it. The message names the key only: a rejected
+/// URL may hold a secret.
+fn check_secret_bearing_url(key: &str, url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    let (rest, https) = match (
+        lower.strip_prefix("https://"),
+        lower.strip_prefix("http://"),
+    ) {
+        (Some(rest), _) => (rest, true),
+        (None, Some(rest)) => (rest, false),
+        (None, None) => return Err(format!("{key} must be an https:// URL")),
+    };
+    if url.contains(['?', '#', '\\']) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{key} must have no query, fragment, backslash or whitespace"
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(format!("{key} must carry no credentials"));
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return Err(format!("{key} must name a host"));
+    }
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if !https && !loopback {
+        return Err(format!(
+            "{key} must be an https:// URL (http:// only to a loopback address)"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct GribConfig {
     /// Expand this source into `{id}-single`, `{id}-pressure`, and/or
@@ -3625,8 +3728,12 @@ pub struct GribConfig {
     pub endpoint: Option<String>,
     /// S3 bucket name. Required when endpoint is set.
     pub bucket: Option<String>,
+    /// Azure Blob container, `[grib.azure]` (#1560), in place of
+    /// `endpoint`+`bucket`: the same keys below the same `prefix_pattern`.
+    #[serde(default)]
+    pub azure: Option<AzureSourceConfig>,
     /// Prefix pattern with strftime templates, e.g. "%Y%m%d/00z/ifs/0p25/oper/".
-    /// Required for the remote (`endpoint`+`bucket`) source. Optional for a
+    /// Required for a remote (`endpoint`+`bucket`, `azure`) source. Optional for a
     /// local `data_path`, where it is used (if present) as a *literal*
     /// sub-prefix under the directory — no strftime/date templating; default
     /// "" = the directory root.
@@ -3712,6 +3819,7 @@ impl GribConfig {
             data_path: Some(data_path),
             endpoint: None,
             bucket: None,
+            azure: None,
             prefix_pattern: None,
             index_suffix: Some(index_suffix),
             data_suffix: Some(data_suffix),
@@ -5472,12 +5580,26 @@ impl ServerConfig {
                     )));
                 }
 
-                // Data source: exactly one of local `data_path` or S3
-                // `endpoint`+`bucket`. The remote source needs *both* S3 fields
-                // plus `prefix_pattern` (date/run templating); local needs none
-                // of those.
+                // Data source: exactly one of local `data_path`, S3
+                // `endpoint`+`bucket` or `[grib.azure]`. The S3 source needs
+                // *both* its fields, and a remote one `prefix_pattern`
+                // (date/run templating); local needs none of those.
                 let has_local = grib.data_path.is_some();
-                let has_any_remote = grib.endpoint.is_some() || grib.bucket.is_some();
+                let has_s3 = grib.endpoint.is_some() || grib.bucket.is_some();
+                if let Some(azure) = &grib.azure {
+                    if has_local || has_s3 {
+                        return Err(crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [grib.azure] is mutually exclusive with \
+                             'data_path' and 'endpoint'/'bucket'"
+                        )));
+                    }
+                    azure.check().map_err(|why| {
+                        crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [grib.azure] {why}"
+                        ))
+                    })?;
+                }
+                let has_any_remote = has_s3 || grib.azure.is_some();
                 if has_local && has_any_remote {
                     return Err(crate::error::DataServerError::Config(format!(
                         "Collection '{id}': grib 'data_path' (local) is mutually exclusive \
@@ -5486,20 +5608,20 @@ impl ServerConfig {
                 }
                 if !has_local && !has_any_remote {
                     return Err(crate::error::DataServerError::Config(format!(
-                        "Collection '{id}': grib requires either 'data_path' (local) or \
-                         'endpoint'+'bucket' (S3)"
+                        "Collection '{id}': grib requires 'data_path' (local), \
+                         'endpoint'+'bucket' (S3) or [grib.azure]"
                     )));
                 }
                 if has_any_remote {
                     // Partial remote config (one of endpoint/bucket) is invalid.
-                    if grib.endpoint.is_none() || grib.bucket.is_none() {
+                    if has_s3 && (grib.endpoint.is_none() || grib.bucket.is_none()) {
                         return Err(crate::error::DataServerError::Config(format!(
                             "Collection '{id}': remote grib requires both 'endpoint' and 'bucket'"
                         )));
                     }
                     if grib.prefix_pattern.is_none() {
                         return Err(crate::error::DataServerError::Config(format!(
-                            "Collection '{id}': remote grib (endpoint+bucket) requires 'prefix_pattern'"
+                            "Collection '{id}': remote grib requires 'prefix_pattern'"
                         )));
                     }
                 }
@@ -6787,6 +6909,101 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         // Mutual exclusivity: local + S3 in one config is an error.
         let cfg = grib_collection("data_path = \"x\"\nendpoint = \"https://s3\"\nbucket = \"b\"\n");
         assert!(cfg.validate().is_err());
+    }
+
+    /// A `[grib.azure]` body naming the ECMWF mirror, with `line` added.
+    fn azure_grib(line: &str) -> ServerConfig {
+        grib_collection(&format!(
+            "prefix_pattern = \"%Y%m%d/\"\n[collections.grib.azure]\n\
+             account = \"ai4edataeuwest\"\ncontainer = \"ecmwf\"\n{line}\n"
+        ))
+    }
+
+    #[test]
+    fn grib_azure_source_validates_and_changes_reload_identity() {
+        let cfg = azure_grib("token_url = \"https://tokens.example/ai4edataeuwest/ecmwf\"");
+        cfg.validate().unwrap();
+        let azure = cfg.collections[0].grib.as_ref().unwrap();
+        assert_eq!(
+            azure.azure.as_ref().unwrap().blob_endpoint(),
+            "https://ai4edataeuwest.blob.core.windows.net"
+        );
+        let other = azure_grib("token_url = \"https://tokens.example/other\"");
+        assert_ne!(Some(azure), other.collections[0].grib.as_ref());
+
+        let emulator = azure_grib(
+            "token_url = \"http://127.0.0.1:1/t\"\nendpoint = \"http://localhost:10000/dev/\"",
+        );
+        emulator.validate().unwrap();
+        let emulator = emulator.collections[0].grib.as_ref().unwrap();
+        assert_eq!(
+            emulator.azure.as_ref().unwrap().blob_endpoint(),
+            "http://localhost:10000/dev"
+        );
+    }
+
+    /// The token must not travel in the clear, and a rejected URL, which
+    /// may hold a secret, is not repeated in the error.
+    #[test]
+    fn grib_azure_source_rejects_unsafe_urls() {
+        for url in [
+            "http://tokens.example/t",
+            "http://127.0.0.1.example/t",
+            "http://localhost@tokens.example/t",
+            "https://user:hunter2@tokens.example/t",
+            "https://tokens.example/t?key=hunter2",
+            "https://tokens.example/t#hunter2",
+            "https:///t",
+            "https://",
+            "s3://tokens/t",
+            "tokens.example/t",
+            "",
+        ] {
+            for body in [
+                format!("token_url = \"{url}\""),
+                format!("token_url = \"https://ok.example/t\"\nendpoint = \"{url}\""),
+            ] {
+                let error = azure_grib(&body).validate().unwrap_err().to_string();
+                assert!(error.contains("[grib.azure]"), "{url}: {error}");
+                assert!(!error.contains("hunter2"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn grib_azure_source_rejects_bad_names_and_a_second_source() {
+        let body = |account: &str, container: &str, source: &str| {
+            grib_collection(&format!(
+                "{source}\nprefix_pattern = \"%Y/\"\n[collections.grib.azure]\n\
+                 account = \"{account}\"\ncontainer = \"{container}\"\n\
+                 token_url = \"https://t.example/t\"\n"
+            ))
+        };
+        body("acc", "con-tainer", "").validate().unwrap();
+        for (account, container) in [
+            ("a", "ecmwf"),
+            ("Upper", "ecmwf"),
+            ("evil.example/x", "ecmwf"),
+            ("acc", "ec"),
+            ("acc", "-ecmwf"),
+            ("acc", "ec--mwf"),
+            ("acc", "ecmwf/x"),
+        ] {
+            assert!(body(account, container, "").validate().is_err());
+        }
+        for source in [
+            "data_path = \"x\"",
+            "endpoint = \"https://s3\"\nbucket = \"b\"",
+            "bucket = \"b\"",
+        ] {
+            let error = body("acc", "ecmwf", source).validate().unwrap_err();
+            assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        }
+        let no_prefix = grib_collection(
+            "[collections.grib.azure]\naccount = \"acc\"\ncontainer = \"ecmwf\"\n\
+             token_url = \"https://t.example/t\"\n",
+        );
+        assert!(no_prefix.validate().is_err());
     }
 
     #[test]

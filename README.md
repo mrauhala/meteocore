@@ -1824,14 +1824,15 @@ Adding a new provider only requires new center-overlay entries if it uses local 
 
 #### GRIB Config Fields
 
-Either `data_path` **or** `endpoint`+`bucket` must be set (mutually exclusive).
+Exactly one of `data_path`, `endpoint`+`bucket` and `[grib.azure]` must be set.
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `data_path` | * | — | Local directory of `.grib2` + index files, or an `s3://`/`http(s)://` fixed-prefix URL. Mutually exclusive with `endpoint`+`bucket`. |
+| `data_path` | * | — | Local directory of `.grib2` + index files, or an `s3://`/`http(s)://` fixed-prefix URL. |
 | `endpoint` | * | — | S3-compatible endpoint URL. |
 | `bucket` | * | — | S3 bucket name. |
-| `prefix_pattern` | * | — | Object prefix with optional strftime date templates (e.g. `"%Y%m%d/{run}z/ifs/0p25/oper/"`); the run hour goes in `{run}`, not `%H`, and each of `run_hours` is substituted there as two digits. Today's and yesterday's runs are listed, newest first. Unknown specifiers, and `{` or `}` other than `{run}`, are rejected at load. Required for S3; optional literal sub-prefix for `data_path`. |
+| `[grib.azure]` | * | — | Azure Blob container read with a SAS token its `token_url` issues: `account`, `container`, `token_url` and optionally `endpoint`. See the [engine-grib README](crates/engine-grib/README.md#configuration). |
+| `prefix_pattern` | * | — | Object prefix with optional strftime date templates (e.g. `"%Y%m%d/{run}z/ifs/0p25/oper/"`); the run hour goes in `{run}`, not `%H`, and each of `run_hours` is substituted there as two digits. Today's and yesterday's runs are listed, newest first. Unknown specifiers, and `{` or `}` other than `{run}`, are rejected at load. Required for S3 and Azure; optional literal sub-prefix for `data_path`. |
 | `index_format` | no | `"ecmwf-json"` | Index format: `"ecmwf-json"` (JSON-lines, ECMWF open data) or `"wgrib2"` (colon-separated text, NOAA GFS). |
 | `index_suffix` | no | `".index"` | Suffix for index sidecar files |
 | `data_suffix` | no | `".grib2"` | Suffix for GRIB data files |

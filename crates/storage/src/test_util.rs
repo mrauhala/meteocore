@@ -11,13 +11,17 @@
 //! answering one status through every retry, for a test of what a caller
 //! answers an unavailable store (#1523). And [`ThrottledBucket`], a back-off
 //! a test drives, for a caller that pauses while its bucket backs off
-//! (#1530).
+//! (#1530). And [`BlobServer`], a local Azure Blob container with its SAS
+//! token endpoint (#1560).
 //!
 //! Compiled for ds-storage's own tests and, through its `test-util`
 //! feature, for the tests of a crate that enables the feature on its
 //! ds-storage dev-dependency. Never in a server build.
 //!
 //! [`DataStore`]: crate::DataStore
+
+mod blob_server;
+pub use blob_server::{BlobServer, TOKEN_SECRET};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -701,7 +705,15 @@ pub fn quick_backoff(url: &str) -> QuickBackoff {
 pub fn quick_bucket_backoff(endpoint: &str, bucket: &str) -> QuickBackoff {
     let label = crate::traced::s3_label(Some(endpoint), None, bucket);
     let path = crate::bucket::endpoint_path(Some(endpoint));
-    let host = crate::bucket::bucket(&label, bucket, &path).throttle;
+    let host = crate::bucket::bucket(&label, crate::throttle::Kind::bucket(bucket, &path)).throttle;
+    quicken(&host);
+    QuickBackoff(host)
+}
+
+/// [`quick_bucket_backoff`] of the Azure container of `source` (#1560).
+pub fn quick_container_backoff(source: &ds_core::config::AzureSourceConfig) -> QuickBackoff {
+    let (label, kind) = crate::azure::container(source);
+    let host = crate::bucket::bucket(&label, kind).throttle;
     quicken(&host);
     QuickBackoff(host)
 }
