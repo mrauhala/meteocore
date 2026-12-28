@@ -17,6 +17,8 @@
 //! OGC domain mapping, and the poll-and-swap lifecycle shared by the other
 //! engines.
 
+#[cfg(test)]
+mod alloc_meter;
 mod catalog;
 mod cf;
 mod codec_limits;

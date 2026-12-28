@@ -1227,7 +1227,9 @@ impl Inner {
             Pending::Ready(grid) => Ok(grid),
             Pending::Job(rx) => wait(rx),
             Pending::Elsewhere(key) => {
-                match CACHE.get_value_or_guard_untracked(&key, remaining()) {
+                // Its computation may need the runtime this thread works for.
+                let entry = off_worker(|| CACHE.get_value_or_guard_untracked(&key, remaining()));
+                match entry {
                     CacheEntry::Value(grid) => {
                         CACHE.record_hit();
                         Ok(grid)
@@ -1396,10 +1398,30 @@ fn remaining() -> std::time::Duration {
         .unwrap_or(NO_DEADLINE_WAIT)
 }
 
+/// Run `wait`, which parks this thread, without holding a runtime worker.
+///
+/// EDR queries and GetFeatureInfo run as tasks on the shared query runtime,
+/// and a grid's source read can need that runtime: a PostGIS connection's
+/// I/O task runs on the runtime that opened it. With every worker parked
+/// here nothing would drive the read each of them waits for, and all would
+/// wait out their deadlines (#1617, root CLAUDE.md Critical Rule 7), so on a
+/// multi-thread runtime `block_in_place` hands the worker's tasks on first.
+/// It runs in place on a blocking thread (a render). A plain thread waits
+/// directly, as does a current-thread runtime, which cannot
+/// `block_in_place`.
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}
+
 fn wait(
     rx: mpsc::Receiver<Result<Arc<AnalysisGrid>, DataServerError>>,
 ) -> Result<Arc<AnalysisGrid>, DataServerError> {
-    match rx.recv_timeout(remaining()) {
+    match off_worker(|| rx.recv_timeout(remaining())) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(DataServerError::ResourceExhausted),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(DataServerError::Engine(

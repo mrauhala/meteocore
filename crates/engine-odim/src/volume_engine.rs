@@ -4302,7 +4302,7 @@ fn bilinear_cell(
             }
         }
     }
-    (wsum > 0.0).then(|| sum / wsum)
+    (wsum > 0.0).then_some(sum / wsum)
 }
 
 /// Per-point bilinear sampler — resolves one `(lon, lat)` to a fractional

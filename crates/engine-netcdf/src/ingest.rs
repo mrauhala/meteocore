@@ -72,7 +72,7 @@ pub(crate) enum Stored {
 }
 
 impl Stored {
-    fn of(dtype: &NcType) -> Option<Self> {
+    pub(crate) fn of(dtype: &NcType) -> Option<Self> {
         Some(match dtype {
             NcType::Byte => Self::Byte,
             NcType::UByte => Self::UByte,
@@ -95,10 +95,42 @@ impl Stored {
         }
     }
 
+    /// The unsigned type of the same size, for a signed integer.
+    pub(crate) fn unsigned(self) -> Self {
+        match self {
+            Self::Byte => Self::UByte,
+            Self::Short => Self::UShort,
+            Self::Int => Self::UInt,
+            other => other,
+        }
+    }
+
+    /// `value`, read as this signed integer, as the unsigned one of the
+    /// same bits: -1 in a `Short` is 65535. A value that is not negative,
+    /// or of another type, is itself.
+    pub(crate) fn to_unsigned(self, value: f64) -> f64 {
+        match self {
+            Self::Byte | Self::Short | Self::Int if value < 0.0 => {
+                value + (1u64 << (8 * self.size())) as f64
+            }
+            _ => value,
+        }
+    }
+
     /// `value` as this type holds it: a fill declared in another type is
-    /// compared with the stored values exactly.
+    /// compared with the stored values exactly. An unsigned type takes a
+    /// negative one by its bits, as an attribute of the signed type of its
+    /// size writes it; one that type cannot hold equals no value.
     fn normalize(self, value: f64) -> f64 {
         match self {
+            Self::UByte | Self::UShort | Self::UInt if value < 0.0 => {
+                let range = (1u64 << (8 * self.size())) as f64;
+                if value >= -range / 2.0 {
+                    value + range
+                } else {
+                    value
+                }
+            }
             Self::Byte => value as i8 as f64,
             Self::UByte => value as u8 as f64,
             Self::Short => value as i16 as f64,
@@ -109,6 +141,32 @@ impl Stored {
             Self::Double => value,
         }
     }
+}
+
+/// Whether the values of `var`, an integer variable of a signed type, are
+/// unsigned: `_Unsigned = "true"`, "a conventional way to indicate whether
+/// a byte, short, or int variable is meant to be interpreted as unsigned"
+/// (NetCDF Users Guide, best practices). Any other value, or none, leaves
+/// the type as declared.
+pub(crate) fn reads_unsigned(var: &NcVariable) -> bool {
+    matches!(var.dtype(), NcType::Byte | NcType::Short | NcType::Int)
+        && text_attr(var, "_Unsigned").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// The `_FillValue` and `missing_value` of `var`, stored as `stored`, as
+/// its values compare with them: in the stored type, unsigned when the
+/// values are ([`reads_unsigned`]).
+fn fill_values(var: &NcVariable, stored: Stored) -> Vec<f64> {
+    let read = match reads_unsigned(var) {
+        true => stored.unsigned(),
+        false => stored,
+    };
+    ["_FillValue", "missing_value"]
+        .iter()
+        .filter_map(|name| var.attribute(name)?.value.as_f64_vec())
+        .flatten()
+        .map(|v| read.normalize(v))
+        .collect()
 }
 
 /// CF packing and masking: a stored value equal to one of `fill`
@@ -151,7 +209,11 @@ pub(crate) enum Dim {
 pub(crate) struct FieldRead {
     pub name: Arc<str>,
     pub dims: Vec<Dim>,
+    /// The type the file declares, which the read asks for.
     pub stored: Stored,
+    /// Whether the values read are the unsigned integers of the same bits
+    /// ([`reads_unsigned`]); `packing` then applies to those.
+    pub unsigned: bool,
     pub packing: Packing,
     /// Decoded bytes of one chunk the read inflates: the field's own size
     /// for a contiguous variable or a field-sized chunk.
@@ -804,12 +866,7 @@ fn field(
         }
     }
     let number = |name: &str| var.attribute(name).and_then(|a| a.value.as_f64());
-    let mut fill: Vec<f64> = ["_FillValue", "missing_value"]
-        .iter()
-        .filter_map(|name| var.attribute(name)?.value.as_f64_vec())
-        .flatten()
-        .map(|v| stored.normalize(v))
-        .collect();
+    let mut fill = fill_values(var, stored);
     if var.attribute("_FillValue").is_none() && matches!(stored, Stored::Float | Stored::Double) {
         fill.push(stored.normalize(DEFAULT_FILL));
     }
@@ -856,6 +913,7 @@ fn field(
             name,
             dims: shape.dims,
             stored,
+            unsigned: reads_unsigned(var),
             packing,
             chunk_bytes,
             field_bytes,
@@ -1133,12 +1191,7 @@ fn read_whole(reader: &Reader, var: &NcVariable) -> Result<Vec<f64>, String> {
         .ok_or_else(|| format!("coordinate '{}' is not numeric", var.name))?;
     let mut values = reader.read_all(var)?;
     let number = |name: &str| var.attribute(name).and_then(|a| a.value.as_f64());
-    let fill: Vec<f64> = ["_FillValue", "missing_value"]
-        .iter()
-        .filter_map(|name| var.attribute(name)?.value.as_f64_vec())
-        .flatten()
-        .map(|v| stored.normalize(v))
-        .collect();
+    let fill = fill_values(var, stored);
     let (scale, offset) = (
         number("scale_factor").unwrap_or(1.0),
         number("add_offset").unwrap_or(0.0),
@@ -1270,4 +1323,4 @@ fn cf_attr(value: &NcAttrValue) -> Option<CfAttr> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1660,34 +1660,34 @@ impl MapEngine for OdimEngine {
         // The grid interpolates only the output→source coordinate map; the data
         // values are still sampled nearest-neighbour (radar dBZ must not be
         // blended across nodata/undetect edges).
-        let mut values = Vec::with_capacity((width * height) as usize);
+        let total = width as usize * height as usize;
+        let mut values: Vec<Option<f64>> = Vec::with_capacity(total);
+        // The columns of the footprint, empty when it lies off the image.
+        let lo = px_lo.min(width);
+        let hi = px_hi.saturating_add(1).clamp(lo, width);
+        let mut positions = vec![(0.0, 0.0); (hi - lo) as usize];
         for oy in 0..height {
-            let in_y = oy >= py_lo && oy <= py_hi;
-            for ox in 0..width {
-                if !in_y || ox < px_lo || ox > px_hi {
-                    values.push(None);
-                    continue;
-                }
-                let (col_f, row_f) = grid.sample(ox, oy);
-                if !col_f.is_finite() || !row_f.is_finite() {
-                    values.push(None);
-                    continue;
-                }
-                let col = col_f.floor() as i64;
-                let row = row_f.floor() as i64;
-                if col < 0 || col >= cols as i64 || row < 0 || row >= rows as i64 {
-                    values.push(None);
-                    continue;
-                }
-                values.push(composite.pixels.sample(
-                    row as usize,
-                    col as usize,
-                    gain,
-                    offset,
-                    nodata,
-                    undetect,
-                ));
+            let row_end = values.len() + width as usize;
+            if oy >= py_lo && oy <= py_hi {
+                values.resize(values.len() + lo as usize, None);
+                grid.sample_row(oy, lo, &mut positions);
+                values.extend(positions.iter().map(|&(col, row)| {
+                    // A non-finite position compares inside no grid; inside
+                    // it, truncating is the floor.
+                    if !(col >= 0.0 && col < cols as f64 && row >= 0.0 && row < rows as f64) {
+                        return None;
+                    }
+                    composite.pixels.sample(
+                        row as usize,
+                        col as usize,
+                        gain,
+                        offset,
+                        nodata,
+                        undetect,
+                    )
+                }));
             }
+            values.resize(row_end, None);
         }
 
         Ok(RasterTile {

@@ -103,6 +103,12 @@ around `ds-storage` calls (Critical Rules 6–7).
   `odim-volume` is not in `DATA_AGE_ENGINES` and takes no
   `expected_interval` (see `crates/server/CLAUDE.md`).
 
+- **`where/rstart` changes unit with the file version** (`pvol.rs`
+  `rstart_metres`): kilometres up to V2.3, metres from V2.4 (Table 4 of each
+  ODIM_H5 specification), and kilometres when the root `Conventions` is
+  missing or unrecognised. `Sweep::rstart` is always metres; `rscale` is
+  metres in every version. Tested on `testdata/pvol-rstart.h5`.
+
 ## Parameters & labels
 
 - **Parameter = bare ODIM quantity** (`DBZH`, `VRADH`, `ZDR`, `RHOHV`, …) —
