@@ -113,7 +113,7 @@ fn router() -> axum::Router {
         collections: HashMap::from([("places".to_string(), config)]),
         discovery: Default::default(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
     })))

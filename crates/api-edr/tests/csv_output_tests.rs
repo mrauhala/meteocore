@@ -345,7 +345,7 @@ fn app() -> axum::Router {
         styles: HashMap::new(),
         feature_engines: HashMap::new(),
         base_url: BASE.into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }

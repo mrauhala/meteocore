@@ -78,7 +78,7 @@ async fn listings_give_their_query_slots_back_at_the_deadline() {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         },
     )));
 

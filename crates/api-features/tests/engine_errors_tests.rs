@@ -61,7 +61,7 @@ async fn get(
         collections: HashMap::from([("grid".to_string(), collection())]),
         discovery: Default::default(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
     };

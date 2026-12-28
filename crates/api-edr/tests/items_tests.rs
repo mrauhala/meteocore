@@ -215,7 +215,7 @@ fn router() -> axum::Router {
         collections,
         styles: HashMap::new(),
         base_url: "https://example.test".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }

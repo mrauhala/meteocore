@@ -78,8 +78,8 @@ them), its dimensions, a `<KeywordList>` from `keywords` and an
 styles, each with a PNG `LegendURL` of 180 × 300 pixels, its layer and
 style names percent-encoded in the link. Absolute links
 use the `BASE_URL` environment variable, else `[server] base_url`, else
-`http://{host}:{port}`; with `[server] trust_proxy_headers = true` they
-follow the request's forwarding headers.
+`http://{host}:{port}`; with `[server] trust_proxy_headers` they
+follow the request's forwarding headers of the family it names.
 
 ### Layers
 
@@ -510,7 +510,7 @@ server log, at WARN for the last.
 - **Capabilities.** The GetCapabilities document, one per base URL its
   links are written with (with `trust_proxy_headers`, the one the
   request's forwarding headers give): at most four documents, the oldest
-  dropped first. Each is served for 5 seconds: a time step an engine adds
+  dropped first but never the configured base URL's. Each is served for 5 seconds: a time step an engine adds
   shows within that, as does a CAP layer's `time` default, which moves with
   each catalog rebuild. A reload shows at once. A miss is built and
   gzipped on the blocking pool, two builds at most at a time, once however

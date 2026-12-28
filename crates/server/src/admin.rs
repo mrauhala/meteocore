@@ -492,6 +492,26 @@ static WMS_ERROR_TILES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     per_collection(counter)
 });
 
+/// Refused admin requests (#1609): guessing shows here, and its throttling
+/// as `rate_limited`. Both series exist from boot.
+static ADMIN_AUTH_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "admin_auth_failures_total",
+            "Admin requests refused for a missing or wrong token. outcome: unauthorized = \
+             answered 401, rate_limited = answered 429 once the budget of failed attempts \
+             was spent",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["unauthorized", "rate_limited"] {
+        counter.with_label_values(&[outcome]);
+    }
+    REGISTRY.register(Box::new(counter.clone())).unwrap();
+    counter
+});
+
 /// The `(api, collection)` pairs a raster API serves, keyed like the
 /// `render_duration_seconds` labels.
 fn render_label_sets(
@@ -3077,6 +3097,10 @@ pub struct ServerState {
     /// Bearer token for admin endpoint authentication.
     /// If None, admin endpoints are disabled (return 403).
     pub admin_token: Option<String>,
+    /// The budget of failed admin attempts (#1609), spent only by a request
+    /// whose token did not match, so a stranger never spends the operator's.
+    /// One for every `/admin` endpoint, kept across reloads.
+    pub admin_failures: api_mcp::auth::RateLimiter,
     /// Fingerprint of the GLOBAL style-affecting config ([[colormaps]],
     /// [[style_bundles]], [[parameter_defaults]], colormaps_dir file bytes)
     /// at the last successful load. A reload whose fingerprint differs drops
@@ -3893,7 +3917,7 @@ pub fn load_collections(
     collections: &[CollectionConfig],
     style_bundles: &[StyleBundle],
     base_url: &str,
-    trust_proxy_headers: bool,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     discovery: &ds_core::discovery::Discovery,
     render_caches: crate::memory_caches::RenderCacheSizes,
     reuse: ReusableCaches,
@@ -3924,7 +3948,7 @@ fn load_collections_scoped(
     collections: &[CollectionConfig],
     style_bundles: &[StyleBundle],
     base_url: &str,
-    trust_proxy_headers: bool,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     discovery: &ds_core::discovery::Discovery,
     render_caches: crate::memory_caches::RenderCacheSizes,
     reuse: ReusableCaches,
@@ -4108,7 +4132,7 @@ fn load_collections_scoped(
         let data_path_display = collection
             .data_path
             .as_deref()
-            .unwrap_or("<configured in engine>");
+            .map_or("<configured in engine>".into(), ds_core::redact::url);
         info!(
             "Loading collection '{}' ({}) from {}",
             collection.id, collection.engine_type, data_path_display
@@ -4196,7 +4220,7 @@ fn load_collections_scoped(
                                 tracing::error!(
                                     "Collection '{}': failed to load CSV from {}: {}",
                                     collection.id,
-                                    data_path,
+                                    ds_core::redact::url(data_path),
                                     e
                                 );
                                 health.push(CollectionHealth {
@@ -4288,7 +4312,7 @@ fn load_collections_scoped(
                             tracing::error!(
                                 "Collection '{}': failed to load GeoJSON from {}: {}",
                                 collection.id,
-                                data_path,
+                                ds_core::redact::url(data_path),
                                 e
                             );
                             health.push(CollectionHealth {
@@ -7851,26 +7875,67 @@ pub(crate) fn resolve_admin_token(env: Option<&str>, config: Option<&str>) -> Op
     usable(env, "ADMIN_TOKEN").or_else(|| usable(config, "[server] admin_token"))
 }
 
+/// The budget of [`ServerState::admin_failures`], full.
+pub(crate) fn admin_failure_budget() -> api_mcp::auth::RateLimiter {
+    api_mcp::auth::RateLimiter::new(api_mcp::auth::FAILED_AUTH_PER_MIN)
+}
+
+/// Why [`require_admin_token`] refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminRefusal {
+    /// 403: no admin token is configured.
+    Disabled,
+    /// 401: the token is missing or wrong.
+    Unauthorized,
+    /// 429: likewise, with the budget of failed attempts spent.
+    RateLimited { retry_after_secs: u64 },
+}
+
+impl IntoResponse for AdminRefusal {
+    fn into_response(self) -> axum::response::Response {
+        let (status, error) = match self {
+            Self::Disabled => (
+                StatusCode::FORBIDDEN,
+                "Admin endpoint is disabled. Set ADMIN_TOKEN env var or admin_token in [server] config to enable.",
+            ),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing Bearer token",
+            ),
+            Self::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many failed attempts; retry later",
+            ),
+        };
+        let mut response = (status, Json(json!({ "error": error }))).into_response();
+        if let Self::RateLimited { retry_after_secs } = self {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after_secs.into());
+        }
+        response
+    }
+}
+
 /// The `ADMIN_TOKEN` guard of every `/admin` endpoint: 403 while no token
 /// is set, 401 unless the request carries it as a Bearer token. An empty
 /// or whitespace-only token counts as no token, whatever built the state.
 /// Tokens are compared in constant time, as the MCP guard compares its own.
+///
+/// Past [`api_mcp::auth::FAILED_AUTH_PER_MIN`] failures in a minute the
+/// next ones are 429 (#1609). The budget is read only after a failed
+/// comparison: the right token is accepted however many others fail.
 pub(crate) fn require_admin_token(
     state: &ServerState,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(), AdminRefusal> {
     let expected = state
         .admin_token
         .as_deref()
         .map(str::trim)
         .filter(|token| !token.is_empty());
     match expected {
-        None => Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "Admin endpoint is disabled. Set ADMIN_TOKEN env var or admin_token in [server] config to enable."
-            })),
-        )),
+        None => Err(AdminRefusal::Disabled),
         Some(expected_token) => {
             let provided = headers
                 .get(header::AUTHORIZATION)
@@ -7879,10 +7944,17 @@ pub(crate) fn require_admin_token(
                 .map(str::trim);
             match provided {
                 Some(token) if api_mcp::auth::token_matches(expected_token, token) => Ok(()),
-                _ => Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "Invalid or missing Bearer token" })),
-                )),
+                _ => {
+                    let (outcome, refusal) = match state.admin_failures.admit() {
+                        Ok(()) => ("unauthorized", AdminRefusal::Unauthorized),
+                        Err(retry_after_secs) => (
+                            "rate_limited",
+                            AdminRefusal::RateLimited { retry_after_secs },
+                        ),
+                    };
+                    ADMIN_AUTH_FAILURES.with_label_values(&[outcome]).inc();
+                    Err(refusal)
+                }
             }
         }
     }
@@ -7892,9 +7964,11 @@ pub(crate) fn require_admin_token(
 pub async fn reload_handler(
     State(state): State<AdminState>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_admin_token(&state, &headers)?;
-    serve_reload(&state, do_reload).await
+) -> axum::response::Response {
+    if let Err(refusal) = require_admin_token(&state, &headers) {
+        return refusal.into_response();
+    }
+    serve_reload(&state, do_reload).await.into_response()
 }
 
 /// How long a reload request waits for `reload_lock` before answering 409.
@@ -8114,7 +8188,7 @@ pub struct AcceptedLoad {
     style_bundles: Vec<ds_core::config::StyleBundle>,
     styles: ds_render::StyleContext,
     base_url: String,
-    trust_proxy_headers: bool,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// `[discovery]`: outside the collections' configs, so a change to it
     /// alone redescribes every collection and rebuilds no engine (#1356).
     discovery: ds_core::discovery::Discovery,
@@ -10240,6 +10314,7 @@ pub async fn health_handler(
 /// so Prometheus always gets a fresh snapshot.
 pub async fn metrics_handler(State(state): State<AdminState>) -> impl IntoResponse {
     refresh_metrics(&state);
+    LazyLock::force(&ADMIN_AUTH_FAILURES);
     update_budget_peaks();
     let encoder = TextEncoder::new();
     let metric_families = REGISTRY.gather();
@@ -11609,7 +11684,7 @@ mod tests {
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -11912,7 +11987,7 @@ mod tests {
                 &[collection],
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -12003,7 +12078,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12202,7 +12277,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12299,7 +12374,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12450,7 +12525,7 @@ mod tests {
                 std::slice::from_ref(&cfg),
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -12556,7 +12631,7 @@ mod tests {
                 &[cfg],
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -12702,7 +12777,7 @@ mod tests {
             &[nowcast_test_collection("nc", "nowcast", Some("no-such"))],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12761,7 +12836,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc, csv, volume],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13199,7 +13274,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13235,7 +13310,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13266,7 +13341,7 @@ prewarm_sweeps = 0
             ],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13296,7 +13371,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13338,7 +13413,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13367,7 +13442,7 @@ prewarm_sweeps = 0
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(64, 32),
             super::ReusableCaches::default(),
@@ -13462,7 +13537,7 @@ prewarm_sweeps = 0
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(metatile_mb, rendered_mb),
             reuse,
@@ -13589,7 +13664,7 @@ prewarm_sweeps = 0
             configs,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -14430,7 +14505,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -14471,7 +14546,7 @@ prewarm_sweeps = 0
                 &collections,
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -14995,6 +15070,7 @@ prewarm_sweeps = 0
     #[tokio::test]
     async fn an_empty_admin_token_authenticates_nothing() {
         use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(
@@ -15010,7 +15086,7 @@ prewarm_sweeps = 0
             }
             super::require_admin_token(state, &headers)
                 .err()
-                .map(|(status, _)| status)
+                .map(|refusal| refusal.into_response().status())
         };
         for token in ["", "   "] {
             Arc::get_mut(&mut state).unwrap().admin_token = Some(token.into());
@@ -15036,6 +15112,97 @@ prewarm_sweeps = 0
             Some(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(refusal(&state, None), Some(StatusCode::UNAUTHORIZED));
+    }
+
+    /// Failed admin attempts spend a budget (#1609): past it they are 429
+    /// with `Retry-After`, on every admin endpoint, while the right token is
+    /// still accepted; the next window answers 401 again. The metric counts
+    /// both refusals.
+    #[tokio::test]
+    async fn failed_admin_attempts_are_rate_limited() {
+        use axum::http::{header, StatusCode};
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n",
+        )
+        .unwrap();
+        let mut state = crate::watcher::tests::build_state(&config_path);
+        Arc::get_mut(&mut state).unwrap().admin_token = Some("s3cret".into());
+        let call = |token: Option<&'static str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+            }
+            crate::cache_plan::handler(axum::extract::State(state.clone()), headers)
+        };
+        // Other tests of this process fail admin requests too: at least.
+        let counted = |outcome| {
+            super::ADMIN_AUTH_FAILURES
+                .with_label_values(&[outcome])
+                .get()
+        };
+        let before = (counted("unauthorized"), counted("rate_limited"));
+        tokio::time::pause();
+
+        let budget = api_mcp::auth::FAILED_AUTH_PER_MIN;
+        for i in 0..budget {
+            // The right token spends nothing.
+            assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+            let token = (i % 2 == 0).then_some("wrong");
+            assert_eq!(call(token).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        for token in [Some("wrong"), None] {
+            let refused = call(token).await;
+            assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry_after = &refused.headers()[header::RETRY_AFTER];
+            assert_eq!(retry_after, "60");
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        let reload = super::reload_handler(axum::extract::State(state.clone()), headers).await;
+        assert_eq!(reload.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+        assert!(counted("unauthorized") >= before.0 + budget);
+        assert!(counted("rate_limited") >= before.1 + 3);
+
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert_eq!(call(Some("wrong")).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+    }
+
+    /// The load log names a collection's source without its credentials or
+    /// signature (#1609), and so does everything the failed load logs.
+    #[test]
+    fn a_collections_load_log_has_no_url_secrets() {
+        let logs = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n\
+             [[collections]]\nid = \"signed\"\ntitle = \"t\"\ndescription = \"d\"\n\
+             data_path = \"https://user:hunter2@files.invalid:8443/obs.csv?sig=hunter2\"\n",
+        )
+        .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            crate::watcher::tests::build_state(&config_path)
+        });
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("'signed' (csv) from https://files.invalid:8443/obs.csv"),
+            "{log}"
+        );
+        assert!(!log.contains("hunter2"), "{log}");
     }
 
     /// Shared-root routes (#789) carry no API segment: metrics label them
@@ -16449,7 +16616,7 @@ colormap = "radar_dbz"
             &[c],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -16508,7 +16675,7 @@ max = 30.0
             &[collection],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -16612,7 +16779,7 @@ max = 30.0
             ],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -16729,7 +16896,7 @@ max = 30.0
             &[csv, radar, nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -16992,7 +17159,7 @@ colormap = "no_such_map"
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -17084,7 +17251,7 @@ colormap = "no_such_map"
                 &config.collections,
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,

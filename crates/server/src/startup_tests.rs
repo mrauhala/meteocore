@@ -228,7 +228,7 @@ async fn one_load(config_path: &Path) -> (Vec<CollectionHealth>, admin::LoadResu
                     &config.collections,
                     &[],
                     "http://x",
-                    false,
+                    Default::default(),
                     &Default::default(),
                     crate::memory_caches::RenderCacheSizes::mb(
                         0,
@@ -456,7 +456,7 @@ async fn a_derived_collection_waits_for_its_source() {
         &config.collections,
         &[],
         "http://x",
-        false,
+        Default::default(),
         &Default::default(),
         crate::memory_caches::RenderCacheSizes::mb(0, ds_core::config::DEFAULT_RENDERED_CACHE_MB),
         admin::ReusableCaches::default(),

@@ -399,7 +399,7 @@ impl DataSource {
             DataSource::LocalFile { path, .. } => path.display().to_string(),
             DataSource::InMemory(_) => "<in-memory>".to_string(),
             DataSource::Remote { path, .. } => format!("<remote:{}>", path),
-            DataSource::HttpDirect { url, .. } => format!("<http:{}>", url),
+            DataSource::HttpDirect { url, .. } => format!("<http:{}>", ds_core::redact::url(url)),
         }
     }
 
@@ -995,7 +995,9 @@ impl TiffMetadata {
             .header(reqwest::header::RANGE, format!("bytes=0-{}", range.end - 1))
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP header read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
         }
@@ -1014,7 +1016,10 @@ impl TiffMetadata {
             )));
         }
         Ok(
-            match Self::parse_header(header_bytes, format!("<http:{}>", url)) {
+            match Self::parse_header(
+                header_bytes,
+                format!("<http:{}>", ds_core::redact::url(url)),
+            ) {
                 Some(header) => HttpHeaderRead::Cog(Box::new(header)),
                 None => HttpHeaderRead::NotCog,
             },
@@ -1723,7 +1728,9 @@ fn read_http_range_answer(
             .header(reqwest::header::RANGE, &range_header)
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP range read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
         }
@@ -1812,7 +1819,7 @@ pub(crate) async fn read_body_within(
     }
     // At most `limit`, checked above.
     let mut data = Vec::with_capacity(stated.map_or(0, |n| n as usize));
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if chunk.len() > limit - data.len() {
             return Ok(None);
         }

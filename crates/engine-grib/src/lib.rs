@@ -703,7 +703,8 @@ impl GribEngine {
             let (store, source_prefix) = ds_storage::build_store(data_path).map_err(|e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store for data_path \
-                     '{data_path}': {e}"
+                     '{}': {e}",
+                    ds_core::redact::url(data_path)
                 ))
             })?;
             // Local stores are rooted at data_path; remote stores return its
