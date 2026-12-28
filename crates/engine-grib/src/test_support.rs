@@ -1,5 +1,6 @@
 //! Small, independently encoded GRIB2 fixtures for engine regressions.
 
+pub mod log;
 pub mod store;
 
 use std::path::PathBuf;
