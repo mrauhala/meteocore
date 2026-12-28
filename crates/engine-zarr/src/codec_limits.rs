@@ -3,7 +3,7 @@
 //! zarrs 0.23 ignores that representation in gzip/Blosc decoders. Keep its
 //! metadata, encoding and shard machinery, bounding decompression. The zstd
 //! codec is this crate's own plugin ([`ZstdCodec`]); zarrs' `zstd` feature
-//! stays off because it pins the zstd 0.13 line.
+//! stays off because its codec decodes without a bound.
 use std::{borrow::Cow, io::Read, sync::Arc};
 
 use ds_core::{deadline, error::DataServerError};
