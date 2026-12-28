@@ -852,7 +852,7 @@ pub fn collection_parameters() -> Value {
             CollectionParameter::BboxCrs => (json!({"type": "string", "default": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"}),
                 "CRS of bbox. Only CRS84 is supported.".into()),
             CollectionParameter::Datetime => (json!({"type": "string"}),
-                "Filter by temporal extent overlap with an RFC 3339 instant or interval (start/end, ../end, start/..). Unknown extents remain eligible.".into()),
+                "Filter by temporal extent overlap with an RFC 3339 instant or interval (start/end, ../end, start/..; the double dots may be left out: /end, start/). Unknown extents remain eligible.".into()),
             CollectionParameter::Q => (json!({"type": "array", "minItems": 1, "items": {"type": "string"}}),
                 format!("Case-insensitive text search over title, description, keywords and theme concept ids (WIS2 topics such as weather/prediction, where / separates words, so a topic also finds the collections classified below it). Comma-separated terms are OR; phrases match whole words with normalized whitespace within one property. At most {MAX_SEARCH_TERMS} terms; more return 400.")),
             CollectionParameter::Query => (json!({"type": "array", "minItems": 1, "items": {"type": "string"}}),

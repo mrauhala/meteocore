@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ds_core::error::DataServerError;
 use netcdf_reader::{DynStorage, NcFile, NcFormat, NcSliceInfo, NcSliceInfoElem, NcVariable};
 
-use crate::ingest::{FieldRead, Packing, Span, Stored};
+use crate::ingest::{reads_unsigned, FieldRead, Packing, Span, Stored};
 use crate::opendap::DapFile;
 use crate::remote::{ReadFailure, RemoteFile};
 
@@ -115,12 +115,13 @@ impl Reader {
         }
     }
 
-    /// Every value of `var`, scalar or not, as stored (no packing applied),
-    /// row-major. A slice read, so nothing stays cached in netcdf-reader;
-    /// a scalar is the one `read_variable_as_f64` (a few bytes).
+    /// Every value of `var`, scalar or not, as stored (no packing applied;
+    /// unsigned when `var` says so, [`reads_unsigned`]), row-major. A slice
+    /// read, so nothing stays cached in netcdf-reader; a scalar is the one
+    /// `read_variable_as_f64` (a few bytes).
     pub(crate) fn read_all(&self, var: &NcVariable) -> Result<Vec<f64>, String> {
         let read = |e: &dyn std::fmt::Display| format!("coordinate '{}': {e}", var.name);
-        match self {
+        let mut values = match self {
             Reader::Nc { nc, .. } => {
                 let array = if var.dimensions.is_empty() {
                     nc.read_variable_as_f64(&var.name)
@@ -137,10 +138,16 @@ impl Reader {
                     nc.read_variable_slice_as_f64(&var.name, &NcSliceInfo { selections })
                 }
                 .map_err(|e| read(&e))?;
-                Ok(into_vec(array))
+                into_vec(array)
             }
-            Reader::Dap(dap) => dap.read_all(var).map_err(|e| read(&e)),
+            Reader::Dap(dap) => dap.read_all(var).map_err(|e| read(&e))?,
+        };
+        if let Some(stored) = Stored::of(var.dtype()).filter(|_| reads_unsigned(var)) {
+            for v in &mut values {
+                *v = stored.to_unsigned(*v);
+            }
         }
+        Ok(values)
     }
 
     /// Variable `read` at step `time`, the stored levels of `span`, over
@@ -162,28 +169,34 @@ impl Reader {
     /// Each of `reads` at step `time`: a variable, the stored levels of its
     /// span, over its selection (its whole field, [`FieldRead::selection`],
     /// or a window of it, [`FieldRead::window_selection`]), in its stored
-    /// type, in `reads`' order. Through OPeNDAP one request for all of
-    /// them (#1274, [`DapFile::read_fields`]); from a NetCDF file one slice
-    /// read each. A failed remote read keeps its meaning
+    /// type, or the unsigned one of the same bits when the variable says so
+    /// ([`FieldRead::unsigned`]), in `reads`' order. Through OPeNDAP one
+    /// request for all of them (#1274, [`DapFile::read_fields`]); from a
+    /// NetCDF file one slice read each. A failed remote read keeps its meaning
     /// ([`ReadFailure::to_error`]): a deadline, or a replaced file's 503.
     pub(crate) fn read_fields(
         &self,
         time: u32,
         reads: &[(&FieldRead, Span, &NcSliceInfo)],
     ) -> Result<Vec<Raw>, DataServerError> {
-        match self {
+        let raws: Vec<Raw> = match self {
             Reader::Nc { nc, .. } => reads
                 .iter()
                 .map(|&(read, span, selection)| read_slice(nc, read, time, span, selection))
-                .collect(),
+                .collect::<Result<_, _>>()?,
             Reader::Dap(dap) => {
                 let slabs: Vec<(&FieldRead, &NcSliceInfo)> = reads
                     .iter()
                     .map(|&(read, _, selection)| (read, selection))
                     .collect();
-                dap.read_fields(&slabs)
+                dap.read_fields(&slabs)?
             }
-        }
+        };
+        Ok(raws
+            .into_iter()
+            .zip(reads)
+            .map(|(raw, (read, ..))| if read.unsigned { raw.unsigned() } else { raw })
+            .collect())
     }
 
     /// Whether a window of a field costs less to read than the field, so an
@@ -342,6 +355,17 @@ macro_rules! each {
 impl Raw {
     pub(crate) fn len(&self) -> usize {
         each!(self, values => values.len())
+    }
+
+    /// The values of a signed integer type as the unsigned ones of the same
+    /// bits; those of any other type as they are.
+    pub(crate) fn unsigned(self) -> Self {
+        match self {
+            Raw::I8(values) => Raw::U8(values.into_iter().map(|v| v as u8).collect()),
+            Raw::I16(values) => Raw::U16(values.into_iter().map(|v| v as u16).collect()),
+            Raw::I32(values) => Raw::U32(values.into_iter().map(|v| v as u32).collect()),
+            other => other,
+        }
     }
 
     /// Every value as `f64`, exactly.

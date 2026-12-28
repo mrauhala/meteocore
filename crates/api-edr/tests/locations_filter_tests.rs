@@ -386,6 +386,12 @@ async fn datetime_keeps_the_locations_with_an_observation_in_it() {
             "2026-06-01T12:00:00Z/..",
             &["corner", "sto", "m180", "e175"],
         ),
+        // The open side left empty.
+        (
+            "/2026-06-01T00:00:00Z",
+            &["hel", "w165", "corner", "m180", "n175"],
+        ),
+        ("2026-06-01T12:00:00Z/", &["corner", "sto", "m180", "e175"]),
         (
             "../..",
             &[

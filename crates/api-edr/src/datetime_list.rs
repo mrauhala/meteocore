@@ -22,6 +22,13 @@
 //!   Nothing here invents a `t` axis: the listed instant is not a step
 //!   such a collection holds.
 //!
+//! An `area` or `radius` of a station collection holds a coverage per
+//! station, and a coverage does not say whose it is. At a place more than
+//! one station shares, the merge cannot tell which of them an instant's
+//! coverage belongs to, one without data at that instant being left out, so
+//! it joins none there: every instant's coverages are kept as they are
+//! ([`run_stations`]).
+//!
 //! The response is `Single` when every instant answered `Single` and the merge
 //! left one coverage, else a `CoverageCollection`.
 //!
@@ -33,14 +40,18 @@
 //! another followed, so the response, its ETag and its errors are those of
 //! answering them in turn.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::AreaShare;
-use ds_core::model::{CoverageResponse, DomainDescription, NdArray, QueryResult, VerticalCoord};
+use ds_core::model::{
+    CoverageResponse, DomainDescription, LocationSnapshot, NdArray, QueryResult, VerticalCoord,
+};
 
 use crate::executor::QueryBudget;
 use crate::params::DatetimeSelector;
@@ -90,7 +101,7 @@ fn list_too_large() -> DataServerError {
 }
 
 /// Run `query` for a parsed `datetime`: once with the window (or `None`) on
-/// the calling thread, or once per listed instant via [`query_instants`],
+/// the calling thread, or once per listed instant via [`answer_instants`],
 /// under [`LIST_BUDGET`].
 pub fn run(
     datetime: Option<&DatetimeSelector>,
@@ -98,6 +109,28 @@ pub fn run(
     query: impl Fn(Option<Window>) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
 ) -> Result<CoverageResponse, DataServerError> {
     run_within(datetime, budget, LIST_BUDGET, query)
+}
+
+/// [`run`] for a query answering every station in a region (`area`,
+/// `radius`): on a station collection, coverages at a place several
+/// stations share are not joined ([`merge_stations`]). Any other
+/// collection's list is [`run`]'s.
+pub fn run_stations(
+    engine: &dyn EdrEngine,
+    datetime: Option<&DatetimeSelector>,
+    budget: &QueryBudget,
+    query: impl Fn(Option<Window>) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
+) -> Result<CoverageResponse, DataServerError> {
+    if !engine.serves_station_series() {
+        return run(datetime, budget, query);
+    }
+    run_merged(datetime, budget, LIST_BUDGET, query, |responses| {
+        // Without an inventory, the responses alone show the shared places.
+        let locations = engine
+            .get_locations()
+            .unwrap_or_else(|_| LocationSnapshot::empty());
+        merge_stations(responses, &locations)
+    })
 }
 
 /// [`run`], a list's answers held to `values`: a query type whose own
@@ -109,19 +142,30 @@ pub fn run_within(
     values: ValueBudget,
     query: impl Fn(Option<Window>) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
 ) -> Result<CoverageResponse, DataServerError> {
+    run_merged(datetime, budget, values, query, merge)
+}
+
+fn run_merged(
+    datetime: Option<&DatetimeSelector>,
+    budget: &QueryBudget,
+    values: ValueBudget,
+    query: impl Fn(Option<Window>) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
+    merge: impl FnOnce(Vec<CoverageResponse>) -> CoverageResponse,
+) -> Result<CoverageResponse, DataServerError> {
     match datetime {
         None => query(None),
         Some(DatetimeSelector::Window(start, end)) => query(Some((*start, *end))),
         Some(DatetimeSelector::Instants(instants)) => {
             let wanted = INSTANT_CONCURRENCY.min(instants.len()).saturating_sub(1);
             let spare = budget.spare_slots(wanted);
-            query_instants(
+            answer_instants(
                 instants,
                 || budget.expired(),
                 1 + spare.count(),
                 values,
                 move |window| query(Some(window)),
             )
+            .map(merge)
         }
     }
 }
@@ -129,13 +173,13 @@ pub fn run_within(
 /// What one instant answered.
 type Outcome = Result<CoverageResponse, DataServerError>;
 
-/// Query each instant as the window `(t, t)`, `concurrency` at once, and
-/// merge the answers.
+/// Query each instant as the window `(t, t)`, `concurrency` at once: the
+/// answers of the instants with data, in the instants' order, to be merged.
 ///
 /// An instant with no data — the engine's `LocationNotFound`, the 404 a
 /// single instant gets — contributes nothing; when no instant has data the
 /// first instant's error is the answer. Any other error fails the request,
-/// as it would for that instant alone. The merged response is bounded by
+/// as it would for that instant alone. The answers together are bounded by
 /// `values`, and `expired` is checked before every instant starts.
 ///
 /// The instants start in order and their answers arrive in any order. Once
@@ -150,7 +194,7 @@ type Outcome = Result<CoverageResponse, DataServerError>;
 /// query still running at its deadline with the 504 itself: a deciding
 /// error that waits for a sibling running past the deadline reaches the
 /// client as the 504. So the outcome never depends on which answer arrived
-/// first, and `merge` sees the answers in the instants' order.
+/// first, and the merge sees the answers in the instants' order.
 ///
 /// Instants side by side compete for the engines' process-wide fail-fast
 /// byte budgets, which one instant at a time never shared with itself. So
@@ -168,13 +212,13 @@ type Outcome = Result<CoverageResponse, DataServerError>;
 /// the thread each instant runs on): every instant then gets the same grid,
 /// so the answers join along `t`, and together they fit the list's budget
 /// instead of each filling it.
-pub fn query_instants<Q>(
+fn answer_instants<Q>(
     instants: &[DateTime<Utc>],
     expired: impl Fn() -> bool + Sync,
     concurrency: usize,
     values: ValueBudget,
     query: Q,
-) -> Result<CoverageResponse, DataServerError>
+) -> Result<Vec<CoverageResponse>, DataServerError>
 where
     Q: Fn(Window) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
 {
@@ -300,7 +344,7 @@ where
             DataServerError::LocationNotFound("no data at any listed datetime".into())
         }));
     }
-    Ok(merge(responses))
+    Ok(responses)
 }
 
 /// Whether the scheduler ran to the end (`true`) or stopped at the
@@ -338,12 +382,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn count_values(response: &CoverageResponse) -> usize {
-    let coverages: &[QueryResult] = match response {
+fn coverages(response: &CoverageResponse) -> &[QueryResult] {
+    match response {
         CoverageResponse::Single(q) => std::slice::from_ref(q),
         CoverageResponse::Collection(v) => v,
-    };
-    coverages
+    }
+}
+
+fn count_values(response: &CoverageResponse) -> usize {
+    coverages(response)
         .iter()
         .flat_map(|q| q.ranges.values())
         .map(|r| r.values.len())
@@ -352,6 +399,63 @@ fn count_values(response: &CoverageResponse) -> usize {
 
 /// Merge per-instant responses, given in instant order (see the module docs).
 pub fn merge(responses: Vec<CoverageResponse>) -> CoverageResponse {
+    merge_apart(responses, |_| false)
+}
+
+/// [`merge`] for a station collection's answers of a coverage per station:
+/// the coverages at a place more than one station shares are all kept, none
+/// joined or dropped. A place is shared when `locations` lists several
+/// stations there, or when one instant's response holds several coverages
+/// there (a station the inventory does not list). The inventory is needed
+/// for stations that never report at the same listed instant.
+fn merge_stations(
+    responses: Vec<CoverageResponse>,
+    locations: &LocationSnapshot,
+) -> CoverageResponse {
+    let mut shared = HashSet::new();
+    for response in &responses {
+        let mut seen = HashSet::new();
+        for place in coverages(response).iter().filter_map(station_place) {
+            if !seen.insert(place) || locations.is_shared(place.x(), place.y()) {
+                shared.insert(place);
+            }
+        }
+    }
+    merge_apart(responses, |coverage| {
+        station_place(coverage).is_some_and(|place| shared.contains(&place))
+    })
+}
+
+/// A station's exact coordinates, as a hash key; `-0.0` and `0.0` are one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place(u64, u64);
+
+impl Place {
+    fn x(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+
+    fn y(self) -> f64 {
+        f64::from_bits(self.1)
+    }
+}
+
+/// Where a station's series is: a `PointSeries` without `z`, the only
+/// coverage [`EdrEngine::serves_station_series`] allows.
+fn station_place(coverage: &QueryResult) -> Option<Place> {
+    match coverage.domain {
+        DomainDescription::PointSeries { x, y, z: None, .. } => {
+            Some(Place((x + 0.0).to_bits(), (y + 0.0).to_bits()))
+        }
+        _ => None,
+    }
+}
+
+/// Merge the responses, a coverage that `apart` picks kept as it is.
+fn merge_apart(
+    responses: Vec<CoverageResponse>,
+    apart: impl Fn(&QueryResult) -> bool,
+) -> CoverageResponse {
     let all_single = responses
         .iter()
         .all(|r| matches!(r, CoverageResponse::Single(_)));
@@ -362,7 +466,11 @@ pub fn merge(responses: Vec<CoverageResponse>) -> CoverageResponse {
             CoverageResponse::Collection(v) => v,
         };
         for coverage in coverages {
-            add(&mut merged, coverage);
+            if apart(&coverage) {
+                merged.push(coverage);
+            } else {
+                add(&mut merged, coverage);
+            }
         }
     }
     for coverage in &mut merged {
@@ -644,6 +752,17 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    /// The merged answers of [`answer_instants`], as [`run`] gives them.
+    fn query_instants(
+        instants: &[DateTime<Utc>],
+        expired: impl Fn() -> bool + Sync,
+        concurrency: usize,
+        values: ValueBudget,
+        query: impl Fn(Window) -> Result<CoverageResponse, DataServerError> + Send + Sync + 'static,
+    ) -> Result<CoverageResponse, DataServerError> {
+        answer_instants(instants, expired, concurrency, values, query).map(merge)
+    }
 
     /// [`query_instants`] as a list runs with every slot it wants free.
     fn listed(
@@ -1033,6 +1152,134 @@ mod tests {
         assert_eq!(times(&v[0]), vec![at(1)]);
         assert_eq!(times(&v[1]), vec![at(1), at(2)]);
         assert_eq!(values(&v[1]), vec![Some(5.0), Some(6.0)]);
+    }
+
+    /// An inventory of one station per `x`, at latitude 60 as [`series`].
+    fn inventory(xs: &[f64]) -> LocationSnapshot {
+        LocationSnapshot::new(
+            xs.iter()
+                .enumerate()
+                .map(|(i, &x)| ds_core::model::Location {
+                    id: format!("s{i}"),
+                    label: format!("s{i}"),
+                    longitude: x,
+                    latitude: 60.0,
+                })
+                .collect(),
+        )
+    }
+
+    type Steps = (Vec<DateTime<Utc>>, Vec<Option<f64>>);
+
+    /// Each coverage's steps and values.
+    fn contents(response: &CoverageResponse) -> Vec<Steps> {
+        coverages(response)
+            .iter()
+            .map(|q| (times(q), values(q)))
+            .collect()
+    }
+
+    /// Two stations at one place, both reporting at both instants, beside a
+    /// station alone at its place: neither shared-place station loses a
+    /// value, no series mixes them, and the lone station still joins. The
+    /// responses alone show the shared place (no inventory here).
+    #[test]
+    fn stations_sharing_a_place_are_not_joined() {
+        let merged = merge_stations(
+            vec![
+                CoverageResponse::Collection(vec![
+                    series(24.0, &[(1, 1.0)]),
+                    series(24.0, &[(1, 10.0)]),
+                    series(25.0, &[(1, 5.0)]),
+                ]),
+                CoverageResponse::Collection(vec![
+                    series(24.0, &[(2, 2.0)]),
+                    series(24.0, &[(2, 20.0)]),
+                    series(25.0, &[(2, 6.0)]),
+                ]),
+            ],
+            &LocationSnapshot::empty(),
+        );
+        assert_valid_covjson(&merged);
+        assert_eq!(
+            contents(&merged),
+            vec![
+                (vec![at(1)], vec![Some(1.0)]),
+                (vec![at(1)], vec![Some(10.0)]),
+                (vec![at(1), at(2)], vec![Some(5.0), Some(6.0)]),
+                (vec![at(2)], vec![Some(2.0)]),
+                (vec![at(2)], vec![Some(20.0)]),
+            ]
+        );
+    }
+
+    /// A station without data at an instant is left out of its response:
+    /// the other's value there never joins its series.
+    #[test]
+    fn a_station_missing_an_instant_gets_no_other_stations_value() {
+        let merged = merge_stations(
+            vec![
+                CoverageResponse::Collection(vec![
+                    series(24.0, &[(1, 1.0)]),
+                    series(24.0, &[(1, 10.0)]),
+                ]),
+                CoverageResponse::Collection(vec![series(24.0, &[(2, 20.0)])]),
+            ],
+            &LocationSnapshot::empty(),
+        );
+        assert_eq!(
+            contents(&merged),
+            vec![
+                (vec![at(1)], vec![Some(1.0)]),
+                (vec![at(1)], vec![Some(10.0)]),
+                (vec![at(2)], vec![Some(20.0)]),
+            ]
+        );
+    }
+
+    /// Stations that never report at one listed instant: no response holds
+    /// both, and the inventory alone shows that they share the place.
+    #[test]
+    fn stations_reporting_at_different_instants_are_told_apart_by_the_inventory() {
+        let responses = || {
+            vec![
+                CoverageResponse::Collection(vec![series(24.0, &[(1, 1.0)])]),
+                CoverageResponse::Collection(vec![series(24.0, &[(2, 20.0)])]),
+            ]
+        };
+        let shared = merge_stations(responses(), &inventory(&[24.0, 24.0]));
+        assert_eq!(
+            contents(&shared),
+            vec![
+                (vec![at(1)], vec![Some(1.0)]),
+                (vec![at(2)], vec![Some(20.0)]),
+            ]
+        );
+        let alone = merge_stations(responses(), &inventory(&[24.0, 25.0]));
+        assert_eq!(
+            contents(&alone),
+            vec![(vec![at(1), at(2)], vec![Some(1.0), Some(20.0)])]
+        );
+    }
+
+    /// Without a shared place the body is byte for byte the plain merge's,
+    /// so its ETag is too.
+    #[test]
+    fn stations_apart_merge_byte_for_byte_as_before() {
+        let responses = || {
+            vec![
+                CoverageResponse::Collection(vec![
+                    series(24.0, &[(1, 1.0)]),
+                    series(25.0, &[(1, 5.0)]),
+                ]),
+                CoverageResponse::Collection(vec![series(25.0, &[(2, 6.0)])]),
+            ]
+        };
+        let json = |r| crate::response::coverage_response_to_json(&r).to_string();
+        assert_eq!(
+            json(merge_stations(responses(), &inventory(&[24.0, 25.0]))),
+            json(merge(responses()))
+        );
     }
 
     #[test]

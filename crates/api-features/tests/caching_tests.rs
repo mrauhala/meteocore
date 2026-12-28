@@ -264,6 +264,9 @@ async fn items_cache_control_follows_the_datetime_window() {
         "/collections/cities/items",
         "/collections/cities/items?datetime=../2024-01-01T06:00:00Z",
         "/collections/cities/items?datetime=2024-01-01T00:00:00Z/..",
+        // The open side left empty.
+        "/collections/cities/items?datetime=/2024-01-01T06:00:00Z",
+        "/collections/cities/items?datetime=2024-01-01T00:00:00Z/",
     ] {
         let resp = get_response(uri, None).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");

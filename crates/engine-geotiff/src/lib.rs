@@ -3369,59 +3369,52 @@ fn resample_nearest<T: Copy>(
     (px_lo, px_hi, py_lo, py_hi): (u32, u32, u32, u32),
     out: &mut Vec<T>,
 ) {
-    if let ([window], None) = (windows, col_period) {
-        // The window's fields in locals, as the loop had them before.
-        let [col_start, row_start, col_end, row_end] = window.bounds;
-        let (first_col, first_row) = window.start;
-        let (pixels, columns) = (window.pixels, window.columns);
-        for oy in 0..height {
-            let in_y = oy >= py_lo && oy <= py_hi;
-            for ox in 0..width {
-                if !in_y || ox < px_lo || ox > px_hi {
-                    out.push(fill);
-                    continue;
-                }
-                let (col_f, row_f) = grid.sample(ox, oy);
-                if !col_f.is_finite() || !row_f.is_finite() {
-                    out.push(fill);
-                    continue;
-                }
-                let col = col_f.floor();
-                let row = row_f.floor();
-                if col >= col_start && col < col_end && row >= row_start && row < row_end {
-                    let idx = (row as usize - first_row) * columns + (col as usize - first_col);
-                    out.push(pixels.get(idx).copied().unwrap_or(fill));
-                } else {
-                    out.push(fill);
-                }
-            }
-        }
-        return;
-    }
+    let columns = width as usize;
+    // The columns of the footprint, empty when it lies off the image.
+    let lo = (px_lo as usize).min(columns);
+    let hi = (px_hi as usize).saturating_add(1).clamp(lo, columns);
+    let mut positions = vec![(0.0, 0.0); hi - lo];
     for oy in 0..height {
-        let in_y = oy >= py_lo && oy <= py_hi;
-        for ox in 0..width {
-            if !in_y || ox < px_lo || ox > px_hi {
-                out.push(fill);
-                continue;
+        let row_end = out.len() + columns;
+        if oy >= py_lo && oy <= py_hi {
+            out.resize(out.len() + lo, fill);
+            grid.sample_row(oy, lo as u32, &mut positions);
+            if let ([window], None) = (windows, col_period) {
+                // The window's fields in locals, as the loop had them before.
+                let [col_start, row_start, col_end, row_end] = window.bounds;
+                let (first_col, first_row) = window.start;
+                let (pixels, columns) = (window.pixels, window.columns);
+                out.extend(positions.iter().map(|&(col, row)| {
+                    // The bounds are whole numbers, so these compare as the
+                    // floored position does, and inside them truncating is
+                    // the floor. A non-finite position is in no window.
+                    if col >= col_start && col < col_end && row >= row_start && row < row_end {
+                        let idx = (row as usize - first_row) * columns + (col as usize - first_col);
+                        pixels.get(idx).copied().unwrap_or(fill)
+                    } else {
+                        fill
+                    }
+                }));
+            } else {
+                out.extend(positions.iter().map(|&(col_f, row_f)| {
+                    if !col_f.is_finite() || !row_f.is_finite() {
+                        return fill;
+                    }
+                    let row = row_f.floor();
+                    windows
+                        .iter()
+                        .find_map(|window| window.at(col_f.floor(), row, fill))
+                        .or_else(|| {
+                            let period = col_period?;
+                            windows.iter().find_map(|window| {
+                                window.at(window.turned(col_f, period).floor(), row, fill)
+                            })
+                        })
+                        .unwrap_or(fill)
+                }));
             }
-            let (col_f, row_f) = grid.sample(ox, oy);
-            if !col_f.is_finite() || !row_f.is_finite() {
-                out.push(fill);
-                continue;
-            }
-            let row = row_f.floor();
-            let value = windows
-                .iter()
-                .find_map(|window| window.at(col_f.floor(), row, fill))
-                .or_else(|| {
-                    let period = col_period?;
-                    windows.iter().find_map(|window| {
-                        window.at(window.turned(col_f, period).floor(), row, fill)
-                    })
-                });
-            out.push(value.unwrap_or(fill));
         }
+        out.resize(row_end, fill);
     }
 }
 

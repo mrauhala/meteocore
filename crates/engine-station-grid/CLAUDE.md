@@ -169,6 +169,15 @@ the root `CLAUDE.md` first — Critical Rules 5–7 and 9–10 apply.
   again. Only a caller without a deadline (tests, a wrapping engine's poll)
   queues with `not_after = None`. Never queue request work that outlives
   its requester unbounded.
+- **A request's wait never holds a runtime worker (#1617).** EDR queries
+  and GetFeatureInfo run on the shared query runtime, and the source read a
+  waited-for grid needs can need it too: a pooled PostGIS connection's I/O
+  task runs on the runtime that opened it. Both waits (the queued job's
+  channel, and another caller's fill of the key) go through
+  `engine::off_worker`, `block_in_place` on a multi-thread runtime; with
+  every worker parked instead, no grid arrives and each wait ends at its
+  deadline. Put any new wait through it. Pinned by
+  `tests/query_runtime.rs`, whose source reads through the query runtime.
 - An EDR query queues every grid it needs before waiting for the first
   (`Inner::grids`), at most `MAX_QUERY_GRIDS` (96) analyses.
 - A request that does not wait (`cached_grids_for`, Features `/items`

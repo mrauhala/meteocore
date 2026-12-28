@@ -801,9 +801,7 @@ where
     // Render or fetch each covering tile's RGBA pixels. `None` = an all-nodata
     // tile (cached as a marker, drawn transparent at assembly time). The cover
     // is a dense rectangle, so the tiles live in a row-major `Vec` indexed by
-    // grid position — the assembly loop below samples it 4× per output pixel,
-    // and a hash lookup there was ~8× the cost of the whole resample at
-    // megapixel viewports.
+    // grid position for the assembly below.
     let mut tiles = Mosaic {
         col0,
         row0,
@@ -939,17 +937,16 @@ where
     // (the WMS handler enforces MAX_MAP_PIXELS = 64M, MAX_MAP_DIMENSION = 8000).
     let (w_us, h_us) = (width as usize, height as usize);
     let t_assemble = Instant::now();
+    // A pixel's column depends on its x alone and its row on its y alone, so
+    // each axis is mapped once, not once per pixel.
+    let cols: Vec<i64> = (0..width)
+        .map(|px| to_global_x(west_m + (px as f64 + 0.5) * res_x).floor() as i64)
+        .collect();
+    let runs = tiles.column_runs(&cols);
     let mut out = vec![0u8; w_us * h_us * 4];
-    for py in 0..height {
+    for (py, line) in out.chunks_exact_mut(w_us * 4).enumerate() {
         let y_m = north_m - (py as f64 + 0.5) * res_y;
-        let gy = to_global_y(y_m);
-        for px in 0..width {
-            let x_m = west_m + (px as f64 + 0.5) * res_x;
-            let gx = to_global_x(x_m);
-            let rgba = sample_nearest(&tiles, gx, gy);
-            let o = (py as usize * w_us + px as usize) * 4;
-            out[o..o + 4].copy_from_slice(&rgba);
-        }
+        tiles.copy_line(&runs, to_global_y(y_m).floor() as i64, line);
     }
     let assemble = t_assemble.elapsed();
 
@@ -969,8 +966,8 @@ where
 
 /// The rendered covering tiles, stored row-major over the dense rectangular
 /// grid `[col0..col0+ncols) × [row0..row0+nrows)`. `None` = an all-nodata
-/// tile. Indexed (not hashed) because the assembly loop samples it 4× per
-/// output pixel.
+/// tile. Indexed (not hashed): the assembly looks a tile up for every run of
+/// every output line.
 struct Mosaic {
     col0: i64,
     row0: i64,
@@ -979,43 +976,24 @@ struct Mosaic {
     tiles: Vec<Option<Arc<[u8]>>>,
 }
 
-impl Mosaic {
-    /// The tile at grid position `(col, row)`, or `None` for a nodata marker
-    /// or a position outside the cover (only reachable ≤1px past an edge).
-    #[inline]
-    fn tile(&self, col: i64, row: i64) -> Option<&Arc<[u8]>> {
-        let c = col.wrapping_sub(self.col0) as usize;
-        let r = row.wrapping_sub(self.row0) as usize;
-        if c >= self.ncols || r >= self.nrows {
-            return None;
-        }
-        self.tiles[r * self.ncols + c].as_ref()
-    }
+/// Consecutive output pixels whose texels lie in one column of the mosaic's
+/// tiles.
+struct ColumnRun {
+    /// The run's first output pixel.
+    start: usize,
+    /// The tile column, from the mosaic's first.
+    tile: usize,
+    /// Each pixel's texel column within the tile, below [`TILE_PX`].
+    texels: Vec<u8>,
 }
 
-/// Fetch one global tile-pixel (nearest) from the covering set; transparent if
-/// the pixel falls outside the rendered tiles (only possible ≤1px past an edge).
-#[inline]
-fn global_pixel(tiles: &Mosaic, xi: i64, yi: i64) -> [u8; 4] {
-    let col = xi.div_euclid(TILE_PX as i64);
-    let row = yi.div_euclid(TILE_PX as i64);
-    let lx = xi.rem_euclid(TILE_PX as i64) as usize;
-    let ly = yi.rem_euclid(TILE_PX as i64) as usize;
-    match tiles.tile(col, row) {
-        // Present with data; nodata markers and absent tiles (≤1px past an
-        // edge) are transparent.
-        Some(rgba) => {
-            let o = (ly * TILE_PX as usize + lx) * 4;
-            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
-        }
-        None => [0, 0, 0, 0],
-    }
-}
+// `ColumnRun::texels` holds a texel column in a byte.
+const _: () = assert!(TILE_PX == 256);
 
-/// Nearest-neighbour sample of the mosaic at global tile-pixel coordinates
-/// `(gx, gy)`: the texel whose cell `[n, n+1)` contains the sample point, i.e.
-/// `floor(gx)` — the same source→pixel convention the engine and the direct
-/// (non-meta) render path use (`world_to_pixel_f64` + `floor`).
+/// The nearest-neighbour assembly: the texel whose cell `[n, n+1)` contains
+/// the sample point, i.e. `floor(gx)` — the same source→pixel convention the
+/// engine and the direct (non-meta) render path use (`world_to_pixel_f64` +
+/// `floor`).
 ///
 /// **Assembly is deliberately nearest, not bilinear (#202 follow-up).** The
 /// source layers are categorical/discrete — a radar dBZ composite colorizes to
@@ -1031,9 +1009,57 @@ fn global_pixel(tiles: &Mosaic, xi: i64, yi: i64) -> [u8; 4] {
 /// edges when up/down-scaling between ladder levels — but genuinely continuous
 /// fields colorize to >256 colours and stay RGBA32 regardless, so they forgo
 /// only cosmetic smoothing, not size.
-#[inline]
-fn sample_nearest(tiles: &Mosaic, gx: f64, gy: f64) -> [u8; 4] {
-    global_pixel(tiles, gx.floor() as i64, gy.floor() as i64)
+impl Mosaic {
+    /// The runs of `cols`, the global texel column of each output pixel.
+    /// A pixel outside the cover (only reachable ≤1px past an edge) is in
+    /// none, and stays transparent.
+    fn column_runs(&self, cols: &[i64]) -> Vec<ColumnRun> {
+        let mut runs: Vec<ColumnRun> = Vec::with_capacity(self.ncols + 1);
+        for (px, &xi) in cols.iter().enumerate() {
+            let tile = xi.div_euclid(TILE_PX as i64).wrapping_sub(self.col0) as usize;
+            if tile >= self.ncols {
+                continue;
+            }
+            let texel = xi.rem_euclid(TILE_PX as i64) as u8;
+            match runs.last_mut() {
+                Some(run) if run.tile == tile && run.start + run.texels.len() == px => {
+                    run.texels.push(texel);
+                }
+                _ => runs.push(ColumnRun {
+                    start: px,
+                    tile,
+                    texels: vec![texel],
+                }),
+            }
+        }
+        runs
+    }
+
+    /// Copy global texel row `yi` into `line`, one output line of zeroed
+    /// RGBA. Nodata markers and rows outside the cover (≤1px past an edge)
+    /// leave it transparent.
+    fn copy_line(&self, runs: &[ColumnRun], yi: i64, line: &mut [u8]) {
+        let row = yi.div_euclid(TILE_PX as i64).wrapping_sub(self.row0) as usize;
+        if row >= self.nrows {
+            return;
+        }
+        const TEXELS: usize = TILE_PX as usize;
+        let first = yi.rem_euclid(TILE_PX as i64) as usize * TEXELS;
+        let (line, _) = line.as_chunks_mut::<4>();
+        for run in runs {
+            let Some(rgba) = &self.tiles[row * self.ncols + run.tile] else {
+                continue;
+            };
+            // A fixed-size row: a byte's index into it needs no bounds check.
+            let Some(texels) = rgba.as_chunks::<4>().0[first..].first_chunk::<TEXELS>() else {
+                continue;
+            };
+            let out = &mut line[run.start..run.start + run.texels.len()];
+            for (pixel, &texel) in out.iter_mut().zip(&run.texels) {
+                *pixel = texels[texel as usize];
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1115,20 +1141,76 @@ mod tests {
         }
     }
 
+    /// The texel at global coordinates `(gx, gy)`, looked up on its own: what
+    /// the line-wise assembly must give that pixel.
+    fn sample_nearest(tiles: &Mosaic, gx: f64, gy: f64) -> [u8; 4] {
+        let (xi, yi) = (gx.floor() as i64, gy.floor() as i64);
+        let c = xi.div_euclid(TILE_PX as i64) - tiles.col0;
+        let r = yi.div_euclid(TILE_PX as i64) - tiles.row0;
+        if c < 0 || c >= tiles.ncols as i64 || r < 0 || r >= tiles.nrows as i64 {
+            return [0; 4];
+        }
+        let Some(rgba) = &tiles.tiles[r as usize * tiles.ncols + c as usize] else {
+            return [0; 4];
+        };
+        let (lx, ly) = (
+            xi.rem_euclid(TILE_PX as i64) as usize,
+            yi.rem_euclid(TILE_PX as i64) as usize,
+        );
+        rgba.as_chunks::<4>().0[ly * TILE_PX as usize + lx]
+    }
+
+    /// One output line of the assembly, the pixels at `gxs` on row `gy`.
+    fn assembled(tiles: &Mosaic, gxs: &[f64], gy: f64) -> Vec<[u8; 4]> {
+        let cols: Vec<i64> = gxs.iter().map(|gx| gx.floor() as i64).collect();
+        let mut line = vec![0u8; cols.len() * 4];
+        tiles.copy_line(&tiles.column_runs(&cols), gy.floor() as i64, &mut line);
+        line.as_chunks::<4>().0.to_vec()
+    }
+
     #[test]
-    fn sample_nearest_picks_containing_texel() {
+    fn a_line_holds_every_pixels_own_texel() {
+        // 3×2 tiles at negative indices, one a nodata marker, every texel
+        // of the others distinct.
+        let tile = |seed: u32| -> Option<Arc<[u8]>> {
+            let texels: Vec<u8> = (0..TILE_PX * TILE_PX)
+                .flat_map(|i| (i + seed * TILE_PX * TILE_PX + 1).to_le_bytes())
+                .collect();
+            Some(Arc::from(texels))
+        };
+        let mosaic = Mosaic {
+            col0: -2,
+            row0: -1,
+            ncols: 3,
+            nrows: 2,
+            tiles: vec![tile(0), tile(1), tile(2), tile(3), None, tile(4)],
+        };
+        // From before the cover to past it on both axes: a texel per pixel,
+        // the widest step of a ladder level (√2), and an upscale.
+        for step in [1.0, std::f64::consts::SQRT_2, 0.37] {
+            let count = (800.0 / step) as usize;
+            let gxs: Vec<f64> = (0..count).map(|i| -515.3 + i as f64 * step).collect();
+            for gy in (0..530).map(|i| -258.6 + i as f64) {
+                let want: Vec<[u8; 4]> = gxs
+                    .iter()
+                    .map(|&gx| sample_nearest(&mosaic, gx, gy))
+                    .collect();
+                assert_eq!(assembled(&mosaic, &gxs, gy), want, "step {step}, gy {gy}");
+            }
+        }
+    }
+
+    #[test]
+    fn assembly_picks_containing_texel() {
         let a = [37u8, 211, 99, 255];
         let b = [10u8, 20, 30, 128];
         let m = two_color_tile(a, b, [0, 0, 0, 0]);
         // gx in [0,1) → texel 0; gx in [1,2) → texel 1. y stays in row 0.
-        assert_eq!(sample_nearest(&m, 0.5, 0.5), a);
-        assert_eq!(sample_nearest(&m, 0.99, 0.5), a);
-        assert_eq!(sample_nearest(&m, 1.0, 0.5), b);
-        assert_eq!(sample_nearest(&m, 1.5, 0.5), b);
+        assert_eq!(assembled(&m, &[0.5, 0.99, 1.0, 1.5], 0.5), [a, a, b, b]);
     }
 
     #[test]
-    fn sample_nearest_never_blends_across_a_boundary() {
+    fn assembly_never_blends_across_a_boundary() {
         // Regression for the PNG8 bloat: assembling across a colour boundary
         // must return one of the two source colours, NEVER a fabricated blend.
         // (Bilinear assembly produced ~22k shades from a ≤256-colour palette,
@@ -1138,7 +1220,7 @@ mod tests {
         let m = two_color_tile(a, b, [0, 0, 0, 0]);
         for i in 0..=100 {
             let gx = i as f64 / 100.0 * 2.0; // sweep 0..2 across the boundary
-            let s = sample_nearest(&m, gx, 0.5);
+            let s = assembled(&m, &[gx], 0.5)[0];
             assert!(
                 s == a || s == b || s == [0, 0, 0, 0],
                 "nearest must not blend: got {s:?} at gx={gx}"
@@ -1147,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_nearest_transparent_outside_tiles() {
+    fn assembly_is_transparent_outside_tiles() {
         // Fully-transparent region (the common radar case) → [0, 0, 0, 0].
         let empty = Mosaic {
             col0: 0,
@@ -1156,7 +1238,7 @@ mod tests {
             nrows: 1,
             tiles: vec![None],
         };
-        assert_eq!(sample_nearest(&empty, 100.3, 50.7), [0, 0, 0, 0]);
+        assert_eq!(assembled(&empty, &[100.3, 300.0], 50.7), [[0; 4]; 2]);
     }
 
     #[test]

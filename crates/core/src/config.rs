@@ -5,6 +5,7 @@ use serde::Deserialize;
 mod cache_size;
 mod period;
 mod station_grid;
+mod where_clause;
 pub use cache_size::{resolve as resolve_cache_size, CacheSize};
 pub use period::{PeriodConfig, RainRateConfig};
 pub use station_grid::{
@@ -4229,7 +4230,8 @@ pub struct PostgisStationsConfig {
     pub geom_col: String,
     #[serde(default)]
     pub property_cols: Vec<String>,
-    /// Config-time-constant WHERE fragment. Not re-parsed from requests.
+    /// Config-time-constant filter on the stations table, in the small
+    /// grammar `validate_stations_where_clause` accepts. Never from requests.
     #[serde(default, rename = "where")]
     pub where_clause: Option<String>,
 }
@@ -4800,59 +4802,17 @@ fn validate_observations_events(
     Ok(())
 }
 
-/// Reject obviously-dangerous `stations.where_clause` contents before the
-/// engine inlines the string into SQL. Not a cryptographic guarantee —
-/// an operator with config-file write access can always break things —
-/// but blocks the common footgun of a typo (semicolons, comments, DML
-/// verbs) turning into a destructive query. Anything richer than a
-/// simple `col = value AND col < value` filter should live in a SQL
-/// `VIEW`, which is the documented exit strategy.
+/// Accept a `stations.where` filter only in the grammar of
+/// [`where_clause`]: the engine inlines it into its SQL. Anything richer
+/// belongs in a SQL `VIEW`, the documented exit strategy.
 fn validate_stations_where_clause(id: &str, w: &str) -> Result<(), crate::error::DataServerError> {
-    use crate::error::DataServerError::Config;
-
-    const MAX_LEN: usize = 512;
-    if w.len() > MAX_LEN {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause exceeds {MAX_LEN}-byte cap"
-        )));
-    }
-    if w.contains(';') {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause must not contain ';' (statement chaining)"
-        )));
-    }
-    if w.contains("--") || w.contains("/*") || w.contains("*/") {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause must not contain SQL comment markers"
-        )));
-    }
-    // Whole-word check for write/DDL verbs. Case-insensitive; we collapse
-    // all whitespace to single spaces first so that tab/newline-separated
-    // verbs (`active\nunion\nselect 1`) are caught the same as space-
-    // separated ones. Postgres treats any whitespace as a token separator,
-    // so the check must match.
-    let lower = w.to_ascii_lowercase();
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let padded = format!(" {normalized} ");
-    for verb in [
-        // DML / DDL
-        "drop", "delete", "update", "insert", "truncate", "alter", "create", "grant", "revoke",
-        "copy",
-        // Data-exfil / dynamic-execution vectors flagged in PR review:
-        // UNION SELECT is the common SQLi exfil pattern; EXECUTE runs
-        // dynamic SQL; CALL / PERFORM invoke stored functions; SELECT /
-        // FROM catch correlated subqueries like
-        // `territory = (SELECT x FROM y)`.
-        "union", "execute", "call", "perform", "select", "from",
-    ] {
-        let needle = format!(" {verb} ");
-        if padded.contains(&needle) {
-            return Err(Config(format!(
-                "Collection '{id}': stations.where_clause must not contain '{verb}' — put filter logic in a SQL VIEW instead"
-            )));
-        }
-    }
-    Ok(())
+    where_clause::check(w).map_err(|e| {
+        crate::error::DataServerError::Config(format!(
+            "Collection '{id}': stations.where {e}. It takes `column OP literal`, \
+             `column IN (literal, ...)` and `column IS [NOT] NULL`, joined by AND, OR and \
+             parentheses; for any other filter, point stations.table at a SQL VIEW"
+        ))
+    })
 }
 
 fn is_valid_env_var_name(s: &str) -> bool {

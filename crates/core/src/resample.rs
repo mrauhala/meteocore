@@ -1295,6 +1295,69 @@ impl ProjectionGrid {
         }
     }
 
+    /// [`Self::sample`] of the output pixels `first_ox..first_ox + out.len()`
+    /// of row `oy`, into `out`: the same positions, bit for bit, for the cost
+    /// of one cell lookup per cell crossed rather than one per pixel. A
+    /// render walks its output through this, row by row.
+    pub fn sample_row(&self, oy: u32, first_ox: u32, out: &mut [(f64, f64)]) {
+        /// Corners below this interpolate without overflow, so a cell of
+        /// such corners has a finite position at every pixel.
+        const INTERPOLABLE: f64 = 1e300;
+        // Grid-cell units, as in `sample`. Truncating is its floor: a
+        // position is never negative.
+        let position = |ox: u32| (f64::from(ox) + 0.5) / self.cell_w;
+        let cell_of = |ox: u32| (position(ox) as usize).min(self.cells_x - 1);
+        let gy = (f64::from(oy) + 0.5) / self.cell_h;
+        let cy = (gy as usize).min(self.cells_y - 1);
+        let ty = gy - cy as f64;
+
+        let last = first_ox + out.len() as u32;
+        let mut ox = first_ox;
+        let mut rest = out;
+        while ox < last {
+            let cx = cell_of(ox);
+            // The first pixel past this cell, estimated from its width and
+            // then moved to where `cell_of` puts it.
+            let mut end = if cx + 1 == self.cells_x {
+                last
+            } else {
+                (((cx + 1) as f64 * self.cell_w) as u32).clamp(ox + 1, last)
+            };
+            while end > ox + 1 && cell_of(end - 1) != cx {
+                end -= 1;
+            }
+            while end < last && cell_of(end) == cx {
+                end += 1;
+            }
+            let (run, after) = rest.split_at_mut((end - ox) as usize);
+            rest = after;
+
+            let refined = self
+                .local
+                .get(cy * self.cells_x + cx)
+                .is_some_and(|&quad| quad != NO_QUAD);
+            let [c00, c10, c01, c11] = unwrap_cols(self.corners(cx, cy), self.col_period);
+            let interpolable = [c00, c10, c01, c11]
+                .iter()
+                .all(|(col, row)| col.abs() < INTERPOLABLE && row.abs() < INTERPOLABLE);
+            if interpolable && !refined {
+                for (ox, slot) in (ox..end).zip(run) {
+                    let tx = position(ox) - cx as f64;
+                    *slot = (
+                        bilerp(c00.0, c10.0, c01.0, c11.0, tx, ty),
+                        bilerp(c00.1, c10.1, c01.1, c11.1, tx, ty),
+                    );
+                }
+            } else {
+                // Split near a pole, or on the mapping's domain edge.
+                for (ox, slot) in (ox..end).zip(run) {
+                    *slot = self.sample(ox, oy);
+                }
+            }
+            ox = end;
+        }
+    }
+
     /// [`Self::sample`] at fractional position `(tx, ty)` within a locally
     /// refined cell, from the leaf of its quadtree `quad` that holds it. A
     /// child's position is its parent's doubled less a whole one, exact in
@@ -1614,6 +1677,81 @@ mod tests {
         let gt = tm35fin_transform();
         let err = max_grid_error(&gt, 24, 18, |fx| -10.0 + fx * 70.0, |fy| 78.0 - fy * 40.0);
         assert!(err < 0.5, "small-output grid error {err} px exceeds budget");
+    }
+
+    /// [`ProjectionGrid::sample_row`] is [`ProjectionGrid::sample`] of each
+    /// pixel, to the bit, NaN included, wherever the row starts and ends.
+    fn assert_rows_match_pixels(name: &str, grid: &ProjectionGrid, width: u32, height: u32) {
+        let bits = |(c, r): (f64, f64)| (c.to_bits(), r.to_bits());
+        for (first, len) in [(0, width), (width / 3, width / 2), (width - 1, 1), (5, 0)] {
+            let mut row = vec![(0.0, 0.0); len as usize];
+            for oy in 0..height {
+                grid.sample_row(oy, first, &mut row);
+                for (ox, &got) in (first..).zip(&row) {
+                    let want = grid.sample(ox, oy);
+                    assert_eq!(bits(got), bits(want), "{name}: pixel ({ox}, {oy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_holds_every_pixels_own_sample() {
+        // Projected sources, at sizes that do and do not divide into cells.
+        for (name, gt) in [
+            ("tm35fin", tm35fin_transform()),
+            ("wgs84", wgs84_transform()),
+            ("stereographic", stereographic_transform()),
+        ] {
+            for (width, height) in [(256, 256), (333, 101), (7, 3)] {
+                let grid = ProjectionGrid::build(
+                    width,
+                    height,
+                    gt.width,
+                    gt.height,
+                    |fx| 18.0 + 16.0 * fx,
+                    |fy| 71.0 - 12.0 * fy,
+                    |lon, lat| gt.world_to_pixel_f64(lon, lat),
+                );
+                assert_rows_match_pixels(name, &grid, width, height);
+            }
+        }
+
+        // A mapping defined on part of the image: boundary sub-grids.
+        let disk = ProjectionGrid::build_2d(
+            200,
+            180,
+            400,
+            400,
+            |fx, fy| (fx, fy),
+            |x, y| {
+                let inside = (x - 0.5).hypot(y - 0.5) < 0.41;
+                if inside {
+                    (x * 400.0, y * 400.0)
+                } else {
+                    (f64::NAN, f64::NAN)
+                }
+            },
+        );
+        assert!(!disk.boundary.is_empty());
+        assert_rows_match_pixels("disk", &disk, 200, 180);
+
+        // A global source over the pole: unwrapped columns and cells split
+        // locally.
+        let polar = ProjectionGrid::build_2d_periodic(
+            256,
+            256,
+            1440,
+            721,
+            Some(1440.0),
+            |fx, fy| {
+                let (x, y) = (fx - 0.47, fy - 0.53);
+                (y.atan2(x).to_degrees(), 90.0 - 40.0 * x.hypot(y))
+            },
+            |lon, lat| ((lon + 180.0) * 4.0, (90.0 - lat) * 4.0),
+        );
+        assert!(polar.local.iter().any(|&quad| quad != NO_QUAD));
+        assert_rows_match_pixels("polar", &polar, 256, 256);
     }
 
     #[test]

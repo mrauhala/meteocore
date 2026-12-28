@@ -487,21 +487,21 @@ pub struct ObjectScores {
 impl ObjectScores {
     pub fn pod(&self) -> Option<f64> {
         let den = self.hits + self.misses;
-        (den > 0).then(|| self.hits as f64 / den as f64)
+        (den > 0).then_some(self.hits as f64 / den as f64)
     }
 
     pub fn far(&self) -> Option<f64> {
         let den = self.hits + self.false_alarms;
-        (den > 0).then(|| self.false_alarms as f64 / den as f64)
+        (den > 0).then_some(self.false_alarms as f64 / den as f64)
     }
 
     pub fn csi(&self) -> Option<f64> {
         let den = self.hits + self.misses + self.false_alarms;
-        (den > 0).then(|| self.hits as f64 / den as f64)
+        (den > 0).then_some(self.hits as f64 / den as f64)
     }
 
     pub fn mean_centroid_error(&self) -> Option<f64> {
-        (self.hits > 0).then(|| self.centroid_error / self.hits as f64)
+        (self.hits > 0).then_some(self.centroid_error / self.hits as f64)
     }
 
     pub fn merge(&mut self, other: &ObjectScores) {
