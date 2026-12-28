@@ -57,6 +57,10 @@ injection risk.**
   that takes a layer name calls it; never re-parse the name, or a name
   GetMap refuses gets a legend or value (the style lookup falls back to
   the collection's styles for any `collection/…`).
+  An engine that lists no parameters takes any `/name`; `served_layer` drops
+  it, so an unlisted name mints no cache entries and no failing value query
+  (#1479). It keeps the name while the engine has no extent or parameter: a
+  catalog that is still empty may list parameters by the time it renders.
 - A `LAYERS` list is checked name by name before `LAYER_LIMIT` (5)
   refuses more: `resolve_map_layer` runs on every distinct `(layer, style)`
   pair (`GetMapParams::layers`), once, in list order, so an undefined one is
