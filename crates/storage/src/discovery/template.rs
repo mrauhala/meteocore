@@ -47,6 +47,12 @@
 //! that finds a file changed calls [`TemplateProber::recheck`] to have it
 //! re-HEADed on the next poll.
 //!
+//! # Across a restart
+//!
+//! A prober starts knowing nothing. A caller that kept its files' versions
+//! gives them back with [`TemplateProber::restore`]: they are listed at once
+//! and checked by the first poll as a due recheck checks them.
+//!
 //! # The per-poll cap
 //!
 //! One poll makes at most [`TemplateSpec::max_heads_per_poll`] HEADs, in
@@ -62,7 +68,7 @@
 //! THREDDS catalog answers for a whole directory in one GET
 //! ([`super::CatalogProber`], #1170).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use chrono::format::{Item, StrftimeItems};
@@ -205,6 +211,20 @@ pub struct ProbedFile {
     /// The full object key.
     pub key: String,
     pub version: ObjectVersion,
+}
+
+/// A file a prober listed before a restart, to start the new prober from
+/// ([`TemplateProber::restore`], [`super::CatalogProber::restore`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredFile {
+    /// The full object key, as [`ProbedFile::key`].
+    pub key: String,
+    /// The version it was listed with, as [`ProbedFile::version`].
+    pub version: ObjectVersion,
+    /// The version its THREDDS catalog stated, where that is not `version`:
+    /// a [`super::CatalogProber`]'s files read by range
+    /// ([`super::CatalogProber::listed_versions`]).
+    pub listed: Option<ObjectVersion>,
 }
 
 /// What one [`TemplateProber::poll`] (or [`super::CatalogProber::poll`])
@@ -366,6 +386,67 @@ impl TemplateProber {
             .collect()
     }
 
+    /// Start from the files a prober of the same source listed before a
+    /// restart: each whose key this prober renders for a slot in the window
+    /// at `now` is settled and its slot published, so [`Self::files`] lists
+    /// it before any request. Returns those, newest slot first, each slot's
+    /// in lead order; the rest are dropped. Call it before the first poll.
+    ///
+    /// The first poll checks them as it checks a published slot that is due:
+    /// each slot's sentinel and the leads not restored, then every file of a
+    /// slot whose sentinel changed. A check that fails leaves its file
+    /// listed, as ever, and the next poll asks again.
+    pub fn restore(&mut self, files: Vec<RestoredFile>, now: DateTime<Utc>) -> Vec<ProbedFile> {
+        self.restore_as(files, false, now)
+    }
+
+    /// [`Self::restore`], with every file checked by the first poll when
+    /// `recheck`: for a caller whose answers cost no request per file.
+    pub(super) fn restore_as(
+        &mut self,
+        files: Vec<RestoredFile>,
+        recheck: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<ProbedFile> {
+        let mut held: HashMap<String, ObjectVersion> = files
+            .into_iter()
+            .map(|file| (file.key, file.version))
+            .collect();
+        let mut restored = Vec::new();
+        for time in self.slot_times(now) {
+            for &lead in &self.leads {
+                if held.is_empty() {
+                    break;
+                }
+                let key = self.key(time, lead);
+                if let Some(version) = held.remove(&key) {
+                    restored.push(ProbedFile {
+                        time,
+                        lead,
+                        key,
+                        version,
+                    });
+                }
+            }
+        }
+        for file in &restored {
+            let slot = self.slots.entry(file.time).or_default();
+            slot.published = true;
+            let version = file.version.clone();
+            slot.files
+                .insert(file.lead, FileState::Settled { version, recheck });
+        }
+        restored
+    }
+
+    /// Whether a slot whose sentinel has been seen is not published yet:
+    /// another poll may find its other leads settled.
+    pub fn has_pending_slot(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| !slot.published && slot.is_seen(self.leads[0]))
+    }
+
     /// HEAD the settled file `key` again on the next poll, ahead of
     /// discovery: a reader found that the key no longer names the version
     /// it was listed with (#1067 decision 7), as a conditional read
@@ -464,6 +545,7 @@ impl TemplateProber {
         let mut plan = self.plan(now);
         report.deferred = plan.len().saturating_sub(self.spec.max_heads_per_poll);
         let cut = plan.split_off(plan.len() - report.deferred);
+        let mut failed = BTreeSet::new();
         if !plan.is_empty() {
             let paths: Vec<ObjectPath> = plan
                 .iter()
@@ -482,6 +564,7 @@ impl TemplateProber {
             let mut failures = BTreeMap::<String, (usize, String)>::new();
             for (probe, answer) in plan.iter().zip(answers) {
                 if let Err(e) = &answer {
+                    failed.insert(probe.time);
                     let (count, _) = failures
                         .entry(e.to_string())
                         .or_insert_with(|| (0, probe.key.clone()));
@@ -501,7 +584,10 @@ impl TemplateProber {
                 }
             }
         }
-        // A due slot counts as rechecked once none of its HEADs were cut.
+        // A due slot counts as rechecked once none of its HEADs were cut; a
+        // restored one ([`Self::restore`]), never checked yet, once they
+        // were all answered too: until then nothing says its files are
+        // still what they were.
         let unchecked: BTreeSet<DateTime<Utc>> = cut
             .iter()
             .filter(|probe| probe.why == Why::Due)
@@ -510,6 +596,9 @@ impl TemplateProber {
         for probe in plan.iter().filter(|probe| probe.why == Why::Due) {
             if !unchecked.contains(&probe.time) {
                 if let Some(slot) = self.slots.get_mut(&probe.time) {
+                    if slot.checked.is_none() && failed.contains(&probe.time) {
+                        continue;
+                    }
                     slot.checked = Some(now);
                 }
             }
@@ -945,6 +1034,56 @@ mod tests {
         let meta = Arc::new(MetaStore::default());
         let store = DataStore::new(meta.clone());
         (meta, store, TemplateProber::new(spec).unwrap())
+    }
+
+    /// Files given back to a new prober are listed before any request; a
+    /// first poll the server refuses leaves them listed, and one it answers
+    /// costs the sentinel and the lead not restored. Keys outside the
+    /// window, or none of the template's, are dropped.
+    #[test]
+    fn restored_files_are_listed_and_checked_by_the_first_poll() {
+        let (meta, store, mut prober) = setup(meps_spec(3));
+        let now = at("2026-10-17T09:30:00Z");
+        upload(&meta, RUN_06, 0..3, 100, "2026-10-17T08:00:00Z");
+        prober.poll(&store, now).unwrap();
+        prober.poll(&store, now).unwrap();
+        let files = prober.files();
+        assert_eq!(files.len(), 3);
+        let kept = |file: &ProbedFile| RestoredFile {
+            key: file.key.clone(),
+            version: file.version.clone(),
+            listed: None,
+        };
+        let mut given: Vec<RestoredFile> = files[..2].iter().map(kept).collect();
+        for key in [
+            meps_key("2026-10-16T06:00:00Z", 0),
+            "other/file.nc".to_string(),
+        ] {
+            given.push(RestoredFile {
+                key,
+                ..given[0].clone()
+            });
+        }
+
+        let mut again = TemplateProber::new(meps_spec(3)).unwrap();
+        assert_eq!(again.restore(given, now), files[..2]);
+        assert_eq!(again.files(), files[..2]);
+        assert!(!again.has_pending_slot());
+        let refused = again
+            .poll_with(now, |keys| {
+                Ok(keys
+                    .iter()
+                    .map(|_| Err(DataServerError::Storage("429".into())))
+                    .collect())
+            })
+            .unwrap();
+        assert!(refused.withdrawn.is_empty());
+        assert_eq!(again.files(), files[..2], "a refused poll drops nothing");
+        let report = again.poll(&store, now).unwrap();
+        // 06Z's sentinel and lead 02, and 09Z's sentinel.
+        assert_eq!(report.heads, 3);
+        assert!(report.withdrawn.is_empty());
+        assert_eq!(again.files(), files);
     }
 
     /// Put `leads` of `run` in the store, `size` bytes, modified at `modified`.

@@ -16,7 +16,13 @@ chrono = { version = "0.4", features = ["serde"] }
 hdf5-reader = { version = "0.10.1", default-features = false }
 # The arrays netcdf-reader returns, moved into plain vectors (source.rs).
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
+# The state snapshot's gzip (catalog_state.rs); in the tree through ds-wis2.
+flate2 = "1"
 netcdf-reader = { version = "0.10.1", default-features = false, features = ["netcdf4"] }
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: a grid read back from the state snapshot must equal the
+# one its files state, to the bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 # The I/O runtime remote reads run on, and `block_in_place` around a field
 # read's fill and wait (io.rs, field.rs).

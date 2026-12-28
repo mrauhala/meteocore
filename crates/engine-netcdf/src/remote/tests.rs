@@ -22,6 +22,8 @@ use super::*;
 use crate::test_server::{gets, thredds_catalog, Request, TestServer};
 use crate::NetcdfEngine;
 
+mod restart;
+
 const TUNING: Tuning = Tuning {
     block: 1024,
     first_read: 16 * 1024,
@@ -141,7 +143,7 @@ fn config(server: &TestServer, extra: &str) -> NetcdfConfig {
 }
 
 fn engine(server: &TestServer, extra: &str) -> NetcdfEngine {
-    NetcdfEngine::with_tuning("remote", &config(server, extra), TUNING).unwrap()
+    NetcdfEngine::build("remote", &config(server, extra), TUNING, None).unwrap()
 }
 
 /// The same files read locally.
@@ -1070,7 +1072,7 @@ fn pl_engine(server: &TestServer) -> NetcdfEngine {
         hours.join(", ")
     ))
     .unwrap();
-    NetcdfEngine::with_tuning("remote-pl", &config, PL_TUNING).unwrap()
+    NetcdfEngine::build("remote-pl", &config, PL_TUNING, None).unwrap()
 }
 
 /// [`render`] of `air_temperature_pl` at level `z` under a deadline `ms`

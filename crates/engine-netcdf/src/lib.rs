@@ -22,6 +22,7 @@
 //! ([`catalog::PerStep`], #1165).
 
 mod catalog;
+mod catalog_state;
 mod dap;
 pub mod decode_budget;
 mod discover;
@@ -55,8 +56,8 @@ use ds_core::resample::OutputMap;
 use ds_core::units::DisplayConversion;
 use ds_poll::{FirstTick, Shutdown};
 use ds_storage::discovery::{
-    CatalogProber, FileService, FilenameMatcher, ProbeReport, ProbedFile, Schedule, Settling,
-    TemplateProber, TemplateSpec, TimeWindow,
+    CatalogProber, FileService, FilenameMatcher, ProbeReport, ProbedFile, RestoredFile, Schedule,
+    Settling, TemplateProber, TemplateSpec, TimeWindow,
 };
 use ds_storage::DataStore;
 use netcdf_reader::DynStorage;
@@ -101,6 +102,11 @@ const INITIAL_SCAN_BUDGET: Duration = Duration::from_secs(15);
 /// their other leads, which settle at once when old enough.
 const INITIAL_PROBE_ROUNDS: usize = 3;
 
+/// Prober rounds of the first poll that answers after a restore, which made
+/// no first scan: a run published while the server was down needs two, as
+/// in a first scan ([`INITIAL_PROBE_ROUNDS`]).
+const RESTORED_PROBE_ROUNDS: usize = 2;
+
 pub struct NetcdfEngine {
     collection_id: Arc<str>,
     source: Source,
@@ -127,6 +133,10 @@ pub struct NetcdfEngine {
     /// The least elastic memory leaves the chunk cache of the collection's
     /// default field (#1314).
     chunk_keep: ds_cache::plan::DemandSlot,
+    /// The state snapshot's key in the server's state store and its write
+    /// policy ([`catalog_state`]); `None` without `[server] state_dir`, and
+    /// for a local directory.
+    snapshot: Option<Mutex<catalog_state::Snapshot>>,
     shutdown: Shutdown,
 }
 
@@ -155,6 +165,9 @@ struct Remote {
     heads: AtomicU64,
     /// THREDDS catalogs this source's discovery has read.
     catalogs: AtomicU64,
+    /// The catalogs' version of each file read by range, as of the last
+    /// poll, for the state snapshot ([`RestoredFile::listed`]).
+    listed: Mutex<HashMap<String, Identity>>,
 }
 
 /// How a remote source's files are found: both name them by template and
@@ -199,6 +212,30 @@ impl Finder {
         match self {
             Finder::Template(prober) => prober.recheck(key),
             Finder::Catalog { prober, .. } => prober.recheck(key),
+        }
+    }
+
+    /// Start from the files listed before a restart; returns those listed
+    /// now.
+    fn restore(&mut self, files: Vec<RestoredFile>, now: DateTime<Utc>) -> Vec<ProbedFile> {
+        match self {
+            Finder::Template(prober) => prober.restore(files, now),
+            Finder::Catalog { prober, .. } => prober.restore(files, now),
+        }
+    }
+
+    /// [`CatalogProber::listed_versions`]; none for a template prober.
+    fn listed_versions(&self) -> HashMap<String, Identity> {
+        match self {
+            Finder::Template(_) => HashMap::new(),
+            Finder::Catalog { prober, .. } => prober.listed_versions(),
+        }
+    }
+
+    fn has_pending_slot(&self) -> bool {
+        match self {
+            Finder::Template(prober) => prober.has_pending_slot(),
+            Finder::Catalog { prober, .. } => prober.has_pending_slot(),
         }
     }
 
@@ -288,6 +325,8 @@ struct PollState {
     warned_mixed: bool,
     /// Fields prewarmed: (file ingest, variable index, time index).
     prewarmed: HashSet<(u64, usize, u32)>,
+    /// Restored from the state snapshot, and no poll has answered since.
+    restored: bool,
 }
 
 /// A listed file as the poll last left it.
@@ -354,14 +393,28 @@ impl NetcdfEngine {
     /// ([`INITIAL_SCAN_BUDGET`]) to its newest run and the poll loop opens
     /// the rest. A failed scan logs a WARN and the poll retries it.
     pub fn new(collection_id: &str, config: &NetcdfConfig) -> Result<Self, DataServerError> {
-        Self::with_tuning(collection_id, config, Tuning::DEFAULT)
+        Self::new_with_state(collection_id, config, None)
     }
 
-    /// [`Self::new`] with a remote source's read sizes.
-    fn with_tuning(
+    /// [`Self::new`], a remote source keeping its discovered files in
+    /// `state`, the server's state store, across restarts
+    /// ([`catalog_state`]). With a usable snapshot there, the engine serves
+    /// its files at once and makes no first scan: the poll loop's first
+    /// tick, at once, checks them. A local directory ignores the store.
+    pub fn new_with_state(
+        collection_id: &str,
+        config: &NetcdfConfig,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
+    ) -> Result<Self, DataServerError> {
+        Self::build(collection_id, config, Tuning::DEFAULT, state)
+    }
+
+    /// [`Self::new_with_state`] with a remote source's read sizes.
+    fn build(
         collection_id: &str,
         config: &NetcdfConfig,
         tuning: Tuning,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
     ) -> Result<Self, DataServerError> {
         ds_core::config::validate_netcdf(collection_id, config)?;
         let data_path = config.data_path.as_deref().unwrap_or_default();
@@ -387,7 +440,7 @@ impl NetcdfEngine {
         // Nonzero and new on every start, so a browser's cached explicit-time
         // images revalidate after a restart that may have replaced files.
         let content_version = chrono::Utc::now().timestamp().max(1) as u64;
-        let engine = Self {
+        let mut engine = Self {
             collection_id: collection_id.into(),
             source,
             variables: config.variables.clone(),
@@ -404,6 +457,7 @@ impl NetcdfEngine {
                 content_version,
                 warned_mixed: false,
                 prewarmed: HashSet::new(),
+                restored: false,
             }),
             decodes: Arc::new(AtomicU64::new(0)),
             open_file_bytes: AtomicU64::new(0),
@@ -418,8 +472,17 @@ impl NetcdfEngine {
                 ds_cache::plan::Scope::Engine("netcdf"),
                 collection_id,
             ),
+            snapshot: None,
             shutdown: Shutdown::new(),
         };
+        if let (Some(store), Source::Remote(remote)) = (state, &engine.source) {
+            let (snapshot, restored) =
+                engine.restore_state(store, remote, catalog_state::SourceRepr::of(config));
+            engine.snapshot = Some(Mutex::new(snapshot));
+            if restored {
+                return Ok(engine);
+            }
+        }
         if let Err(e) = engine.initial_scan() {
             tracing::warn!(
                 "Collection '{collection_id}': initial NetCDF scan failed (will retry on poll): {e}"
@@ -498,6 +561,7 @@ impl NetcdfEngine {
             prewarm: config.prewarm_variables.clone(),
             heads: AtomicU64::new(0),
             catalogs: AtomicU64::new(0),
+            listed: Mutex::default(),
         })
     }
 
@@ -514,12 +578,19 @@ impl NetcdfEngine {
         let mut ticker = self.shutdown.ticker(self.poll_interval, first);
         while ticker.tick().await {
             self.poll_once();
+            // The state snapshot, on this runtime, rate-limited by its
+            // write policy.
+            self.write_state(false);
         }
         tracing::info!("[{}] netcdf poll loop shutting down", self.collection_id);
     }
 
+    /// Signal the poll loop to stop and, for a remote source with a state
+    /// store, flush the state snapshot ([`catalog_state`]). It writes the
+    /// catalog last published and never waits for a scan in progress.
     pub fn shutdown(&self) {
         self.shutdown.shutdown();
+        self.write_state(true);
     }
 
     pub fn collection_id(&self) -> &str {
@@ -759,6 +830,18 @@ impl NetcdfEngine {
                     Listed {
                         path: path.clone(),
                         identity: identity.clone(),
+                        ingest: None,
+                    },
+                )),
+                // Restored from the state snapshot, and listed again at the
+                // same version: opened whole, serving meanwhile.
+                Some(Known::Open(file)) if file.reader.awaits_open() => closed.push((
+                    file.run,
+                    file.times.iter().max().copied().unwrap_or_default(),
+                    Listed {
+                        path: path.clone(),
+                        identity: file.identity.clone(),
+                        ingest: Some(file.id),
                     },
                 )),
                 _ => {}
@@ -778,7 +861,8 @@ impl NetcdfEngine {
         deferred += self.open_files(reopen, &mut state, limits, &tally);
         self.log_scan(&tally, deferred, past(limits));
 
-        let catalog = self.build_catalog(&mut state, &keep);
+        self.publish(&mut state, &keep);
+        let catalog = self.catalog.load();
         tracing::debug!(
             "[{}] poll: {} listed, {} runs, {} times",
             self.collection_id,
@@ -786,6 +870,13 @@ impl NetcdfEngine {
             catalog.runs.len(),
             catalog.info.times.len()
         );
+        Ok(())
+    }
+
+    /// Publish the catalog of the open files in `keep`, with what it asks
+    /// of the shared caches.
+    fn publish(&self, state: &mut PollState, keep: &HashSet<PathBuf>) {
+        let catalog = self.build_catalog(state, keep);
         let demand = field::field_demand(&catalog);
         match field::chunk_keep(&catalog) {
             Some(keep) => {
@@ -810,7 +901,6 @@ impl NetcdfEngine {
             })
             .sum();
         self.open_file_bytes.store(open, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Probe a remote source and list the published files of its newest
@@ -849,7 +939,11 @@ impl NetcdfEngine {
             }
         }
         let mut withdrawn = Vec::new();
-        for round in 0..rounds.max(1) {
+        let rounds = match state.restored {
+            true => rounds.max(RESTORED_PROBE_ROUNDS),
+            false => rounds.max(1),
+        };
+        for round in 0..rounds {
             if round > 0 && past(limits) {
                 break;
             }
@@ -877,16 +971,23 @@ impl NetcdfEngine {
             // Every request failing is the server unreachable: the catalog
             // stays as it was, and `/health` degrades if it lasts.
             if report.unreachable() {
+                // A later round after a restore: what the first found stands.
+                if round > 0 && state.restored {
+                    break;
+                }
                 return Err(format!(
                     "every one of {} requests to {} failed",
                     report.heads + report.catalogs,
                     remote.origin
                 ));
             }
-            if !prober.files().is_empty() || report.checked == 0 {
+            let more = state.restored && prober.has_pending_slot();
+            if (!prober.files().is_empty() && !more) || report.checked == 0 {
                 break;
             }
         }
+        state.restored = false;
+        *remote.listed.lock().unwrap_or_else(|e| e.into_inner()) = prober.listed_versions();
         let mut files = prober.files();
         files.sort_by_key(|file| (Reverse(file.time), file.lead));
         let open = |file: &ProbedFile| {
@@ -936,6 +1037,7 @@ impl NetcdfEngine {
             .map(|file| Listed {
                 path: PathBuf::from(file.key),
                 identity: file.version,
+                ingest: None,
             })
             .collect())
     }
@@ -1120,7 +1222,7 @@ impl NetcdfEngine {
     /// request's read uses. Touches no poll state, so files open in
     /// parallel.
     fn open_inspect(&self, file: &Listed, wanted: &Wanted) -> Opened {
-        let id = next_file_id();
+        let id = file.ingest.unwrap_or_else(next_file_id);
         let reader = match &self.source {
             Source::Local { .. } => match ingest::open(&file.path) {
                 Ok(reader) => reader,

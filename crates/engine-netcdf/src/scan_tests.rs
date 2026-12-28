@@ -146,6 +146,7 @@ fn a_closed_run_never_displaces_one_that_serves() {
     let older = fixture("meps_sfc_00_20261015T06Z.nc");
     let newer = fixture("meps_sfc_00_20261015T09Z.nc");
     let mut state = PollState {
+        restored: false,
         known: HashMap::from([
             (older.clone(), open("meps_sfc_00_20261015T06Z.nc", six)),
             (
