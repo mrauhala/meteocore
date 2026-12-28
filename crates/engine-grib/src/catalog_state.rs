@@ -141,6 +141,10 @@ pub(crate) struct SourceRepr {
     /// Azure sources, for any other source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     azure: Option<String>,
+    /// The fallback source, named alike (#1560): with one, an index's
+    /// version is its size only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback: Option<String>,
     index_format: String,
     index_suffix: String,
     data_suffix: String,
@@ -150,14 +154,24 @@ pub(crate) struct SourceRepr {
 impl SourceRepr {
     pub(crate) fn of(config: &GribConfig, format: IndexFormat) -> Self {
         let (index_suffix, data_suffix) = crate::suffixes(config);
+        let container = |azure: &ds_core::config::AzureSourceConfig| {
+            format!("{}/{}", azure.blob_endpoint(), azure.container)
+        };
         SourceRepr {
             data_path: config.data_path.clone(),
             endpoint: config.endpoint.clone(),
             bucket: config.bucket.clone(),
-            azure: config
-                .azure
-                .as_ref()
-                .map(|azure| format!("{}/{}", azure.blob_endpoint(), azure.container)),
+            azure: config.azure.as_ref().map(container),
+            fallback: config.fallback.as_ref().map(|fallback| {
+                match (&fallback.azure, &fallback.endpoint, &fallback.bucket) {
+                    (Some(azure), _, _) => container(azure),
+                    (None, endpoint, bucket) => format!(
+                        "{}/{}",
+                        endpoint.as_deref().unwrap_or_default(),
+                        bucket.as_deref().unwrap_or_default()
+                    ),
+                }
+            }),
             index_format: match format {
                 IndexFormat::EcmwfJson => "ecmwf-json",
                 IndexFormat::Wgrib2 => "wgrib2",

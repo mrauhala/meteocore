@@ -812,6 +812,8 @@ its own header, idle and response timeouts.
   in-flight request cannot re-create its series, and `prune_collection_series`
   also calls `ds_storage::forget_retryable_responses`. Each series follows the
   cumulative count (`inc_by(count - series.get())`) under the counter-state lock.
+  `storage_failovers_total{collection,store,fallback,reason}` (#1560) is fed and
+  pruned the same way, from `ds_storage::failovers`.
 - `process_start_time_seconds` comes from `admin::record_process_start`,
   the first call in `main`.
 - Churn families (#1308) come from `ChurnMetricSet`, a field of

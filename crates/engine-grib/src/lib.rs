@@ -723,16 +723,26 @@ impl GribEngine {
             // The run prefixes are expanded on every poll; reject a template
             // (or run hour) they cannot be expanded from now, not then.
             validate_run_prefix_pattern(&prefix_pattern, run_hours(config))?;
-            let store = remote_store(
+            let unbuilt = |e| {
+                DataServerError::Config(format!(
+                    "Collection '{collection_id}': failed to build store: {e}"
+                ))
+            };
+            let mut store = remote_store(
                 config.endpoint.as_deref(),
                 config.bucket.as_deref(),
                 config.azure.as_ref(),
             )
-            .map_err(|e| {
-                DataServerError::Config(format!(
-                    "Collection '{collection_id}': failed to build store: {e}"
-                ))
-            })?;
+            .map_err(unbuilt)?;
+            if let Some(fallback) = &config.fallback {
+                let fallback = remote_store(
+                    fallback.endpoint.as_deref(),
+                    fallback.bucket.as_deref(),
+                    fallback.azure.as_ref(),
+                )
+                .map_err(unbuilt)?;
+                store = store.with_fallback(fallback);
+            }
             (
                 store.for_collection(collection_id),
                 ScanMode::Remote { prefix_pattern },
@@ -979,7 +989,15 @@ impl GribEngine {
                                 continue;
                             }
                         }
-                        let version = (obj.size, obj.last_modified);
+                        // Two sources' copies have modification times of
+                        // their own: a listing from the other is no
+                        // rewritten index (#1560).
+                        let modified = if scan_store.has_fallback() {
+                            DateTime::UNIX_EPOCH
+                        } else {
+                            obj.last_modified
+                        };
+                        let version = (obj.size, modified);
                         if listed_with_hits.is_empty() {
                             versions.insert(loc.to_owned(), version);
                         }

@@ -203,6 +203,7 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `data_path` | – | Local directory, or `s3://` / `http(s)://` URL, holding data files and sidecars. Excludes `endpoint`/`bucket` and `[grib.azure]`. An `s3://` URL uses AWS credentials from the environment. |
 | `endpoint`, `bucket` | – | Remote store, both required. Requests are unsigned, so the bucket must allow anonymous reads. An AWS or CloudFerro endpoint is read as S3, any other as plain HTTP. |
 | `[grib.azure]` | – | Azure Blob container read with a SAS token, in place of `endpoint`/`bucket`; see below. |
+| `[grib.fallback]` | – | Second remote source of the same files, read while the first throttles or cannot be reached; see below. |
 | `prefix_pattern` | – | Required with `endpoint` or `[grib.azure]`: strftime date fields plus `{run}` (each run hour, two digits). `%H` and braces other than `{run}` are rejected. With `data_path`: optional literal sub-prefix. |
 | `run_hours` | `[0, 6, 12, 18]` | Hours substituted into `{run}`, each 0–23. |
 | `index_format` | `"ecmwf-json"` | `"ecmwf-json"` (JSON lines, `_offset`/`_length`) or `"wgrib2"` (colon-separated text). |
@@ -247,6 +248,36 @@ account = "ai4edataeuwest"
 container = "ecmwf"
 token_url = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
 ```
+
+`[grib.fallback]` names a second source for a remote collection, either
+`endpoint` and `bucket` or a `[grib.fallback.azure]` table with the fields
+above. It must hold byte-identical files under the same keys, since an index
+read from one source gives the byte ranges read from the other.
+
+```toml
+[collections.grib.fallback]
+endpoint = "https://s3.eu-central-1.amazonaws.com"
+bucket = "ecmwf-forecasts"
+```
+
+- Scans and reads use the first source. They use the fallback while the
+  first backs off from throttling, and for a read the first failed through
+  all its retries: throttled, no connection, timed out, a 5xx, or no valid
+  SAS token. A missing file does not switch.
+- After three failed attempts in a row the first source is down: reads skip
+  it for 30 s, then one read at a time tries it until it answers. If it
+  drops packets instead of refusing connections, the first few map requests
+  still run into their deadline.
+- Each source keeps its own request limit, back-off and metrics. The switch
+  is logged as a WARN and every operation the fallback served counts in
+  `storage_failovers_total{collection,store,fallback,reason}`, the reason
+  `throttled` or `unreachable`.
+- A mirror may get files later than the first source. While it does, steps
+  it lacks appear once either source lists them.
+- An index file rewritten in place is recognised by its size only.
+
+`collections.d/ecmwf-ifs-azure.toml.disabled` reads ECMWF's IFS forecast from
+Azure with AWS as the fallback.
 
 With `level_types`, the collection id names a source, and the server
 registers one view per enabled family once data for it is found:

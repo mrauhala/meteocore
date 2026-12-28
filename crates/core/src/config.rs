@@ -3789,6 +3789,31 @@ impl AzureSourceConfig {
     }
 }
 
+/// A second source of the files a remote GRIB source serves, under the same
+/// keys, `[grib.fallback]` (#1560): S3 `endpoint`+`bucket` or an Azure
+/// container. It is read while the first throttles or cannot be reached.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GribFallbackConfig {
+    /// S3-compatible endpoint URL.
+    pub endpoint: Option<String>,
+    /// S3 bucket name.
+    pub bucket: Option<String>,
+    /// Azure Blob container, `[grib.fallback.azure]`.
+    pub azure: Option<AzureSourceConfig>,
+}
+
+impl GribFallbackConfig {
+    /// Why this source cannot be read, if so.
+    fn check(&self) -> Result<(), String> {
+        match (&self.endpoint, &self.bucket, &self.azure) {
+            (Some(_), Some(_), None) => Ok(()),
+            (None, None, Some(azure)) => azure.check(),
+            _ => Err("requires either 'endpoint' and 'bucket' or [grib.fallback.azure]".into()),
+        }
+    }
+}
+
 /// Why `url`, the setting `key`, may not be sent or answer a secret: not
 /// https (http to a loopback address excepted), no host, or credentials, a
 /// query or a fragment in it. The message names the key only: a rejected
@@ -3852,6 +3877,10 @@ pub struct GribConfig {
     /// `endpoint`+`bucket`: the same keys below the same `prefix_pattern`.
     #[serde(default)]
     pub azure: Option<AzureSourceConfig>,
+    /// A second remote source of the same files (#1560), read while the
+    /// first, `endpoint`+`bucket` or `azure`, throttles or cannot be reached.
+    #[serde(default)]
+    pub fallback: Option<GribFallbackConfig>,
     /// Prefix pattern with strftime templates, e.g. "%Y%m%d/00z/ifs/0p25/oper/".
     /// Required for a remote (`endpoint`+`bucket`, `azure`) source. Optional for a
     /// local `data_path`, where it is used (if present) as a *literal*
@@ -3940,6 +3969,7 @@ impl GribConfig {
             endpoint: None,
             bucket: None,
             azure: None,
+            fallback: None,
             prefix_pattern: None,
             index_suffix: Some(index_suffix),
             data_suffix: Some(data_suffix),
@@ -5768,6 +5798,23 @@ impl ServerConfig {
                          'endpoint'+'bucket' (S3) or [grib.azure]"
                     )));
                 }
+                if let Some(fallback) = &grib.fallback {
+                    let same = fallback.endpoint == grib.endpoint
+                        && fallback.bucket == grib.bucket
+                        && fallback.azure == grib.azure;
+                    let why = if has_local {
+                        Err("needs a remote source to fall back from, not 'data_path'".into())
+                    } else if same {
+                        Err("names the source it falls back from".into())
+                    } else {
+                        fallback.check()
+                    };
+                    why.map_err(|why| {
+                        crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [grib.fallback] {why}"
+                        ))
+                    })?;
+                }
                 if has_any_remote {
                     // Partial remote config (one of endpoint/bucket) is invalid.
                     if has_s3 && (grib.endpoint.is_none() || grib.bucket.is_none()) {
@@ -7160,6 +7207,55 @@ url = "https://creativecommons.org/licenses/by/4.0/"
              token_url = \"https://t.example/t\"\n",
         );
         assert!(no_prefix.validate().is_err());
+    }
+
+    /// `[grib.fallback]` names one whole remote source, another than the
+    /// first, which is remote too (#1560).
+    #[test]
+    fn grib_fallback_names_another_remote_source() {
+        let s3 = "endpoint = \"https://s3\"\nbucket = \"b\"\n";
+        let azure = "account = \"acc\"\ncontainer = \"ecmwf\"\n\
+                     token_url = \"https://t.example/t\"\n";
+        let config = |first: &str, second: &str| {
+            grib_collection(&format!(
+                "{first}prefix_pattern = \"%Y/\"\n[collections.grib.fallback]\n{second}"
+            ))
+        };
+        let nested = format!("[collections.grib.fallback.azure]\n{azure}");
+        config(s3, &nested).validate().unwrap();
+        let other = s3.replace("\"b\"", "\"c\"");
+        config(s3, &other).validate().unwrap();
+        let first = format!("[collections.grib.azure]\n{azure}");
+        grib_collection(&format!(
+            "prefix_pattern = \"%Y/\"\n{first}[collections.grib.fallback]\n{s3}"
+        ))
+        .validate()
+        .unwrap();
+
+        for (first, second, why) in [
+            (s3, s3, "it falls back from"),
+            (s3, "", "requires either"),
+            (s3, "bucket = \"c\"\n", "requires either"),
+            (s3, &format!("{other}{nested}"), "requires either"),
+            (s3, &nested.replace("https://t", "http://t"), "token_url"),
+            ("data_path = \"x\"\n", &other, "remote source"),
+        ] {
+            let error = config(first, second).validate().unwrap_err().to_string();
+            assert!(error.contains("[grib.fallback]"), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    /// The shipped Azure-first example loads.
+    #[test]
+    fn the_ecmwf_azure_example_is_valid() {
+        let example = include_str!("../../../collections.d/ecmwf-ifs-azure.toml.disabled");
+        let collection: CollectionConfig = toml::from_str(example).unwrap();
+        let grib = collection.grib.clone().unwrap();
+        assert!(grib.azure.is_some() && grib.fallback.is_some());
+        let mut config = grib_collection("data_path = \"x\"\n");
+        config.collections = vec![collection];
+        config.validate().unwrap();
     }
 
     #[test]

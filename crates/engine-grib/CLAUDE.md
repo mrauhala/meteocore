@@ -26,6 +26,10 @@ unlike GeoTIFF's one band per collection.
   `data_path`, `prefix_pattern` is optional and literal (no date templating),
   appended to the URL's object prefix (or the local store root);
   index/data files must share a basename (`X.index` ↔ `X.grib2`).
+- `[grib.fallback]` (#1560) is a second remote source, joined to the first
+  by `DataStore::with_fallback`: the engine has one store and must not
+  choose between sources. With one, an index's listed version is its size
+  only, since the copies' modification times differ.
 - **Run prefixes** (remote) come from the shared
   `ds_storage::discovery::expand_run_prefixes` (#817), never a local copy:
   every run of today and yesterday (`SCAN_DAYS`) up to now, each day's

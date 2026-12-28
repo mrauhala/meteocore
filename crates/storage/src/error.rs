@@ -95,14 +95,39 @@ pub fn is_unavailable_status(status: u16) -> bool {
 /// Whether a failed request's last answer was an
 /// [`is_unavailable_status`]. object_store retries each of them with
 /// back-off, so one that reaches an error outlasted every retry.
-fn unavailable(err: &object_store::Error) -> bool {
-    http_status(err).is_some_and(is_unavailable_status) || lacks_sas_token(err)
+pub(crate) fn unavailable(err: &object_store::Error) -> bool {
+    http_status(err).is_some_and(is_unavailable_status)
+        || lacks_sas_token(err)
+        || std::error::Error::source(err).is_some_and(|err| err.is::<crate::fallback::BothDown>())
+}
+
+/// Why a failed read is worth asking of another source (#1560), if it is:
+/// this one throttled it, or gave it no usable answer through every retry,
+/// a transport failure, a 5xx or no SAS token. `None` for an answer that
+/// stands: a 404 or any other 4xx, a redirect.
+pub(crate) fn trouble(err: &object_store::Error) -> Option<crate::throttle::Trouble> {
+    use crate::throttle::Trouble;
+    match http_status(err) {
+        Some(429 | 503) => Some(Trouble::Throttled),
+        Some(500..) => Some(Trouble::Unreachable),
+        Some(_) => None,
+        None => (lacks_sas_token(err) || lost_in_transport(err)).then_some(Trouble::Unreachable),
+    }
+}
+
+/// Whether a request had no answer: refused, reset, timed out, no DNS. A
+/// body that does not decode is an answer.
+fn lost_in_transport(err: &(dyn std::error::Error + 'static)) -> bool {
+    use object_store::client::{HttpError, HttpErrorKind};
+    std::iter::successors(Some(err), |err| err.source())
+        .filter_map(|err| err.downcast_ref::<HttpError>())
+        .any(|err| err.kind() != HttpErrorKind::Decode)
 }
 
 /// Whether a request failed for want of a SAS token its Azure container
 /// takes ([`crate::azure::SasError`], #1560): the endpoint issues another,
 /// so the source is unavailable for now, like one that throttles.
-fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(err), |err| err.source())
         .any(|err| err.is::<crate::azure::SasError>())
 }

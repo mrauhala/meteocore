@@ -100,3 +100,45 @@ async fn a_token_that_fails_makes_reads_unavailable() {
     let engine = GribEngine::new("azure-down", &config(&down)).unwrap();
     assert!(engine.catalog().latest_run().is_none());
 }
+
+/// A collection whose first source throttles loads, polls and draws from
+/// its fallback, and a new run is not published twice for the copies'
+/// modification times (#1560).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_reads_its_fallback_while_the_first_source_is_unavailable() {
+    let (first, second) = (BlobServer::new(), BlobServer::new());
+    let _quick = ds_storage::test_util::quick_container_backoff(&first.source());
+    let mut config = config(&first);
+    config.fallback = Some(ds_core::config::GribFallbackConfig {
+        endpoint: None,
+        bucket: None,
+        azure: Some(second.source()),
+    });
+    first.fail_blobs(Some("503 Server Busy"));
+    put_step(&second, 0, 280.0);
+    let engine = GribEngine::new("azure-fallback", &config).unwrap();
+    assert_eq!(engine.catalog().latest_run().unwrap().steps.len(), 1);
+    assert!(!engine.source_backing_off(), "the pre-warm goes on");
+    put_step(&second, 1, 290.0);
+    engine.scan_once().unwrap();
+    assert_eq!(engine.catalog().latest_run().unwrap().steps.len(), 2);
+    assert!(map(&engine, 1).is_ok());
+    let versions = engine.catalog().content_version;
+
+    // The first source serves again: nothing to read a second time.
+    for step in [0, 1] {
+        put_step(&first, step, 280.0 + 10.0 * step as f32);
+    }
+    first.fail_blobs(None);
+    second.take_requests();
+    engine.scan_once().unwrap();
+    assert_eq!(engine.catalog().content_version, versions);
+
+    let failovers = ds_storage::failovers();
+    let served = failovers
+        .iter()
+        .find(|served| served.collection.as_deref() == Some("azure-fallback"))
+        .unwrap();
+    assert_eq!(served.store, first.label());
+    assert_eq!(served.fallback, second.label());
+}
