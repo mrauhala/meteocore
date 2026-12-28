@@ -478,6 +478,15 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   per-pixel walk as the bit-for-bit reference. An `OutputCrs` whose longitude
   depends on the row, or latitude on the column, belongs on `ProjectionGrid`,
   not in this arm.
+- EPSG:3035/3067 maps give `ProjectionGrid::build_2d_periodic` the column
+  period of every grid, regional ones too, and move each sampled column into
+  the grid's turn with `Lattice::col_in_frame`, `lon_in_frame`'s twin: the
+  output inverse's longitudes are within half a turn of the projection's
+  centre, so without it a grid stored 160..200°E drew nothing east of 180°,
+  and a cell across EPSG:3035's cut (170°W) refined to the cell cap and
+  answered 503. `seam_tests.rs` checks every pixel of such maps in each
+  output CRS and world copy, `server/tests/grib_antimeridian_maps.rs` the
+  WMS meta-tiles, Maps, Tiles and the advertised extents.
 - This sampler is not `ds_core::resample::SourceGrid` (#1172), and moving to
   it changes pixels: EPSG:3857 maps each pixel exactly here, SourceGrid
   through its projection grid; a regional grid draws nothing west or north
@@ -1247,10 +1256,15 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   and `seam_box_columns_are_pinned_on_global_grids` pin both.
 - On a regional grid with a node at or past 180° `bbox_subset` also takes the
   columns one turn past the bbox, each column once: a bbox wholly east of
-  the antimeridian finds its cells, and −180..180 both sides, western
-  longitudes first, the `x` axis then stepping over the part of the world
-  the grid lacks (`GridSubset::x_runs`; a rectangle masks each run alone,
-  since footprints reach halfway to a neighbour). A bbox that itself crosses
+  the antimeridian finds its cells. A bbox meeting both sides with no
+  column missing between them, −180..180 above all, takes the grid whole in
+  its own longitudes (160..200), so the `x` axis is even and ascending; the
+  requester's would step 320° over the part of the world the grid lacks, and
+  a client drawing cells halfway to their neighbours would smear the edges
+  across it. Only a bbox that leaves out the grid's middle has two runs, in
+  the requester's longitudes (`GridSubset::x_runs`; a rectangle masks each
+  run alone, since footprints reach halfway to a neighbour). The cube's axis
+  test therefore also looks one turn back. A bbox that itself crosses
   (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always

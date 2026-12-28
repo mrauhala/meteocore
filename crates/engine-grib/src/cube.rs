@@ -271,8 +271,10 @@ impl CubeLayout {
         reference_parameter: String,
     ) -> Self {
         let [west, south, east, north] = bbox;
-        let (x, mut x_map) = axis_map(&subset.x, resolution.x, west, east, dx);
+        let (x, mut x_map) = axis_map(&subset.x, resolution.x, west, east, dx, 360.0);
         // A global grid wraps: 180° is −180°'s node, a turn away on the axis.
+        // So are the western longitudes of a regional grid across the
+        // antimeridian that a bbox around the world takes whole.
         if resolution.x.is_some() {
             for (index, &position) in x_map.iter_mut().zip(&x) {
                 if index.is_none() {
@@ -287,7 +289,7 @@ impl CubeLayout {
                 }
             }
         }
-        let (y, y_map) = axis_map(&subset.y, resolution.y, south, north, dy);
+        let (y, y_map) = axis_map(&subset.y, resolution.y, south, north, dy, 0.0);
         Self {
             bbox,
             native_x: subset.x.clone(),
@@ -331,13 +333,16 @@ impl CubeLayout {
 
 /// An output axis and its index map into the native `axis`: the native nodes
 /// whose cell meets `min..=max`, or `n` evenly spaced positions from `min` to
-/// `max` sampling the nearest node within half a native `spacing`.
+/// `max` sampling the nearest node within half a native `spacing`. An axis
+/// may run up to one `turn` past the bbox: a bbox around the world takes a
+/// regional grid across the antimeridian in the grid's own longitudes.
 fn axis_map(
     axis: &[f64],
     resolution: Option<usize>,
     min: f64,
     max: f64,
     spacing: f64,
+    turn: f64,
 ) -> (Vec<f64>, Vec<Option<usize>>) {
     match resolution {
         // `bbox_subset` rounds out to the enclosing nodes, whose cells can
@@ -348,8 +353,9 @@ fn axis_map(
         // keeps the cell it lies in, and none at all is a bbox off the grid.
         None => {
             let reach = spacing * HALF_CELL;
+            let meets = |node: f64| node >= min - reach && node <= max + reach;
             let kept: Vec<usize> = (0..axis.len())
-                .filter(|&i| axis[i] >= min - reach && axis[i] <= max + reach)
+                .filter(|&i| meets(axis[i]) || meets(axis[i] - turn))
                 .collect();
             (
                 kept.iter().map(|&i| axis[i]).collect(),
