@@ -272,16 +272,16 @@ fn a_restart_reads_what_changed_and_drops_what_is_gone() {
         [reference(R18), reference(R00), reference(r06)]
     );
     let catalog = restarted.catalog();
-    let steps = |run: &str| -> Vec<u32> {
+    let steps = |run: &str| -> Vec<Step> {
         catalog.runs[&reference(run)]
             .steps
             .keys()
             .copied()
             .collect()
     };
-    assert_eq!(steps(R18), [0, 6, 12, 18]);
-    assert_eq!(steps(R00), [0, 6, 12, 18, 24]);
-    let params = |step: u32| catalog.runs[&reference(R00)].steps[&step].param_names();
+    assert_eq!(steps(R18), [0, 6, 12, 18].map(Step::hours));
+    assert_eq!(steps(R00), [0, 6, 12, 18, 24].map(Step::hours));
+    let params = |step: u32| catalog.runs[&reference(R00)].steps[&Step::hours(step)].param_names();
     assert_eq!(params(6), ["DPT"]);
     assert_eq!(params(12), ["TMP"]);
 
@@ -361,9 +361,13 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         ),
         (
             "another version",
-            Some(gzip(json.replacen("\"version\":4,", "\"version\":1,", 1))),
+            Some(gzip(json.replacen(
+                &format!("\"version\":{VERSION},"),
+                "\"version\":4,",
+                1,
+            ))),
             &bucket.config,
-            "snapshot version 1",
+            "snapshot version 4",
         ),
         (
             "another collection's",
@@ -420,7 +424,7 @@ fn a_snapshot_naming_no_fallback_restores_only_a_collection_without_one() {
     let good = bucket.snapshot();
     let mut json = String::new();
     GzDecoder::new(&good[..]).read_to_string(&mut json).unwrap();
-    assert!(json.contains("\"version\":4,"));
+    assert!(json.contains(&format!("\"version\":{VERSION},")));
     assert!(!json.contains("fallback"));
 
     let restarted = bucket.start(boot + minutes(5));
@@ -464,21 +468,21 @@ fn a_restart_reads_no_index_file_the_filter_emptied() {
         let entry = json["indexes"][i].as_object().unwrap();
         entry.keys().collect()
     };
-    assert_eq!(json["version"], 4);
+    assert_eq!(json["version"], VERSION);
     assert_eq!(json["indexes"][0]["path"], "20260406/00/f000.idx");
     assert_eq!(json["indexes"][0]["messages"], serde_json::json!([]));
     assert_eq!(fields(0), fields(1));
 
     let restarted = bucket.start(boot + minutes(5));
     assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
-    let steps = |engine: &GribEngine| -> Vec<u32> {
+    let steps = |engine: &GribEngine| -> Vec<Step> {
         engine.catalog().runs[&reference(R00)]
             .steps
             .keys()
             .copied()
             .collect()
     };
-    assert_eq!(steps(&restarted), [6]);
+    assert_eq!(steps(&restarted), [6].map(Step::hours));
     restarted.scan_at(boot + minutes(10)).unwrap();
     assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
 
@@ -487,7 +491,7 @@ fn a_restart_reads_no_index_file_the_filter_emptied() {
     bucket.write(R00, 0, "TMP");
     let again = bucket.start(boot + minutes(15));
     assert_eq!(poll_reads(&bucket.store).1, ["20260406/00/f000.idx"]);
-    assert_eq!(steps(&again), [0, 6]);
+    assert_eq!(steps(&again), [0, 6].map(Step::hours));
 }
 
 /// An index file the parser refuses is not in the snapshot, so a restart
@@ -576,7 +580,7 @@ fn restored_entries_are_taken_at_their_version_and_expire() {
             (100, at),
             IndexResult {
                 reference_time: at,
-                step,
+                step: Step::hours(step),
                 messages: Vec::new(),
             },
         )
@@ -593,7 +597,10 @@ fn restored_entries_are_taken_at_their_version_and_expire() {
         since: None,
         generation: 0,
     };
-    assert_eq!(restored.take("r/a.idx", (100, at)).map(|r| r.step), Some(0));
+    assert_eq!(
+        restored.take("r/a.idx", (100, at)).map(|r| r.step),
+        Some(Step::ZERO)
+    );
     assert!(restored.take("r/a.idx", (100, at)).is_none(), "taken once");
     assert!(
         restored.take("r/b.idx", (101, at)).is_none(),
@@ -637,12 +644,12 @@ fn the_snapshot_round_trips_every_entry() {
     };
     let sfc = "r/f006.grib2";
     let pl = "r/f006-pl.grib2";
-    let (start, end) = (0, 6);
+    let (start, end) = (Step::minutes(330), Step::hours(6));
     let messages = vec![
         entry(sfc, "TMP", StepKind::Instant, 0, Some(10)),
         entry(
             sfc,
-            "APCP_acc_6h",
+            "APCP_acc_30min",
             StepKind::Accumulation { start, end },
             10,
             Some(5),
@@ -656,7 +663,7 @@ fn the_snapshot_round_trips_every_entry() {
         ),
         entry(
             sfc,
-            "TAVG_avg_6h",
+            "TAVG_avg_30min",
             StepKind::Average { start, end },
             45,
             Some(5),
@@ -676,7 +683,7 @@ fn the_snapshot_round_trips_every_entry() {
         crate::catalog::ForecastRun {
             reference_time: run,
             steps: BTreeMap::from([(
-                6,
+                Step::hours(6),
                 StepFile {
                     grib_url: sfc.into(),
                     messages,
@@ -692,9 +699,9 @@ fn the_snapshot_round_trips_every_entry() {
     ]);
     let mut passed_over = PassedOver::default();
     for (path, version, step, why) in [
-        ("r/f012.idx", (3, modified), 12, Why::Filter),
+        ("r/f012.idx", (3, modified), Step::minutes(735), Why::Filter),
         // It is read again when its step enters the window: left out.
-        ("r/f240.idx", (5, modified), 240, Why::Window),
+        ("r/f240.idx", (5, modified), Step::hours(240), Why::Window),
     ] {
         passed_over.insert(path.into(), version, (run, step), why, modified);
     }
@@ -723,15 +730,18 @@ fn the_snapshot_round_trips_every_entry() {
     };
     let shapes = |messages: &[MessageEntry]| messages.iter().map(shape).collect::<Vec<_>>();
     let mut restored = decoded.restored;
-    let step = &catalog.runs[&run].steps[&6];
+    let step = &catalog.runs[&run].steps[&Step::hours(6)];
     let sfc_entries = restored.take("r/f006.idx", (1, modified)).unwrap();
-    assert_eq!((sfc_entries.reference_time, sfc_entries.step), (run, 6));
+    assert_eq!(
+        (sfc_entries.reference_time, sfc_entries.step),
+        (run, Step::hours(6))
+    );
     assert_eq!(shapes(&sfc_entries.messages), shapes(&step.messages[..5]));
     assert!(sfc_entries.messages.iter().all(|m| m.source_url.is_none()));
     let pl_entries = restored.take("r/f006-pl.idx", (2, modified)).unwrap();
     assert_eq!(shapes(&pl_entries.messages), shapes(&step.messages[5..]));
     let empty = restored.take("r/f012.idx", (3, modified)).unwrap();
-    assert_eq!((empty.step, empty.messages.len()), (12, 0));
+    assert_eq!((empty.step, empty.messages.len()), (Step::minutes(735), 0));
     assert_eq!(restored.len(), 0);
 }
 
@@ -899,7 +909,7 @@ fn snapshot_size_of_an_ecmwf_run() {
                 })
                 .collect();
             steps.insert(
-                step,
+                Step::hours(step),
                 StepFile {
                     grib_url: data.to_string(),
                     messages,

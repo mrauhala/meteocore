@@ -7,21 +7,21 @@ use super::*;
 use crate::test_support::store::{mirror, poll_reads, TestStore};
 use crate::test_support::{message, parameter_message, TestSource};
 
-const RUN: &str = "2026040500";
+pub(super) const RUN: &str = "2026040500";
 
-fn at(hour: i64) -> DateTime<Utc> {
+pub(super) fn at(hour: i64) -> DateTime<Utc> {
     "2026-04-05T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::hours(hour)
 }
 
 /// One folder of index files behind a store that counts its reads.
-struct Folder {
-    source: TestSource,
-    store: Arc<TestStore>,
-    engine: GribEngine,
+pub(super) struct Folder {
+    pub(super) source: TestSource,
+    pub(super) store: Arc<TestStore>,
+    pub(super) engine: GribEngine,
 }
 
 impl Folder {
-    fn new(parameters: Option<&[&str]>, time_window: Option<&str>) -> Self {
+    pub(super) fn new(parameters: Option<&[&str]>, time_window: Option<&str>) -> Self {
         let source = TestSource::new();
         let mut config = source.config();
         config.parameters = parameters.map(|names| names.iter().map(|n| n.to_string()).collect());
@@ -61,7 +61,7 @@ impl Folder {
         mirror(&self.source.dir, &self.store);
     }
 
-    fn remove(&self, name: &str) {
+    pub(super) fn remove(&self, name: &str) {
         use ds_storage::object_store::{path::Path, ObjectStoreExt};
         let file = format!("{name}.idx");
         std::fs::remove_file(self.source.dir.join(&file)).unwrap();
@@ -69,12 +69,12 @@ impl Folder {
     }
 
     /// The index files a scan at `now` read.
-    fn scan(&self, now: DateTime<Utc>) -> Vec<String> {
+    pub(super) fn scan(&self, now: DateTime<Utc>) -> Vec<String> {
         self.engine.scan_at(now).unwrap();
         poll_reads(&self.store).1
     }
 
-    fn times(&self) -> Vec<DateTime<Utc>> {
+    pub(super) fn times(&self) -> Vec<DateTime<Utc>> {
         self.engine.raster_info().times.to_vec()
     }
 }
@@ -149,7 +149,7 @@ fn a_passed_over_index_no_scan_lists_expires() {
         ("r00/f.idx", passed_over::Why::Filter),
         ("r06/f.idx", passed_over::Why::Window),
     ] {
-        files.insert(path.into(), version, (at(0), 0), why, at(0));
+        files.insert(path.into(), version, (at(0), Step::ZERO), why, at(0));
     }
     let generation = files.generation();
     let other = [Path::from("r12")];

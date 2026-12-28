@@ -41,7 +41,7 @@ impl GribEngine {
             .steps
             .iter()
             .filter_map(|(&step, file)| {
-                let time = crate::catalog::step_time(run.reference_time, step);
+                let time = step.valid_time(run.reference_time);
                 datetime
                     .is_none_or(|(start, end)| time >= start && time <= end)
                     .then_some((time, file))

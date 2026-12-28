@@ -388,7 +388,8 @@ cargo run --release -p engine-grib --example bench_grid_cache  # grid memory
   at 150 hPa) with its JSON-lines index.
 - `testdata/ecmwf-open-data`: real indexes of IFS, AIFS, the wave model and
   the ensembles, without their data files (ECMWF open data, CC-BY-4.0).
-- `testdata/gfs`, `testdata/hrrr`: real GFS and HRRR wgrib2 sidecars only.
+- `testdata/gfs`, `testdata/hrrr`, `testdata/hrrr-subhourly`: real GFS and
+  HRRR wgrib2 sidecars only.
 - `testdata/grib-arpege-wind`: a Météo-France ARPEGE subset with 10 m u/v
   and native speed and direction, to check derived wind.
 - `src/test_support` builds synthetic messages.

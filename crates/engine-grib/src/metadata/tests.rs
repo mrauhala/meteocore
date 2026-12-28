@@ -287,7 +287,7 @@ async fn engine(count: usize, delay: Duration, cache_mb: u64) -> (GribEngine, Ve
         ForecastRun {
             reference_time: reference,
             steps: [(
-                0,
+                crate::step::Step::ZERO,
                 StepFile {
                     grib_url: "f000.grib2".into(),
                     messages: entries.clone(),

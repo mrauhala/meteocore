@@ -4,6 +4,7 @@
 //! supporting local filesystem, S3, Azure Blob, and HTTP backends.
 
 mod admitted;
+pub use admitted::Capped;
 mod azure;
 mod bucket;
 pub mod discovery;
@@ -32,6 +33,7 @@ use object_store::path::Path as ObjectPath;
 // extension trait (keeping `dyn ObjectStore` object-safe with fewer methods).
 // They must be in scope even though we only ever hold an `Arc<dyn ObjectStore>`.
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use throttle::Expired;
 
 pub use azure::build_azure_store;
 pub use bytes;
@@ -51,6 +53,12 @@ pub use throttle::throttled_answers;
 fn to_u64(range: Range<usize>) -> Range<u64> {
     range.start as u64..range.end as u64
 }
+
+/// A background batch of HEADs stops at this many refused in a row by a
+/// host that is backing off ([`DataStore::head_many`]). Each was refused
+/// through object_store's retries, over 20 s and more, so asking for the
+/// rest would only keep the host refusing.
+const MAX_REFUSED_PROBES: usize = 3;
 
 /// How long one whole-object fetch may take overall, object_store's own
 /// retries included. The caller picks it by where it runs (#1011).
@@ -426,7 +434,9 @@ impl DataStore {
     /// and pre-warms, which no request waits on. They may hold at most half
     /// of a throttling host's or bucket's request limit, so requests always
     /// have room; otherwise they wait their turn for permits and paced
-    /// sends as any read does. A read a request may wait on, such as a
+    /// sends as any read does. That wait is limited apart from their
+    /// [`FetchBudget`], which starts when a read is sent; one never sent
+    /// is `Unavailable`. A read a request may wait on, such as a
     /// fill a request started and left to finish, is no background work,
     /// whatever its [`FetchBudget`]. The store, its limits, its collection
     /// and its byte counter are kept; a local or in-memory store, which no
@@ -493,12 +503,22 @@ impl DataStore {
         path: &ObjectPath,
         max_bytes: Option<u64>,
     ) -> Result<Bytes, DataServerError> {
+        self.whole_capped(path, max_bytes).await?.into_bytes(path)
+    }
+
+    /// [`Self::whole`], an object over `max_bytes` told apart from a failed
+    /// read.
+    async fn whole_capped(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<Capped, DataServerError> {
         let result = self
             .inner
             .get(path)
             .await
             .map_err(|e| DataServerError::from(StorageError::from(e)))?;
-        admitted::collect_whole(path, result, max_bytes).await
+        admitted::collect_capped(path, result, max_bytes).await
     }
 
     /// Get a byte range from an object, under [`FetchBudget::Request`].
@@ -1066,6 +1086,26 @@ impl DataStore {
         max_bytes: Option<u64>,
         budget: FetchBudget,
     ) -> Result<Vec<Result<Bytes, DataServerError>>, DataServerError> {
+        let results = self.get_many_capped(paths, concurrency, max_bytes, budget)?;
+        Ok(paths
+            .iter()
+            .zip(results)
+            .map(|(path, result)| result?.into_bytes(path))
+            .collect())
+    }
+
+    /// [`Self::get_many_with_budget`], with an object over `max_bytes`
+    /// answered as [`Capped::Over`] instead of an `Err`: a caller that
+    /// remembers such a file tells it from a read worth another try without
+    /// matching error strings.
+    #[allow(clippy::type_complexity)]
+    pub fn get_many_capped(
+        &self,
+        paths: &[ObjectPath],
+        concurrency: usize,
+        max_bytes: Option<u64>,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<Capped, DataServerError>>, DataServerError> {
         // Drive the batch with NO overall timeout — the budget applies PER
         // object. A whole-batch cap would fail the entire chunk once the
         // combined transfer exceeds it (e.g. a dozen multi-MB volumes on a
@@ -1075,14 +1115,16 @@ impl DataStore {
             self.block_on_untimed(self.fetch_many(paths, concurrency, max_bytes, budget))?;
         let total: u64 = results
             .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .map(|b| b.len() as u64)
+            .map(|r| match r {
+                Ok(Capped::Read(bytes)) => bytes.len() as u64,
+                _ => 0,
+            })
             .sum();
         self.bytes_read.fetch_add(total, Ordering::Relaxed);
         Ok(results)
     }
 
-    /// The batch [`Self::get_many_with_budget`] drives: one result per
+    /// The batch [`Self::get_many_capped`] drives: one result per
     /// path, in input order, each object limited to `budget`.
     async fn fetch_many(
         &self,
@@ -1090,16 +1132,18 @@ impl DataStore {
         concurrency: usize,
         max_bytes: Option<u64>,
         budget: FetchBudget,
-    ) -> Vec<Result<Bytes, DataServerError>> {
+    ) -> Vec<Result<Capped, DataServerError>> {
         use futures::StreamExt;
 
         let conc = concurrency.max(1);
-        let mut results: Vec<(usize, Result<Bytes, DataServerError>)> =
+        let apart = self.queues_apart(ds_core::deadline::current());
+        let mut results: Vec<(usize, Result<Capped, DataServerError>)> =
             futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
-                let fetch = self.whole(p, max_bytes);
-                let r = match tokio::time::timeout(budget.timeout(), fetch).await {
+                let fetch = self.whole_capped(p, max_bytes);
+                let r = match timed(budget.timeout(), apart, fetch).await {
                     Ok(r) => r,
-                    Err(_) => Err(DataServerError::Storage(format!(
+                    Err(Expired::Unsent) => Err(unsent(Some(p))),
+                    Err(Expired::Budget) => Err(DataServerError::Storage(format!(
                         "fetch of `{p}` timed out after {}s",
                         budget.timeout().as_secs()
                     ))),
@@ -1174,7 +1218,7 @@ impl DataStore {
                         if tokio::time::Instant::now() >= until {
                             return (i, None);
                         }
-                        let read = within(budget, deadline, Some(path), async {
+                        let read = self.within(budget, deadline, Some(path), async {
                             self.inner
                                 .get_range(path, to_u64(range.clone()))
                                 .await
@@ -1283,7 +1327,7 @@ impl DataStore {
             futures::stream::iter(requests.iter().enumerate().map(|(i, request)| async move {
                 (
                     i,
-                    within(
+                    self.within(
                         budget,
                         deadline,
                         Some(&request.path),
@@ -1374,46 +1418,75 @@ impl DataStore {
     /// direct `HEAD` but not WebDAV `PROPFIND`). Same concurrency,
     /// per-object 30s timeout, and thread-context rules as
     /// [`Self::get_many`].
+    ///
+    /// A background store ([`Self::for_background`]) stops the batch once
+    /// its host, backing off, has refused three keys in a row through all
+    /// their retries or 30 s: the keys left are `Unavailable`, unasked, for
+    /// the caller to ask about on its next poll, so order `paths` by
+    /// priority.
     #[allow(clippy::type_complexity)]
     pub fn head_many(
         &self,
         paths: &[ObjectPath],
         concurrency: usize,
     ) -> Result<Vec<Result<Option<ObjectMeta>, DataServerError>>, DataServerError> {
+        self.block_on_untimed(self.probe_many(paths, concurrency))
+    }
+
+    /// The batch [`Self::head_many`] drives: one answer per path, in input
+    /// order.
+    async fn probe_many(
+        &self,
+        paths: &[ObjectPath],
+        concurrency: usize,
+    ) -> Vec<Result<Option<ObjectMeta>, DataServerError>> {
         use futures::StreamExt;
 
-        let conc = concurrency.max(1);
-        let inner = &self.inner;
-        let ordered: Vec<(usize, Result<Option<ObjectMeta>, DataServerError>)> = self
-            .block_on_untimed(async {
-                let mut results: Vec<(usize, Result<Option<ObjectMeta>, DataServerError>)> =
-                    futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
-                        let probe = async {
-                            match inner.head(p).await {
-                                Ok(meta) => Ok(Some(meta)),
-                                // A 404 is the expected answer for a candidate
-                                // key that doesn't exist — not a failure.
-                                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                                Err(e) => Err(DataServerError::from(StorageError::from(e))),
-                            }
-                        };
-                        let r = match tokio::time::timeout(Self::REQUEST_TIMEOUT, probe).await {
-                            Ok(r) => r,
-                            Err(_) => Err(DataServerError::Storage(format!(
-                                "head of `{p}` timed out after {}s",
-                                Self::REQUEST_TIMEOUT.as_secs()
-                            ))),
-                        };
-                        (i, r)
-                    }))
-                    .buffer_unordered(conc)
-                    .collect()
-                    .await;
-                results.sort_by_key(|(i, _)| *i);
-                results
-            })?;
-
-        Ok(ordered.into_iter().map(|(_, r)| r).collect())
+        let apart = self.queues_apart(ds_core::deadline::current());
+        let probes = futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
+            let r = match timed(Self::REQUEST_TIMEOUT, apart, self.inner.head(p)).await {
+                Ok(Ok(meta)) => Ok(Some(meta)),
+                // A 404 is the expected answer for a candidate key that
+                // doesn't exist — not a failure.
+                Ok(Err(object_store::Error::NotFound { .. })) => Ok(None),
+                Ok(Err(e)) => Err(DataServerError::from(StorageError::from(e))),
+                Err(Expired::Unsent) => Err(unsent(Some(p))),
+                Err(Expired::Budget) => {
+                    let e = DataServerError::Storage(format!(
+                        "head of `{p}` timed out after {}s",
+                        Self::REQUEST_TIMEOUT.as_secs()
+                    ));
+                    return (i, Err(e), true);
+                }
+            };
+            let refused = matches!(r, Err(DataServerError::Unavailable(_)));
+            (i, r, refused)
+        }))
+        .buffer_unordered(concurrency.max(1));
+        tokio::pin!(probes);
+        let mut answers: Vec<Option<_>> = paths.iter().map(|_| None).collect();
+        let mut in_a_row = 0;
+        while let Some((i, answer, refused)) = probes.next().await {
+            answers[i] = Some(answer);
+            in_a_row = if refused { in_a_row + 1 } else { 0 };
+            if in_a_row >= MAX_REFUSED_PROBES
+                && self.is_background()
+                && self.back_off().is_some_and(|host| host.backing_off)
+            {
+                break;
+            }
+        }
+        answers
+            .into_iter()
+            .map(|answer| {
+                answer.unwrap_or_else(|| {
+                    Err(DataServerError::Unavailable(format!(
+                        "not asked: the host is backing off and refused {MAX_REFUSED_PROBES} \
+                         requests in a row"
+                    )))
+                })
+            })
+            .collect()
     }
 
     /// [`Self::list`] many prefixes concurrently, returning one result per
@@ -1444,17 +1517,20 @@ impl DataStore {
         let deadline = ds_core::deadline::current();
         ds_core::deadline::check()?;
         let inner = &self.inner;
+        let apart = self.queues_apart(deadline);
         let ordered: Vec<(usize, Result<Vec<ObjectMeta>, DataServerError>)> = self
             .block_on_untimed(async {
                 let mut results: Vec<(usize, Result<Vec<ObjectMeta>, DataServerError>)> =
                     futures::stream::iter(prefixes.iter().enumerate().map(|(i, p)| async move {
-                        let end = deadline
-                            .unwrap_or_else(|| std::time::Instant::now() + Self::REQUEST_TIMEOUT);
+                        let budget = deadline.map_or(Self::REQUEST_TIMEOUT, |deadline| {
+                            deadline.saturating_duration_since(std::time::Instant::now())
+                        });
                         let listed = inner.list(Some(p)).try_collect::<Vec<_>>();
-                        let r = match tokio::time::timeout_at(end.into(), listed).await {
+                        let r = match timed(budget, apart, listed).await {
                             Ok(r) => r.map_err(|e| DataServerError::from(StorageError::from(e))),
                             Err(_) if deadline.is_some() => Err(DataServerError::DeadlineExceeded),
-                            Err(_) => Err(DataServerError::Storage(format!(
+                            Err(Expired::Unsent) => Err(unsent(Some(p))),
+                            Err(Expired::Budget) => Err(DataServerError::Storage(format!(
                                 "Request for `{p}` timed out after {}s",
                                 Self::REQUEST_TIMEOUT.as_secs()
                             ))),
@@ -1551,10 +1627,50 @@ impl DataStore {
     {
         let deadline = ds_core::deadline::current();
         ds_core::deadline::check()?;
-        let timed = within(budget, deadline, object, future);
+        let timed = self.within(budget, deadline, object, future);
         match handle {
             Some(h) => h.block_on(timed),
             None => self.block_on_untimed(timed)?,
+        }
+    }
+
+    /// Whether this store's reads are background work
+    /// ([`Self::for_background`]).
+    fn is_background(&self) -> bool {
+        match &self.sources {
+            Some(sources) => sources.primary.is_background(),
+            None => self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.labels.background),
+        }
+    }
+
+    /// Whether the time a read waits to be sent is kept apart from its
+    /// budget (`throttle/queue.rs`): background work on a host or bucket
+    /// that can back off, without a request `deadline`.
+    fn queues_apart(&self, deadline: Option<std::time::Instant>) -> bool {
+        deadline.is_none() && self.is_background() && self.back_off().is_some()
+    }
+
+    /// [`within`], a background read's budget starting when it is sent.
+    async fn within<F, T>(
+        &self,
+        budget: FetchBudget,
+        deadline: Option<std::time::Instant>,
+        object: Option<&ObjectPath>,
+        future: F,
+    ) -> Result<T, DataServerError>
+    where
+        F: std::future::Future<Output = Result<T, DataServerError>>,
+    {
+        if !self.queues_apart(deadline) {
+            return within(budget, deadline, object, future).await;
+        }
+        match throttle::from_first_send(budget.timeout(), future).await {
+            Ok(result) => result,
+            Err(Expired::Unsent) => Err(unsent(object)),
+            Err(Expired::Budget) => Err(timed_out(budget, object)),
         }
     }
 
@@ -1573,7 +1689,8 @@ impl DataStore {
     /// a host's limit of 8 is `host_store.with_request_limit(2)`. A GET
     /// holds its permit until its body has been read. The wait for a permit
     /// counts against the operation's budget and the request deadline, like
-    /// the request itself. The byte counter and the `storage` span's labels
+    /// the request itself, but for background work
+    /// ([`Self::for_background`]). The byte counter and the `storage` span's labels
     /// are this store's.
     pub fn with_request_limit(&self, max_requests: usize) -> DataStore {
         if let Some(sources) = &self.sources {
@@ -1620,14 +1737,43 @@ where
     match tokio::time::timeout_at(end, future).await {
         Ok(result) => result,
         Err(_) if deadline.is_some() => Err(DataServerError::DeadlineExceeded),
-        Err(_) => Err(DataServerError::Storage(match object {
-            Some(object) => format!(
-                "Request for `{object}` timed out after {}s",
-                budget.timeout().as_secs()
-            ),
-            None => format!("Request timed out after {}s", budget.timeout().as_secs()),
-        })),
+        Err(_) => Err(timed_out(budget, object)),
     }
+}
+
+/// A read of `object` that did not end within `budget`.
+fn timed_out(budget: FetchBudget, object: Option<&ObjectPath>) -> DataServerError {
+    let secs = budget.timeout().as_secs();
+    DataServerError::Storage(match object {
+        Some(object) => format!("Request for `{object}` timed out after {secs}s"),
+        None => format!("Request timed out after {secs}s"),
+    })
+}
+
+/// A background read of `object` that was never sent: its host is holding
+/// requests back, which is no failure of the object's.
+fn unsent(object: Option<&ObjectPath>) -> DataServerError {
+    let object = object.map_or(String::new(), |object| format!(" for `{object}`"));
+    DataServerError::Unavailable(format!(
+        "Request{object} not sent: it waited {}s for its turn at a host that is backing off \
+         or at its request limit",
+        throttle::QUEUE_LIMIT.as_secs()
+    ))
+}
+
+/// `future`, limited to `budget`: from now, or, when its wait to be sent is
+/// kept `apart` ([`DataStore::queues_apart`]), from its first request on.
+async fn timed<F: std::future::Future>(
+    budget: std::time::Duration,
+    apart: bool,
+    future: F,
+) -> Result<F::Output, Expired> {
+    if apart {
+        return throttle::from_first_send(budget, future).await;
+    }
+    tokio::time::timeout(budget, future)
+        .await
+        .map_err(|_| Expired::Budget)
 }
 
 /// A failed read of an `_or_refusal` method: a refusal no retry of the read

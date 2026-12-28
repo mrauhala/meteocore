@@ -27,6 +27,14 @@ test-util = []
 toml = "1.1"
 criterion = { version = "0.8", features = ["html_reports"] }
 
+# The server's allocator, for the metatile_view bench.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = "0.7"
+
 [[bench]]
 name = "metatile"
+harness = false
+
+[[bench]]
+name = "metatile_view"
 harness = false

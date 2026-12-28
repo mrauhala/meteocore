@@ -49,6 +49,9 @@ mod readahead;
 pub mod reader;
 #[cfg(test)]
 mod real_index_tests;
+mod refused;
+#[cfg(test)]
+mod refused_tests;
 #[cfg(test)]
 mod retained_runs_tests;
 #[cfg(test)]
@@ -58,6 +61,9 @@ mod runtime;
 mod scan_tests;
 #[cfg(test)]
 mod seam_tests;
+pub mod step;
+#[cfg(test)]
+mod subhour_tests;
 #[cfg(test)]
 mod test_support;
 mod trajectory;
@@ -86,10 +92,12 @@ use ds_core::temp_files;
 
 use crate::cache::{DecodedGrid, GridCache};
 use crate::catalog::{Catalog, ForecastRun, ParameterKey, ParameterKeys, StepFile};
+use crate::step::Step;
 use crate::units::{DisplayConversion, SourceUnit};
 use ds_storage::discovery::{
     expand_run_prefixes, validate_run_prefix_pattern, RunPrefix, TimeWindow,
 };
+use ds_storage::Capped;
 
 /// Resolved metadata for a parameter, populated by a successful header probe
 /// or decode of that parameter and level. Derived from the WMO triple
@@ -349,6 +357,10 @@ struct GribSource {
     /// outside `time_window`. Not read again while listed unchanged, a
     /// step outside the window until it comes into it.
     passed_over: Mutex<passed_over::PassedOver>,
+    /// The index files that gave no entries, by path: refused by the parser,
+    /// or larger than their listing. Read once more while listed unchanged,
+    /// then left alone.
+    refused: Mutex<refused::Refused>,
     /// Which index file format this collection uses.
     index_format: index::IndexFormat,
     /// Parameter metadata keyed by short name AND level identity. Populated
@@ -809,6 +821,7 @@ impl GribEngine {
                 time_window,
                 known_indexes: Mutex::default(),
                 passed_over: Mutex::default(),
+                refused: Mutex::default(),
                 restored: Mutex::default(),
                 state: None,
                 settled_prefixes: Mutex::new(HashSet::new()),
@@ -1109,7 +1122,9 @@ impl GribEngine {
         // the time window.
         // Nor one listed over MAX_INDEX_BYTES (#1613), logged once. It joins
         // the evicted ones, not `passed_over`: never read, it has no run or
-        // step, and it must not count as read.
+        // step, and it must not count as read. Nor one that gave no entries
+        // when it was read, for the same reason in a memory of its own,
+        // `refused`.
         let window = self.source.time_window.as_ref().map(|tw| tw.to_range(now));
         let in_window =
             |valid: DateTime<Utc>| window.is_none_or(|(start, end)| start <= valid && valid <= end);
@@ -1136,9 +1151,15 @@ impl GribEngine {
                 .passed_over
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut refused = self
+                .source
+                .refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (rank, path, version) in &all_index_paths {
                 if known.contains_key(path.as_ref())
                     || passed_over.skips(path.as_ref(), *version, now, in_window)
+                    || refused.skips(path.as_ref(), *version, now)
                 {
                     continue;
                 }
@@ -1168,6 +1189,11 @@ impl GribEngine {
             }
             evicted.retain(|_, (_, listed)| now - *listed < EVICTED_MEMORY);
             passed_over.forget_unlisted(
+                &listed_in_full,
+                all_index_paths.iter().map(|(_, path, _)| path.as_ref()),
+                now,
+            );
+            refused.forget_unlisted(
                 &listed_in_full,
                 all_index_paths.iter().map(|(_, path, _)| path.as_ref()),
                 now,
@@ -1275,22 +1301,26 @@ impl GribEngine {
             // No HEAD per sidecar: the indexes are already listed and only
             // their contents are needed. Each GET keeps its own timeout, and
             // the size limit again, for a file larger than it was listed.
-            let results =
-                match scan_store.get_many(&paths, INDEX_FETCH_CONCURRENCY, Some(MAX_INDEX_BYTES)) {
-                    Ok(results) => results,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Collection '{}': index batch fetch failed: {}",
-                            self.collection_id,
-                            e
-                        );
-                        failed.extend_from_slice(&paths);
-                        Vec::new()
-                    }
-                };
+            let results = match scan_store.get_many_capped(
+                &paths,
+                INDEX_FETCH_CONCURRENCY,
+                Some(MAX_INDEX_BYTES),
+                ds_storage::FetchBudget::Request,
+            ) {
+                Ok(results) => results,
+                Err(e) => {
+                    tracing::warn!(
+                        "Collection '{}': index batch fetch failed: {}",
+                        self.collection_id,
+                        e
+                    );
+                    failed.extend_from_slice(&paths);
+                    Vec::new()
+                }
+            };
             for ((&i, path), result) in chunk.iter().zip(&paths).zip(results) {
-                let bytes = match result {
-                    Ok(b) => b,
+                let body = match result {
+                    Ok(body) => body,
                     Err(e) => {
                         failed.push(path.clone());
                         tracing::warn!(
@@ -1303,16 +1333,45 @@ impl GribEngine {
                     }
                 };
 
-                let content = match std::str::from_utf8(&bytes) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-
                 // Parse the sidecar; a wgrib2 tail length is resolved on fetch.
                 let format = self.source.index_format;
-                let Some(mut parsed) = Self::parse_index(format, path.as_ref(), content) else {
-                    continue;
+                let parsed = match &body {
+                    Capped::Read(bytes) => std::str::from_utf8(bytes)
+                        .map_err(|_| "it is not text".to_owned())
+                        .and_then(|content| Self::parse_index(format, path.as_ref(), content)),
+                    Capped::Over { size, cap } => Err(format!(
+                        "it is {size} bytes, more than it was listed with, and exceeds the \
+                         {cap}-byte limit"
+                    )),
                 };
+                let mut refused_files = self
+                    .source
+                    .refused
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut parsed = match parsed {
+                    Ok(parsed) => {
+                        refused_files.remove(path.as_ref());
+                        parsed
+                    }
+                    Err(reason) => {
+                        // A file refused is not a failed read: the source
+                        // answered, and no later chunk waits for it.
+                        let id = &self.collection_id;
+                        if refused_files.insert(path.as_ref(), new_paths[i].1, now) {
+                            tracing::warn!(
+                                "Collection '{id}': skipping index file {path} until it \
+                                 changes: {reason}"
+                            );
+                        } else {
+                            tracing::debug!(
+                                "Collection '{id}': index file {path} is still refused: {reason}"
+                            );
+                        }
+                        continue;
+                    }
+                };
+                drop(refused_files);
 
                 // Filter messages if param_filter is set
                 if let Some(filter) = &self.source.param_filter {
@@ -1441,12 +1500,12 @@ impl GribEngine {
         // Apply time_window filtering: remove steps whose valid times fall
         // outside the window, keeping the data files of those removed, with their run
         // and step.
-        let mut outside: HashMap<String, (DateTime<Utc>, u32)> = HashMap::new();
+        let mut outside: HashMap<String, (DateTime<Utc>, Step)> = HashMap::new();
         if window.is_some() {
             for run in new_catalog.runs.values_mut() {
                 let reference_time = run.reference_time;
                 run.steps.retain(|&step, file| {
-                    let keep = in_window(catalog::step_time(reference_time, step));
+                    let keep = in_window(step.valid_time(reference_time));
                     if !keep {
                         for url in step_data_files(file) {
                             if !outside.contains_key(url) {
@@ -1775,30 +1834,27 @@ impl GribEngine {
     /// record that users typically never query. Instead, the length is
     /// resolved lazily on the first actual fetch of the tail message.
     ///
-    /// `path` names the file in the warnings of an index that is refused.
+    /// `path` names the file in the warnings about what is left out of it.
+    /// The error says why a file is refused.
     fn parse_index(
         format: index::IndexFormat,
         path: &str,
         content: &str,
-    ) -> Option<index::IndexResult> {
+    ) -> Result<index::IndexResult, String> {
         match format {
-            index::IndexFormat::EcmwfJson => index::parse_ecmwf_json(path, content),
+            index::IndexFormat::EcmwfJson => index::read_ecmwf_json(path, content),
             index::IndexFormat::Wgrib2 => {
-                let parsed = wgrib2_index::parse_wgrib2(content)?;
+                let parsed = wgrib2_index::read_wgrib2(content)?;
 
-                // wgrib2 indexes cover a single forecast step per file. We
-                // derive the nominal step from the first message (all
-                // messages in the same file share it after aggregate filter).
-                let nominal_step = parsed.messages.first()?.nominal_step;
-                if parsed
-                    .messages
-                    .iter()
-                    .any(|m| m.nominal_step != nominal_step)
-                {
-                    tracing::warn!(
-                        "wgrib2 index {path} contains mixed valid times; refusing to mislabel aggregates"
-                    );
-                    return None;
+                // An index is catalogued at one step, which its messages
+                // share, windows by their end. HRRR's sub-hourly files hold
+                // four (15 to 60 minutes) and are refused.
+                let mut steps = parsed.messages.iter().map(|m| m.nominal_step);
+                let nominal_step = steps.next().ok_or("it holds no message")?;
+                if let Some(other) = steps.find(|&step| step != nominal_step) {
+                    return Err(format!(
+                        "it holds several forecast steps ({nominal_step} and {other})"
+                    ));
                 }
 
                 // Convert ParsedMessage → MessageEntry directly. The tail
@@ -1818,11 +1874,7 @@ impl GribEngine {
                     })
                     .collect();
 
-                if messages.is_empty() {
-                    return None;
-                }
-
-                Some(index::IndexResult {
+                Ok(index::IndexResult {
                     reference_time: parsed.reference_time,
                     step: nominal_step,
                     messages,
@@ -1834,7 +1886,7 @@ impl GribEngine {
     /// [`Self::parse_index`] of a file whose name does not matter.
     #[cfg(test)]
     fn parse_and_resolve(format: index::IndexFormat, content: &str) -> Option<index::IndexResult> {
-        Self::parse_index(format, "test.idx", content)
+        Self::parse_index(format, "test.idx", content).ok()
     }
 
     /// Resolve the run's canonical level exactly; never substitute another
@@ -2344,7 +2396,7 @@ fn select_run_step<'a>(
     parameters: &[&str],
     reference_time: Option<DateTime<Utc>>,
     time: Option<DateTime<Utc>>,
-) -> Result<(&'a ForecastRun, u32, &'a StepFile), DataServerError> {
+) -> Result<(&'a ForecastRun, Step, &'a StepFile), DataServerError> {
     if parameters.is_empty() {
         return select_default_run_step(catalog, reference_time, time);
     }
@@ -2375,7 +2427,7 @@ fn select_run_step<'a>(
             .find_map(|run| carried(run).last().map(|(step, file)| (run, step, file)))
             .ok_or_else(missing);
     };
-    let valid = |run: &ForecastRun, step: u32| catalog::step_time(run.reference_time, step);
+    let valid = |run: &ForecastRun, step: Step| step.valid_time(run.reference_time);
     let spanning = runs().find_map(|run| {
         let steps = carried(run);
         steps
@@ -2426,7 +2478,7 @@ fn select_default_run_step(
     catalog: &Catalog,
     reference_time: Option<DateTime<Utc>>,
     time: Option<DateTime<Utc>>,
-) -> Result<(&ForecastRun, u32, &StepFile), DataServerError> {
+) -> Result<(&ForecastRun, Step, &StepFile), DataServerError> {
     let run = covering_run(catalog, reference_time, time, &[])?;
     let (step, sf) = match time {
         Some(time) => run.find_step_for_time(time).ok_or_else(|| {
@@ -2619,7 +2671,7 @@ fn grid_steps<'a>(
                     .map(|(&step, file)| (step, file))
             })
             .ok_or_else(|| DataServerError::Engine("forecast run has no steps".to_string()))?;
-        let time = catalog::step_time(run.reference_time, step);
+        let time = step.valid_time(run.reference_time);
         return Ok(vec![(time, file)]);
     };
     let steps: Vec<_> = run.steps_within(start, end).collect();
@@ -3015,7 +3067,7 @@ impl MapEngine for GribEngine {
     ) -> Option<DateTime<Utc>> {
         let catalog = self.catalog();
         select_run_step(&catalog, parameters, reference_time, time)
-            .map(|(run, step, _)| catalog::step_time(run.reference_time, step))
+            .map(|(run, step, _)| step.valid_time(run.reference_time))
             .ok()
             .or(time)
     }
@@ -3537,7 +3589,7 @@ mod tests {
     fn real_gfs_index_converts_to_qualified_catalog_and_rejects_mixed_end_times() {
         let fixture = include_str!("../../../testdata/gfs/gfs.t00z.pgrb2.0p25.f006.idx");
         let parsed = GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, fixture).unwrap();
-        assert_eq!(parsed.step, 6);
+        assert_eq!(parsed.step, Step::hours(6));
         assert!(parsed.messages.iter().any(|m| m.param == "APCP_acc_6h"));
         assert!(parsed.messages.iter().any(|m| m.param == "DSWRF_avg_6h"));
         let duplicates: Vec<_> = catalog::duplicate_message_keys(&parsed.messages).collect();
@@ -3568,7 +3620,7 @@ mod tests {
     fn reported_gfs_index_has_no_ambiguous_keys() {
         let fixture = include_str!("../../../testdata/gfs/gfs.t00z.pgrb2.0p25.f384.idx");
         let parsed = GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, fixture).unwrap();
-        assert_eq!(parsed.step, 384);
+        assert_eq!(parsed.step, Step::hours(384));
         assert!(parsed.messages.len() > 300);
         assert_eq!(catalog::duplicate_message_keys(&parsed.messages).count(), 0);
         // The run totals (`0-16 day acc fcst`) beside the 6 h windows.
@@ -3578,7 +3630,10 @@ mod tests {
                 let entry = parsed.messages.iter().find(|m| m.param == name);
                 assert_eq!(
                     entry.map(|m| m.step_kind),
-                    Some(wgrib2_index::StepKind::Accumulation { start, end: 384 }),
+                    Some(wgrib2_index::StepKind::Accumulation {
+                        start: Step::hours(start),
+                        end: Step::hours(384)
+                    }),
                     "{name}"
                 );
             }
@@ -3796,7 +3851,9 @@ mod tests {
             rt,
             ForecastRun {
                 reference_time: rt,
-                steps: [(0, empty_analysis), (6, sf)].into_iter().collect(),
+                steps: [(Step::ZERO, empty_analysis), (Step::hours(6), sf)]
+                    .into_iter()
+                    .collect(),
             },
         );
         catalog.refresh_metadata();
@@ -3883,7 +3940,7 @@ mod tests {
             .get_mut(&rt)
             .unwrap()
             .steps
-            .get_mut(&6)
+            .get_mut(&Step::hours(6))
             .unwrap()
             .messages
             .retain(|m| m.step_kind != wgrib2_index::StepKind::Instant);
@@ -3923,14 +3980,17 @@ mod tests {
             run_a,
             ForecastRun {
                 reference_time: run_a,
-                steps: (0..=18).step_by(3).map(|s| (s, step_file())).collect(),
+                steps: (0..=18)
+                    .step_by(3)
+                    .map(|s| (Step::hours(s), step_file()))
+                    .collect(),
             },
         );
         catalog.runs.insert(
             run_b,
             ForecastRun {
                 reference_time: run_b,
-                steps: [(0, step_file())].into_iter().collect(),
+                steps: [(Step::ZERO, step_file())].into_iter().collect(),
             },
         );
         (catalog, run_a, run_b)
@@ -3955,11 +4015,11 @@ mod tests {
         // actually has this forecast step and must serve it.
         let (run, step, _) =
             select_run_step(&catalog, &[], None, t("2026-06-07T15:00:00Z")).unwrap();
-        assert_eq!((run.reference_time, step), (run_a, 15));
+        assert_eq!((run.reference_time, step), (run_a, Step::hours(15)));
         // A map TIME between steps snaps to the nearest one.
         let (run, step, _) =
             select_run_step(&catalog, &[], None, t("2026-06-07T10:00:00Z")).unwrap();
-        assert_eq!((run.reference_time, step), (run_a, 9));
+        assert_eq!((run.reference_time, step), (run_a, Step::hours(9)));
         assert!(select_run_step(&catalog, &[], Some(run_b), t("2026-06-07T15:00:00Z")).is_err());
         assert!(select_run_step(&catalog, &[], None, t("2026-06-07T19:00:00Z")).is_err());
         // Explicit pin stays exact even when another run also covers.

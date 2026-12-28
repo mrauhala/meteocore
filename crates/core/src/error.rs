@@ -58,6 +58,7 @@ pub enum DataServerError {
 
     /// An upstream data source that kept refusing a read through all of the
     /// store's retries: its last answer was a 429, 502, 503 or 504 (#1355).
+    /// Or background work a store never sent, its host backing off.
     /// Every API answers it with HTTP 503 and `Retry-After`
     /// ([`Self::UNAVAILABLE_RETRY_AFTER_SECS`]) and the generic
     /// [`Self::UNAVAILABLE_DESCRIPTION`]: the detail names the upstream, so

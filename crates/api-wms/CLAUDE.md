@@ -88,6 +88,10 @@ path can leave the WMS symptom unchanged (#448 vs #452).
 
 - The meta-tile assembly is the only allowed re-derivation of the output
   coordinate map; it must stay consistent with `OutputCrs`/`ProjectionGrid`.
+- A single meta-tiled layer's PNG is assembled a line at a time into the
+  palette scan (`ds_render::MetaTileView::encode`), never as a whole RGBA
+  buffer: that buffer is fresh pages on every large request, and the encoder
+  paid a page fault for each one the transparent areas left untouched.
 - Viewport/bbox conversions are UNCLAMPED (`ds_core::web_mercator`); clamp to
   `LAT_LIMIT_DEG` only for tile-index selection (#452).
 - An EPSG:3857 view a whole turn of longitude away, a world copy, assembles
@@ -167,7 +171,7 @@ path can leave the WMS symptom unchanged (#448 vs #452).
   the direct path's `render_tile_rgba` / `render_composite_tiles_rgba`,
   all background-free. `render_layers` draws them bottom up with
   `ds_render::draw_over` and encodes once with `encode_rgba`; a single
-  layer goes through the same code, so its bytes are unchanged.
+  meta-tiled layer encodes from its tiles, to the same bytes.
 
 ## Rendered-image cache (#1010)
 

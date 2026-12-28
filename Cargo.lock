@@ -1328,6 +1328,7 @@ dependencies = [
  "jpeg-encoder",
  "png",
  "serde_json",
+ "tikv-jemallocator",
  "toml",
  "webp",
 ]

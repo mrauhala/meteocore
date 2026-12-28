@@ -200,7 +200,9 @@ Violating these has caused production incidents. Never break them.
      `crates/storage/README.md` (#1011). The budget is not who waits: work
      no request waits on (polls, scans, ingest, pre-warms) reads through
      `DataStore::for_background()`, which holds at most half a limited
-     host's or a bucket's permits; a read a request waits on never does,
+     host's or a bucket's permits (at a limit of 1, the one no request
+     wants) and whose budget starts when the read is sent, its wait before
+     that limited apart (`throttle/queue.rs`); a read a request waits on never does,
      whatever its budget (engine-netcdf's detached fills, #1530). A new budgeted call gets a test over
      `ds_storage::test_util::{StalledBody, run_stalled}` (feature `test-util`,
      dev-dependencies only) that fails when its budget is swapped (#1055).

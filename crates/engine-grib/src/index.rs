@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 
-use crate::catalog::{MessageEntry, MAX_MESSAGE_LEN, MAX_STEP_HOURS};
+use crate::catalog::{MessageEntry, MAX_MESSAGE_LEN};
+use crate::step::Step;
 
 /// Index file format.
 ///
@@ -54,8 +55,7 @@ struct IndexLine {
 pub struct IndexResult {
     /// Model reference time (run time), parsed from the index file.
     pub reference_time: DateTime<Utc>,
-    /// Forecast step in hours.
-    pub step: u32,
+    pub step: Step,
     /// Individual GRIB message entries.
     pub messages: Vec<MessageEntry>,
 }
@@ -68,23 +68,25 @@ pub struct IndexResult {
 /// real fields are in the 3 h file, and catalogued at step 3 a placeholder
 /// would stand beside the real field in one step's messages.
 ///
-/// Returns `None` if the file is empty or unparseable, and, with a WARN
-/// naming it by `path`, if a step cannot be read or its lines give no one
-/// step for the file. ECMWF's ensemble probabilities and means
+/// Returns `None`, with a WARN naming the file by `path`, if no line of it
+/// can be read, a step cannot be read or its lines give no one step for the
+/// file. ECMWF's ensemble probabilities and means
 /// (`…-240h-enfo-ep.index`) hold every step of the forecast in one file.
 ///
 /// A message longer than [`MAX_MESSAGE_LEN`] is left out, with one WARN per
-/// file; a file with no other message is `None`.
+/// file; a file with no other message is refused.
 pub fn parse_ecmwf_json(path: &str, content: &str) -> Option<IndexResult> {
-    parse_lines(path, content).unwrap_or_else(|reason| {
-        tracing::warn!("Skipping index {path}: {reason}");
-        None
-    })
+    read_ecmwf_json(path, content)
+        .inspect_err(|reason| tracing::warn!("Skipping index {path}: {reason}"))
+        .ok()
 }
 
-/// [`parse_ecmwf_json`], with why a file is refused.
-fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String> {
-    let mut entries: Vec<(u32, IndexLine)> = Vec::new();
+/// [`parse_ecmwf_json`], with why a file is refused. What is left out of a
+/// file is logged only when it is not: the reason says it then.
+pub(crate) fn read_ecmwf_json(path: &str, content: &str) -> Result<IndexResult, String> {
+    let mut entries: Vec<(Step, IndexLine)> = Vec::new();
+    // Lines that are no index entry, counted with the first's error.
+    let mut unparseable: Option<(usize, serde_json::Error)> = None;
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -94,7 +96,7 @@ fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String>
         let entry: IndexLine = match serde_json::from_str(line) {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("Skipping unparseable index line: {e}");
+                unparseable.get_or_insert((0, e)).0 += 1;
                 continue;
             }
         };
@@ -105,25 +107,33 @@ fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String>
                 entry.step, entry.param
             ));
         };
-        if step > MAX_STEP_HOURS {
+        if step > Step::MAX {
             return Err(format!(
-                "the step {:?} of '{}' is past {MAX_STEP_HOURS} h, longer than any forecast",
-                entry.step, entry.param
+                "the step {:?} of '{}' is past {}, longer than any forecast",
+                entry.step,
+                entry.param,
+                Step::MAX
             ));
         }
         entries.push((step, entry));
     }
 
     let Some(step) = file_step(path, &entries)? else {
-        return Ok(None);
+        return Err(match unparseable {
+            Some((count, e)) => format!("none of its {count} line(s) is an index entry: {e}"),
+            None => "it is empty".into(),
+        });
     };
-    let of_step = |(entry_step, _): &(u32, IndexLine)| *entry_step == step;
-    let Some(reference_time) = entries
+    let of_step = |(entry_step, _): &(Step, IndexLine)| *entry_step == step;
+    let (_, first) = entries
         .iter()
         .find(|entry| of_step(entry))
-        .and_then(|(_, first)| parse_ecmwf_ref_time(&first.date, &first.time))
-    else {
-        return Ok(None);
+        .expect("the file's step is one of its lines'");
+    let Some(reference_time) = parse_ecmwf_ref_time(&first.date, &first.time) else {
+        return Err(format!(
+            "cannot read its run from date {:?} and time {:?}",
+            first.date, first.time
+        ));
     };
 
     let mut messages = Vec::with_capacity(entries.len());
@@ -154,10 +164,19 @@ fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String>
         });
     }
 
+    if let (true, Some((count, param, length))) = (messages.is_empty(), &oversized) {
+        return Err(format!(
+            "its {count} message(s) are longer than the {MAX_MESSAGE_LEN}-byte limit, first \
+             '{param}' of {length} bytes"
+        ));
+    }
+    if let Some((count, e)) = unparseable {
+        tracing::warn!("Index {path}: skipping {count} unparseable line(s), first: {e}");
+    }
     if let Some((count, param, other)) = other_steps {
         tracing::info!(
             "Index {path}: leaving out {count} message(s) of another step than the file's \
-             {step} h, first '{param}' of step {other:?}"
+             {step}, first '{param}' of step {other:?}"
         );
     }
     if let Some((count, param, length)) = oversized {
@@ -165,16 +184,13 @@ fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String>
             "Index {path}: skipping {count} message(s) longer than the {MAX_MESSAGE_LEN}-byte \
              limit, first '{param}' of {length} bytes"
         );
-        if messages.is_empty() {
-            return Ok(None);
-        }
     }
 
-    Ok(Some(IndexResult {
+    Ok(IndexResult {
         reference_time,
         step,
         messages,
-    }))
+    })
 }
 
 /// The one step an index file is catalogued at: the step of all its lines,
@@ -184,7 +200,7 @@ fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String>
 ///
 /// The name alone does not decide: `…-240h-enfo-ep.index` holds lines of
 /// step 240 among those of every other step.
-fn file_step(path: &str, entries: &[(u32, IndexLine)]) -> Result<Option<u32>, String> {
+fn file_step(path: &str, entries: &[(Step, IndexLine)]) -> Result<Option<Step>, String> {
     let Some((first, _)) = entries.first() else {
         return Ok(None);
     };
@@ -192,7 +208,7 @@ fn file_step(path: &str, entries: &[(u32, IndexLine)]) -> Result<Option<u32>, St
         return Ok(Some(*first));
     };
 
-    let mut lines_of: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut lines_of: BTreeMap<Step, usize> = BTreeMap::new();
     for (step, _) in entries {
         *lines_of.entry(*step).or_default() += 1;
     }
@@ -203,10 +219,10 @@ fn file_step(path: &str, entries: &[(u32, IndexLine)]) -> Result<Option<u32>, St
     match majority {
         Some(step) if named.is_none_or(|named| named == step) => Ok(Some(step)),
         Some(step) => Err(format!(
-            "it holds several forecast steps, most lines {step} h, which its name does not give"
+            "it holds several forecast steps, most lines {step}, which its name does not give"
         )),
         None => Err(format!(
-            "it holds several forecast steps ({first} h, and {other} h of '{}'), none in most \
+            "it holds several forecast steps ({first}, and {other} of '{}'), none in most \
              of its lines",
             line.param
         )),
@@ -215,18 +231,24 @@ fn file_step(path: &str, entries: &[(u32, IndexLine)]) -> Result<Option<u32>, St
 
 /// The step an ECMWF open-data file name gives: its second part,
 /// `<run>-<step>h-<stream>-<type>`.
-fn named_step(path: &str) -> Option<u32> {
+fn named_step(path: &str) -> Option<Step> {
     let name = path.rsplit('/').next()?;
-    name.split('-').nth(1)?.strip_suffix('h')?.parse().ok()
+    let hours = name.split('-').nth(1)?.strip_suffix('h')?.parse().ok()?;
+    Some(Step::hours(hours))
 }
 
-/// The forecast step in hours of an ECMWF index line: `"24"`, or the end of
-/// the window `"0-24"` that a statistic covers, as for wgrib2 windows.
-fn parse_ecmwf_step(step: &str) -> Option<u32> {
-    let Some((start, end)) = step.split_once('-') else {
-        return step.parse().ok();
+/// The forecast step of an ECMWF index line: `"24"` in hours or, as ecCodes
+/// prints sub-hourly steps, `"90m"` in minutes; or the end of the window
+/// `"0-24"` that a statistic covers, as for wgrib2 windows.
+fn parse_ecmwf_step(step: &str) -> Option<Step> {
+    let one = |step: &str| match step.strip_suffix('m') {
+        Some(minutes) => minutes.parse().ok().map(Step::minutes),
+        None => step.parse().ok().map(Step::hours),
     };
-    let (start, end): (u32, u32) = (start.parse().ok()?, end.parse().ok()?);
+    let Some((start, end)) = step.split_once('-') else {
+        return one(step);
+    };
+    let (start, end) = (one(start)?, one(end)?);
     (start <= end).then_some(end)
 }
 
@@ -253,7 +275,7 @@ mod tests {
             result.reference_time.to_rfc3339(),
             "2026-04-05T00:00:00+00:00"
         );
-        assert_eq!(result.step, 0);
+        assert_eq!(result.step, Step::ZERO);
         assert_eq!(result.messages.len(), 3);
 
         // Pressure level message
@@ -329,23 +351,41 @@ mod tests {
 
     /// Not through `parse_ecmwf_json`: its warning, first raised on a thread
     /// without a subscriber, would stay off for the test that captures it.
-    fn parsed_step(lines: &[(&str, &str)]) -> Option<u32> {
-        let parsed = parse_lines("test.index", &index(lines)).ok()?;
-        Some(parsed.expect("neither refused nor parsed").step)
+    fn parsed_step(lines: &[(&str, &str)]) -> Option<Step> {
+        Some(read_ecmwf_json("test.index", &index(lines)).ok()?.step)
     }
 
     #[test]
     fn a_range_step_is_its_end() {
-        assert_eq!(parsed_step(&[("0-24", "tp")]), Some(24));
-        assert_eq!(parsed_step(&[("240-264", "tpg1")]), Some(264));
+        assert_eq!(parsed_step(&[("0-24", "tp")]), Some(Step::hours(24)));
+        assert_eq!(parsed_step(&[("240-264", "tpg1")]), Some(Step::hours(264)));
         // A window ending at the file's own step belongs to it.
-        assert_eq!(parsed_step(&[("24", "2t"), ("0-24", "tp")]), Some(24));
-        assert_eq!(parsed_step(&[("0-24", "tp"), ("24", "2t")]), Some(24));
+        assert_eq!(
+            parsed_step(&[("24", "2t"), ("0-24", "tp")]),
+            Some(Step::hours(24))
+        );
+        assert_eq!(
+            parsed_step(&[("0-24", "tp"), ("24", "2t")]),
+            Some(Step::hours(24))
+        );
+    }
+
+    #[test]
+    fn a_step_in_minutes_is_at_its_own_time() {
+        assert_eq!(parsed_step(&[("90m", "2t")]), Some(Step::minutes(90)));
+        assert_eq!(parsed_step(&[("0m-30m", "tp")]), Some(Step::minutes(30)));
+        assert_eq!(
+            parsed_step(&[("60m", "2t"), ("1", "tp")]),
+            Some(Step::hours(1))
+        );
+        assert_eq!(parsed_step(&[("0", "2t"), ("30m", "2t")]), None);
     }
 
     #[test]
     fn a_step_that_cannot_be_read_refuses_the_file() {
-        for step in ["", "abc", "30m", "-24", "24-", "24-0", "0-24-48", "1.5"] {
+        for step in [
+            "", "abc", "m", "30s", "1h30m", "-24", "24-", "24-0", "0-24-48", "1.5",
+        ] {
             assert_eq!(parsed_step(&[(step, "tp")]), None, "{step:?}");
             // Wherever the line is.
             assert_eq!(parsed_step(&[("24", "2t"), (step, "tp")]), None, "{step:?}");
@@ -354,9 +394,10 @@ mod tests {
 
     #[test]
     fn a_step_longer_than_any_forecast_refuses_the_file() {
-        let max = MAX_STEP_HOURS.to_string();
-        assert_eq!(parsed_step(&[(&max, "tp")]), Some(MAX_STEP_HOURS));
-        let past = (MAX_STEP_HOURS + 1).to_string();
+        let hours = Step::MAX.whole_hours().unwrap();
+        let max = hours.to_string();
+        assert_eq!(parsed_step(&[(&max, "tp")]), Some(Step::MAX));
+        let past = (hours + 1).to_string();
         assert_eq!(parsed_step(&[(&past, "tp")]), None);
         assert_eq!(parsed_step(&[(&format!("0-{past}"), "tp")]), None);
     }
@@ -372,7 +413,7 @@ mod tests {
     fn a_file_is_at_the_step_of_most_of_its_lines_unless_its_name_differs() {
         let step = |path: &str, steps: &[&str]| {
             let lines: Vec<_> = steps.iter().map(|&step| (step, "2t")).collect();
-            let parsed = parse_lines(path, &index(&lines)).ok()?.unwrap();
+            let parsed = read_ecmwf_json(path, &index(&lines)).ok()?;
             // Only the lines of that step are kept, wherever they are.
             let kept = steps
                 .iter()
@@ -383,16 +424,20 @@ mod tests {
         };
         let named = "20261228/00z/20261228000000-6h-oper-fc.index";
         for path in [named, "a.index", "a-b.index"] {
-            assert_eq!(step(path, &["6", "6", "9"]), Some(6), "{path}");
-            assert_eq!(step(path, &["9", "6", "0-6"]), Some(6), "{path}");
+            assert_eq!(step(path, &["6", "6", "9"]), Some(Step::hours(6)), "{path}");
+            assert_eq!(
+                step(path, &["9", "6", "0-6"]),
+                Some(Step::hours(6)),
+                "{path}"
+            );
             // Half is not most.
             assert_eq!(step(path, &["6", "9"]), None, "{path}");
             assert_eq!(step(path, &["6", "6", "9", "12"]), None, "{path}");
         }
-        assert_eq!(step("a.index", &["9", "9", "6"]), Some(9));
+        assert_eq!(step("a.index", &["9", "9", "6"]), Some(Step::hours(9)));
         assert_eq!(step(named, &["9", "9", "6"]), None);
         // Lines that agree are the step, whatever the name.
-        assert_eq!(step(named, &["9", "9"]), Some(9));
+        assert_eq!(step(named, &["9", "9"]), Some(Step::hours(9)));
     }
 
     /// The 0 h index of an IFS run as ECMWF publishes it: 192 lines of step
@@ -415,7 +460,7 @@ mod tests {
             parse_ecmwf_json(IFS_0H, &content)
         });
         let parsed = parsed.expect("the analysis is catalogued");
-        assert_eq!(parsed.step, 0);
+        assert_eq!(parsed.step, Step::ZERO);
         assert_eq!(
             parsed.reference_time.to_rfc3339(),
             "2026-12-28T00:00:00+00:00"
@@ -470,8 +515,8 @@ mod tests {
         assert_eq!(engine.raster_info().times.to_vec(), [hour(0), hour(3)]);
         let catalog = engine.catalog();
         let run = catalog.latest_run().unwrap();
-        assert_eq!(run.steps[&0].messages.len(), 192);
-        let three: Vec<_> = run.steps[&3]
+        assert_eq!(run.steps[&Step::hours(0)].messages.len(), 192);
+        let three: Vec<_> = run.steps[&Step::hours(3)]
             .messages
             .iter()
             .filter(|m| m.param == "mx2t3")
@@ -485,7 +530,7 @@ mod tests {
         // without any is no valid time.
         let engine = scan(Some(&["2t", "msl", "mx2t3"]));
         let catalog = engine.catalog();
-        let mut params = catalog.latest_run().unwrap().steps[&0].param_names();
+        let mut params = catalog.latest_run().unwrap().steps[&Step::hours(0)].param_names();
         params.sort_unstable();
         assert_eq!(params, ["2t", "msl"]);
         let engine = scan(Some(&["mx2t3"]));
@@ -530,8 +575,11 @@ mod tests {
         });
         let catalog = engine.catalog();
         let run = catalog.latest_run().unwrap();
-        assert_eq!(run.steps.keys().copied().collect::<Vec<_>>(), [24]);
-        assert_eq!(run.steps[&24].param_names(), ["msl", "2t"]);
+        assert_eq!(
+            run.steps.keys().copied().collect::<Vec<_>>(),
+            [Step::hours(24)]
+        );
+        assert_eq!(run.steps[&Step::hours(24)].param_names(), ["msl", "2t"]);
 
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         for name in ["-240h-enfo-ep.index", "-360h-enfo-ep.index"] {
