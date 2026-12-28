@@ -1321,6 +1321,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
+ "criterion",
  "ds-cache",
  "ds-core",
  "jpeg-encoder",
