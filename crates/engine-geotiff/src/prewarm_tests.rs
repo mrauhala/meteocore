@@ -54,6 +54,7 @@ fn config() -> GeoTiffConfig {
         tile_cache_mb: Some(ds_core::config::CacheSize::Mib(64)),
         band: 1,
         nodata: None,
+        undetect: None,
         scale: None,
         offset: None,
         stac_url: None,

@@ -622,6 +622,7 @@ filename_template = "radar_%Y%m%dT%H%MZ.tif"
 parameter = "reflectivity"
 unit = "dBZ"
 nodata = 255                    # override if file lacks GDAL_NODATA
+# undetect = 0                  # raw "no echo" value: null in EDR, as from ODIM files; maps unchanged
 # Local directory:
 # data_path = "testdata/radar"
 # S3 with dynamic prefix:

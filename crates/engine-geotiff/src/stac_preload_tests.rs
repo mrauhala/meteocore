@@ -454,6 +454,7 @@ fn stac_engine_with(
         tile_cache_mb: Some(ds_core::config::CacheSize::Mib(tile_cache_mb)),
         band: 1,
         nodata: None,
+        undetect: None,
         scale: None,
         offset: None,
         stac_url: Some(items_url.into()),

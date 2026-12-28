@@ -267,6 +267,9 @@ pub struct GeoTiffEngine {
     override_nodata: Option<f64>,
     override_scale: Option<f64>,
     override_offset: Option<f64>,
+    /// `[geotiff] undetect`: the raw "no echo" value EDR answers null for
+    /// (#1437). Maps never read it.
+    undetect: Option<f64>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
     /// Consecutive failed polls: a scan that failed, or that found no file
@@ -1184,6 +1187,7 @@ impl GeoTiffEngine {
             override_nodata: config.nodata,
             override_scale: config.scale,
             override_offset: config.offset,
+            undetect: config.undetect,
             shutdown: Shutdown::new(),
             consecutive_poll_failures: AtomicU32::new(0),
             consecutive_empty_polls: AtomicU32::new(0),
@@ -2606,6 +2610,7 @@ impl GeoTiffEngine {
             .max();
         let tile_cache = self.shared_request_tile_cache();
         let band_index = self.band_index;
+        let undetect = self.undetect;
 
         // A few frames at a time (#1495), each checking the deadline before
         // its read (#18): a local read checks none of its own.
@@ -2630,7 +2635,7 @@ impl GeoTiffEngine {
                     &frame.path,
                     band_index,
                 ) {
-                    Ok(v) => Ok(v),
+                    Ok(v) => Ok(v.filter(|&v| !frame.metadata.is_undetect(v, undetect))),
                     // Admission, the deadline, and a store that kept
                     // refusing the read (`Unavailable`, #1523) fail the
                     // query: a 503 or 504, never a null with 200.
@@ -2765,6 +2770,7 @@ impl GeoTiffEngine {
             .max();
         let tile_cache = self.shared_request_tile_cache();
         let band_index = self.band_index;
+        let undetect = self.undetect;
         let plan = Arc::new(plan);
         let frame_plan = Arc::clone(&plan);
 
@@ -2796,7 +2802,15 @@ impl GeoTiffEngine {
                     })
                     .collect::<Result<Vec<_>, _>>();
                 match reads {
-                    Ok(reads) => Ok(Some(plan.cells(reads))),
+                    Ok(reads) => {
+                        let mut cells = plan.cells(reads);
+                        if undetect.is_some() {
+                            for cell in &mut cells {
+                                *cell = cell.filter(|&v| !frame.metadata.is_undetect(v, undetect));
+                            }
+                        }
+                        Ok(Some(cells))
+                    }
                     Err(e) if is_unreadable_file(&e) => {
                         tracing::warn!(
                             "Failed to read bbox from {}: {e}",
@@ -3709,6 +3723,12 @@ fn validate_config(
         )));
     }
 
+    if config.undetect.is_some_and(|raw| !raw.is_finite()) {
+        return Err(DataServerError::Engine(format!(
+            "[{collection_id}] undetect must be a finite raw value"
+        )));
+    }
+
     Ok(())
 }
 
@@ -3945,6 +3965,7 @@ mod tests {
             band: 1,
             max_files: None,
             nodata: None,
+            undetect: None,
             scale: None,
             offset: None,
             exclude_patterns: vec![],

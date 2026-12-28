@@ -18,6 +18,7 @@ fn make_config() -> GeoTiffConfig {
         band: 1,
         max_files: None,
         nodata: Some(255.0),
+        undetect: None,
         scale: None,
         offset: None,
         exclude_patterns: vec!["*.tmp".to_string(), "*.part".to_string()],

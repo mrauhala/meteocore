@@ -139,6 +139,13 @@ skipped with a warning in the log.
   when read. A multi-band file serves one band (`band`). Value = raw ×
   scale + offset; nodata is null. Float32 samples are compared with the
   nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
+- **No echo:** radar composites often write "measured, nothing found" as a
+  raw value of its own, beside nodata. GeoTIFF has no tag for it, so it
+  answers as a number, raw × scale + offset (`-32` dBZ, say), until
+  `undetect` names the raw value. EDR, and WMS GetFeatureInfo with it, then
+  answers null there, as for ODIM files (#1437). Null then means no echo or
+  outside the coverage. Maps, and what is derived from them, still draw the
+  number.
 - **Internal masks are not applied.** A file with a transparency mask is
   read from its image and image overviews, and a masked pixel draws the
   value stored under it. Set nodata where the mask matters.
@@ -183,6 +190,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `parameter`, `unit` | required | the collection's one parameter |
 | `band` | `1` | 1-based band to read |
 | `nodata`, `scale`, `offset` | from the file | override `GDAL_NODATA` and GDAL `SCALE`/`OFFSET` |
+| `undetect` | none | raw value, before `scale` and `offset`, meaning "no echo": null in EDR, drawn as its number on maps |
 | `poll_interval_secs` | `30` | must be > 0; failing polls back off up to 16×, polls that find nothing do not |
 | `exclude_patterns` | `["*.tmp", "*.part"]` | basenames to skip: `*.ext` or an exact name |
 | `max_files` | none | keep the newest N timesteps |

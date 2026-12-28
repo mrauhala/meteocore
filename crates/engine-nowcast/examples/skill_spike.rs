@@ -271,6 +271,7 @@ fn main() -> ExitCode {
         band: 1,
         max_files: None,
         nodata: args.nodata,
+        undetect: None,
         scale: args.scale,
         offset: args.offset,
         exclude_patterns: vec![],

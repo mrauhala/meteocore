@@ -43,6 +43,7 @@ fn config(template: &str) -> ds_core::config::GeoTiffConfig {
         band: 1,
         max_files: None,
         nodata: None,
+        undetect: None,
         scale: None,
         offset: None,
         exclude_patterns: vec![],
