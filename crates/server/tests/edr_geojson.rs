@@ -110,7 +110,7 @@ fn app() -> axum::Router {
             styles: HashMap::new(),
             feature_engines,
             base_url: "https://example.org".into(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         },
     )))
@@ -394,6 +394,60 @@ async fn station_series_as_csv() {
     }
 }
 
+/// BUFR's report store holds `f32` (#1497): CoverageJSON, GeoJSON and CSV
+/// write each value as its shortest `f32` text, `1013.4`, never the `f64`
+/// noise `1013.40002` its station and sea-level pressures, which `f32` does
+/// not hold exactly, were written as. Pressures are encoded to 10 Pa, so
+/// each is at most one decimal in hPa. The GeoJSON values are every
+/// station's location series; the others one area answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn bufr_values_are_written_as_their_shortest_f32_text() {
+    let app = app();
+    let query = "/collections/synop/area?coords=POLYGON((-180%20-90,180%20-90,180%2090,\
+                 -180%2090,-180%20-90))&parameter-name=pressure,pressure_msl";
+    let coverage: std::collections::BTreeSet<String> =
+        coverage_cells(&app, &format!("{query}&f=CoverageJSON"))
+            .await
+            .into_values()
+            .map(|(value, _)| value)
+            .filter(|value| !value.is_empty())
+            .collect();
+    // EDR GeoJSON has no area form: each station's location query.
+    let mut geojson_values = std::collections::BTreeSet::new();
+    let locations = geojson(&app, "/collections/synop/locations").await;
+    for station in locations["features"].as_array().unwrap() {
+        let endpoint = station["properties"]["edrqueryendpoint"].as_str().unwrap();
+        let path = endpoint.strip_prefix("https://example.org/edr").unwrap();
+        let series = geojson(
+            &app,
+            &format!("{path}?parameter-name=pressure,pressure_msl&f=GeoJSON"),
+        )
+        .await;
+        for f in series["features"].as_array().unwrap() {
+            for name in ["pressure", "pressure_msl"] {
+                let values = f["properties"][name].as_array().unwrap();
+                geojson_values.extend(values.iter().filter(|v| !v.is_null()).map(Value::to_string));
+            }
+        }
+    }
+    let csv: std::collections::BTreeSet<String> = csv(&app, &format!("{query}&f=CSV"))
+        .await
+        .split_terminator("\r\n")
+        .skip(1)
+        .map(|line| line.split(',').nth(6).unwrap().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    for expected in ["1006.4", "1011.6", "1011.8", "1012.6", "1013.4", "1024.4"] {
+        assert!(coverage.contains(expected), "{expected}: {coverage:?}");
+    }
+    for value in &coverage {
+        let decimals = value.split_once('.').map_or(0, |(_, d)| d.len());
+        assert!(decimals <= 1, "{value}: {coverage:?}");
+    }
+    assert_eq!(geojson_values, coverage);
+    assert_eq!(csv, coverage);
+}
+
 /// `/req/edr-geojson/content` A on `/items`, `/items/{itemId}` and
 /// `/locations`: EDR GeoJSON whose every feature is a station of the
 /// collection's locations, carrying the same members as its `/locations`
@@ -573,7 +627,7 @@ async fn a_nowcast_cell_item_names_a_radius_query_that_answers() {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: "https://example.org".into(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         },
     )));
 
@@ -618,4 +672,106 @@ async fn a_nowcast_cell_item_names_a_radius_query_that_answers() {
     let coverage: Value = serde_json::from_slice(&body).unwrap();
     let u = coverage["ranges"]["motion_u"]["values"].as_array().unwrap();
     assert!(u.iter().any(|v| v.is_number()), "{coverage}");
+}
+
+/// Stations sharing coordinates under a `datetime` list, on the real CSV
+/// engine: `a` and `b` report at 00 and 01, `b` alone at 02, `c` alone at 03
+/// and never with them, `lone` at its own place at 00 and 01. Each value is
+/// its station's: `a` 1x, `b` 2x, `c` 3x, `lone` 4x, x the hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_datetime_list_keeps_stations_at_one_place_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("twins.csv");
+    let mut rows = String::from("location,latitude,longitude,time,temperature\n");
+    for (station, lat, hour, value) in [
+        ("a", 60, 0, 10),
+        ("a", 60, 1, 11),
+        ("b", 60, 0, 20),
+        ("b", 60, 1, 21),
+        ("b", 60, 2, 22),
+        ("c", 60, 3, 33),
+        ("lone", 61, 0, 40),
+        ("lone", 61, 1, 41),
+    ] {
+        rows += &format!("{station},{lat},25,2026-01-01T{hour:02}:00:00Z,{value}\n");
+    }
+    std::fs::write(&path, rows).unwrap();
+    let engine =
+        engine_csv::CsvEngine::new(engine_csv::CsvDataStore::load(path.to_str().unwrap()).unwrap());
+    let app = api_edr::router(Arc::new(ArcSwap::from_pointee(
+        api_edr::handlers::EdrState {
+            engines: HashMap::from([("twins".to_string(), Arc::new(engine) as Arc<dyn EdrEngine>)]),
+            collections: HashMap::from([("twins".to_string(), collection("twins", "csv"))]),
+            styles: HashMap::new(),
+            feature_engines: HashMap::new(),
+            base_url: "https://example.org".into(),
+            trust_proxy_headers: Default::default(),
+            discovery: Default::default(),
+        },
+    )));
+    let list = |hours: &[u32]| {
+        hours
+            .iter()
+            .map(|h| format!("2026-01-01T{h:02}:00:00Z"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // The values of each series, the series sorted: a series mixing two
+    // stations would hold two different tens.
+    let sorted = |mut series: Vec<Vec<i64>>| {
+        series.sort();
+        series
+    };
+    let numbers = |values: &Value| -> Vec<i64> {
+        let values = values.as_array().unwrap().iter();
+        values.map(|v| v.as_f64().unwrap() as i64).collect()
+    };
+
+    for (hours, expected) in [
+        // Both report at both instants; the lone station's series joins.
+        (
+            &[0, 1][..],
+            vec![vec![10], vec![11], vec![20], vec![21], vec![40, 41]],
+        ),
+        // `a` has nothing at 02.
+        (&[1, 2], vec![vec![11], vec![21], vec![22], vec![41]]),
+        // `b` and `c` never report together.
+        (&[2, 3], vec![vec![22], vec![33]]),
+    ] {
+        let datetime = list(hours);
+        let uri = format!(
+            "/collections/twins/area?coords=POLYGON((24%2059,26%2059,26%2062,24%2062,24%2059))\
+             &parameter-name=temperature&datetime={datetime}"
+        );
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let coverages = json["coverages"].as_array().unwrap();
+        let series = coverages
+            .iter()
+            .map(|c| numbers(&c["ranges"]["temperature"]["values"]))
+            .collect();
+        assert_eq!(sorted(series), expected, "area {datetime}");
+
+        let radius = geojson(
+            &app,
+            &format!(
+                "/collections/twins/radius?coords=POINT(25%2060.5)&within=100&within-units=km\
+                 &datetime={datetime}&f=GeoJSON"
+            ),
+        )
+        .await;
+        assert_eq!(radius["numberMatched"], expected.len(), "{datetime}");
+        let features = radius["features"].as_array().unwrap();
+        let series = features
+            .iter()
+            .map(|f| numbers(&f["properties"]["temperature"]))
+            .collect();
+        assert_eq!(sorted(series), expected, "radius {datetime}");
+    }
 }

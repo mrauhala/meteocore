@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use ds_core::config::StationExclusions;
 use ds_core::error::DataServerError;
-use ds_core::feature::{matches_property_values, FeatureQuery, Geometry, PropertyValue};
+use ds_core::feature::{FeatureQuery, Geometry, PropertyFilter, PropertyValue};
 use ds_core::feature_engine::FeatureEngine;
 
 use crate::geometry::wrap_lon;
@@ -56,9 +56,9 @@ impl Inventory {
 }
 
 /// `exclude_where` as filters for the shared Features property matcher:
-/// rules → properties → alternatives.
+/// rules → properties → alternatives, each read once at load.
 #[derive(Debug, Default)]
-pub(crate) struct Exclusions(Vec<Vec<Vec<(String, String)>>>);
+pub(crate) struct Exclusions(Vec<Vec<Vec<PropertyFilter>>>);
 
 impl Exclusions {
     pub fn new(config: &StationExclusions) -> Result<Self, String> {
@@ -80,7 +80,7 @@ impl Exclusions {
                 properties.push(
                     values
                         .iter()
-                        .map(|v| (property.clone(), v.filter_text()))
+                        .map(|v| PropertyFilter::new(property.as_str(), v.filter_text()))
                         .collect(),
                 );
             }
@@ -97,11 +97,8 @@ impl Exclusions {
     /// a rule names equals one of its values.
     pub fn excludes(&self, properties: &HashMap<String, PropertyValue>) -> bool {
         self.0.iter().any(|rule| {
-            rule.iter().all(|alternatives| {
-                alternatives
-                    .iter()
-                    .any(|filter| matches_property_values(properties, std::slice::from_ref(filter)))
-            })
+            rule.iter()
+                .all(|alternatives| alternatives.iter().any(|filter| filter.matches(properties)))
         })
     }
 }

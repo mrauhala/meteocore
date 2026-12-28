@@ -24,9 +24,9 @@ use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ds_core::config::CollectionConfig;
 use ds_core::geo::geodetic_to_ecef;
-// Strong content-derived ETag; shared with api-edr/api-features so the
-// implementations cannot drift (#499).
-use ds_core::http_cache::etag_of;
+// Weak content-derived ETag, as every gzipped response's (#1500); shared
+// with api-edr/api-features so the implementations cannot drift (#499).
+use ds_core::http_cache::weak_etag_of;
 use ds_core::volume::VolumeEngine;
 use ds_render::{ColorMap, ColorStop, LutColorMap};
 use serde::Deserialize;
@@ -225,7 +225,7 @@ pub struct TilesState3d {
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
 }
 
 pub type AppState = Arc<ArcSwap<TilesState3d>>;
@@ -376,13 +376,16 @@ fn exact_volume_time(info: &ds_core::volume::VolumeInfo, time: Option<DateTime<U
     time.is_some_and(|t| info.times.binary_search(&t).is_ok())
 }
 
-/// Build a binary content response with strong-ETag conditional handling: a
-/// matching `If-None-Match` (or `*`) yields 304, otherwise 200 with the bytes.
+/// Build a content response with conditional handling: a matching
+/// `If-None-Match` (or `*`) yields 304, otherwise 200 with the bytes.
 ///
-/// The bytes/ETag normally come from [`crate::cache::CONTENT_CACHE`], so a
-/// revalidation that hits the cache is two lookups — not a recompute. `pinned`
-/// selects the [`cache_control`] policy. RFC 7232 §3.2: `If-None-Match` may be
-/// `*` or a comma-separated list.
+/// The ETag is weak (`ds_core::http_cache::weak_etag_of`): the server's
+/// `CompressionLayer` gzips JSON and binary content after it was tagged, so
+/// one tag names both forms (#1500), and `If-None-Match` compares weakly
+/// (RFC 9110 §13.1.2). The bytes/ETag normally come from
+/// [`crate::cache::CONTENT_CACHE`], so a revalidation that hits the cache is
+/// two lookups — not a recompute. `pinned` selects the [`cache_control`]
+/// policy. `If-None-Match` may be `*` or a comma-separated list.
 fn binary_response(
     headers: &HeaderMap,
     content_type: &'static str,
@@ -390,12 +393,8 @@ fn binary_response(
     bytes: Bytes,
     pinned: bool,
 ) -> Response {
-    let not_modified = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|v| ds_core::http_cache::if_none_match_matches(v, etag));
-    if not_modified {
-        return (
+    if api_common::caching::if_none_match(headers, etag) {
+        let mut response = (
             StatusCode::NOT_MODIFIED,
             [
                 (header::ETAG, etag),
@@ -403,6 +402,11 @@ fn binary_response(
             ],
         )
             .into_response();
+        // The `Vary` the compression layer gives the 200 (RFC 9110 §15.4.5).
+        if api_common::caching::compressed_by_server(Some(content_type), Some(bytes.len() as u64)) {
+            api_common::caching::vary_as_compressed(response.headers_mut());
+        }
+        return response;
     }
     (
         [
@@ -478,8 +482,11 @@ const VIEWER_CSP: &str = "default-src 'none'; \
     form-action 'none'; \
     frame-ancestors 'none'";
 
-/// Strong ETag of [`VIEWER_JS`], computed once.
-static VIEWER_JS_ETAG: LazyLock<String> = LazyLock::new(|| etag_of(VIEWER_JS.as_bytes()));
+/// The media type of [`VIEWER_JS`].
+const VIEWER_JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
+
+/// Weak ETag of [`VIEWER_JS`] (compressed like any script), computed once.
+static VIEWER_JS_ETAG: LazyLock<String> = LazyLock::new(|| weak_etag_of(VIEWER_JS.as_bytes()));
 
 /// `GET /viewer` — interactive CesiumJS viewer. It calls this same API
 /// (same-origin by default), so it works on any deployment. `no-cache`: the
@@ -501,20 +508,24 @@ pub async fn get_viewer() -> Response {
 /// resolves the page's relative `viewer.js`) — the viewer's script.
 pub async fn get_viewer_js(headers: HeaderMap) -> Response {
     let etag = VIEWER_JS_ETAG.as_str();
-    let not_modified = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|v| ds_core::http_cache::if_none_match_matches(v, etag));
-    if not_modified {
-        return (
+    if api_common::caching::if_none_match(&headers, etag) {
+        let mut response = (
             StatusCode::NOT_MODIFIED,
             [(header::ETAG, etag), (header::CACHE_CONTROL, "no-cache")],
         )
             .into_response();
+        // The `Vary` the compression layer gives the 200 (RFC 9110 §15.4.5).
+        if api_common::caching::compressed_by_server(
+            Some(VIEWER_JS_CONTENT_TYPE),
+            Some(VIEWER_JS.len() as u64),
+        ) {
+            api_common::caching::vary_as_compressed(response.headers_mut());
+        }
+        return response;
     }
     (
         [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CONTENT_TYPE, VIEWER_JS_CONTENT_TYPE),
             (header::ETAG, etag),
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -727,7 +738,7 @@ pub async fn get_content(
     let engine = engine.clone();
     let semaphore = state.content_semaphore.clone();
     let content = CONTENT_CACHE
-        .get_or_compute(key, move || async move {
+        .get_or_compute(key, move |admitted| async move {
             // Sample + encode off the request worker: `read_point_cloud` does
             // blocking HDF5 I/O and a long CPU loop (CLAUDE.md concurrency
             // rules), so bound it with the 3D content pool (never a raster
@@ -737,6 +748,7 @@ pub async fn get_content(
             let job = ds_executor::RenderJob::acquire_volume(semaphore)
                 .await
                 .map_err(Tiles3dError::from)?;
+            admitted.mark();
 
             // Sample, encode, and hash all on the blocking thread (the ETag
             // hash over a multi-MB tile is real CPU — keep it off the async
@@ -745,7 +757,7 @@ pub async fn get_content(
                 let cloud = engine.read_point_cloud(quantity.as_deref(), time, min_value, None)?;
                 let bytes = ds_3dtiles::encode_pnts(&cloud, colormap.as_ref())
                     .map_err(|e| Tiles3dError::Internal(format!("pnts encode failed: {e}")))?;
-                let etag = etag_of(&bytes);
+                let etag = weak_etag_of(&bytes);
                 Ok((bytes, etag))
             })
             .await
@@ -879,7 +891,7 @@ pub async fn get_content_glb(
     let semaphore = state.content_semaphore.clone();
     let id_for_err = key.collection.clone();
     let content = CONTENT_CACHE
-        .get_or_compute(key, move || async move {
+        .get_or_compute(key, move |admitted| async move {
             // read_voxel_grid + meshing do blocking HDF5 I/O + a long CPU
             // loop, so bound them with the 3D content pool and run on a
             // blocking thread (same rule as the `.pnts` path). Only the
@@ -887,6 +899,7 @@ pub async fn get_content_glb(
             let job = ds_executor::RenderJob::acquire_volume(semaphore)
                 .await
                 .map_err(Tiles3dError::from)?;
+            admitted.mark();
 
             job.run(move || -> Result<(Vec<u8>, String), Tiles3dError> {
                 let result = match representation {
@@ -932,7 +945,7 @@ pub async fn get_content_glb(
                     }
                     other => Tiles3dError::Internal(format!("{product} encode failed: {other}")),
                 })?;
-                let etag = etag_of(&bytes);
+                let etag = weak_etag_of(&bytes);
                 Ok((bytes, etag))
             })
             .await
@@ -1032,7 +1045,7 @@ pub async fn get_voxel_tileset(
     // `content.pnts`/`content.glb` handlers).
     let pinned = exact_volume_time(&info, time);
     let bytes = Bytes::from(tileset.into_bytes());
-    let etag = etag_of(&bytes);
+    let etag = weak_etag_of(&bytes);
     Ok(binary_response(
         &headers,
         "application/json",
@@ -1077,7 +1090,7 @@ pub async fn get_voxel_subtree(
             .map_err(|e| Tiles3dError::Internal(format!("voxel subtree build failed: {e}")))?
             .into_bytes(),
     );
-    let etag = etag_of(&bytes);
+    let etag = weak_etag_of(&bytes);
     Ok(binary_response(
         &headers,
         "application/json",
@@ -1105,8 +1118,9 @@ fn is_root_voxel_tile(tile: &str) -> bool {
 }
 
 /// `GET /collections/{id}/voxel/content/{*tile}` — the `EXT_primitive_voxels`
-/// glTF `.glb`. Samples the grid (blocking) under the 3D content pool, same as
-/// the mesh content path; content-derived ETag.
+/// glTF `.glb`. Samples the grid (blocking) under the same admission as the
+/// point and mesh content paths, keyed on the volume the engine selects;
+/// content-derived ETag.
 pub async fn get_voxel_content(
     headers: HeaderMap,
     Path((id, tile)): Path<(String, String)>,
@@ -1139,13 +1153,17 @@ pub async fn get_voxel_content(
     let dims = Resolution::parse(params.resolution.as_deref())?.dims();
 
     let exact = exact_volume_time(&info, time);
+    // The volume the engine reads for `time`, by its own selection rule:
+    // every instant nearest one volume keys one entry and one computation,
+    // which reads at that volume's time, so its bytes are that volume's.
+    let volume_time = engine.resolve_volume_time(time, None);
     let key = ContentKey {
         collection: id,
         kind: ContentKind::Voxels,
         quantity: quantity
             .clone()
             .unwrap_or_else(|| info.default_quantity.clone()),
-        datetime: time,
+        datetime: volume_time,
         param_bits: None,
         dims,
         // Voxel content is values only; the viewer colours it.
@@ -1158,28 +1176,32 @@ pub async fn get_voxel_content(
     let semaphore = state.content_semaphore.clone();
     let id_for_err = key.collection.clone();
     let content = CONTENT_CACHE
-        .get_or_compute(key, move || async move {
-            // The 3D content pool (NOT the raster render slots) so a slow
-            // `high`-res encode can't hold a WMS/Maps/Tiles render slot — see
-            // `CONTENT_SLOTS`. Only the computing request pays.
-            let _permit = semaphore
-                .acquire_owned()
+        .get_or_compute(key, move |admitted| async move {
+            // Admitted as points and meshes are: a slot of the 3D content
+            // pool (never a raster render slot, see `CONTENT_SLOTS`), a
+            // place in the shared bounded render queue while it waits for
+            // one, and the 30 s volume deadline over the wait, the resample
+            // and the encode. The flight outlives its HTTP waiters, so the
+            // queue bound and the deadline are what end work nobody reads.
+            // Only the computing request pays.
+            let job = ds_executor::RenderJob::acquire_volume(semaphore)
                 .await
-                .map_err(|_| Tiles3dError::Internal("content semaphore closed".into()))?;
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), Tiles3dError> {
-                let _permit = _permit;
-                let grid = engine.read_voxel_grid(quantity.as_deref(), time, Some(dims), None)?;
+                .map_err(Tiles3dError::from)?;
+            admitted.mark();
+            job.run(move || -> Result<(Vec<u8>, String), Tiles3dError> {
+                let grid =
+                    engine.read_voxel_grid(quantity.as_deref(), volume_time, Some(dims), None)?;
                 let bytes = ds_3dtiles::encode_voxels_glb(&grid).map_err(|e| match e {
                     ds_3dtiles::Tiles3dError::Empty => Tiles3dError::NotFound(format!(
                         "no voxel data for collection '{id_for_err}'"
                     )),
                     other => Tiles3dError::Internal(format!("voxel encode failed: {other}")),
                 })?;
-                let etag = etag_of(&bytes);
+                let etag = weak_etag_of(&bytes);
                 Ok((bytes, etag))
             })
             .await
-            .map_err(|e| Tiles3dError::Internal(format!("voxel task failed: {e}")))?
+            .map_err(Tiles3dError::from)?
         })
         .await?;
 

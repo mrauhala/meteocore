@@ -39,7 +39,7 @@ pub struct MapsState {
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// Collections the Tiles service renders as map tiles. The `tilesets-map`
     /// link is advertised only for these, so it never names a tileset list
     /// that does not exist (`apis` alone cannot tell, #789).
@@ -58,7 +58,7 @@ pub(crate) fn request_base_url(state: &MapsState, headers: &HeaderMap) -> String
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn lookup_engine<'a>(
+pub(crate) fn lookup_engine<'a>(
     state: &'a MapsState,
     id: &str,
 ) -> Result<(&'a Arc<dyn MapEngine>, &'a CollectionConfig), MapsError> {
@@ -218,17 +218,27 @@ fn with_vary(mut resp: Response) -> Response {
 /// no client depended on them (a bare unregistered relation type is not an
 /// RFC 8288 extension relation). A style only `parameter`'s layer offers
 /// names it as `parameter-name`, without which it is not drawn.
+///
+/// The collection id and style name are percent-encoded path segments
+/// (#1517): nothing restricts either, and a style named `a/b` or `a#b`
+/// would otherwise name another resource.
 fn style_links_for(
     collection_id: &str,
     style_name: &str,
     parameter: Option<&str>,
     root: &str,
 ) -> serde_json::Value {
+    use api_common::workbench::path_segment;
     let query = parameter
-        .map(|p| format!("?parameter-name={}", api_common::workbench::path_segment(p)))
+        .map(|p| format!("?parameter-name={}", path_segment(p)))
         .unwrap_or_default();
-    let map = format!("{root}/collections/{collection_id}/styles/{style_name}/map{query}");
-    let legend = format!("{root}/collections/{collection_id}/styles/{style_name}/legend{query}");
+    let style = format!(
+        "{root}/collections/{}/styles/{}",
+        path_segment(collection_id),
+        path_segment(style_name)
+    );
+    let map = format!("{style}/map{query}");
+    let legend = format!("{style}/legend{query}");
     json!([
         {"href": map, "rel": rel::MAP, "type": "image/png"},
         {"href": legend, "rel": rel::LEGEND, "type": "application/json"}
@@ -1156,12 +1166,25 @@ pub async fn style_legend(
     params::reject_unknown_parameters(query.as_deref(), params::LEGEND_PARAMETERS)?;
     let state = state.load_full();
     let (engine, _config) = lookup_engine(&state, &id)?;
+    legend(engine, &state.styles, &id, &style_id, &params).await
+}
+
+/// The legend of style `style_id` of collection `id`, drawn by `engine`
+/// with the style layers `styles`: the body of every Maps legend route,
+/// the shared root's for a collection only Tiles draws included (#792).
+pub(crate) async fn legend(
+    engine: &Arc<dyn MapEngine>,
+    styles: &HashMap<String, HashMap<String, StyleInfo>>,
+    id: &str,
+    style_id: &str,
+    params: &LegendQueryParams,
+) -> Result<Response, MapsError> {
     let format = params.validate()?;
 
     // An RGB composite's legend is its channel list (#819).
     if let Some(spec) = composite_parameter(engine.as_ref(), params.parameter_name.as_deref()) {
         if style_id != ds_render::COMPOSITE_STYLE {
-            return Err(composite_style_not_found(&id, &spec.name, &style_id));
+            return Err(composite_style_not_found(id, &spec.name, style_id));
         }
         return composite_legend(engine.as_ref(), spec, format).await;
     }
@@ -1172,23 +1195,18 @@ pub async fn style_legend(
     // routes render for that same request.
     let info = engine.raster_info_shared();
     let resolved = layer_style(
-        &state.styles,
-        &id,
+        styles,
+        id,
         params.parameter_name.as_deref(),
         &info,
-        &style_id,
+        style_id,
     )?;
     let style_info = resolved.style;
 
     // Mirror the render path's validation: an unknown `parameter-name` must
     // 400 with the available list, not fall back to the collection style and
     // emit a legend labelled with a parameter that doesn't exist.
-    check_parameter_name(
-        engine.as_ref(),
-        &info,
-        &id,
-        params.parameter_name.as_deref(),
-    )?;
+    check_parameter_name(engine.as_ref(), &info, id, params.parameter_name.as_deref())?;
     let (parameter, unit) = ds_render::legend_parameter_unit(style_info, &info, resolved.parameter);
 
     match format {
@@ -1325,7 +1343,7 @@ pub async fn get_styled_map(
     render_map(&id, &style_id, params, &subsets, headers, state).await
 }
 
-/// The time step and model run a map draws (#507, #521):
+/// The time step, model run and level a map draws (#507, #521, #1477):
 /// [`subset::resolve_frame`], shared with map tiles. A time that selects no
 /// time step is a 404 here (`/req/datetime/subset-definition` D).
 fn drawn_frame(
@@ -1335,8 +1353,15 @@ fn drawn_frame(
     info: &RasterInfo,
     parameter: Option<&str>,
 ) -> Result<subset::DrawnFrame, MapsError> {
-    subset::resolve_frame(request.time.as_ref(), run, engine, info, parameter)
-        .map_err(|none| MapsError::NotFound(none.0))
+    subset::resolve_frame(
+        request.time.as_ref(),
+        run,
+        request.z,
+        engine,
+        info,
+        parameter,
+    )
+    .map_err(|none| MapsError::NotFound(none.0))
 }
 
 /// A map render's outcome: the encoded image, `None` for an all-nodata view,
@@ -1480,6 +1505,7 @@ async fn render_map(
     let subset::DrawnFrame {
         time,
         reference_time,
+        z,
         pinned,
     } = drawn_frame(
         &validated,
@@ -1537,7 +1563,9 @@ async fn render_map(
         height: view.height,
         time,
         parameter: effective_parameter.clone(),
-        z: validated.z.map(ds_render::quantize_z),
+        // The level drawn (#1477): `elevation` values drawing one level, and
+        // the default, share one entry, as WMS's `ELEVATION` values do.
+        z: z.map(ds_render::quantize_z),
         // The run drawn, resolved above (#521): the one named, or the
         // engine's pick for the time when none is.
         reference_time,
@@ -1548,7 +1576,7 @@ async fn render_map(
             effective_parameter.as_deref(),
             time,
             reference_time,
-            validated.z,
+            z,
         ),
         // The default (transparent, no `bgcolor`) keys as WMS
         // `TRANSPARENT=TRUE` does, and `transparent=false` as WMS's opaque
@@ -1560,10 +1588,8 @@ async fn render_map(
     // for one timestep share the entry, not the header. On an engine with
     // runs only a named run the engine drew is fixed (#1421).
     let cache_control = cache_control_value(pinned, cache_key.content_version);
-    let if_none_match = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string);
+    // Every line of it (RFC 9110 §5.3), never only the first.
+    let if_none_match = api_common::caching::if_none_match_list(&headers);
 
     // Cache lookup runs BEFORE the If-None-Match check. The ETag is
     // content-derived (see `CachedRendered::new`), so a key-derived 304
@@ -1576,7 +1602,7 @@ async fn render_map(
     let render_start = std::time::Instant::now();
     if let Some(cached) = state.rendered_cache.get(&cache_key) {
         if let Some(ref inm) = if_none_match {
-            if ds_render::etag_matches(inm, cached.etag()) {
+            if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
                 // 304 from the cache-HIT branch. The `x-cache: HIT` header
                 // lets the regression test (and curious clients) distinguish
                 // this from a post-render MISS→304, which the handler also
@@ -1647,9 +1673,12 @@ async fn render_map(
     let height = view.height;
     let output_crs = view.output_crs;
     let rendered_cache = state.rendered_cache.clone();
+    // The miss's cost, from admission to the insert (#1314): a failed or
+    // empty render drops it.
+    let fill = rendered_cache.fill_timer();
 
     let render_parameter = effective_parameter;
-    let render_z = validated.z;
+    let render_z = z;
 
     // An all-nodata view's image: its background, solid, encoded once per
     // (w, h, fill, format) and shared across WMS/Maps/Tiles (#171), unless
@@ -1809,6 +1838,7 @@ async fn render_map(
     let (cached, x_cache) = match render_result {
         Ok((Finished::Image(cached), _)) => {
             rendered_cache.insert(cache_key, cached.clone());
+            fill.finish();
             (cached, "MISS")
         }
         Ok((Finished::Empty(tile), _)) => {
@@ -1827,7 +1857,7 @@ async fn render_map(
     // cached empty-image response sees `304 x-cache: EMPTY`, not
     // a misleading `MISS`.
     if let Some(ref inm) = if_none_match {
-        if ds_render::etag_matches(inm, cached.etag()) {
+        if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
             return Ok(axum::response::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, cached.etag())

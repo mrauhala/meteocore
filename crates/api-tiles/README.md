@@ -22,15 +22,22 @@ rendered on demand by the collection's engine, then cached.
   white in JPEG).
 - **Vector tiles**: the box becomes a `FeatureQuery` on the collection's
   `FeatureEngine`. `ds-mvt` encodes the features into one layer named after
-  the collection id (extent 4096), with every feature property.
+  the collection id (extent 4096), with every feature property. The layer's
+  key and value tables are interned per tile, so the encode is linear in its
+  features and tags.
 - Before building the cache key, the handler asks the engine which time step
   and model run it will render, so "latest" and a time not yet arrived are
   cached under the step actually rendered.
 - Map tiles share the rendered-image cache with WMS and Maps. Vector tiles have
   their own cache, keyed on the engine's data version and the time filter.
-  ETags hash the bytes, and `If-None-Match` gets a 304.
+  ETags hash the bytes, and `If-None-Match` gets a 304, compared weakly
+  (`W/"x"` matches `"x"`). A map tile's ETag is strong (an image is never
+  gzipped); a vector tile's is weak, `W/"…"`, one tag for the plain and the
+  gzipped tile.
 - Rendering and MVT encoding run through `ds-executor`, on render slots and a
   deadline shared with WMS and Maps; map tiles also reserve output memory.
+  The MVT encode checks the deadline every 32 features and stops with the
+  503 a render past it answers.
 - `TilesState` (swapped on reload) holds the map and feature engine registries
   for both the per-API `router` and the shared root's `TilesBlock`.
 
@@ -78,6 +85,15 @@ plus:
   `parameter-name` besides `f`: a style only that parameter's layer offers
   (its built-in `contours`) is resolved there, and the list's links and
   tile templates carry it.
+- At the shared root each style of a raster collection links its styled map
+  tilesets and its legend, `/collections/{id}/styles/{styleId}/legend`
+  (#792). That route is the Maps block's: for a collection only Tiles draws,
+  it answers from this crate's registry with the legend `/tiles` gives, and
+  the shared OpenAPI document describes it. A vector collection has no
+  legend.
+- Style links, styled tileset lists and their tile templates percent-encode
+  the style name and the collection id as path segments, as Maps does
+  (#1517): the style `a/b` is `…/styles/a%2Fb/map/tiles`.
 
 Collection metadata adds `dataType`, `crs`, `storageCrs`, `styles` (the
 collection's own, then those only some parameter layers offer, such as the
@@ -100,7 +116,7 @@ pages come from [api-common](../api-common/README.md).
 | `width`, `height` | Image size over the tile's area, ≤ 8000 a side, ≤ 64 M px | 400 |
 | `scale-denominator` | Image size from the scale at the tile centre; not with `width`/`height` | 400 |
 | `parameter-name` | A parameter or RGB composite; unknown: 400 listing valid names (single-band: ignored) | 400 |
-| `elevation` | Vertical level; 400 on a collection without one | 400 |
+| `elevation` | Vertical level; between levels the nearest the engine draws, sharing that level's cached tile, not `immutable` (#1477); 400 on a collection without one | 400 |
 | `quality` | 1–100 for JPEG and WebP; 400 for PNG | 400 |
 | `bgcolor`, `transparent`, `void-color`, `void-transparent` | The Maps Background parameters, as on a map ([api-maps](../api-maps/README.md#map-parameters)); a tile never reaches outside its CRS, so the void ones change no pixel | 400 |
 
@@ -108,13 +124,17 @@ Any other query parameter, or `datetime` with `subset`, is a 400.
 
 - **Map tile time.** No time: the engine's default step, normally the latest.
   An instant snaps to one of the engine's time steps; an interval, a partial
-  date or `*` renders the latest step inside it. No step selected: 204 No
-  Content. `OGCAPI-datetime` names the instant rendered.
+  date or `*` renders the latest step inside it, with a model run named or
+  without. No step selected, or a step drawn outside the interval (a
+  derived parameter whose inputs have different steps): 204 No Content.
+  `OGCAPI-datetime` names the instant rendered.
 - **Map tile model run.** `subset=reference_time("<run>")`, as on a Maps map
   ([api-maps](../api-maps/README.md#map-parameters)): the run's EDR instance
   id, or `*` for the latest. A named run is drawn exactly: the time is one
   of its own valid times, by default its latest, and a time outside it is
-  an empty tile, 204. An unknown run is a 404, an interval of runs a 400,
+  an empty tile, 204. So is a run without the parameter, or without one
+  input of a derived parameter, with a time or without. An unknown run is
+  a 404, an interval of runs a 400,
   and the axis a 400 naming `datetime` on a collection without runs or on a
   vector tile.
 - **Vector tile time.** The tile keeps features whose temporal geometry

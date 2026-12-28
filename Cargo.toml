@@ -36,7 +36,9 @@ members = [
     "crates/api-3dtiles",
     "crates/server",
 ]
-exclude = ["fuzz"]
+# third-party/libaec-sys is not a member: it is the crate `[patch.crates-io]`
+# below puts in place of crates.io's libaec-sys.
+exclude = ["fuzz", "third-party/libaec-sys"]
 
 # Per-crate `version` + `edition` are declared inline in each member's
 # `[package]` block on purpose: the release pipeline (#220,
@@ -53,6 +55,14 @@ exclude = ["fuzz"]
 # outside the workspace and repeats the value.
 [workspace.package]
 license = "MIT OR Apache-2.0"
+
+# libaec-sys compiles the libaec C library from sources it bundles; the
+# crates.io release bundles libaec 1.1.4. This in-tree copy of it builds
+# libaec 1.1.8, for engine-grib and for `grib`'s CCSDS decoder alike.
+# third-party/libaec-sys/README.md says where it comes from and how to update
+# it.
+[patch.crates-io]
+libaec-sys = { path = "third-party/libaec-sys" }
 
 # Dev/test build-speed tuning. The dominant cost of `cargo test` here is not
 # test execution (every binary finishes in <0.5s) but linking — writing and

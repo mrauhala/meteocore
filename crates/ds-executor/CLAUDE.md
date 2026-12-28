@@ -69,14 +69,20 @@ server's `edr_and_get_feature_info_share_one_query_runtime`.
 `field_jobs::run_field_jobs` is an engine query's bounded field-read
 scheduler (#1067: engine-grib's, shared with engine-netcdf): at most
 `concurrency` jobs per query, a parameter: engine-netcdf passes
-`FIELD_CONCURRENCY` (4), engine-grib its memory-bounded plan, 4–16 (#1297), as tasks on the runtime the query
+`FIELD_CONCURRENCY` (4), engine-grib its memory-bounded plan, 4–16 (#1297),
+engine-geotiff 8 object-store frames of a position query (else 1, and 1
+for an area) and engine-odim 8 remote composites, those past a query's
+first in its read budget (#1495), as tasks on the runtime the query
 runs on (the query runtime), each inside `block_in_place` and re-entering
 the caller's `ds_core::deadline`; on the first error or the deadline no
 job starts, and the running ones drain before it returns. A caller outside
 any runtime passes its fallback runtime (`field_jobs::block_on`); a caller
 on a current-thread runtime, which cannot `block_in_place`, runs on the
 fallback from a scoped thread carrying its deadline, so the future, the
-field iterator and `consume` are `Send`. Pinned by `field_jobs::tests`
+field iterator and `consume` are `Send`. api-edr runs a `datetime` list's
+instants as jobs too (#1522), up to 4, each in an EDR query slot of its
+own (never the last free one), and an engine's field jobs then nest inside an instant's job: both
+`block_in_place`, so the nesting parks no worker. Pinned by `field_jobs::tests`
 (`the_callers_bound_is_reached_and_never_exceeded` holds every job until the
 bound runs);
 keep it engine-neutral.
@@ -96,7 +102,7 @@ Slot count: `render_concurrency()`, fixed by its first read — the server's
 `default_render_concurrency()` (2× CPUs, min 8). Nothing may read the slots,
 queue or metrics before the server sets it; tests of it need process isolation.
 Raster default: MC_RENDER_TIMEOUT_MS=3000, once per layer for a layered
-render. Shared 3D points/meshes use 30 s,
+render. Shared 3D content (points, meshes, voxels) uses 30 s,
 GetFeatureInfo MC_FEATURE_INFO_TIMEOUT_MS=10000.
 MC_RENDER_QUEUE_CAPACITY defaults to 3× render concurrency; zero permits no
 waiting. Global slots and queue survive reload. Metrics snapshot is exported
@@ -127,6 +133,10 @@ rejection; `try_reserve`, a batch's probe for one more slot, and
 one. It checks no deadline and reads no environment: the engine owns its
 static, env var, default, deadline checks and planning, and exports
 `metrics()` (used, capacity, rejected) to `/metrics` unchanged.
+`BytePermit::split` moves part of a permit into one of its own without
+touching the budget: a caller that reserves all its work up front hands
+each part over that way, never reserving more mid-way (api-edr's HTML
+pages).
 Both budgets' capacities are atomic and `resize` in place (#1311): granted
 reservations stay, so a shrink below them admits nothing until they are
 released. `RenderBudget::resize` wakes every waiter: one that now fits is

@@ -1,7 +1,7 @@
 //! Instrumented store shared by discovery and query tests.
 
 use ds_storage::object_store::{self, memory::InMemory, path::Path, ObjectStore};
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -20,6 +20,8 @@ pub struct Reads {
     pub ranges: Vec<(String, Option<object_store::GetRange>)>,
     /// The thread each instrumented GET ran on, in `ranges` order.
     pub threads: Vec<String>,
+    /// The prefix of every LIST, in order.
+    pub lists: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -33,6 +35,13 @@ pub struct TestStore {
     pub delay: Duration,
     pub delays: BTreeMap<String, Duration>,
     pub suffix: &'static str,
+    /// The bucket a throttled read reports its `SlowDown` to, as the last
+    /// attempt's answer would through a store's transport (#1530).
+    pub bucket: Option<ds_storage::test_util::ThrottledBucket>,
+    /// The size LIST and HEAD state for a path, whatever its object holds.
+    pub stated_sizes: BTreeMap<String, u64>,
+    /// Every LIST fails, as during an outage of the store.
+    pub fail_lists: bool,
 }
 
 impl Default for TestStore {
@@ -47,6 +56,9 @@ impl Default for TestStore {
             delay: Duration::ZERO,
             delays: BTreeMap::new(),
             suffix: ".idx",
+            bucket: None,
+            stated_sizes: BTreeMap::new(),
+            fail_lists: false,
         }
     }
 }
@@ -77,7 +89,11 @@ impl ObjectStore for TestStore {
                 "scanning must not HEAD each index or data file"
             );
             self.heads.fetch_add(1, Ordering::SeqCst);
-            return self.inner.get_opts(path, options).await;
+            let mut result = self.inner.get_opts(path, options).await?;
+            if let Some(&size) = self.stated_sizes.get(path.as_ref()) {
+                result.meta.size = size;
+            }
+            return Ok(result);
         }
         if !path.as_ref().ends_with(self.suffix) {
             return self.inner.get_opts(path, options).await;
@@ -115,6 +131,9 @@ impl ObjectStore for TestStore {
                 source: std::io::Error::other("transient index failure").into(),
             })
         } else if throttled {
+            if let Some(bucket) = &self.bucket {
+                bucket.slow_down();
+            }
             // object_store's wording for the last answer, which ds-storage
             // reads the status from.
             Err(object_store::Error::Generic {
@@ -158,7 +177,26 @@ impl ObjectStore for TestStore {
         &self,
         prefix: Option<&Path>,
     ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
+        self.reads
+            .lock()
+            .unwrap()
+            .lists
+            .push(prefix.map(ToString::to_string).unwrap_or_default());
+        if self.fail_lists {
+            return Box::pin(futures::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "scan test",
+                    source: std::io::Error::other("the store is down").into(),
+                })
+            }));
+        }
+        let sizes = self.stated_sizes.clone();
+        Box::pin(self.inner.list(prefix).map_ok(move |mut meta| {
+            if let Some(&size) = sizes.get(meta.location.as_ref()) {
+                meta.size = size;
+            }
+            meta
+        }))
     }
 
     async fn list_with_delimiter(
@@ -176,4 +214,45 @@ impl ObjectStore for TestStore {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+/// Copy each file below `dir` into `store`, keyed by its path below `dir`,
+/// unless the store holds it as it is: an unchanged file keeps its version,
+/// as in a bucket.
+pub fn mirror(dir: &std::path::Path, store: &TestStore) {
+    use object_store::ObjectStoreExt;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let key = Path::from(path.strip_prefix(dir).unwrap().to_str().unwrap());
+            let bytes = std::fs::read(&path).unwrap();
+            crate::runtime::run_fetches(async {
+                let held = match store.inner.get(&key).await {
+                    Ok(held) => Some(held.bytes().await?),
+                    Err(_) => None,
+                };
+                if held.as_deref() != Some(&bytes[..]) {
+                    store.inner.put(&key, bytes.into()).await?;
+                }
+                Ok::<_, object_store::Error>(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// The prefixes `store` listed and the indexes it was asked for since the
+/// last call: one poll's.
+pub fn poll_reads(store: &TestStore) -> (Vec<String>, Vec<String>) {
+    let mut reads = store.reads.lock().unwrap();
+    let gets = std::mem::take(&mut reads.ranges)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    (std::mem::take(&mut reads.lists), gets)
 }

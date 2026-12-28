@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 use api_common::JsonError;
 use api_features::crs::ResponseCrs;
-use api_features::params::{parse_bbox, parse_datetime};
+use api_features::params::{parse_bbox, parse_datetime_param};
 use api_features::response::{
     feature_page_to_geojson, feature_to_geojson, preserved_query, Annotations,
 };
@@ -107,7 +107,8 @@ impl ItemsParams {
             }
             match name.as_str() {
                 "bbox" => params.bbox = Some(parse_bbox(&value)?),
-                "datetime" => params.datetime = Some(parse_datetime(&value)?),
+                // Blank is absent, as Features' `/items` reads it (#1500).
+                "datetime" => params.datetime = parse_datetime_param(Some(&value))?,
                 "limit" => params.limit = parse_limit(&value)?,
                 "offset" => {
                     params.offset = value.parse().map_err(|_| {
@@ -450,7 +451,7 @@ pub async fn items(
         if format.format == EdrFormat::Html {
             let page = html_page(&doc, &root, &id, &title, raw_query.as_deref());
             let mut html = crate::html::features_page(&doc, &page, true);
-            let etag = ds_core::http_cache::etag_of(html.as_bytes());
+            let etag = api_common::caching::etag(html.as_bytes());
             // Filled in place: no second copy of the page.
             if let Some(at) = html.find(crate::html::TIMESTAMP_SLOT) {
                 let filled = format!("<time data-generated>{time_stamp}</time>");
@@ -458,17 +459,14 @@ pub async fn items(
             }
             return Ok((crate::html::response(html), etag));
         }
-        let etag = ds_core::http_cache::etag_of(serialize(&doc)?.as_bytes());
+        let etag = api_common::caching::etag(serialize(&doc)?.as_bytes());
         doc["timeStamp"] = json!(time_stamp);
         Ok((geojson_response(serialize(&doc)?), etag))
     })
     .await?;
 
     let mut resp = with_format_vary(body, format);
-    resp.headers_mut().insert(
-        header::ETAG,
-        HeaderValue::from_str(&etag).expect("quoted-hex etag is a valid header value"),
-    );
+    resp.headers_mut().insert(header::ETAG, etag);
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
@@ -658,7 +656,7 @@ pub fn openapi_parameters() -> Value {
         "items-datetime": {
             "name": "datetime",
             "in": "query",
-            "description": "Either a date-time or an interval, open or closed. Date and time expressions adhere to RFC 3339. Open intervals are expressed using double-dots.\nExamples:\n* A date-time: \"2018-02-12T23:20:50Z\" * A closed interval: \"2018-02-12T00:00:00Z/2018-03-18T12:31:12Z\" * Open intervals: \"2018-02-12T00:00:00Z/..\" or \"../2018-03-18T12:31:12Z\"\nOnly features that have a temporal property that intersects the value of `datetime` are selected.\nIf a feature has multiple temporal properties, it is the decision of the server whether only a single temporal property is used to determine the extent or all relevant temporal properties.\nA collection whose features carry no time answers datetime with 400; an interval that ends before it starts is 400.",
+            "description": "Either a date-time or an interval, open or closed. Date and time expressions adhere to RFC 3339. Open intervals are expressed using double-dots, or by leaving the open side empty.\nExamples:\n* A date-time: \"2018-02-12T23:20:50Z\" * A closed interval: \"2018-02-12T00:00:00Z/2018-03-18T12:31:12Z\" * Open intervals: \"2018-02-12T00:00:00Z/..\" or \"../2018-03-18T12:31:12Z\"\nOnly features that have a temporal property that intersects the value of `datetime` are selected.\nIf a feature has multiple temporal properties, it is the decision of the server whether only a single temporal property is used to determine the extent or all relevant temporal properties.\nA collection whose features carry no time answers datetime with 400; an interval that ends before it starts is 400.",
             "required": false,
             "schema": {"type": "string"},
             "style": "form",

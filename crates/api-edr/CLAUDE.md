@@ -60,9 +60,14 @@ The shared machinery is `ds_core::instances` (see root CLAUDE.md). This crate
 owns the instance-id string form:
 
 - Routes: `GET /collections/{id}/instances`, `/instances/{instanceId}`,
-  `/instances/{instanceId}/{position,area,radius,cube}`
+  `/instances/{instanceId}/{position,area,radius,cube,trajectory}`
   (`handlers::INSTANCE_QUERY_TYPES`). No-instance routes default to the
-  latest run.
+  latest run. Each instance route shares its query's `run_*_query` with the
+  collection route, which passes the run to the engine; the engine reads
+  that run alone, never another run's step (#924: GRIB, QueryData, Zarr and
+  NetCDF pin it through `select_run`, an M path included). No
+  `/instances/{instanceId}/locations`: no engine with runs has named
+  locations; route it only with one that does.
 - Collection metadata gains an `instances` data_query, and the OpenAPI spec
   advertises the instance paths — both gated on `get_instances()` being
   non-empty.
@@ -102,6 +107,14 @@ with WMS):
 - What every run's document shares is read from the engine once per request:
   `CollectionMetadata::new`, then `build(Some(run))` per run. Never call
   `build_collection_metadata` in a per-run loop.
+- `parameter_names` is built from `get_parameter_descriptions()`, the
+  engine's shared `Arc<ParameterDescriptions>` (#1500): a `BTreeMap`, so it
+  iterates in name order and the document neither copies nor sorts it. That
+  order keeps the bytes, and the ETag, the same from request to request
+  (#499). Engines build it where their parameters change, and `Derived`
+  only when the engine's `Arc` or its plan changes. The server test
+  `cache_plan::tests::every_edr_engine_shares_its_parameter_descriptions`
+  fails for an engine that builds it per call.
 - Collection metadata never describes the run axis: no `extent.custom`, and
   nothing in `CollectionMetadata` reads `instance_reference_times` or
   `get_instances` (`instances_tests`' `archive-doc` mock panics on either), so a
@@ -196,7 +209,10 @@ it:
   never per sample.
 - `CrossSection` (ODIM PVOL sites): the coords go to the engine unparsed
   (its own 2-D parser), PNG heatmaps are offered, and it runs on the
-  blocking pool (`blocking_pixel_handle` needs a blocking thread).
+  blocking pool (`blocking_pixel_handle` needs a blocking thread). Its PNG
+  is drawn there too, inside `execute_query` (`render_section_png`), never
+  after the `.await` (#1498, `png_plot_tests`'
+  `section_png_is_drawn_on_the_query_executor`).
 
 The `Trajectory` domain's composite tuples must be unique (`uniqueItems`):
 the plan drops a repeated node, which reads the same field at the same place.
@@ -279,7 +295,9 @@ and never under an instance.
   the JSON emits it as the `meteocore:resolution` domain member
   (`response::RESOLUTION_MEMBER`, `{native, served}` `[dx, dy]` degrees),
   absent at native resolution. A `datetime` list shares the budget among
-  its instants (`AreaShare::answers` in `query_instants`), and the derived
+  its instants (`AreaShare::answers`, entered in each instant's job of
+  `answer_instants`: the scope is a thread-local, and an instant runs on
+  another thread than the list), and the derived
   wrapper reserves its added ranges (`AreaShare::extra_parameters`):
   without either, a grid filling the budget alone turns into the list's or
   wrapper's 400. `data_queries.area`/`.radius` describe it when the
@@ -354,6 +372,62 @@ and never under an instance.
   steps it does not hold. A coverage without a `t` axis to merge along is
   dropped only when it is identical to another instant's, range values
   included; one whose values differ stays, in a `CoverageCollection`.
+- `area` and `radius` call `datetime_list::run_stations`: on a station
+  collection the merge never joins coverages at a place several stations
+  share. A `QueryResult` carries no station id, and an instant leaves out a
+  station without data, so nothing tells whose coverage it is. Shared means
+  several `get_locations()` entries there (`LocationSnapshot::is_shared`) or
+  several coverages there in one instant's response; both are needed, for
+  stations that never report at the same instant and for stations the
+  inventory does not list. Never key this on position within a response.
+  `position` and a location id answer one station per point or id, so they
+  keep `run`.
+- A list's instants run side by side (#1522): `answer_instants` hands them
+  to `ds_executor::field_jobs::run_field_jobs`, at most
+  `INSTANT_CONCURRENCY` (4) at once, each past the first only in a query
+  slot free at the start and never the last free one
+  (`QueryBudget::spare_slots` takes two and gives one back, never waiting,
+  so a queued query is never overtaken and the next query always finds a
+  slot; at `query_workers()` = 2 every list runs in turn). A list therefore
+  runs no more engine queries at once than EDR admits, and each engine's
+  per-query bounds (GRIB's field memory, an ODIM composite query's
+  unbudgeted read, NetCDF's plan caps) hold per slot, as for separate
+  requests; never raise the bound without that. The engines' own field jobs nest inside an
+  instant's job: both `block_in_place`, so no worker parks (#1200,
+  `instants_running_field_jobs_complete_on_a_small_runtime`). The query
+  closure is `Fn + Send + Sync + 'static`: it owns what it reads (clone
+  the engine `Arc`, the coordinates), and per-instant state is its own,
+  never shared across instants (position counts each instant's values
+  itself; `run_within` holds their sum to `POSITION_BUDGET`, whose 400 a
+  list has always answered; so up to 4 instants may each hold up to 1 M
+  values before it refuses, one slot each). Answers arrive in any order;
+  one that decides the list (an error other than `LocationNotFound`, or
+  values past the budget) starts no more instants, and the running ones
+  finish, so a deciding error waits for them. The outcome is then replayed
+  in instant order, by the rules of one instant after another, so the
+  body, ETag and error never depend on timing: the first instant's error,
+  or the budget's 400 at the instant passing it; an instant without an
+  answer means the deadline passed (504). The scheduler's own
+  `DeadlineExceeded` falls through to that replay, but no client sees the
+  difference: the executor's `timeout_at` answers a query still running at
+  its deadline with the 504 first. So a deciding error waits for its
+  running siblings, and the list is a 504 if one runs past the deadline.
+  Instants side by side compete for the engines' process-wide fail-fast
+  byte budgets (`pvol_read`, `netcdf_read`, …): a `ResourceExhausted`
+  while others ran is no answer, starts no more instants beside it, and
+  once the running ones finish, the instants without an answer run one at
+  a time in order until one decides the list. GeoTIFF, ODIM and NetCDF
+  also report a store read that failed after its retries as
+  `ResourceExhausted`, so a refused instant is asked again only when the
+  time left before the deadline covers the time its refusal took; else its
+  refusal is the answer (`a_refusal_without_time_for_another_attempt_is_the_answer`).
+  Pinned by `answers_are_those_of_one_instant_after_another`,
+  `the_first_instant_in_turn_decides_the_error`,
+  `a_deciding_error_outlives_the_deadline_of_a_running_sibling`,
+  `instants_refused_beside_others_are_asked_again_in_turn`,
+  `spare_slots_never_overtake_a_waiting_query`, and against a remote
+  GeoTIFF store that delays each read by the server's
+  `edr_datetime_list_reads`.
 - A repeating interval `Rn/date-time/duration` (#933) expands inside
   `parse_datetime` to the same `DatetimeSelector::Instants`, so handlers
   never see it. `n` counts instants, like `z`'s `Rn` (the informative
@@ -366,27 +440,63 @@ and never under an instance.
 
 ## Caching headers (#499)
 
-Every 200 carries `Cache-Control` + a strong content-derived ETag, and a
-matching `If-None-Match` short-circuits to 304 — added by the
-`caching::conditional_get` middleware wrapping the whole router (an
-intentional near-twin of `api-features/src/caching.rs`; the pure pieces are
-shared via `ds_core::http_cache`). Policy:
+Every 200 carries `Cache-Control` + a weak content-derived ETag,
+`W/"<16 hex>"`, and a matching `If-None-Match` short-circuits to 304 —
+added by the `caching::conditional_get` middleware wrapping the whole
+router (`api_common::caching`, shared with Features and the shared root;
+the pure pieces are `ds_core::http_cache`). Policy:
 
+- The tag is weak because the server's `CompressionLayer` gzips the body
+  outside this router, after it was tagged: the plain and the gzipped
+  responses carry one tag, which a strong tag must not (#1500). Build
+  every tag with `api_common::caching::etag`, never `etag_of`.
+  `If-None-Match` compares weakly (`ds_core::http_cache::if_none_match_matches`,
+  RFC 9110 §13.1.2), so `W/"x"` and `"x"` match each other, over every
+  line of the field (`api_common::caching::if_none_match`).
+- A 304 keeps the 200's `Vary` and adds the `accept-encoding` the
+  compression layer gives a 200 it compresses but never an empty 304
+  (`compressed_by_server`, RFC 9110 §15.4.5). It states no
+  `Content-Length`: axum puts `0` in the header map, hyper sends none
+  without a body (the server's `middleware` tests check the wire).
 - Default (metadata, "latest"/open-ended queries): `public, max-age=60`.
 - *Settled* data queries — closed `datetime` interval whose end is ≥1 h in
   the past — get `public, max-age=86400` via `with_data_cache_control` in the
   data-query handlers. Never `immutable`: observations back-fill and rolling
   retention prunes, so the response can still change; expiry + ETag
   revalidation bounds the staleness to a day.
+- Except where a run can still change the answer, on a collection with
+  runs (`handlers::Runs`, #1500). A run is published before all its steps
+  are in (GRIB, NetCDF leads appended to a published run), and a later run
+  covers valid times from its reference time on. With `newest` the newest
+  run's reference time (`EdrEngine::latest_reference_time`, O(1)): an
+  `/instances/{id}/…` route of the newest run is never settled, nor a
+  no-instance route whose window is open or ends at or after `newest`.
+  Every other answer keeps its window's policy: an older run's, and a
+  no-instance window ending before `newest`, which no later run reaches.
+  `items` keeps the window's policy: it reads no run (a nowcast's cells
+  are fixed once a generation is taken).
 - A 304 still recomputes the query (no content cache at this layer — EDR
   query keys barely repeat, #202); it saves the transfer, and `max-age`
   saves the request.
 
-A new handler needs no caching code unless its 200 body embeds a per-request
-value (a generation timestamp, a random id): a body-hash ETag then never
-matches, so precompute the ETag over the body with that field blanked and
-set the `ETag` header yourself — the middleware honours it (see the
-Features `items` handler).
+Every data query's 200 is built by `handlers::data_response`, which hashes
+the body on the executor, inside `execute_query` and the query's slot, and
+sets the `ETag`; the middleware honours a tag it finds and passes that body
+through untouched (#1500). Hashing it there instead, on the request runtime
+after the slot is released, cost about 12 ms for a 9 MB area body. A new
+data-query format builds its response with `data_response` too;
+`caching_tests`' `data_queries_tag_their_own_bodies` serves position, area,
+radius, cube, trajectory, a location and a location list, and an instance
+route, in each of position's formats, without the middleware and fails on
+a 200 without its own tag. `items` and `/locations` also set theirs on the
+executor. `items/{itemId}` (one feature, from memory) is hashed by the
+middleware.
+
+A new metadata handler needs no caching code unless its 200 body embeds a
+per-request value (a generation timestamp, a random id): a body-hash ETag
+then never matches, so precompute the ETag over the body with that field
+blanked and set the `ETag` header yourself — the middleware honours it (see
+`items` and the Features `items` handler).
 
 ## Query execution and limits (#178, #585)
 
@@ -420,24 +530,84 @@ through `response_budget::Writer`, which reserves each buffer before
 allocating it and stops at the query deadline; CoverageJSON range values
 are written straight from the result, never through a `Value` tree. CSV
 reserves its counted size before it allocates (`csv::write_station_series`'
-`admit`), and an HTML data page its `body_estimate` before it renders
-(`DataPage::render_admitted`). `/locations` adds its own per-body cap
+`admit`). An HTML data page (`html::coverage_page`) is admitted once,
+before anything is built. A first pass serialises the CoverageJSON
+into `response::DocumentScan`, which keeps nothing: the body's length and
+the `DocumentBound` of parsing it. The page is estimated from the result
+(`html::result_estimate`, each coverage's domain built alone), the same
+`Estimate` arithmetic as the document's, pinned equal by
+`the_page_estimate_of_a_result_is_its_documents`. The document and,
+beside it, the larger of the body with the parse's transient part and
+the page are reserved in ONE reservation (`response_budget::reserve_toward`).
+Over the whole budget, no retry can admit the page: `Failure::Oversize`,
+a 400 naming `f=CoverageJSON`, not counted among rejected admissions, so
+it never feeds the shed-requests alert. Over what is free now, the 503
+`ServerBusy`. Either way nothing is built. The reservation is then handed
+over part by part (`Reservation::split`, over `BytePermit::split`): the
+page's part to its buffer, what the body and the transient part held
+released after the parse, the document's part at the end. The page's
+buffer is shrunk to its length as it is handed over
+(`Reservation::into_bytes`), after the document is dropped, and the rest
+of its estimate is released then: an events page is about 2.3× under its
+estimate (#1500, `a_held_page_keeps_its_length_not_its_estimate`). Shrink
+before releasing, or the budget under-counts what stays allocated. Never reserve
+more mid-way: two pages that each reserved only their document would
+build both documents and then starve each other of the page, both 503
+after the work (`html_admission_tests`'
+`two_pages_at_once_that_fit_only_one_at_a_time_never_both_build`). The bound models how serde_json builds
+a `Value`, never a size per byte: an array's `Vec` from four slots by
+doubling, plus the half-size buffer its last growth moves from; with
+`preserve_order` an index map's entries at its hash table's capacity, else
+a B-tree's leaf or nodes; strings at their text, and a scratch buffer for
+escapes. It is a bound for the CoverageJSON this crate writes, not for any
+JSON: a document `serde_json` grows otherwise, or one with duplicate keys,
+may take more. It carries a margin of an eighth for allocator size
+classes and growth drift between a dependency bump and CI.
+`html_admission_tests` pins it against the heap a parse takes with and
+without `preserve_order`, and keeps it within a quarter of a full grid's
+peak; keep it there when serde_json, indexmap or hashbrown change how they
+grow.
+`/locations` adds its own per-body cap
 (`Writer::locations`, `MC_EDR_LOCATIONS_MAX_BYTES`, 16 MiB);
 `MC_EDR_LOCATIONS_MEMORY_MB` is retired, ignored with a startup WARN. The
 reservation lives in the body's `Bytes` owner, so it is released only when
 the last clone drops: the body delivered, or the client gone. Nothing
 waits: a body that does not fit is 503 `ServerBusy` with `Retry-After: 1`
 (`api_common::JsonError` adds it to every `ServerBusy`), an expired query
-504. `coverage_response_to_json` is the `CoverageJson` body parsed back (`to_value`), so the
-HTML page and the JSON cannot drift: change member order in `CoverageJson`
+504. A `Writer` body whose next buffer, beside the one it grows from,
+passes the whole budget can never fit, nor can a CSV body past it
+(`reserve_body`): `Failure::BodyOversize`, a 400 asking for less, not
+counted among rejected admissions (#1500); `/locations` answers it as its
+own cap, the 503 `ResponseLimit`. The HTML page lays out the `CoverageJson` body parsed back, as
+`coverage_response_to_json` (`to_value`) does for tests, so the HTML page
+and the JSON cannot drift: change member order in `CoverageJson`
 only, where it is the order the `Value` builder it replaced wrote, byte for
 byte under the server build's serde_json `preserve_order`. Not counted:
-PNG plots, `items`, metadata, the engine result and the HTML page's `Value`
-document. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
+PNG plots, `items`, metadata and the engine result. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
 `edr_response_rejected_total`. Pinned by `response_budget::tests`,
 `coverage_tests::the_body_streams_in_the_document_order` and
-`performance_tests`' `large_bodies_over_the_response_budget_are_503` and
-`a_disconnected_client_releases_its_response_bytes`.
+`performance_tests`' `large_bodies_over_the_whole_response_budget_are_400` and
+`a_disconnected_client_releases_its_response_bytes`, and
+`html_admission_tests`' page tests (a full grid's page on a small host's budget,
+a page over the whole budget a 400, one over a busy budget a 503).
+
+An answer of one `Point` coverage per item (an events collection's area,
+one per event) is bounded by coverages, not values:
+`ds_core::feature::MAX_AREA_POINT_COVERAGES`, 100 000, sized for a
+lightning client's whole-box windows, which a 400 leaves with nothing to
+draw. That many write about five grid answers at `MAX_AREA_VALUES` as
+CoverageJSON (`html_admission_tests`'
+`point_coverages_at_their_limit_write_about_five_full_grid_answers`); the
+query admission bounds how many are built at once, and an HTML page of a
+large answer is admitted, or refused, by the response budget before its
+document is built. The value budgets do not bound it, since a coverage may
+hold one value. A new engine answering a coverage per item applies it at
+its source, as engine-postgis does in its statement's `LIMIT`. A station
+collection's area (PostGIS stations, BUFR: a `PointSeries` per station) is
+bounded the same way, by the stations the polygon matches, data or not,
+through `ds_core::feature::check_area_station_count` before any
+observation is read (#1501); engine-postgis's prefilters read one station
+past the cap.
 
 Range values (#1341) are written at `NdArray::precision` through
 `ds_core::model::RangeValue`: `F32` with `serialize_f32` (a value `f32`
@@ -478,9 +648,11 @@ coordinate-placed queries and their placing parameter (`coords`, a cube's
 form, JSON keeps the 400), `error_pages::error_detail` and the breadcrumbs,
 all from the matched route (`routed_query`), never the URL's last segment.
 A new data query route ends in its query name and is added to that list.
-Every field a form submits without JavaScript must parse: a blank `z` or
-`parameter-name` is absent (`parse_z`, `parse_parameter_names`), so parse
-any new form field through a helper that treats blank as absent.
+Every field a form submits without JavaScript must parse: a blank `z`,
+`parameter-name` or `datetime` is absent (`parse_z`,
+`parse_parameter_names`, `parse_datetime`; `items` through Features'
+`parse_datetime_param`, #1500), so parse any new form field through a
+helper that treats blank as absent.
 
 `params::parse_locations_query` is the one `/locations` parser (#932).
 `bbox` (`parse_cube_bbox`, heights dropped), then `datetime`, filter the

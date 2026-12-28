@@ -11,12 +11,29 @@ runtime).
   `max_runs` `.sqd` files as model runs, keyed by each file's **origin
   (analysis) time** (`RunSet: BTreeMap<DateTime<Utc>, _>`), atomically
   swapped via `ArcSwap`. Already-loaded files are reused on poll (not
-  re-parsed). Each run is an EDR instance / `RasterInfo.reference_times`
+  re-parsed) while their size, mtime and inode are the ones they were
+  mapped with (`QueryData::is_version`); a changed file is loaded again. Each run is an EDR instance / `RasterInfo.reference_times`
   entry; the latest run is the default for un-pinned queries. Implements the
   shared `ds_core::instances` contract (root CLAUDE.md).
+  `RunSet::new` builds the set's wind facts and its `RasterInfo` (#1485),
+  so `raster_info_shared` is an `Arc` clone and swaps with the runs; a new
+  `RunSet` goes through it, never a struct literal.
   `list_sqd_files` skips temporary names (`ds_core::temp_files::is_temporary`):
   a publisher writes `.name.sqd` and renames it, and parsing it mid-write
   logged a spurious ERROR and read up to 1 GB (#1009).
+- **Mapped files must be replaced by rename.** A run is a shared memory
+  map (`parse.rs`): reading a mapped page past the end of a file cut in
+  place raises SIGBUS, which no bounds check catches. Every value read
+  goes through `select_readable`, whose `QueryData::check_length` compares
+  the length of the open handle (one `fstat`) with the mapping's and
+  answers 503 (`ResourceExhausted`, one WARN per run) when it is shorter.
+  That narrows the window to a cut during a request's reads; it does not
+  close it. Only reading without a mapping would, and the layout makes
+  that costly: a positional read per value is about 400× a mapped read
+  (measured on the MEPS fixture: 88 ms against 0.22 ms for one 256² tile's
+  262 144 values), and a resident copy costs each retained run's file size
+  in memory or disk. `MAP_PRIVATE` does not help: truncation unmaps private
+  pages too.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.
@@ -67,11 +84,12 @@ runtime).
   not render through `render_f32` because QueryData's param → location →
   level → time layout strides one field by levels × times, so a decoded
   `&[f32]` field would cost a full-field strided read per tile.
-- A global lat/lon grid on a tile holding a pole still refines its map to
-  the 256-cell density, about 1.49 M projections (~0.4 s): beside the pole
-  the bilinear column map converges only linearly. It meets the budget and
-  no longer caps; the cost is `ProjectionGrid`'s, shared by engine-grib and
-  every `SourceGrid` (see `engine/global_tests.rs`).
+- A global lat/lon grid on a tile holding a pole meets its map's budget by
+  splitting only the cells around the pole, down to a pixel: beside the
+  pole the bilinear column map converges only linearly. About 37 k
+  projections per 256 px tile where refining the whole grid took 1.49 M
+  (#1195); the cost is `ProjectionGrid`'s, shared by engine-grib and every
+  `SourceGrid` (see `engine/global_tests.rs`).
 - EDR position queries and map rendering use bilinear interpolation. EDR area (and radius via the shared default) returns a
   CRS84 `Grid` over the polygon bbox at native resolution while it fits
   the 1M-value budget across time × cells × parameters, evenly coarser past
@@ -146,3 +164,11 @@ runtime).
   or `2r`/`2d` for `2t`); `engine/moisture_tests.rs`.
 - Config: `wms_parameter`, `poll_interval_secs` (default 30), `max_runs`
   (default 4; set 1 for latest-only).
+- **Header counts:** every list count is checked by
+  `TextReader::check_count` against the rest of the file (at the format's
+  fewest bytes per entry) and against `MAX_LIST_ENTRIES` (65 536) or
+  `MAX_TIME_STEPS` (1 048 576), before anything is allocated. A time bag's
+  step count is checked the same way and needs a positive step.
+  Sub-parameters nest at most `MAX_PARAM_NESTING` (4) levels. A refused
+  file is `QueryDataError::HeaderCount` or `Parse`, logged at ERROR and
+  skipped.

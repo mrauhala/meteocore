@@ -11,8 +11,13 @@
 //! all nested shard/index copies stay admitted until that chunk finishes.
 //! Cold chunk admission may prepay encoded/codec headroom. Consume that credit
 //! before growing the scope's reservation; it belongs to exactly one scope.
+//!
+//! Separately, [`cap_objects`] sets the most bytes one stored object may hold
+//! for the reads on this thread, checked from what a store states before the
+//! read: the GET's advertised size or the Icechunk manifest's length. It
+//! reserves nothing, so it never fails for want of budget.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     marker::PhantomData,
     rc::Rc,
@@ -25,6 +30,7 @@ use crate::read_budget::{Budget, Permit};
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Context>>> = const { RefCell::new(None) };
+    static OBJECT_CAP: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 pub(crate) struct Context {
@@ -78,7 +84,7 @@ pub(crate) struct Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         drop(self._permit.take());
-        let mut held = self.context.held.lock().unwrap();
+        let mut held = self.context.held.lock().unwrap_or_else(|e| e.into_inner());
         held.credit = held
             .credit
             .checked_add(self.credit)
@@ -91,7 +97,11 @@ impl Context {
     /// Release additional capacity and return borrowed credit after the native
     /// call. Overlapping calls must hold separate guards, even in one context.
     pub(crate) fn codec_scratch(self: &Arc<Self>, bytes: u64) -> Result<Scratch, DataServerError> {
-        let (credit, permit) = self.held.lock().unwrap().allocate(&self.budget, bytes)?;
+        let (credit, permit) = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocate(&self.budget, bytes)?;
         Ok(Scratch {
             context: self.clone(),
             _permit: permit,
@@ -106,13 +116,16 @@ impl Context {
         let bytes = (additional as u64)
             .checked_mul(2)
             .ok_or(DataServerError::ResourceExhausted)?;
-        self.held.lock().unwrap().reserve(&self.budget, bytes)
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(&self.budget, bytes)
     }
 
     /// Two copies cover the collected body and zarrs' owned encoded buffer.
     /// Transport buffers and compressor-private contexts are separate estimates.
     pub(crate) fn object(&self, key: &str, size: u64) -> Result<(), DataServerError> {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let previous = held.objects.get(key).copied().unwrap_or(0);
         if size > previous {
             let bytes = size
@@ -130,7 +143,10 @@ impl Context {
         let bytes = size
             .checked_mul(2)
             .ok_or(DataServerError::ResourceExhausted)?;
-        self.held.lock().unwrap().reserve(&self.budget, bytes)
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(&self.budget, bytes)
     }
 }
 
@@ -172,6 +188,42 @@ pub(crate) struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         CURRENT.set(self.previous.take());
+    }
+}
+
+/// Until the guard drops, a stored object of more than `bytes` read on this
+/// thread is refused before its body is read ([`within_cap`]).
+pub(crate) fn cap_objects(bytes: u64) -> CapGuard {
+    CapGuard {
+        previous: OBJECT_CAP.replace(Some(bytes)),
+        _thread: PhantomData,
+    }
+}
+
+/// The cap [`cap_objects`] set on this thread. A store that reads on
+/// another thread takes it here first.
+pub(crate) fn object_cap() -> Option<u64> {
+    OBJECT_CAP.get()
+}
+
+/// `size`, what the store states `key` holds, against `cap`.
+pub(crate) fn within_cap(cap: Option<u64>, key: &str, size: u64) -> Result<(), DataServerError> {
+    match cap {
+        Some(cap) if size > cap => Err(DataServerError::Engine(format!(
+            "stored object `{key}` holds {size} bytes, more than the {cap} this read accepts"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) struct CapGuard {
+    previous: Option<u64>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for CapGuard {
+    fn drop(&mut self) {
+        OBJECT_CAP.set(self.previous);
     }
 }
 

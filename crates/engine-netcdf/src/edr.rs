@@ -58,7 +58,7 @@ use ds_core::instances::RunInfo;
 use ds_core::map_engine::OutputCrs;
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, VerticalCoord,
+    ParameterDescriptions, QueryResult, VerticalCoord,
 };
 use ds_core::resample::{CellWindow, SourceGrid};
 use ds_core::vertical::VerticalDimension;
@@ -586,7 +586,7 @@ fn layout(catalog: &Catalog) -> Result<&Arc<Layout>, DataServerError> {
     catalog
         .layout
         .as_ref()
-        .ok_or_else(|| DataServerError::LocationNotFound("No NetCDF data available yet".into()))
+        .ok_or_else(DataServerError::no_data_yet)
 }
 
 impl NetcdfEngine {
@@ -982,6 +982,16 @@ impl NetcdfEngine {
             .collect()
     }
 
+    /// Every parameter of `catalog` described, for its `descriptions`
+    /// snapshot (#1500): what `get_parameter_descriptions` serves.
+    pub(crate) fn all_descriptions(catalog: &Catalog) -> Arc<ParameterDescriptions> {
+        let Some(layout) = catalog.layout.as_deref() else {
+            return Arc::default();
+        };
+        let all: Vec<Param> = layout.params().collect();
+        Arc::new(Self::described(catalog, layout, &all).into_iter().collect())
+    }
+
     /// [`Self::descriptions`] in `params` order, the order a trajectory's
     /// values are laid out in.
     fn described(
@@ -1133,9 +1143,10 @@ impl NetcdfEngine {
         let polygon = parse_area_coords(coords)?;
         let catalog = self.catalog.load_full();
         let reads = Self::select(&catalog, reference_time, datetime, parameters, z, false)?;
-        let extent = catalog.info.spatial_extent.ok_or_else(|| {
-            DataServerError::LocationNotFound("No NetCDF data available yet".into())
-        })?;
+        let extent = catalog
+            .info
+            .spatial_extent
+            .ok_or_else(DataServerError::no_data_yet)?;
         if !polygon.bbox.intersects_bbox(&extent) {
             return Err(DataServerError::LocationNotFound(
                 "The polygon lies outside the collection's spatial extent".into(),
@@ -1289,6 +1300,17 @@ impl EdrEngine for NetcdfEngine {
         self.catalog.load().runs.keys().flatten().copied().collect()
     }
 
+    /// O(1): the run-less timeline's key, `None`, sorts first.
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.catalog
+            .load()
+            .runs
+            .keys()
+            .next_back()
+            .copied()
+            .flatten()
+    }
+
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
         let catalog = self.catalog.load();
         catalog.runs.get(&Some(reference_time)).map(|run| RunInfo {
@@ -1320,13 +1342,9 @@ impl EdrEngine for NetcdfEngine {
             .collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        let catalog = self.catalog.load();
-        let Some(layout) = catalog.layout.as_ref() else {
-            return HashMap::new();
-        };
-        let all: Vec<Param> = layout.params().collect();
-        Self::descriptions(&catalog, layout, &all)
+    /// The catalog's snapshot, built with it (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.catalog.load().descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {

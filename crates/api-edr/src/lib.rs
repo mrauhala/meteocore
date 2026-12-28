@@ -22,6 +22,9 @@ use handlers::AppState;
 /// rejected responses), for `/metrics` (#1041).
 pub use response_budget::metrics as response_budget_metrics;
 
+/// The most instants of a `datetime` list answered at once (#1522).
+pub use datetime_list::INSTANT_CONCURRENCY;
+
 pub fn router(state: AppState) -> Router {
     // Reads the budget's environment at startup, where a retired variable
     // is reported.
@@ -75,6 +78,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/collections/{id}/instances/{instanceId}/cube",
             get(handlers::instance_cube_query),
+        )
+        .route(
+            "/collections/{id}/instances/{instanceId}/trajectory",
+            get(handlers::instance_trajectory_query),
         )
         // A data query asked for as HTML without its coordinates is
         // answered with its form (#1138), cached like any page.

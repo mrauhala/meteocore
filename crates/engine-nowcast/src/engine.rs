@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Duration, Utc};
@@ -45,7 +45,7 @@ use ds_core::instances::{build_instances, format_instance_id, RunInfo};
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues};
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_core::native_grid::NativeGrid;
 use ds_core::resample::ProjectionGrid;
@@ -54,6 +54,7 @@ use ds_core::significance::WeightedScorer;
 use crate::advect::TrajectoryIntegrator;
 use crate::cells2d::{
     advance_tracks_coasting, apply_lightning, CellTrack, CELL_MIN_AREA_KM2, CELL_THRESHOLD_DBZ,
+    MAX_TRACKED_CELLS,
 };
 use crate::impact::ImpactIndex;
 use crate::lead_skill::{
@@ -64,7 +65,7 @@ use crate::motion_grid::{
     self, param_spec, GridSpec, PARAM_QUALITY, PARAM_SPECS, PARAM_U, PARAM_V,
 };
 use crate::motion_pipeline::{estimate_production_motion, working_grid_size, MAX_HISTORY_FRAMES};
-use crate::objects::{segment_cells_physical, PixelScale};
+use crate::objects::{segment_cells_physical_capped, CellBlob, PixelScale};
 use crate::tendency::EFOLD_INTERVALS;
 use crate::Grid;
 
@@ -307,8 +308,9 @@ struct NowcastState {
     source_contract_changed: bool,
     /// Retained generations keyed by reference time (the instances contract).
     generations: BTreeMap<DateTime<Utc>, Arc<Generation>>,
-    /// Pre-built snapshot for the O(1) `raster_info()` contract.
-    info: RasterInfo,
+    /// Pre-built snapshot for the O(1) `raster_info()` contract, shared by
+    /// `raster_info_shared`.
+    info: Arc<RasterInfo>,
     /// Tracked-cell snapshots, oldest → newest (#544/#548). The last entry
     /// is the latest analysis frame's cells; earlier entries serve
     /// `?datetime=` history for animating clients.
@@ -338,6 +340,12 @@ pub struct NowcastEngine {
     /// One-shot latch for the lead-cap warning (source-cadence default step
     /// only; an explicit step is validated at construction).
     lead_cap_warned: std::sync::atomic::AtomicBool,
+    /// Most cells one frame contributes to tracking: [`MAX_TRACKED_CELLS`],
+    /// lowered only by [`Self::with_max_tracked_cells`].
+    max_tracked_cells: usize,
+    /// One-shot latch for the warning that a frame held more cells than
+    /// `max_tracked_cells`; later frames log it at debug level.
+    cell_cap_warned: AtomicBool,
     /// Latest realized lead-1 skill (#542): CSI ×1000 of the previous
     /// generation's prediction for the newest analysis, and the persistence
     /// baseline. `u64::MAX` = not yet measured.
@@ -477,7 +485,7 @@ impl NowcastEngine {
                 source_info: source_info.clone(),
                 source_contract_changed: false,
                 generations: BTreeMap::new(),
-                info: empty_info(&source_info),
+                info: Arc::new(empty_info(&source_info)),
                 cell_history: Vec::new(),
             }),
             shutdown: Shutdown::new(),
@@ -487,6 +495,8 @@ impl NowcastEngine {
             source_lag_secs: AtomicU64::new(0),
             frame_bytes: AtomicU64::new(0),
             lead_cap_warned: std::sync::atomic::AtomicBool::new(false),
+            max_tracked_cells: MAX_TRACKED_CELLS,
+            cell_cap_warned: AtomicBool::new(false),
             lead_csi_permille: AtomicU64::new(u64::MAX),
             lead_persistence_csi_permille: AtomicU64::new(u64::MAX),
             skill_ring: std::sync::Mutex::new(SkillRing::new()),
@@ -602,6 +612,41 @@ impl NowcastEngine {
     /// Signal the poll loop to exit (server reload/shutdown).
     pub fn shutdown(&self) {
         self.shutdown.shutdown();
+    }
+
+    /// Track at most `max` cells per frame instead of [`MAX_TRACKED_CELLS`],
+    /// so a test can cross the cap with a few cells; not part of the
+    /// engine's API.
+    #[doc(hidden)]
+    pub fn with_max_tracked_cells(mut self, max: usize) -> Self {
+        self.max_tracked_cells = max;
+        self
+    }
+
+    /// Segment one frame's tracked cells, at most `max_tracked_cells` of
+    /// them: the cap that bounds association's cost per generation. The
+    /// generation and the startup replay both segment here.
+    fn segment_tracked_cells(&self, grid: &Grid, scale: PixelScale) -> (Vec<CellBlob>, Vec<u32>) {
+        let (cells, labels, dropped) = segment_cells_physical_capped(
+            grid,
+            CELL_THRESHOLD_DBZ,
+            CELL_MIN_AREA_KM2,
+            scale,
+            self.max_tracked_cells,
+        );
+        if dropped > 0 {
+            let kept = cells.len();
+            if self.cell_cap_warned.swap(true, Ordering::Relaxed) {
+                tracing::debug!(collection = %self.collection_id, kept, dropped,
+                    "frame holds more cells than the tracking cap");
+            } else {
+                tracing::warn!(collection = %self.collection_id, kept, dropped,
+                    "frame holds more cells than the tracking cap of {}: tracking the \
+                     largest by exceedance volume, dropping the rest; logged once, \
+                     later frames at debug level", self.max_tracked_cells);
+            }
+        }
+        (cells, labels)
     }
 
     /// Attach a point-event source whose strikes are joined onto tracked
@@ -764,7 +809,7 @@ impl NowcastEngine {
                     let oldest = *generations.keys().next().unwrap();
                     generations.remove(&oldest);
                 }
-                let info = build_info(&source_info, &generations);
+                let info = Arc::new(build_info(&source_info, &generations));
                 let frame_bytes: u64 = generations
                     .values()
                     .flat_map(|g| &g.frames)
@@ -1110,8 +1155,7 @@ impl NowcastEngine {
             geom.width,
             geom.height,
         );
-        let (blobs, labels) =
-            segment_cells_physical(analysis_f32, CELL_THRESHOLD_DBZ, CELL_MIN_AREA_KM2, scale);
+        let (blobs, labels) = self.segment_tracked_cells(analysis_f32, scale);
         let prev_state = self.state.load();
         let prev_latest = prev_state.generations.iter().next_back();
         // On first generation reconstruct association history without producing
@@ -1436,8 +1480,7 @@ impl NowcastEngine {
                 }
             };
             let grid = frame_to_grid(&frame, geom.width as usize, geom.height as usize);
-            let (blobs, _) =
-                segment_cells_physical(&grid, CELL_THRESHOLD_DBZ, CELL_MIN_AREA_KM2, scale);
+            let (blobs, _) = self.segment_tracked_cells(&grid, scale);
             let dt = (time - at).num_seconds().max(1) as f32;
             let (next, next_coasts, _) = advance_tracks_coasting(
                 &tracks,
@@ -1557,6 +1600,24 @@ impl NowcastEngine {
                 .copied()
                 .unwrap_or(generation.times[0]),
         }
+    }
+}
+
+impl ds_poll::PollLoop for NowcastEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.cfg.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -1763,6 +1824,10 @@ impl MapEngine for NowcastEngine {
     }
 
     fn raster_info(&self) -> RasterInfo {
+        (*self.raster_info_shared()).clone()
+    }
+
+    fn raster_info_shared(&self) -> Arc<RasterInfo> {
         self.state.load().info.clone()
     }
 
@@ -2374,13 +2439,16 @@ fn cell_feature(
 
 /// Parameter metadata for the served motion field, from the one static
 /// table in `motion_grid` (see `PARAM_SPECS` for why the labels say
-/// "precipitation motion").
-fn motion_parameter_descriptions() -> HashMap<String, ParameterDescription> {
-    PARAM_SPECS
-        .iter()
-        .map(|p| (p.name.to_string(), describe_motion_param(p)))
-        .collect()
-}
+/// "precipitation motion"): built once, shared by every nowcast collection
+/// (#1500).
+static MOTION_PARAMETER_DESCRIPTIONS: LazyLock<Arc<ParameterDescriptions>> = LazyLock::new(|| {
+    Arc::new(
+        PARAM_SPECS
+            .iter()
+            .map(|p| (p.name.to_string(), describe_motion_param(p)))
+            .collect(),
+    )
+});
 
 fn describe_motion_param(p: &motion_grid::ParamSpec) -> ParameterDescription {
     ParameterDescription {
@@ -2393,13 +2461,16 @@ fn describe_motion_param(p: &motion_grid::ParamSpec) -> ParameterDescription {
 
 impl NowcastEngine {
     /// Generation selection for the EDR motion product. `reference_time`
-    /// (an instance pin) wins: it must name a retained generation (404
-    /// otherwise), and because the product has exactly ONE valid time — the
-    /// anchor — a `datetime` that excludes the anchor is a 400. Without a
-    /// pin, `datetime` picks the NEWEST generation anchored INSIDE the
-    /// interval — the same rule `get_features` applies to cell snapshots
-    /// (#548), so a client animating source frames gets cells and motion
-    /// from the same anchor. Neither ⇒ latest.
+    /// (an instance pin) wins: it must name a retained generation
+    /// (`ReferenceTimeNotFound` otherwise), and because the product has
+    /// exactly ONE valid time — the anchor — a `datetime` that excludes the
+    /// anchor has no data. Without a pin, `datetime` picks the NEWEST
+    /// generation anchored INSIDE the interval — the same rule
+    /// `get_features` applies to cell snapshots (#548), so a client
+    /// animating source frames gets cells and motion from the same anchor.
+    /// Neither ⇒ latest. A window holding no anchor is `LocationNotFound`
+    /// (404), the "no step in the window" a `datetime` list skips: any
+    /// other error fails the whole list (#968, #1500).
     fn select_motion_generation(
         state: &NowcastState,
         datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
@@ -2415,7 +2486,7 @@ impl NowcastEngine {
             if let Some((start, end)) = datetime {
                 let anchor = generation.reference_time;
                 if anchor < start || anchor > end {
-                    return Err(DataServerError::InvalidDatetime(format!(
+                    return Err(DataServerError::LocationNotFound(format!(
                         "instance {} is valid only at that instant, outside the requested {} / {}",
                         format_instance_id(anchor),
                         start.to_rfc3339(),
@@ -2440,16 +2511,18 @@ impl NowcastEngine {
             None => state.generations.iter().next_back(),
             Some((start, end)) => state.generations.range(start..=end).next_back(),
         };
-        picked.map(|(_, g)| g.clone()).ok_or_else(|| {
-            DataServerError::ReferenceTimeNotFound(match datetime {
-                None => "no nowcast generation available yet".to_string(),
-                Some((start, end)) => format!(
+        picked
+            .map(|(_, g)| g.clone())
+            .ok_or_else(|| match datetime {
+                None => DataServerError::ReferenceTimeNotFound(
+                    "no nowcast generation available yet".to_string(),
+                ),
+                Some((start, end)) => DataServerError::LocationNotFound(format!(
                     "no nowcast generation anchored inside {} / {}",
                     start.to_rfc3339(),
                     end.to_rfc3339()
-                ),
+                )),
             })
-        })
     }
 
     /// Instance lookup: exact, then to the minute. The EDR instance id
@@ -2492,6 +2565,10 @@ impl EdrEngine for NowcastEngine {
         self.state.load().generations.keys().copied().collect()
     }
 
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.state.load().generations.keys().next_back().copied()
+    }
+
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
         let state = self.state.load();
         Self::generation_by_instance(&state, reference_time).map(|g| RunInfo {
@@ -2517,8 +2594,8 @@ impl EdrEngine for NowcastEngine {
         PARAM_SPECS.iter().map(|p| p.name.to_string()).collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        motion_parameter_descriptions()
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&MOTION_PARAMETER_DESCRIPTIONS)
     }
 
     /// The motion field is an analysis product: one per generation, valid
@@ -2607,9 +2684,12 @@ impl EdrEngine for NowcastEngine {
             generation.interval_secs,
             [bbox.west, bbox.south, bbox.east, bbox.north],
         )
-        .ok_or_else(|| {
-            DataServerError::InvalidParameter(
-                "Bbox does not intersect the motion field grid".to_string(),
+        .map_err(|why| {
+            no_motion_grid(
+                why,
+                generation.reference_time,
+                &generation.field,
+                generation.interval_secs,
             )
         })?;
 
@@ -2665,6 +2745,30 @@ impl EdrEngine for NowcastEngine {
             parameters: param_descs,
             ranges,
         }))
+    }
+}
+
+/// The error for an area the motion field cannot answer. Off the grid is no
+/// data there, a 404 as on the other gridded engines, never a 400 that
+/// would fail a `datetime` list. A degenerate field is the engine's fault:
+/// an internal error (a logged, generic 500), never a "no data" a list
+/// skips without a word.
+fn no_motion_grid(
+    why: motion_grid::NoMotionGrid,
+    anchor: DateTime<Utc>,
+    field: &MotionField,
+    interval_secs: f64,
+) -> DataServerError {
+    match why {
+        motion_grid::NoMotionGrid::OffGrid => DataServerError::LocationNotFound(
+            "The polygon lies outside the motion field grid".to_string(),
+        ),
+        motion_grid::NoMotionGrid::Degenerate => DataServerError::Engine(format!(
+            "nowcast generation {} has no usable motion field ({}×{} blocks over {interval_secs} s)",
+            format_instance_id(anchor),
+            field.bw,
+            field.bh,
+        )),
     }
 }
 
@@ -2753,6 +2857,7 @@ impl FeatureEngine for NowcastEngine {
         let Some(snapshot) = select_snapshot(&state.cell_history, query.datetime.as_ref()) else {
             return empty();
         };
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
         let mut matched: Vec<Feature> = snapshot
             .cells
             .iter()
@@ -2768,8 +2873,7 @@ impl FeatureEngine for NowcastEngine {
                         return None;
                     }
                 }
-                ds_core::feature::matches_property_filters(&feature, &query.property_filters)
-                    .then_some(feature)
+                filters.matches_feature(&feature).then_some(feature)
             })
             .collect();
         // BEFORE paging: slicing first and sorting the slice would return the
@@ -2931,6 +3035,47 @@ mod tests {
         };
         let (_, _, feature) = cell_feature(&cell, wired.0, wired.1, wired.2);
         feature.properties.as_ref().clone()
+    }
+
+    /// A polygon off the motion grid is no data there (a 404 a `datetime`
+    /// list skips); a degenerate generation's field is an internal error,
+    /// a generic 500, never "no data" (#1500).
+    #[test]
+    fn a_degenerate_motion_field_is_an_internal_error() {
+        use ds_core::error::ErrorClass;
+        let anchor: DateTime<Utc> = "2026-09-28T12:00:00Z".parse().unwrap();
+        let field = MotionField {
+            block: 8,
+            bw: 0,
+            bh: 2,
+            u: Vec::new(),
+            v: Vec::new(),
+            measured: Vec::new(),
+        };
+        let off = no_motion_grid(motion_grid::NoMotionGrid::OffGrid, anchor, &field, 300.0);
+        assert!(matches!(off, DataServerError::LocationNotFound(_)), "{off}");
+        let fault = no_motion_grid(motion_grid::NoMotionGrid::Degenerate, anchor, &field, 300.0);
+        assert_eq!(fault.class(), ErrorClass::Internal, "{fault}");
+        assert!(
+            fault.to_string().contains("2026-09-28T12:00:00Z"),
+            "{fault}"
+        );
+        // Through the grid itself: the same field over any bbox.
+        let spec = GridSpec {
+            west: 0.0,
+            north: 60.0,
+            dlon: 0.1,
+            dlat: 0.1,
+            width: 16,
+            height: 16,
+        };
+        let why = motion_grid::motion_grid(&field, &spec, 300.0, [0.0, 58.0, 1.0, 60.0])
+            .err()
+            .unwrap();
+        assert_eq!(
+            no_motion_grid(why, anchor, &field, 300.0).class(),
+            ErrorClass::Internal
+        );
     }
 
     /// #1143: a cell is labelled by its rank, severity class and peak

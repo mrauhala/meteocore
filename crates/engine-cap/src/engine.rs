@@ -577,6 +577,9 @@ impl CapEngine {
         let mut pending = FuturesOrdered::new();
         'session: loop {
             let shutdown = Arc::new(Shutdown::new());
+            // A panic below ends the subscription too: the restarted loop
+            // makes its own.
+            let _stop = ds_poll::ShutdownOnDrop(shutdown.clone());
             let mut pipeline =
                 match ds_wis2::spawn_pipeline(&w.config, &self.collection_id, shutdown.clone()) {
                     Ok(p) => p,
@@ -703,11 +706,13 @@ impl CapEngine {
         let s = src.restore(prev.export(), Utc::now());
         tracing::info!(
             "[{}] cap/wis2: took over {} alert(s) from the engine this reload replaced \
-             ({} expired, {} filtered, {} hint(s) dropped by config, {} tombstone(s))",
+             ({} expired, {} filtered, {} over the document budget, {} hint(s) dropped by \
+             config, {} tombstone(s))",
             self.collection_id,
             s.alerts,
             s.expired,
             s.filtered,
+            s.over_budget,
             s.hints_dropped,
             s.tombstones
         );
@@ -774,6 +779,24 @@ impl CapEngine {
     }
 }
 
+impl ds_poll::PollLoop for CapEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Restore `src` from the snapshot `writer` manages (#1000). `true` when a
 /// snapshot was restored; a missing, unreadable or rejected one is a cold
 /// start, logged, never an error.
@@ -833,11 +856,13 @@ fn restore_snapshot(
     }
     tracing::info!(
         "[{collection_id}] cap/wis2: restored {} alert(s) from state snapshot {at} written {} \
-         ago ({} expired meanwhile, {} filtered, {} hint(s) dropped by config, {} tombstone(s))",
+         ago ({} expired meanwhile, {} filtered, {} over the document budget, {} hint(s) \
+         dropped by config, {} tombstone(s))",
         s.alerts,
         hours_minutes(age_std),
         s.expired,
         s.filtered,
+        s.over_budget,
         s.hints_dropped,
         s.tombstones
     );
@@ -889,12 +914,8 @@ impl ds_core::feature_engine::FeatureEngine for CapEngine {
             indices.retain(|&i| cat.records[i].window.intersects(dt.start, dt.end));
         }
 
-        indices.retain(|&i| {
-            ds_core::feature::matches_property_values(
-                &cat.records[i].properties,
-                &query.property_filters,
-            )
-        });
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
+        indices.retain(|&i| filters.matches(&cat.records[i].properties));
         let number_matched = indices.len();
         let offset = query.offset.min(number_matched);
         let end = offset.saturating_add(query.limit).min(number_matched);
@@ -1021,13 +1042,17 @@ impl MapEngine for CapEngine {
         _z: Option<f64>,
         _reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
-        Ok(self.render(bbox, width, height, time, output_crs, MAX_RENDER_RECORDS))
+        self.render(bbox, width, height, time, output_crs, MAX_RENDER_RECORDS)
     }
 
     fn raster_info(&self) -> RasterInfo {
-        // Cheap clone of the prebuilt snapshot — no recomputation (#211); the
-        // cost is O(times), bounded by the 256-entry TIME cap.
-        (*self.snapshot().info).clone()
+        (*self.raster_info_shared()).clone()
+    }
+
+    /// The prebuilt snapshot's metadata, shared: no recomputation and no
+    /// copy of its times per request (#211).
+    fn raster_info_shared(&self) -> Arc<RasterInfo> {
+        self.snapshot().info.clone()
     }
 
     /// The one layer draws alert areas, which WMS GetFeatureInfo picks
@@ -1106,6 +1131,12 @@ impl CapEngine {
     }
     /// [`MapEngine::get_raster_tile`] with the per-render area cap as a
     /// parameter, so a test can exceed it with a handful of alerts.
+    ///
+    /// The request deadline ([`ds_core::deadline`]) is checked before each
+    /// area is projected and, inside a fill, every
+    /// [`ds_render::rasterize::DEADLINE_CHECK_ROWS`] rows: a render past it
+    /// is `Err(DeadlineExceeded)`, never a partly drawn tile, and releases
+    /// its render slot when it stops.
     fn render(
         &self,
         bbox: [f64; 4],
@@ -1114,7 +1145,7 @@ impl CapEngine {
         time: Option<DateTime<Utc>>,
         output_crs: &OutputCrs,
         max_records: usize,
-    ) -> RasterTile {
+    ) -> Result<RasterTile, DataServerError> {
         let cat = self.snapshot();
         // None ⇒ "now" (the snapshot's as_of); an explicit TIME selects that instant.
         let t = time.unwrap_or(cat.as_of);
@@ -1130,11 +1161,11 @@ impl CapEngine {
         let candidates: Vec<usize> = match Bbox::new(query_west, bbox[1], query_east, bbox[3]) {
             Ok(b) => cat.query_bbox(&b),
             Err(_) => {
-                return RasterTile {
+                return Ok(RasterTile {
                     width,
                     height,
                     values: values.into(),
-                }
+                })
             }
         };
         let (selected, undrawn) = select_for_render(&cat.records, candidates, t, max_records);
@@ -1164,6 +1195,7 @@ impl CapEngine {
                 if k != 0.0 && !rec.bbox.is_some_and(in_view) {
                     continue;
                 }
+                ds_core::deadline::check()?;
                 let view = [bbox[0] - k, bbox[1], bbox[2] - k, bbox[3]];
                 let px = ds_core::geo::geometry_to_pixels(
                     &rec.geometry,
@@ -1181,16 +1213,16 @@ impl CapEngine {
                         &poly.holes,
                         rec.severity_code,
                         Combine::Max, // higher severity wins on overlap, order-independent
-                    );
+                    )?;
                 }
             }
         }
 
-        RasterTile {
+        Ok(RasterTile {
             width,
             height,
             values: values.into(),
-        }
+        })
     }
 }
 
@@ -1782,7 +1814,11 @@ mod tests {
             ("urn:test:d-extreme", "Extreme", 23.5, VALID),
         ]);
         let bbox = [20.0, 59.5, 25.5, 61.5];
-        let render = |cap| engine.render(bbox, 55, 20, Some(render_time()), &OutputCrs::Wgs84, cap);
+        let render = |cap| {
+            engine
+                .render(bbox, 55, 20, Some(render_time()), &OutputCrs::Wgs84, cap)
+                .unwrap()
+        };
 
         // Over the cap: the two most severe ACTIVE areas, never the ended one.
         assert_eq!(
@@ -1810,6 +1846,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(drawn(&tile), all);
+    }
+
+    #[test]
+    fn a_render_past_its_deadline_is_an_error_not_a_partial_tile() {
+        let engine = area_engine(&[
+            ("urn:test:a-minor", "Minor", 20.5, VALID),
+            ("urn:test:b-severe", "Severe", 21.5, VALID),
+            ("urn:test:c-extreme", "Extreme", 22.5, VALID),
+        ]);
+        let render = || {
+            engine.get_raster_tile(
+                [20.0, 59.5, 25.5, 61.5],
+                55,
+                20,
+                Some(render_time()),
+                &OutputCrs::Wgs84,
+                None,
+                None,
+                None,
+            )
+        };
+        let full = render().unwrap();
+        assert!(full.values.iter_values().any(|v| v.is_some()));
+        {
+            let _deadline = ds_core::deadline::enter(Some(std::time::Instant::now()));
+            assert!(matches!(render(), Err(DataServerError::DeadlineExceeded)));
+        }
+        // Before its deadline the same render draws every area.
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let _deadline = ds_core::deadline::enter(Some(later));
+        let tile = render().unwrap();
+        assert_eq!(
+            tile.values.iter_values().collect::<Vec<_>>(),
+            full.values.iter_values().collect::<Vec<_>>()
+        );
     }
 
     #[test]

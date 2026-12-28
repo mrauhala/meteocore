@@ -8,6 +8,31 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use ds_core::config::GribLevelType;
 
+/// The longest forecast step the index parsers accept, in hours: 100 years.
+/// Seasonal forecasts reach about a year and decadal predictions ten; a
+/// longer one is a corrupt index. A step a `u32` holds can still end past
+/// the last date chrono has (about 2.3 billion hours from now), and one of
+/// centuries would stretch the collection's time axis for nothing.
+pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
+
+/// The longest GRIB2 message an index may name, in bytes: 1 GiB. A longer
+/// one is a corrupt index or data file, and reading it would buffer it
+/// whole. The longest seen in the 2026-12-27 public indexes is 3.8 MB
+/// (HRRR native levels; GFS 0.25° has 1.7 MB), and the largest grid the
+/// reader decodes, 64 M nodes, packs to 256 MB at 32 bits a value.
+/// Every way a length enters holds it: both index parsers, the catalog
+/// snapshot, and the `HEAD` that resolves a wgrib2 index's last record.
+pub(crate) const MAX_MESSAGE_LEN: u64 = 1 << 30;
+
+/// When the forecast `step` hours into the run of `reference_time` is
+/// valid. A step past chrono's last date is valid at that date: adding it
+/// with `+` panics, and the scan would again at every restart of its poll loop.
+pub(crate) fn step_time(reference_time: DateTime<Utc>, step: u32) -> DateTime<Utc> {
+    reference_time
+        .checked_add_signed(chrono::Duration::hours(i64::from(step)))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
 /// The level identity behind a public parameter name. Keep the level type:
 /// pressure at 2 hPa and height at 2 m must never name the same message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -236,7 +261,7 @@ impl ForecastRun {
     pub fn valid_times(&self) -> Vec<DateTime<Utc>> {
         self.steps
             .keys()
-            .map(|&step| self.reference_time + chrono::Duration::hours(i64::from(step)))
+            .map(|&step| step_time(self.reference_time, step))
             .collect()
     }
 
@@ -251,7 +276,7 @@ impl ForecastRun {
         self.steps
             .iter()
             .map(|(&step, file)| {
-                let time = self.reference_time + chrono::Duration::hours(i64::from(step));
+                let time = step_time(self.reference_time, step);
                 (time, file)
             })
             .filter(move |(time, _)| start <= *time && *time <= end)
@@ -261,8 +286,8 @@ impl ForecastRun {
     pub fn find_step_for_time(&self, valid_time: DateTime<Utc>) -> Option<(u32, &StepFile)> {
         let (&first, _) = self.steps.first_key_value()?;
         let (&last, _) = self.steps.last_key_value()?;
-        let first_time = self.reference_time + chrono::Duration::hours(i64::from(first));
-        let last_time = self.reference_time + chrono::Duration::hours(i64::from(last));
+        let first_time = step_time(self.reference_time, first);
+        let last_time = step_time(self.reference_time, last);
         if valid_time < first_time || valid_time > last_time {
             return None;
         }
@@ -279,7 +304,7 @@ impl ForecastRun {
             .into_iter()
             .chain(after)
             .min_by_key(|(&step, _)| {
-                let time = self.reference_time + chrono::Duration::hours(i64::from(step));
+                let time = step_time(self.reference_time, step);
                 (time - valid_time).abs()
             })
             .map(|(&step, file)| (step, file))
@@ -304,7 +329,7 @@ impl<'a> CarriedSteps<'a> {
     }
 
     fn valid(&self, step: u32) -> DateTime<Utc> {
-        self.run().reference_time + chrono::Duration::hours(i64::from(step))
+        step_time(self.run().reference_time, step)
     }
 
     fn file(&self, step: u32) -> Option<(u32, &'a StepFile)> {
@@ -415,6 +440,11 @@ pub struct Catalog {
     pub families: BTreeMap<GribLevelType, Arc<Catalog>>,
     /// Per-run level union, also precomputed for vertical query selection.
     pub levels: BTreeMap<DateTime<Utc>, Vec<f64>>,
+    /// Per run, each parameter's own levels, bottom first (#1477): those
+    /// some step of the run carries it at, of which a map draws the
+    /// nearest, so a map never picks a level only other parameters have.
+    /// Built with `levels` on the scan path.
+    parameter_levels: BTreeMap<DateTime<Utc>, HashMap<String, Vec<f64>>>,
     pub vertical_levels: Vec<f64>,
     valid_times: Vec<DateTime<Utc>>,
     param_names: Vec<String>,
@@ -431,6 +461,9 @@ pub struct Catalog {
     parameter_times: HashMap<String, Arc<[DateTime<Utc>]>>,
     /// Per run, its own valid times, for a map naming it (#337).
     run_times: BTreeMap<DateTime<Utc>, RunTimes>,
+    /// No time: what a run has for a parameter it lacks (#1451). One empty
+    /// `Arc`, so a request clones it rather than allocating.
+    no_times: Arc<[DateTime<Utc>]>,
 }
 
 /// One run's valid times: every step's, and the steps carrying each
@@ -444,6 +477,16 @@ struct RunTimes {
 impl Catalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `parameter`'s own levels in `run`, bottom first (#1477); empty for a
+    /// parameter the run does not carry at any level. From the snapshot.
+    pub(crate) fn parameter_levels(&self, run: &DateTime<Utc>, parameter: &str) -> &[f64] {
+        self.parameter_levels
+            .get(run)
+            .and_then(|levels| levels.get(parameter))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Get the latest (most recent) forecast run.
@@ -492,6 +535,12 @@ impl Catalog {
         self.param_names.clone()
     }
 
+    /// [`Self::all_params`] without a copy: the names EDR `parameter-name`
+    /// is matched against (#1493).
+    pub fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+
     /// All unique parameters with level info from every step of every
     /// retained run, the newest run's first (#1026).
     pub fn all_params_with_levels(&self) -> Vec<(String, String, Option<u32>)> {
@@ -525,16 +574,26 @@ impl Catalog {
     }
 
     /// The valid times of run `run` for `parameter` (`None`: every step's),
-    /// the steps carrying it where some of the run's steps lack it: an `Arc`
-    /// clone from the publication snapshot. `None` for a run not retained.
+    /// the steps carrying it where some of the run's steps lack it, none
+    /// for a parameter the run lacks (#1451): an `Arc` clone from the
+    /// publication snapshot. `None` for a run not retained.
     pub fn run_times(
         &self,
         parameter: Option<&str>,
         run: DateTime<Utc>,
     ) -> Option<Arc<[DateTime<Utc>]>> {
         let times = self.run_times.get(&run)?;
-        let partial = parameter.and_then(|p| times.partial.get(p));
-        Some(partial.unwrap_or(&times.every).clone())
+        let Some(parameter) = parameter else {
+            return Some(times.every.clone());
+        };
+        let has = self
+            .parameter_keys
+            .get(&run)
+            .is_some_and(|keys| keys.contains_key(parameter));
+        if !has {
+            return Some(self.no_times.clone());
+        }
+        Some(times.partial.get(parameter).unwrap_or(&times.every).clone())
     }
 
     /// Whether any retained run has `parameter`.
@@ -613,7 +672,7 @@ impl Catalog {
         self.runs
             .iter()
             .map(|(&reference_time, run)| {
-                let valid = |step: &u32| reference_time + chrono::Duration::hours(i64::from(*step));
+                let valid = |step: &u32| step_time(reference_time, *step);
                 let partial = self
                     .partial_steps
                     .get(&reference_time)
@@ -644,9 +703,9 @@ impl Catalog {
                             CarriedSteps::Every(run) => run.steps.keys().copied().collect(),
                             CarriedSteps::Listed(_, steps) => steps.into_owned(),
                         };
-                        steps.into_iter().map(move |step| {
-                            run.reference_time + chrono::Duration::hours(i64::from(step))
-                        })
+                        steps
+                            .into_iter()
+                            .map(move |step| step_time(run.reference_time, step))
                     })
                     .collect();
                 times.sort_unstable();
@@ -744,6 +803,8 @@ impl Catalog {
             for (&rt, run) in &self.runs {
                 let mut steps = BTreeMap::new();
                 let mut levels = std::collections::BTreeSet::new();
+                let mut by_parameter: HashMap<&str, std::collections::BTreeSet<u32>> =
+                    HashMap::new();
                 for (&step, file) in &run.steps {
                     let messages: Vec<_> = file
                         .messages
@@ -756,6 +817,15 @@ impl Catalog {
                     }
                     if family != GribLevelType::Single {
                         levels.extend(messages.iter().filter_map(|m| m.level));
+                        for m in file
+                            .messages
+                            .iter()
+                            .filter(|m| m.level_type() == Some(family))
+                        {
+                            if let Some(level) = m.level {
+                                by_parameter.entry(&m.param).or_default().insert(level);
+                            }
+                        }
                     }
                     steps.insert(
                         step,
@@ -776,6 +846,14 @@ impl Catalog {
                     // Bottom first: largest pressure / largest model level.
                     let levels: Vec<_> = levels.into_iter().rev().map(f64::from).collect();
                     catalog.levels.insert(rt, levels);
+                    let by_parameter = by_parameter
+                        .into_iter()
+                        .map(|(name, levels)| {
+                            let levels = levels.into_iter().rev().map(f64::from).collect();
+                            (name.to_string(), levels)
+                        })
+                        .collect();
+                    catalog.parameter_levels.insert(rt, by_parameter);
                 }
             }
             let levels: std::collections::BTreeSet<_> = catalog
@@ -791,11 +869,21 @@ impl Catalog {
         }
     }
 
-    /// Apply max_runs eviction: keep only the N most recent runs.
-    pub fn evict(&mut self, max_runs: usize) {
-        while self.runs.len() > max_runs {
-            self.runs.pop_first();
+    /// Apply `max_runs` eviction (#1562): keep the newest `max_runs` runs
+    /// that have finished publishing, and on top of them the newest run
+    /// while it is still `publishing`. The flag is about the newest run by
+    /// construction (the poll's `Publication` tracks no other), so the runs
+    /// kept are always the newest `max_runs + 1`: a run with its first
+    /// steps adds to the runs that cover the horizon until it has them all,
+    /// instead of replacing the oldest. Returns the runs evicted, oldest
+    /// first: the scan reads their listed index files no more (#1567).
+    pub fn evict(&mut self, max_runs: usize, publishing: bool) -> Vec<ForecastRun> {
+        let keep = max_runs.saturating_add(usize::from(publishing));
+        let mut evicted = Vec::new();
+        while self.runs.len() > keep {
+            evicted.extend(self.runs.pop_first().map(|(_, run)| run));
         }
+        evicted
     }
 }
 
@@ -835,6 +923,32 @@ mod tests {
         assert_eq!(run.find_step_for_time(at(270)).unwrap().0, 3); // tie
         assert_eq!(run.find_step_for_time(at(271)).unwrap().0, 6);
         assert_eq!(run.find_step_for_time(at(360)).unwrap().0, 6);
+    }
+
+    /// The parsers bound the step, so no index gives one like this; one that
+    /// got here some other way must not panic a poll or a request.
+    #[test]
+    fn a_step_past_the_calendar_does_not_panic() {
+        let reference_time = parse_reference_time("20260405", "0000").unwrap();
+        let file = StepFile {
+            grib_url: "unused".into(),
+            messages: vec![],
+        };
+        let run = ForecastRun {
+            reference_time,
+            steps: [(6, file.clone()), (u32::MAX, file)].into_iter().collect(),
+        };
+        let six = reference_time + chrono::Duration::hours(6);
+        assert_eq!(run.valid_times(), [six, DateTime::<Utc>::MAX_UTC]);
+        assert_eq!(run.steps_within(six, six).count(), 1);
+        assert_eq!(run.find_step_for_time(six).unwrap().0, 6);
+        let carried = CarriedSteps::Every(&run);
+        assert!(carried.covers(six));
+        assert_eq!(carried.nearest(six).unwrap().0, 6);
+        let mut catalog = Catalog::default();
+        catalog.runs.insert(reference_time, run);
+        catalog.refresh_metadata();
+        assert_eq!(catalog.all_valid_times().first(), Some(&six));
     }
 
     #[test]
@@ -910,11 +1024,21 @@ mod tests {
             );
         }
         assert_eq!(catalog.runs.len(), 5);
-        catalog.evict(2);
-        assert_eq!(catalog.runs.len(), 2);
-        // Should keep the two most recent
-        let keys: Vec<_> = catalog.runs.keys().collect();
-        assert_eq!(keys[0].day(), 4);
-        assert_eq!(keys[1].day(), 5);
+        let days = |catalog: &Catalog| catalog.runs.keys().map(|t| t.day()).collect::<Vec<_>>();
+        // While the newest publishes, it is kept on top of the two newest
+        // runs that have finished (#1562).
+        let evicted_days = |evicted: Vec<ForecastRun>| {
+            evicted
+                .iter()
+                .map(|run| run.reference_time.day())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(evicted_days(catalog.evict(2, true)), [1, 2]);
+        assert_eq!(days(&catalog), [3, 4, 5]);
+        // Once it has finished, it is one of them.
+        assert_eq!(evicted_days(catalog.evict(2, false)), [3]);
+        assert_eq!(days(&catalog), [4, 5]);
+        assert!(catalog.evict(2, true).is_empty());
+        assert_eq!(days(&catalog), [4, 5], "nothing to keep on top");
     }
 }

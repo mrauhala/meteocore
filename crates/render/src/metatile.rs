@@ -24,6 +24,17 @@
 //! linear over-render, paid only on a tile cache miss; ≤ 1.19× perceived
 //! softening relative to a nearest-neighbour snap).
 //!
+//! ## World copies
+//!
+//! A turn of longitude is `2^(level/2)` EPSG:3857 tiles: a whole number on
+//! an even step, not on an odd one. An odd step's grid is anchored to the
+//! world copy holding the view's centre and continues across ±180° within
+//! the view, so a view a whole turn away is cut from the same grid a turn
+//! away: the same texels, the same pixels wherever the engine draws the
+//! same data there (#1189). Its tiles are its own cache entries, since an
+//! engine may draw a copy otherwise. Views centred in the world in place,
+//! and every view on an even step, use the grid of the world in place.
+//!
 //! ## Scope
 //!
 //! EPSG:3857 retains its WebMercatorQuad-aligned ladder. EPSG:3067 and
@@ -52,8 +63,14 @@ const R: f64 = ds_core::web_mercator::EARTH_RADIUS;
 /// Half the Web Mercator world span in metres (`π·R`). The grid origin is the
 /// top-left corner `(-ORIGIN, +ORIGIN)`.
 const ORIGIN: f64 = std::f64::consts::PI * R;
+/// One turn of longitude in Web Mercator metres (`2π·R`): the distance
+/// between world copies.
+const TURN: f64 = 2.0 * ORIGIN;
 /// Ground resolution at zoom 0 (metres/pixel): `2·ORIGIN / 256 ≈ 156543.034`.
-const Z0_RES: f64 = (2.0 * ORIGIN) / TILE_PX as f64;
+const Z0_RES: f64 = TURN / TILE_PX as f64;
+/// Farthest world copy a view's grid is anchored to (#1189); a view
+/// centred farther out keeps the grid of the world in place.
+const MAX_WORLD_COPY: f64 = 1e6;
 /// Maximum half-octave ladder level (`level/2 ≈ zoom`, so ~zoom 24).
 const MAX_LEVEL: i32 = 48;
 /// Tile-budget floor so small requests always qualify regardless of rounding.
@@ -147,6 +164,32 @@ impl Grid {
         self.base_resolution() / 2f64.powf(level as f64 / 2.0)
     }
 
+    /// The world copy whose grid a view from `west_m` to `east_m` is cut
+    /// from at `level` (#1189). A turn of the Web Mercator world is
+    /// `2^(level/2)` tiles: a whole number on an even level, where every
+    /// copy shares the grid of the world in place (copy 0), and not on an
+    /// odd one, where a grid continued past ±180° is offset from itself a
+    /// turn away by a fraction of a texel (0.619 of one at level 9), so a
+    /// view and its copy would sample texels at different places. There
+    /// the grid is anchored at the west edge of the copy holding the
+    /// view's centre, and continues across ±180° within the view: a view
+    /// a turn away is cut from the same grid a turn away and draws the
+    /// same texels. Views centred in the world in place keep its grid.
+    /// The seam this needs lies at ±180° + k·360°: on an odd level a view
+    /// whose centre crosses it moves to the next copy's grid and shifts by
+    /// up to a texel. Projected grids have no copies.
+    fn world_copy(self, level: i32, west_m: f64, east_m: f64) -> i64 {
+        if self != Self::WebMercator || level % 2 == 0 {
+            return 0;
+        }
+        let copy = ((0.5 * (west_m + east_m) + ORIGIN) / TURN).floor();
+        if copy.abs() <= MAX_WORLD_COPY {
+            copy as i64
+        } else {
+            0
+        }
+    }
+
     /// Choose the coarsest step no coarser than the requested resolution.
     /// The epsilon keeps exact ladder resolutions on their own level despite
     /// roundoff. Over-zoom is declined, never clamped to a coarser tile.
@@ -190,6 +233,10 @@ pub struct TileKey {
     content_version: u64,
     grid: Grid,
     level: i32,
+    /// The world copy the tile's grid is anchored to (`Grid::world_copy`):
+    /// 0 except on an odd Web Mercator level, whose copies' grids differ.
+    copy: i64,
+    /// Column from the west edge of `copy`.
     col: i64,
     row: i64,
 }
@@ -264,6 +311,7 @@ impl TilePixelCache {
                 content_version: 0,
                 grid: Grid::WebMercator,
                 level: 20,
+                copy: 0,
                 col,
                 row: 0,
             };
@@ -713,6 +761,12 @@ where
         }
     }
 
+    // Columns count from the west edge of the world copy the view's grid is
+    // anchored to (#1189); the world in place's for every view centred in
+    // it, and on every even level.
+    let copy = grid.world_copy(level, west_m, east_m);
+    let anchor_x = origin_x + copy as f64 * TURN;
+
     // A tiny epsilon trims a spurious tile when an edge is on a grid line.
     let eps = span * 1e-9;
     let (tile_south, tile_north) = if grid == Grid::WebMercator {
@@ -724,8 +778,8 @@ where
         (south_m, north_m)
     };
     let indices = [
-        ((west_m - origin_x) / span).floor(),
-        ((east_m - origin_x - eps) / span).floor(),
+        ((west_m - anchor_x) / span).floor(),
+        ((east_m - anchor_x - eps) / span).floor(),
         ((origin_y - tile_north) / span).floor(),
         ((origin_y - tile_south - eps) / span).floor(),
     ];
@@ -747,9 +801,7 @@ where
     // Render or fetch each covering tile's RGBA pixels. `None` = an all-nodata
     // tile (cached as a marker, drawn transparent at assembly time). The cover
     // is a dense rectangle, so the tiles live in a row-major `Vec` indexed by
-    // grid position — the assembly loop below samples it 4× per output pixel,
-    // and a hash lookup there was ~8× the cost of the whole resample at
-    // megapixel viewports.
+    // grid position for the assembly below.
     let mut tiles = Mosaic {
         col0,
         row0,
@@ -775,6 +827,7 @@ where
                 content_version: prefix.content_version,
                 grid,
                 level,
+                copy,
                 col,
                 row,
             };
@@ -783,7 +836,9 @@ where
                 c.rgba
             } else {
                 misses += 1;
-                let tx0 = origin_x + col as f64 * span;
+                // The miss's cost (#1314): an error or a fallback drops it.
+                let fill = cache.cache.fill_timer();
+                let tx0 = anchor_x + col as f64 * span;
                 let tx1 = tx0 + span;
                 let ty_top = origin_y - row as f64 * span;
                 let ty_bot = ty_top - span;
@@ -848,6 +903,7 @@ where
                         rgba: entry.clone(),
                     },
                 );
+                fill.finish();
                 entry
             };
             tiles.tiles.push(rgba);
@@ -873,7 +929,7 @@ where
     // global tile-pixel space. Nearest-neighbour sampling preserves palettes.
     let res_x = (east_m - west_m) / width as f64;
     let res_y = (north_m - south_m) / height as f64;
-    let to_global_x = |x_m: f64| (x_m - origin_x) / span * TILE_PX as f64;
+    let to_global_x = |x_m: f64| (x_m - anchor_x) / span * TILE_PX as f64;
     let to_global_y = |y_m: f64| (origin_y - y_m) / span * TILE_PX as f64;
 
     // usize arithmetic throughout: `width * height * 4` overflows `u32` past
@@ -881,17 +937,16 @@ where
     // (the WMS handler enforces MAX_MAP_PIXELS = 64M, MAX_MAP_DIMENSION = 8000).
     let (w_us, h_us) = (width as usize, height as usize);
     let t_assemble = Instant::now();
+    // A pixel's column depends on its x alone and its row on its y alone, so
+    // each axis is mapped once, not once per pixel.
+    let cols: Vec<i64> = (0..width)
+        .map(|px| to_global_x(west_m + (px as f64 + 0.5) * res_x).floor() as i64)
+        .collect();
+    let runs = tiles.column_runs(&cols);
     let mut out = vec![0u8; w_us * h_us * 4];
-    for py in 0..height {
+    for (py, line) in out.chunks_exact_mut(w_us * 4).enumerate() {
         let y_m = north_m - (py as f64 + 0.5) * res_y;
-        let gy = to_global_y(y_m);
-        for px in 0..width {
-            let x_m = west_m + (px as f64 + 0.5) * res_x;
-            let gx = to_global_x(x_m);
-            let rgba = sample_nearest(&tiles, gx, gy);
-            let o = (py as usize * w_us + px as usize) * 4;
-            out[o..o + 4].copy_from_slice(&rgba);
-        }
+        tiles.copy_line(&runs, to_global_y(y_m).floor() as i64, line);
     }
     let assemble = t_assemble.elapsed();
 
@@ -911,8 +966,8 @@ where
 
 /// The rendered covering tiles, stored row-major over the dense rectangular
 /// grid `[col0..col0+ncols) × [row0..row0+nrows)`. `None` = an all-nodata
-/// tile. Indexed (not hashed) because the assembly loop samples it 4× per
-/// output pixel.
+/// tile. Indexed (not hashed): the assembly looks a tile up for every run of
+/// every output line.
 struct Mosaic {
     col0: i64,
     row0: i64,
@@ -921,43 +976,24 @@ struct Mosaic {
     tiles: Vec<Option<Arc<[u8]>>>,
 }
 
-impl Mosaic {
-    /// The tile at grid position `(col, row)`, or `None` for a nodata marker
-    /// or a position outside the cover (only reachable ≤1px past an edge).
-    #[inline]
-    fn tile(&self, col: i64, row: i64) -> Option<&Arc<[u8]>> {
-        let c = col.wrapping_sub(self.col0) as usize;
-        let r = row.wrapping_sub(self.row0) as usize;
-        if c >= self.ncols || r >= self.nrows {
-            return None;
-        }
-        self.tiles[r * self.ncols + c].as_ref()
-    }
+/// Consecutive output pixels whose texels lie in one column of the mosaic's
+/// tiles.
+struct ColumnRun {
+    /// The run's first output pixel.
+    start: usize,
+    /// The tile column, from the mosaic's first.
+    tile: usize,
+    /// Each pixel's texel column within the tile, below [`TILE_PX`].
+    texels: Vec<u8>,
 }
 
-/// Fetch one global tile-pixel (nearest) from the covering set; transparent if
-/// the pixel falls outside the rendered tiles (only possible ≤1px past an edge).
-#[inline]
-fn global_pixel(tiles: &Mosaic, xi: i64, yi: i64) -> [u8; 4] {
-    let col = xi.div_euclid(TILE_PX as i64);
-    let row = yi.div_euclid(TILE_PX as i64);
-    let lx = xi.rem_euclid(TILE_PX as i64) as usize;
-    let ly = yi.rem_euclid(TILE_PX as i64) as usize;
-    match tiles.tile(col, row) {
-        // Present with data; nodata markers and absent tiles (≤1px past an
-        // edge) are transparent.
-        Some(rgba) => {
-            let o = (ly * TILE_PX as usize + lx) * 4;
-            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
-        }
-        None => [0, 0, 0, 0],
-    }
-}
+// `ColumnRun::texels` holds a texel column in a byte.
+const _: () = assert!(TILE_PX == 256);
 
-/// Nearest-neighbour sample of the mosaic at global tile-pixel coordinates
-/// `(gx, gy)`: the texel whose cell `[n, n+1)` contains the sample point, i.e.
-/// `floor(gx)` — the same source→pixel convention the engine and the direct
-/// (non-meta) render path use (`world_to_pixel_f64` + `floor`).
+/// The nearest-neighbour assembly: the texel whose cell `[n, n+1)` contains
+/// the sample point, i.e. `floor(gx)` — the same source→pixel convention the
+/// engine and the direct (non-meta) render path use (`world_to_pixel_f64` +
+/// `floor`).
 ///
 /// **Assembly is deliberately nearest, not bilinear (#202 follow-up).** The
 /// source layers are categorical/discrete — a radar dBZ composite colorizes to
@@ -973,9 +1009,57 @@ fn global_pixel(tiles: &Mosaic, xi: i64, yi: i64) -> [u8; 4] {
 /// edges when up/down-scaling between ladder levels — but genuinely continuous
 /// fields colorize to >256 colours and stay RGBA32 regardless, so they forgo
 /// only cosmetic smoothing, not size.
-#[inline]
-fn sample_nearest(tiles: &Mosaic, gx: f64, gy: f64) -> [u8; 4] {
-    global_pixel(tiles, gx.floor() as i64, gy.floor() as i64)
+impl Mosaic {
+    /// The runs of `cols`, the global texel column of each output pixel.
+    /// A pixel outside the cover (only reachable ≤1px past an edge) is in
+    /// none, and stays transparent.
+    fn column_runs(&self, cols: &[i64]) -> Vec<ColumnRun> {
+        let mut runs: Vec<ColumnRun> = Vec::with_capacity(self.ncols + 1);
+        for (px, &xi) in cols.iter().enumerate() {
+            let tile = xi.div_euclid(TILE_PX as i64).wrapping_sub(self.col0) as usize;
+            if tile >= self.ncols {
+                continue;
+            }
+            let texel = xi.rem_euclid(TILE_PX as i64) as u8;
+            match runs.last_mut() {
+                Some(run) if run.tile == tile && run.start + run.texels.len() == px => {
+                    run.texels.push(texel);
+                }
+                _ => runs.push(ColumnRun {
+                    start: px,
+                    tile,
+                    texels: vec![texel],
+                }),
+            }
+        }
+        runs
+    }
+
+    /// Copy global texel row `yi` into `line`, one output line of zeroed
+    /// RGBA. Nodata markers and rows outside the cover (≤1px past an edge)
+    /// leave it transparent.
+    fn copy_line(&self, runs: &[ColumnRun], yi: i64, line: &mut [u8]) {
+        let row = yi.div_euclid(TILE_PX as i64).wrapping_sub(self.row0) as usize;
+        if row >= self.nrows {
+            return;
+        }
+        const TEXELS: usize = TILE_PX as usize;
+        let first = yi.rem_euclid(TILE_PX as i64) as usize * TEXELS;
+        let (line, _) = line.as_chunks_mut::<4>();
+        for run in runs {
+            let Some(rgba) = &self.tiles[row * self.ncols + run.tile] else {
+                continue;
+            };
+            // A fixed-size row: a byte's index into it needs no bounds check.
+            let Some(texels) = rgba.as_chunks::<4>().0[first..].first_chunk::<TEXELS>() else {
+                continue;
+            };
+            let out = &mut line[run.start..run.start + run.texels.len()];
+            for (pixel, &texel) in out.iter_mut().zip(&run.texels) {
+                *pixel = texels[texel as usize];
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -994,6 +1078,7 @@ mod tests {
             content_version: 0,
             grid: Grid::WebMercator,
             level: 3,
+            copy: 0,
             col: 1,
             row: 2,
         };
@@ -1056,20 +1141,76 @@ mod tests {
         }
     }
 
+    /// The texel at global coordinates `(gx, gy)`, looked up on its own: what
+    /// the line-wise assembly must give that pixel.
+    fn sample_nearest(tiles: &Mosaic, gx: f64, gy: f64) -> [u8; 4] {
+        let (xi, yi) = (gx.floor() as i64, gy.floor() as i64);
+        let c = xi.div_euclid(TILE_PX as i64) - tiles.col0;
+        let r = yi.div_euclid(TILE_PX as i64) - tiles.row0;
+        if c < 0 || c >= tiles.ncols as i64 || r < 0 || r >= tiles.nrows as i64 {
+            return [0; 4];
+        }
+        let Some(rgba) = &tiles.tiles[r as usize * tiles.ncols + c as usize] else {
+            return [0; 4];
+        };
+        let (lx, ly) = (
+            xi.rem_euclid(TILE_PX as i64) as usize,
+            yi.rem_euclid(TILE_PX as i64) as usize,
+        );
+        rgba.as_chunks::<4>().0[ly * TILE_PX as usize + lx]
+    }
+
+    /// One output line of the assembly, the pixels at `gxs` on row `gy`.
+    fn assembled(tiles: &Mosaic, gxs: &[f64], gy: f64) -> Vec<[u8; 4]> {
+        let cols: Vec<i64> = gxs.iter().map(|gx| gx.floor() as i64).collect();
+        let mut line = vec![0u8; cols.len() * 4];
+        tiles.copy_line(&tiles.column_runs(&cols), gy.floor() as i64, &mut line);
+        line.as_chunks::<4>().0.to_vec()
+    }
+
     #[test]
-    fn sample_nearest_picks_containing_texel() {
+    fn a_line_holds_every_pixels_own_texel() {
+        // 3×2 tiles at negative indices, one a nodata marker, every texel
+        // of the others distinct.
+        let tile = |seed: u32| -> Option<Arc<[u8]>> {
+            let texels: Vec<u8> = (0..TILE_PX * TILE_PX)
+                .flat_map(|i| (i + seed * TILE_PX * TILE_PX + 1).to_le_bytes())
+                .collect();
+            Some(Arc::from(texels))
+        };
+        let mosaic = Mosaic {
+            col0: -2,
+            row0: -1,
+            ncols: 3,
+            nrows: 2,
+            tiles: vec![tile(0), tile(1), tile(2), tile(3), None, tile(4)],
+        };
+        // From before the cover to past it on both axes: a texel per pixel,
+        // the widest step of a ladder level (√2), and an upscale.
+        for step in [1.0, std::f64::consts::SQRT_2, 0.37] {
+            let count = (800.0 / step) as usize;
+            let gxs: Vec<f64> = (0..count).map(|i| -515.3 + i as f64 * step).collect();
+            for gy in (0..530).map(|i| -258.6 + i as f64) {
+                let want: Vec<[u8; 4]> = gxs
+                    .iter()
+                    .map(|&gx| sample_nearest(&mosaic, gx, gy))
+                    .collect();
+                assert_eq!(assembled(&mosaic, &gxs, gy), want, "step {step}, gy {gy}");
+            }
+        }
+    }
+
+    #[test]
+    fn assembly_picks_containing_texel() {
         let a = [37u8, 211, 99, 255];
         let b = [10u8, 20, 30, 128];
         let m = two_color_tile(a, b, [0, 0, 0, 0]);
         // gx in [0,1) → texel 0; gx in [1,2) → texel 1. y stays in row 0.
-        assert_eq!(sample_nearest(&m, 0.5, 0.5), a);
-        assert_eq!(sample_nearest(&m, 0.99, 0.5), a);
-        assert_eq!(sample_nearest(&m, 1.0, 0.5), b);
-        assert_eq!(sample_nearest(&m, 1.5, 0.5), b);
+        assert_eq!(assembled(&m, &[0.5, 0.99, 1.0, 1.5], 0.5), [a, a, b, b]);
     }
 
     #[test]
-    fn sample_nearest_never_blends_across_a_boundary() {
+    fn assembly_never_blends_across_a_boundary() {
         // Regression for the PNG8 bloat: assembling across a colour boundary
         // must return one of the two source colours, NEVER a fabricated blend.
         // (Bilinear assembly produced ~22k shades from a ≤256-colour palette,
@@ -1079,7 +1220,7 @@ mod tests {
         let m = two_color_tile(a, b, [0, 0, 0, 0]);
         for i in 0..=100 {
             let gx = i as f64 / 100.0 * 2.0; // sweep 0..2 across the boundary
-            let s = sample_nearest(&m, gx, 0.5);
+            let s = assembled(&m, &[gx], 0.5)[0];
             assert!(
                 s == a || s == b || s == [0, 0, 0, 0],
                 "nearest must not blend: got {s:?} at gx={gx}"
@@ -1088,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_nearest_transparent_outside_tiles() {
+    fn assembly_is_transparent_outside_tiles() {
         // Fully-transparent region (the common radar case) → [0, 0, 0, 0].
         let empty = Mosaic {
             col0: 0,
@@ -1097,7 +1238,7 @@ mod tests {
             nrows: 1,
             tiles: vec![None],
         };
-        assert_eq!(sample_nearest(&empty, 100.3, 50.7), [0, 0, 0, 0]);
+        assert_eq!(assembled(&empty, &[100.3, 300.0], 50.7), [[0; 4]; 2]);
     }
 
     #[test]
@@ -1974,6 +2115,128 @@ mod tests {
              lat[{d_lo:.1},{d_hi:.1}]"
         );
     }
+
+    /// A value to 24 bits of colour, so two pixels differ wherever the
+    /// values they were assembled from do.
+    struct Exact;
+    impl ColorMap for Exact {
+        fn color(&self, value: Option<f64>) -> [u8; 4] {
+            match value {
+                Some(v) => {
+                    let [_, r, g, b] = (((v + 180.0) * 40_000.0).round() as u32).to_be_bytes();
+                    [r, g, b, 255]
+                }
+                None => [0, 0, 0, 0],
+            }
+        }
+    }
+
+    /// A view a whole turn of longitude away, a world copy, assembles the
+    /// pixels of the view in place (#1189): on an odd ladder level, whose
+    /// turn is not a whole number of tiles, on an even one, and across
+    /// ±180°, a turn and two turns east and west. Each tile pixel is the
+    /// longitude of its centre in the world in place, as engines draw every
+    /// copy alike, so pixels differ exactly where the texels assembled lie
+    /// at different places. The copy's tiles are the view's a turn away.
+    /// With the grid of the world in place continued to the copy, the odd
+    /// level's copy differed in every pixel: a turn there is 5792.619
+    /// texels, and the copy's texels lay 0.619 of one off the view's.
+    #[test]
+    fn a_world_copy_assembles_the_pixels_of_the_view_in_place() {
+        let prefix = TileKeyPrefix {
+            layer: "l".into(),
+            parameter: None,
+            style: "default".into(),
+            time: None,
+            z: None,
+            reference_time: None,
+            content_version: 0,
+        };
+        let requested = std::sync::Mutex::new(Vec::new());
+        let render = |b: [f64; 4], w: u32, h: u32, _: &OutputCrs| {
+            requested.lock().unwrap().push(b);
+            let values = (0..h)
+                .flat_map(|_| {
+                    (0..w).map(move |i| {
+                        let lon = b[0] + (f64::from(i) + 0.5) / f64::from(w) * (b[2] - b[0]);
+                        Some((lon + 180.0).rem_euclid(360.0) - 180.0)
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(RasterTile {
+                width: w,
+                height: h,
+                values: values.into(),
+            })
+        };
+        let size = 512;
+        let assemble = |[x0, y0, x1, y1]: [f64; 4], turns: f64| {
+            requested.lock().unwrap().clear();
+            let bbox = [
+                x_to_lon(x0 + turns * TURN),
+                y_to_lat(y0),
+                x_to_lon(x1 + turns * TURN),
+                y_to_lat(y1),
+            ];
+            let cache = TilePixelCache::new(64);
+            let pixels = assemble_metatiled(
+                bbox,
+                &OutputCrs::WebMercator,
+                size,
+                size,
+                &prefix,
+                &Exact,
+                &cache,
+                render,
+            )
+            .unwrap();
+            let MetaTilePixels::Image { rgba, .. } = pixels else {
+                panic!("{bbox:?}: no image");
+            };
+            (rgba, std::mem::take(&mut *requested.lock().unwrap()))
+        };
+        let zoom_5 = 512.0 * Z0_RES / 32.0;
+        for (case, view, level) in [
+            ("odd level", [0.0, 7.0e6, 4.0e6, 11.0e6], 9),
+            (
+                "even level",
+                [1.0e5, 7.0e6, 1.0e5 + zoom_5, 7.0e6 + zoom_5],
+                10,
+            ),
+            ("across ±180°", [18.0e6, -3.0e6, 22.0e6, 1.0e6], 9),
+        ] {
+            let res = (view[2] - view[0]) / f64::from(size);
+            assert_eq!(Grid::WebMercator.snap_level(res), level, "{case}");
+            let (in_place, tiles) = assemble(view, 0.0);
+            assert!(!tiles.is_empty(), "{case}");
+            if case == "across ±180°" {
+                // One grid within the view, continued past 180°.
+                assert!(tiles.iter().any(|t| t[0] < 180.0 && t[2] > 180.0), "{case}");
+            }
+            for turns in [1.0, -1.0, 2.0, -2.0] {
+                let (copy, copy_tiles) = assemble(view, turns);
+                let differ = in_place
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(copy.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(differ, 0, "{case}, {turns} turns: pixels differ");
+                assert_eq!(copy_tiles.len(), tiles.len(), "{case}, {turns} turns");
+                for (a, b) in tiles.iter().zip(&copy_tiles) {
+                    let shift = 360.0 * turns;
+                    assert!(
+                        (b[0] - a[0] - shift).abs() < 1e-9
+                            && (b[2] - a[2] - shift).abs() < 1e-9
+                            && (b[1], b[3]) == (a[1], a[3]),
+                        "{case}, {turns} turns: tile {b:?} is not {a:?} a turn away"
+                    );
+                }
+            }
+        }
+    }
+
     fn projected_prefix() -> TileKeyPrefix {
         TileKeyPrefix {
             layer: "projected".into(),

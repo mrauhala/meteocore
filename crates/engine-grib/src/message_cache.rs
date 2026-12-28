@@ -108,7 +108,7 @@ impl Unread {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         if unread.remove(key) {
             self.pending.store(unread.len(), Ordering::Relaxed);
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -118,7 +118,7 @@ impl Unread {
     /// Wait on a first read of `key`, just fetched. A full set first
     /// forgets the messages `cache` no longer holds.
     fn insert(&self, key: &MessageKey, cache: &ByteBoundedCache<MessageKey, Bytes>) {
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         if unread.len() >= MAX_UNREAD {
             unread.retain(|key| cache.contains_key(key));
         }
@@ -134,14 +134,14 @@ impl Unread {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         unread.remove(key);
         self.pending.store(unread.len(), Ordering::Relaxed);
     }
 
     /// Stop waiting on a first read of the messages `cache` has evicted.
     fn forget_evicted(&self, cache: &ByteBoundedCache<MessageKey, Bytes>) {
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         unread.retain(|key| cache.contains_key(key));
         self.pending.store(unread.len(), Ordering::Relaxed);
     }
@@ -183,7 +183,7 @@ impl AheadFills {
         if !self.tracking() {
             return;
         }
-        let mut fills = self.fills.lock().unwrap();
+        let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fill) = fills.get_mut(key).filter(|fill| !fill.read) {
             fill.read = true;
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -196,7 +196,7 @@ impl AheadFills {
         if !self.tracking() {
             return;
         }
-        let mut fills = self.fills.lock().unwrap();
+        let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
         fills.remove(key);
         self.update(&fills);
     }
@@ -231,16 +231,19 @@ impl Filled {
     /// Wait for the signal, at most `timeout` (`None`: as long as the fill
     /// takes, which the background budget bounds): whether it was raised.
     fn wait(&self, timeout: Option<Duration>) -> bool {
-        let done = self.done.lock().unwrap();
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.waiters.fetch_add(1, Ordering::SeqCst);
         match timeout {
-            None => *self.raised.wait_while(done, |done| !*done).unwrap(),
+            None => *self
+                .raised
+                .wait_while(done, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner()),
             Some(timeout) => {
                 let (done, _) = self
                     .raised
                     .wait_timeout_while(done, timeout, |done| !*done)
-                    .unwrap();
+                    .unwrap_or_else(|e| e.into_inner());
                 *done
             }
         }
@@ -249,7 +252,12 @@ impl Filled {
 
 impl Filling {
     fn contains(&self, key: &MessageKey) -> bool {
-        self.pending.load(Ordering::Relaxed) > 0 && self.keys.lock().unwrap().contains_key(key)
+        self.pending.load(Ordering::Relaxed) > 0
+            && self
+                .keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key)
     }
 
     /// The signal of `key`'s fill in flight, if one is.
@@ -257,13 +265,17 @@ impl Filling {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        self.keys.lock().unwrap().get(key).cloned()
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     /// Mark `key` filled ahead until the mark drops, which raises its
     /// signal; `None` when it is marked already.
     fn mark(&self, key: &MessageKey) -> Option<FillMark<'_>> {
-        let mut keys = self.keys.lock().unwrap();
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         if keys.contains_key(key) {
             return None;
         }
@@ -287,11 +299,11 @@ struct FillMark<'a> {
 impl Drop for FillMark<'_> {
     fn drop(&mut self) {
         {
-            let mut keys = self.filling.keys.lock().unwrap();
+            let mut keys = self.filling.keys.lock().unwrap_or_else(|e| e.into_inner());
             keys.remove(&self.key);
             self.filling.pending.store(keys.len(), Ordering::Relaxed);
         }
-        *self.filled.done.lock().unwrap() = true;
+        *self.filled.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.filled.raised.notify_all();
     }
 }
@@ -475,7 +487,11 @@ impl MessageCache {
         if !self.read_ahead.tracking() {
             return None;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let fill = fills.get_mut(key).filter(|fill| !fill.read)?;
         if let Some(bytes) = self.cache.peek(key) {
             fill.read = true;
@@ -496,26 +512,35 @@ impl MessageCache {
     /// decodes or indexes, and evicted when one cannot, so the next read
     /// fetches it again. A message a reader admitted itself, already
     /// validated, stays whatever another path makes of it, and a deadline
-    /// says nothing about the bytes.
-    pub(crate) fn decoded<T>(&self, key: &MessageKey, result: &Result<T, DataServerError>) {
+    /// says nothing about the bytes. Returns whether it evicted a fill, so
+    /// the reader forgets that failure too ([`reader::Undecodable::forget`]):
+    /// those bytes were the read-ahead's, and the next read fetches its own.
+    pub(crate) fn decoded<T>(&self, key: &MessageKey, result: &Result<T, DataServerError>) -> bool {
         if !self.read_ahead.tracking() {
-            return;
+            return false;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !fills.contains_key(key) {
-            return;
+            return false;
         }
-        match result {
+        let evicted = match result {
             Ok(_) => {
                 fills.remove(key);
+                false
             }
-            Err(DataServerError::DeadlineExceeded) => {}
+            Err(DataServerError::DeadlineExceeded) => false,
             Err(_) => {
                 fills.remove(key);
                 self.cache.remove(key);
+                true
             }
-        }
+        };
         self.read_ahead.update(&fills);
+        evicted
     }
 
     /// The weight of what the read-ahead admitted since `since` that no
@@ -526,7 +551,11 @@ impl MessageCache {
         if !self.read_ahead.tracking() {
             return 0;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         fills.retain(|key, _| self.cache.contains_key(key) || self.filling.contains(key));
         self.read_ahead.update(&fills);
         fills
@@ -539,27 +568,47 @@ impl MessageCache {
     /// Make every read-ahead fill `by` older, for tests of its accounting.
     #[cfg(test)]
     pub(crate) fn age_read_ahead(&self, by: Duration) {
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for fill in fills.values_mut() {
             fill.at = fill.at.checked_sub(by).unwrap_or(fill.at);
         }
     }
 
+    /// [`Self::read_with`] remembering failures in a set of its own.
+    #[cfg(test)]
     pub fn read(
         &self,
         store: &DataStore,
         path: &Path,
         entry: &MessageEntry,
     ) -> Result<DecodedGrid, DataServerError> {
-        let (bytes, decoded) = self.get_with(store, path, entry, false, |bytes| {
-            reader::decode_message(bytes, &entry.param)
-        })?;
+        self.read_with(store, path, entry, &reader::Undecodable::default())
+    }
+
+    /// The message's decoded grid: its bytes through [`Self::get_with`],
+    /// decoded through `undecodable`, the source's memory of failed
+    /// decodes, once on a cold fill. A read-ahead's fill that does not
+    /// decode leaves the cache and the memory both ([`Self::decoded`]).
+    pub(crate) fn read_with(
+        &self,
+        store: &DataStore,
+        path: &Path,
+        entry: &MessageEntry,
+        undecodable: &reader::Undecodable,
+    ) -> Result<DecodedGrid, DataServerError> {
+        let key = MessageKey::new(path.as_ref(), entry);
+        let decode = |bytes: &[u8]| undecodable.decode(&key, bytes, &entry.param);
+        let (bytes, decoded) = self.get_with(store, path, entry, false, decode)?;
         let grid = match decoded {
             Some(grid) => grid, // reuse the validating decode on a cold fill
             None => {
-                let grid = reader::decode_message(&bytes, &entry.param);
-                if self.read_ahead.tracking() {
-                    self.decoded(&MessageKey::new(path.as_ref(), entry), &grid);
+                let grid = decode(&bytes);
+                if self.decoded(&key, &grid) {
+                    undecodable.forget(&key);
                 }
                 grid?
             }
@@ -691,7 +740,11 @@ impl MessageCache {
             if window {
                 #[cfg(test)]
                 {
-                    let hook = self.before_keep.lock().unwrap().clone();
+                    let hook = self
+                        .before_keep
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(hook) = hook {
                         hook(&key);
                     }
@@ -775,6 +828,8 @@ impl MessageCache {
             CacheEntry::Vacant(claim) => drop(claim),
             CacheEntry::Value(_) | CacheEntry::Timeout => return Ok(None),
         }
+        // Its fill at its full cost, the GET included (#1314).
+        let timer = self.cache.fill_timer();
         let bytes = fetch()?;
         let fetched = bytes.len();
         let weight = weight(key, &bytes);
@@ -784,7 +839,11 @@ impl MessageCache {
         // Recorded before the fill is admitted, so that a request waiting
         // for it takes its first read.
         {
-            let mut fills = self.read_ahead.fills.lock().unwrap();
+            let mut fills = self
+                .read_ahead
+                .fills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if fills.len() >= MAX_UNREAD {
                 fills.retain(|key, _| self.cache.contains_key(key));
             }
@@ -798,7 +857,11 @@ impl MessageCache {
         let admitted = self.admit();
         self.cache.insert(key.clone(), bytes);
         drop(admitted);
-        if !self.cache.contains_key(key) {
+        // A fill only of a message the cache now holds: an insert it refused
+        // (heavier than its hot share) fills nothing (#1314).
+        if self.cache.contains_key(key) {
+            timer.finish();
+        } else {
             self.read_ahead.forget(key);
         }
         Ok(Some(fetched))
@@ -825,6 +888,10 @@ impl MessageCache {
         if self.cache.contains_key(key) {
             return Ok(None);
         }
+        // Its fill at its full cost, the GET included, though it claims only
+        // once fetched (#1314): a cache pre-warmed well rarely misses, and
+        // its miss cost is then mostly its pre-warm's.
+        let timer = self.cache.fill_timer();
         let bytes = fetch()?;
         validate(&bytes)?;
         let fetched = bytes.len();
@@ -836,10 +903,12 @@ impl MessageCache {
         // pre-warmed message far below the cache's capacity.
         let bytes = Bytes::copy_from_slice(&bytes);
         let admitted = self.admit();
-        let _ = fill.insert(bytes.clone());
+        let _ = fill.insert_untimed(bytes.clone());
         self.cache.keep(key.clone(), bytes);
         drop(admitted);
+        // As a read-ahead: a fill only of a message the cache now holds.
         if self.cache.contains_key(key) {
+            timer.finish();
             self.prewarmed.insert(key, &self.cache);
         }
         Ok(Some(fetched))

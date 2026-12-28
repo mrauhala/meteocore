@@ -3,7 +3,6 @@
 //! wind-only behaviour is pinned by `crate::wind`'s tests, which build the
 //! same wrapper through `DerivedWind::new`.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -15,7 +14,7 @@ use crate::geopotential::STANDARD_GRAVITY;
 use crate::map_engine::{MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile};
 use crate::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use crate::wind::{GridAxes, ParameterFacts, VectorFrame, WindFacts, WindSource};
 
@@ -24,6 +23,11 @@ fn hour(h: u32) -> DateTime<Utc> {
 }
 
 const PARAMETERS: [&str; 4] = ["10u", "10v", "z", "2t"];
+
+/// A run older than the latest, whose parameters differ from it.
+fn older_run() -> DateTime<Utc> {
+    "2026-09-30T18:00:00Z".parse().unwrap()
+}
 
 /// Four pixels / samples per field: 500 hPa-like geopotential, one sample
 /// missing.
@@ -63,9 +67,15 @@ type Call = (
 struct Mock {
     facts: Arc<WindFacts>,
     info: Arc<RasterInfo>,
+    /// The engine's description snapshot, which [`Mock::relabel`] replaces
+    /// as a poll would.
+    descriptions: Mutex<Arc<ParameterDescriptions>>,
     tiles: Mutex<Vec<Call>>,
     queries: Mutex<Vec<Option<Vec<String>>>>,
     samples: usize,
+    /// Refuses a position response past the budget before it "reads", as
+    /// an engine that knows its answer's size does (Zarr, #1500).
+    budgeted: bool,
 }
 
 impl Mock {
@@ -110,10 +120,35 @@ impl Mock {
                 reference_times: vec![hour(0)],
                 native_grid: None,
             }),
+            descriptions: Mutex::new(Arc::new(
+                PARAMETERS
+                    .iter()
+                    .map(|&p| {
+                        (
+                            p.to_string(),
+                            ParameterDescription {
+                                label: p.into(),
+                                unit: unit(p).into(),
+                                observed_property: p.into(),
+                                standard_name: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            )),
             tiles: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             samples: 4,
+            budgeted: false,
         })
+    }
+
+    /// Publish a new description snapshot with `name` labelled `label`.
+    fn relabel(&self, name: &str, label: &str) {
+        let mut descriptions = self.descriptions.lock().unwrap();
+        let mut next = (**descriptions).clone();
+        next.get_mut(name).unwrap().label = label.into();
+        *descriptions = Arc::new(next);
     }
 }
 
@@ -179,6 +214,23 @@ impl MapEngine for Mock {
 
     fn parameter_times(&self, parameter: &str) -> Option<Arc<[DateTime<Utc>]>> {
         (parameter == "z").then(|| Arc::from([hour(4), hour(5)]))
+    }
+
+    /// The 00Z run has `10u` at 00–02Z and `10v` at 00–01Z; the 06Z run
+    /// `10u` at 06Z and no `10v`, as a GRIB run lacking it has none.
+    fn run_times(
+        &self,
+        parameter: Option<&str>,
+        run: DateTime<Utc>,
+    ) -> Option<Arc<[DateTime<Utc>]>> {
+        let hours: &[u32] = match (parameter, run == hour(0)) {
+            (Some("10u"), true) => &[0, 1, 2],
+            (Some("10v"), true) => &[0, 1],
+            (Some("10u"), false) => &[6],
+            (Some("10v"), false) => &[],
+            _ => return None,
+        };
+        Some(hours.iter().map(|&h| hour(h)).collect())
     }
 
     fn resolve_parameter_time(
@@ -251,21 +303,8 @@ impl EdrEngine for Mock {
         PARAMETERS.iter().map(|p| p.to_string()).collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        PARAMETERS
-            .iter()
-            .map(|&p| {
-                (
-                    p.to_string(),
-                    ParameterDescription {
-                        label: p.into(),
-                        unit: unit(p).into(),
-                        observed_property: p.into(),
-                        standard_name: None,
-                    },
-                )
-            })
-            .collect()
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        self.descriptions.lock().unwrap().clone()
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -290,13 +329,29 @@ impl EdrEngine for Mock {
         _: Option<(DateTime<Utc>, DateTime<Utc>)>,
         parameters: Option<&[String]>,
         _: Option<&[f64]>,
-        _: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         self.queries
             .lock()
             .unwrap()
             .push(parameters.map(<[String]>::to_vec));
-        let selected = select_parameters(parameters, &PARAMETERS)?;
+        // An older run with a parameter more than the latest lists, as a
+        // QueryData run selects its own (#1500).
+        if reference_time == Some(older_run()) {
+            select_parameters(parameters, &[PARAMETERS.as_slice(), &["tp"]].concat())?;
+        }
+        // An alias the engine takes but does not list, as QueryData takes
+        // a parameter's short name (#1215).
+        let parameters: Option<Vec<String>> = parameters.map(|names| {
+            names
+                .iter()
+                .map(|n| if n == "t" { "2t".into() } else { n.clone() })
+                .collect()
+        });
+        let selected = select_parameters(parameters.as_deref(), &PARAMETERS)?;
+        if self.budgeted {
+            crate::feature::check_position_budget(1, selected.len(), self.samples)?;
+        }
         let descriptions = self.get_parameter_descriptions();
         Ok(CoverageResponse::Single(QueryResult {
             domain: DomainDescription::PointSeries {
@@ -415,6 +470,41 @@ fn every_derivation_is_planned_logged_and_listed() {
     assert_eq!(logged.lock().unwrap().len(), 2);
 }
 
+/// The descriptions collection metadata reads per request are a snapshot
+/// (#1500): two reads share one `Arc` while the engine's snapshot and the
+/// plan stay, a new engine snapshot builds them again with the derived
+/// parameters added, and without a derivation they are the engine's own.
+#[test]
+fn parameter_descriptions_are_built_again_only_when_the_engine_publishes() {
+    let mock = Mock::new();
+    let (derived, _) = wrap(&mock, Derivations::ALL);
+    let first = derived.get_parameter_descriptions();
+    assert!(
+        Arc::ptr_eq(&first, &derived.get_parameter_descriptions()),
+        "built per call"
+    );
+    let names: Vec<&str> = first.keys().map(String::as_str).collect();
+    assert_eq!(names, ["10si", "10u", "10v", "10wdir", "2t", "gh", "z"]);
+
+    mock.relabel("2t", "2 metre temperature");
+    let second = derived.get_parameter_descriptions();
+    assert!(!Arc::ptr_eq(&first, &second), "kept a stale snapshot");
+    assert_eq!(second["2t"].label, "2 metre temperature");
+    assert_eq!(second["gh"].unit, "gpm");
+    assert!(Arc::ptr_eq(&second, &derived.get_parameter_descriptions()));
+
+    let none = Derivations {
+        wind: false,
+        geopotential_height: false,
+        humidity: false,
+    };
+    let (plain, _) = wrap(&mock, none);
+    assert!(Arc::ptr_eq(
+        &plain.get_parameter_descriptions(),
+        &mock.get_parameter_descriptions()
+    ));
+}
+
 /// Each derivation is its own opt-out: off, the parameters are the
 /// engine's and nothing is logged for it.
 #[test]
@@ -480,7 +570,8 @@ fn a_height_tile_is_the_geopotential_tile_over_g0() {
     );
     mock.tiles.lock().unwrap().clear();
     // Unpinned: still exactly what the engine is asked for z, no run is
-    // picked on its behalf.
+    // picked on its behalf; the level is the one the engine draws z at by
+    // default, resolved once for every input (#1477).
     derived
         .get_raster_tile(
             [0.0, 0.0, 1.0, 1.0],
@@ -495,7 +586,7 @@ fn a_height_tile_is_the_geopotential_tile_over_g0() {
         .unwrap();
     assert_eq!(
         *mock.tiles.lock().unwrap(),
-        [("z".to_string(), None, None, None)]
+        [("z".to_string(), None, Some(500.0), None)]
     );
 }
 
@@ -534,6 +625,27 @@ fn a_height_resolves_as_its_geopotential() {
     }
 }
 
+/// #1451: a derived parameter has its first input's times in a run, and
+/// none in a run that lacks any of its inputs, so a map naming that run is
+/// no data, with a time or without, never the inputs' "share no timestep".
+/// Every other layer's are the wrapped engine's.
+#[test]
+fn a_derived_parameter_has_no_time_in_a_run_without_an_input() {
+    let mock = Mock::new();
+    let (derived, _) = wrap(&mock, Derivations::ALL);
+    let times = |p: Option<&str>, run: u32| derived.run_times(p, hour(run)).map(|t| t.to_vec());
+    assert_eq!(
+        times(Some("10si"), 0),
+        Some(vec![hour(0), hour(1), hour(2)])
+    );
+    assert_eq!(times(Some("10si"), 6), Some(vec![]));
+    assert_eq!(times(Some("10u"), 6), Some(vec![hour(6)]));
+    assert_eq!(times(Some("10v"), 0), Some(vec![hour(0), hour(1)]));
+    // A height from `z`, which the mock gives no run axis, nor the default.
+    assert_eq!(times(Some("gh"), 0), None);
+    assert_eq!(times(None, 0), None);
+}
+
 /// #1100: the wrapper forwards the wrapped engine's feature picks, and a
 /// derived parameter, which shows values, draws none.
 #[test]
@@ -566,6 +678,86 @@ fn feature_picks_are_the_wrapped_engines() {
         derived.pick_features(&pick("gh")),
         Err(DataServerError::InvalidParameter(_))
     ));
+}
+
+/// An unknown `parameter-name` is the shared rule's 400 over every EDR
+/// parameter, the derived ones included, the message the EDR HTML error
+/// page builds from `get_parameters`, where the wrapped engine's refusal
+/// listed its stored parameters alone; on both position routes (#1500). A
+/// name the engine takes without listing it still reaches it.
+#[test]
+fn an_unknown_parameter_lists_the_derived_ones_too() {
+    let mock = Mock::new();
+    let (derived, _) = wrap(&mock, Derivations::ALL);
+    let available = derived.get_parameters();
+    let names: Vec<&str> = available.iter().map(String::as_str).collect();
+    let expected = |requested: &[String]| match select_parameters(Some(requested), &names) {
+        Err(DataServerError::InvalidParameter(message)) => message,
+        other => panic!("{requested:?}: {other:?}"),
+    };
+    let message = |requested: &[&str], positions: bool| {
+        let requested: Vec<String> = requested.iter().map(|s| s.to_string()).collect();
+        let result = if positions {
+            derived.query_positions(
+                &["POINT(0.5 0.5)".to_string()],
+                None,
+                Some(&requested),
+                None,
+                None,
+                &mut |_| Ok(()),
+            )
+        } else {
+            derived
+                .query_position("POINT(0.5 0.5)", None, Some(&requested), None, None)
+                .map(drop)
+        };
+        match result {
+            Err(DataServerError::InvalidParameter(message)) => {
+                assert_eq!(message, expected(&requested), "{requested:?}");
+                message
+            }
+            Err(other) => panic!("{requested:?}: {other}"),
+            Ok(()) => panic!("{requested:?}: answered"),
+        }
+    };
+    for positions in [false, true] {
+        assert_eq!(
+            message(&["nope"], positions),
+            "Unknown parameter 'nope'; available: 10u, 10v, z, 2t, 10si, 10wdir, gh"
+        );
+        message(&["gh", "nope"], positions);
+        message(&["2t", "nope"], positions);
+        assert!(message(&[], positions).starts_with("No parameter requested; available: "));
+    }
+    // A known name, stored or derived, any case, and an alias the engine
+    // takes without listing it, are answered.
+    position(&derived, Some(&["2T", "10SI"]));
+    assert_eq!(
+        mock.queries.lock().unwrap().pop().unwrap(),
+        Some(vec!["2T".to_string(), "10u".to_string(), "10v".to_string()])
+    );
+    assert!(position(&derived, Some(&["t", "gh"]))
+        .ranges
+        .contains_key("2t"));
+    // An older run refuses over its own names, which differ from the
+    // latest's: they stay, and the derived ones follow.
+    for requested in [&["nope"][..], &["10si", "nope"]] {
+        let requested: Vec<String> = requested.iter().map(|s| s.to_string()).collect();
+        match derived.query_position(
+            "POINT(0.5 0.5)",
+            None,
+            Some(&requested),
+            None,
+            Some(older_run()),
+        ) {
+            Err(DataServerError::InvalidParameter(message)) => assert_eq!(
+                message,
+                "Unknown parameter 'nope'; available: 10u, 10v, z, 2t, tp, 10si, 10wdir, gh"
+            ),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("answered"),
+        }
+    }
 }
 
 /// EDR: the height is computed from the geopotential the engine returns,
@@ -653,4 +845,64 @@ fn derived_heights_count_against_the_response_budget() {
     assert!(derived
         .query_position("POINT(0.5 0.5)", None, Some(&names), None, None)
         .is_ok());
+}
+
+/// An engine refusing a position response past the budget before it
+/// reads counts the response the wrapper makes of its answer: a wind speed
+/// queried as its two components is one range, so components that alone
+/// pass the budget never refuse it, on either position route (#1500).
+#[test]
+fn an_engine_position_budget_counts_derived_ranges_not_inputs() {
+    use crate::feature::MAX_POSITION_VALUES;
+    let mut mock = Mock::new();
+    {
+        let mock = Arc::get_mut(&mut mock).unwrap();
+        mock.samples = MAX_POSITION_VALUES / 2 + 1;
+        mock.budgeted = true;
+    }
+    let (derived, _) = wrap(&mock, Derivations::ALL);
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|s| s.to_string()).collect() };
+    let point = |requested: &[&str]| {
+        derived.query_position("POINT(0.5 0.5)", None, Some(&names(requested)), None, None)
+    };
+    let points = |requested: &[&str]| {
+        let mut ranges = Vec::new();
+        derived
+            .query_positions(
+                &["POINT(0.5 0.5)".to_string()],
+                None,
+                Some(&names(requested)),
+                None,
+                None,
+                &mut |response| {
+                    let CoverageResponse::Single(result) = response else {
+                        panic!("one series")
+                    };
+                    ranges.extend(result.ranges.into_keys());
+                    Ok(())
+                },
+            )
+            .map(|()| ranges)
+    };
+    let CoverageResponse::Single(speed) = point(&["10si"]).unwrap() else {
+        panic!("one series")
+    };
+    assert_eq!(speed.ranges.keys().collect::<Vec<_>>(), ["10si"]);
+    assert_eq!(points(&["10si"]).unwrap(), ["10si"]);
+    let too_large = |result: Result<(), DataServerError>| match result {
+        Err(DataServerError::QueryTooLarge(message)) => {
+            assert!(
+                message.starts_with("Position response exceeds"),
+                "{message}"
+            )
+        }
+        Err(other) => panic!("{other}"),
+        Ok(()) => panic!("answered past the budget"),
+    };
+    // The components themselves, or the speed beside another range, are
+    // two ranges: past the budget.
+    for requested in [&["10u", "10v"][..], &["10si", "2t"], &["10si", "10u"]] {
+        too_large(point(requested).map(drop));
+        too_large(points(requested).map(drop));
+    }
 }

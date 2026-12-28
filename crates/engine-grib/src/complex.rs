@@ -199,6 +199,28 @@ pub(crate) fn check_section7(
     })
 }
 
+/// Check that `values` encoded values fill a grid of `nodes` nodes as
+/// `grib` places them: one per node without a bitmap (`None`), else one
+/// per bit `bitmap`, Section 6's bitmap, sets over the grid. This is
+/// `grib`'s own consistency check, which it runs only after the template's
+/// decoder has expanded the values; the full decode and the 5.3 point
+/// reader run it first.
+pub(crate) fn check_encoded_count(
+    values: usize,
+    nodes: usize,
+    bitmap: Option<&[u8]>,
+) -> Result<(), &'static str> {
+    match bitmap {
+        None if values != nodes => Err("encoded value count differs from the grid"),
+        None => Ok(()),
+        Some(bitmap) if bitmap.len() < nodes.div_ceil(8) => Err("bitmap shorter than the grid"),
+        Some(bitmap) if Ranks::new(bitmap).rank(nodes) != values => {
+            Err("bitmap does not count the encoded values")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// [`check_section7`] of a template 5.2 or 5.3.
 fn groups_in(
     template: &DataRepresentationTemplate,
@@ -342,7 +364,7 @@ impl<'a> Descriptors<'a> {
 
 /// `bits` (at most 32) bits at bit `at` of `bytes`, most significant first,
 /// as `grib`'s bit iterators read them; `None` past the bytes.
-fn read_bits(bytes: &[u8], at: u64, bits: u32) -> Option<u32> {
+pub(crate) fn read_bits(bytes: &[u8], at: u64, bits: u32) -> Option<u32> {
     if bits == 0 {
         return Some(0);
     }
@@ -660,25 +682,15 @@ impl Header {
             return Err(invalid("grid point count mismatch"));
         }
         let values = section5.payload.num_encoded_points as usize;
-        match bitmap {
-            None if values != nodes => {
-                return Err(invalid("encoded value count differs from the grid"));
-            }
-            None => {}
-            // `grib`'s consistency check: the bitmap covers the grid and
-            // sets one bit per encoded value.
-            Some(start) => {
-                let bytes = section6
-                    .offset
-                    .checked_add(section6.size)
-                    .and_then(|end| sections.get(start..end))
-                    .filter(|bytes| bytes.len() >= nodes.div_ceil(8))
-                    .ok_or_else(|| invalid("bitmap shorter than the grid"))?;
-                if Ranks::new(bytes).rank(nodes) != values {
-                    return Err(invalid("bitmap does not count the encoded values"));
-                }
-            }
-        }
+        // A bitmap outside the bytes held is one shorter than the grid.
+        let bitmap_bytes = bitmap.map(|start| {
+            section6
+                .offset
+                .checked_add(section6.size)
+                .and_then(|end| sections.get(start..end))
+                .unwrap_or_default()
+        });
+        check_encoded_count(values, nodes, bitmap_bytes).map_err(invalid)?;
         let mut metadata = MessageMetadata::from_product(
             submessage.indicator().discipline,
             submessage.identification().centre_id(),

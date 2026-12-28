@@ -63,8 +63,9 @@ impl DatetimeSelector {
 }
 
 /// Parse the EDR `datetime` query parameter: an RFC 3339 instant, an
-/// interval (`start/end`, `../end`, `start/..`), or one of EDR 1.2's two
-/// multi-instant forms, at most [`MAX_DATETIME_INSTANTS`] instants each:
+/// interval (`start/end`, `../end`, `start/..`, or with the open side empty,
+/// `/end`, `start/`), or one of EDR 1.2's two multi-instant forms, at most
+/// [`MAX_DATETIME_INSTANTS`] instants each:
 ///
 /// - `list of datetimes`: a comma-separated list of instants. A list element
 ///   must be an instant, not an interval. Repeated instants collapse; a list
@@ -76,8 +77,11 @@ impl DatetimeSelector {
 /// An interval that ends before it starts is a 400, as in Features, Maps
 /// and Tiles: it selects nothing, and the station engines' range lookups
 /// panic on it.
+///
+/// A blank value is absent, as a blank `z` or `parameter-name` is: the
+/// query form's free-text field submits it so without JavaScript (#1500).
 pub fn parse_datetime(raw: Option<&str>) -> Result<Option<DatetimeSelector>, DataServerError> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
         return Ok(None);
     };
     // An RFC 3339 date-time starts with a digit, so a leading `R` is
@@ -738,7 +742,9 @@ pub fn parse_locations_query(
                 "Duplicate query parameter '{name}'"
             )));
         }
-        if matches!(name.as_str(), "bbox" | "datetime") {
+        // A blank `datetime` is absent ([`parse_datetime`]), so the links
+        // leave it out, as they would without it.
+        if name == "bbox" || (name == "datetime" && !value.trim().is_empty()) {
             preserved.push((name, value.clone()));
         }
         *slot = Some(value);
@@ -1440,8 +1446,8 @@ pub fn split_position_coords(coords: &str) -> Result<Vec<String>, DataServerErro
     let trimmed = coords.trim();
 
     // Normalize only the keyword so engines receive the same WKT spelling.
-    if starts_with_ignore_ascii_case(trimmed, "POINT") {
-        let normalized = format!("POINT{}", &trimmed[5..]);
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "POINT") {
+        let normalized = format!("POINT{rest}");
         ds_core::feature::parse_point_coords(&normalized)?;
         return Ok(vec![normalized]);
     }
@@ -1500,16 +1506,20 @@ pub fn split_position_coords(coords: &str) -> Result<Vec<String>, DataServerErro
     ))
 }
 
+/// `s` after an ASCII `prefix`, matched case-insensitively, or `None`.
+///
+/// Compares bytes, never a `str` slice of the request: a multi-byte
+/// character covering byte `prefix.len()` (`POINé(…)`) made
+/// `&s[..prefix.len()]` panic the handler (#1492). Bytes that match an ASCII
+/// prefix are ASCII, so after a match the rest starts on a char boundary.
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        s.get(prefix.len()..)
     } else {
         None
     }
-}
-
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    strip_prefix_ignore_ascii_case(s, prefix).is_some()
 }
 
 #[cfg(test)]
@@ -2139,7 +2149,22 @@ mod tests {
             parse_datetime(Some("../2024-01-01T03:00:00Z")).unwrap(),
             Some(DatetimeSelector::Window(DateTime::<Utc>::MIN_UTC, at))
         );
-        assert!(parse_datetime(Some("")).is_err());
+        assert_eq!(
+            parse_datetime(Some("/2024-01-01T03:00:00Z")).unwrap(),
+            Some(DatetimeSelector::Window(DateTime::<Utc>::MIN_UTC, at))
+        );
+        assert_eq!(
+            parse_datetime(Some("2024-01-01T03:00:00Z/")).unwrap(),
+            Some(DatetimeSelector::Window(at, DateTime::<Utc>::MAX_UTC))
+        );
+        for bad in ["/", "../", "/.."] {
+            assert!(parse_datetime(Some(bad)).is_err(), "{bad}");
+        }
+        // Blank is absent, as the query form submits it without JavaScript
+        // (#1500); a stray comma is still a malformed list.
+        assert_eq!(parse_datetime(Some("")).unwrap(), None);
+        assert_eq!(parse_datetime(Some("  ")).unwrap(), None);
+        assert!(parse_datetime(Some(",")).is_err());
         assert!(parse_datetime(Some("not-a-date")).is_err());
         // An interval that ends before it starts selects nothing: a 400.
         let err = parse_datetime(Some("2024-01-02T00:00:00Z/2024-01-01T00:00:00Z")).unwrap_err();
@@ -2488,6 +2513,71 @@ mod tests {
         assert!(split_position_coords("POLYGON((0 0,1 0,1 1,0 1,0 0))").is_err());
     }
 
+    /// A multi-byte character covering the byte after the keyword
+    /// (`POINé`: `é` is bytes 4–5) once panicked the handler (#1492).
+    #[test]
+    fn a_multi_byte_character_in_the_keyword_is_an_invalid_geometry() {
+        for coords in [
+            "POIN\u{e9}(25 60)",
+            "MULTIPOIN\u{e9}((25 60))",
+            "MULTIPOIN\u{e9}(25 60)",
+            "POI\u{20ac}(25 60)",
+            "MULTIPOI\u{1f600}((25 60))",
+            "\u{e9}",
+            "POIN\u{e9}",
+            "MULTIPOIN\u{e9}",
+        ] {
+            let err = split_position_coords(coords).expect_err(coords);
+            assert!(
+                matches!(&err, DataServerError::InvalidParameter(m)
+                    if m == "Expected WKT POINT or MULTIPOINT geometry"),
+                "{coords}: {err}"
+            );
+        }
+    }
+
+    /// Insert a multi-byte character (2, 3 and 4 bytes, and multi-byte
+    /// whitespace, which `trim` and `split_whitespace` accept) at every byte
+    /// offset of valid inputs: each answer is a parse or a 400, never a
+    /// panic, and inside the keyword always the invalid-geometry 400.
+    #[test]
+    fn a_multi_byte_character_at_any_offset_never_panics() {
+        use ds_core::error::ErrorClass;
+        let inputs = [
+            ("POINT(25 60)", "POINT".len()),
+            ("point (25 60)", "POINT".len()),
+            ("MULTIPOINT((25 60),(26 61))", "MULTIPOINT".len()),
+            ("MultiPoint(25 60, 26 61)", "MULTIPOINT".len()),
+        ];
+        let inserted = ['\u{e9}', '\u{20ac}', '\u{1f600}', '\u{a0}', '\u{2003}'];
+        for (valid, keyword_len) in inputs {
+            assert!(split_position_coords(valid).is_ok(), "{valid}");
+            for at in 0..=valid.len() {
+                for c in inserted {
+                    let mut coords = valid.to_string();
+                    coords.insert(at, c);
+                    match split_position_coords(&coords) {
+                        Ok(points) => assert!(
+                            points.iter().all(|p| p.starts_with("POINT")
+                                && ds_core::feature::parse_point_coords(p).is_ok()),
+                            "{coords:?}: {points:?}"
+                        ),
+                        Err(err) => {
+                            assert_eq!(err.class(), ErrorClass::BadRequest, "{coords:?}: {err}");
+                            if (1..keyword_len).contains(&at) {
+                                assert!(
+                                    err.to_string()
+                                        .contains("Expected WKT POINT or MULTIPOINT geometry"),
+                                    "{coords:?}: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn cube_parameters_are_known_and_given_once() {
         let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -2787,6 +2877,15 @@ mod tests {
         )]))
         .unwrap();
         assert!(matches!(list.datetime, Some(DatetimeSelector::Instants(ref v)) if v.len() == 2));
+        // A blank `datetime` is absent (#1500): no filter, and the links
+        // read as without it, so an unpaged list keeps the inventory's body.
+        for blank in ["", " "] {
+            let query =
+                parse_locations_query(pairs(&[("datetime", blank), ("limit", "2")])).unwrap();
+            assert_eq!(query.datetime, None, "{blank:?}");
+            assert!(!query.is_filtered(), "{blank:?}");
+            assert_eq!(query.href("b", 0), "b?limit=2", "{blank:?}");
+        }
 
         for (bad, names) in [
             (&[("bbox", "1,2,3")][..], "Invalid bbox"),
@@ -2798,7 +2897,7 @@ mod tests {
             (&[("bbox", "190,0,200,1")], "Invalid bbox"),
             (&[("bbox", "0,0,1,1"), ("bbox", "0,0,2,2")], "'bbox'"),
             (&[("datetime", "yesterday")], "datetime"),
-            (&[("datetime", "")], "datetime"),
+            (&[("datetime", ","), ("limit", "2")], "datetime"),
             (
                 &[("datetime", "2026-01-01T00:00:00Z,2026-01-02T00:00:00Z/..")],
                 "datetime",

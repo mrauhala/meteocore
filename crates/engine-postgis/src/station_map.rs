@@ -16,8 +16,12 @@
 //!   a station as rows arrive. The meta-tile loop calls `get_raster_tile` up
 //!   to ~200 times a viewport, so frames are cached ([`frame_cache`],
 //!   byte-bounded, single-flight) like the lightning windows. The fetch runs
-//!   on the render executor's blocking thread, through `Handle::block_on`
-//!   (see `maps.rs`), and holds one of the pool key's area permits.
+//!   on the render executor's blocking thread, under the render's request
+//!   deadline (`statement_deadline::Checkouts::for_fill`): it waits for one
+//!   of the pool key's area permits and a connection until that deadline,
+//!   and its statement runs at most `MAP_FILL_GRACE` past it, then is
+//!   canceled and its connection discarded. A render waits for another's
+//!   fill of its frame until its own deadline.
 //! - **Late data.** Observations for a past instant arrive late or are
 //!   corrected, so a frame can change after it was first drawn. Every
 //!   metadata refresh fingerprints the rows the advertised frames read
@@ -55,8 +59,9 @@ use futures::TryStreamExt;
 use crate::config::{PostgisEngineConfig, ValidatedParameter};
 use crate::engine::{fanout_limiter, fanout_width, map_pg_error, PostgisEngine};
 use crate::metadata::CollectionMeta;
-use crate::query::{build_area_set, build_frame_fingerprint, params_as_refs};
+use crate::query::{build_area_set, build_frame_fingerprint, params_as_refs, BuiltQuery};
 use crate::schema::ObservationSchema;
+use crate::statement_deadline::Checkouts;
 
 /// The parameter a layer draws: the requested one, else the first
 /// configured. An unknown name is the client's error.
@@ -108,7 +113,9 @@ pub(crate) fn render(
 
 /// Fetch (or reuse) the frame at `end` for `parameter`, its markers in draw
 /// order. Single-flight per key: the meta-tiles of one frame share one
-/// statement.
+/// statement, and a render waits for another's read of its frame until its
+/// own request deadline, then is `DeadlineExceeded`; none starts a read
+/// past it.
 fn fetch_frame(
     engine: &PostgisEngine,
     meta: &CollectionMeta,
@@ -116,17 +123,9 @@ fn fetch_frame(
     end: DateTime<Utc>,
 ) -> Result<Arc<Vec<Marker>>, DataServerError> {
     let settings = engine.config().station_map;
-    let midpoint = engine
-        .station_symbols()
-        .map_or(0.0, |s| s.midpoint(&parameter.name));
-    let key: FrameKey = (
-        engine.instance_id(),
-        parameter.name.clone(),
-        end,
-        engine.frame_version(),
-        midpoint.to_bits(),
-    );
-    frame_cache().get_or_insert_with(&key, || {
+    let key = frame_key(engine, parameter, end);
+    let midpoint = f64::from_bits(key.4);
+    let fill = || {
         let stations = distinct_stations(&meta.locations);
         if stations.is_empty() {
             return Ok(Arc::new(Vec::new()));
@@ -139,7 +138,29 @@ fn fetch_frame(
             midpoint,
             settings.draw_missing,
         )))
+    };
+    frame_cache().get_or_insert_with_until(&key, ds_core::deadline::current(), fill, || {
+        DataServerError::DeadlineExceeded
     })
+}
+
+/// The frame cache's key for `parameter`'s frame at `end`: what
+/// [`fetch_frame`] reads it by.
+pub(crate) fn frame_key(
+    engine: &PostgisEngine,
+    parameter: &ValidatedParameter,
+    end: DateTime<Utc>,
+) -> FrameKey {
+    let midpoint = engine
+        .station_symbols()
+        .map_or(0.0, |s| s.midpoint(&parameter.name));
+    (
+        engine.instance_id(),
+        parameter.name.clone(),
+        end,
+        engine.frame_version(),
+        midpoint.to_bits(),
+    )
 }
 
 /// The cached locations with each id once, at its first place: a stations
@@ -167,6 +188,9 @@ fn value_column(cfg: &PostgisEngineConfig) -> usize {
 
 /// Read the frame window for `stations` with the #1062 set-based statement
 /// and reduce its rows to each station's latest value as they stream in.
+/// Holds one of the pool key's fan-out permits, then one connection, under
+/// the render's request deadline and [`crate::MAP_FILL_GRACE`]
+/// ([`Checkouts::for_fill`]).
 fn read_frame(
     engine: &PostgisEngine,
     stations: &[&Location],
@@ -187,51 +211,52 @@ fn read_frame(
     let pool: &Pool = engine.pool();
     let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(pool));
     let mut latest = LatestValues::new(stations.len());
-    let latest_ref = &mut latest;
-    let unmatched = crate::maps::block_on_from_blocking(async move {
-        let _permit = limiter
-            .acquire()
-            .await
-            .map_err(|_| DataServerError::Engine("fanout limiter closed".into()))?;
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+    let checkouts = Checkouts::for_fill();
+    let unmatched = checkouts.block_on(async {
+        let _permit = checkouts.permit(&limiter).await?;
+        let client = checkouts.get(pool).await?;
         let mut read = 0usize;
         let mut unmatched = 0usize;
         for q in &mut queries {
             q.set_row_limit(MAX_FRAME_ROWS + 1 - read);
-            let rows = client
-                .query_raw(&q.sql, params_as_refs(&q.params))
-                .await
-                .map_err(|e| map_pg_error(e, q))?;
-            futures::pin_mut!(rows);
-            while let Some(row) = rows.try_next().await.map_err(|e| map_pg_error(e, q))? {
-                read += 1;
-                if read > MAX_FRAME_ROWS {
-                    return Err(DataServerError::QueryTooLarge(format!(
-                        "a station map frame reads more than {MAX_FRAME_ROWS} observation rows — \
-                         shorten [postgis.map] max_age"
-                    )));
-                }
-                let id: &str = row
-                    .try_get(0)
-                    .map_err(|e| DataServerError::Engine(format!("decode station: {e}")))?;
-                let Some(&at) = index.get(id) else {
-                    unmatched += 1;
-                    continue;
-                };
-                let time: DateTime<Utc> = row
-                    .try_get(time_column)
-                    .map_err(|e| DataServerError::Engine(format!("decode time: {e}")))?;
-                let value: Option<f64> = row
-                    .try_get(value_column)
-                    .map_err(|e| DataServerError::Engine(format!("decode value: {e}")))?;
-                latest_ref.push(at, time, value);
-            }
+            let q: &BuiltQuery = q;
+            // The statement runs until its last row is read.
+            client
+                .run(q, async {
+                    let rows = client
+                        .query_raw(&q.sql, params_as_refs(&q.params))
+                        .await
+                        .map_err(|e| map_pg_error(e, q))?;
+                    futures::pin_mut!(rows);
+                    while let Some(row) = rows.try_next().await.map_err(|e| map_pg_error(e, q))? {
+                        read += 1;
+                        if read > MAX_FRAME_ROWS {
+                            return Err(DataServerError::QueryTooLarge(format!(
+                                "a station map frame reads more than {MAX_FRAME_ROWS} observation \
+                                 rows — shorten [postgis.map] max_age"
+                            )));
+                        }
+                        let id: &str = row
+                            .try_get(0)
+                            .map_err(|e| DataServerError::Engine(format!("decode station: {e}")))?;
+                        let Some(&at) = index.get(id) else {
+                            unmatched += 1;
+                            continue;
+                        };
+                        let time: DateTime<Utc> = row
+                            .try_get(time_column)
+                            .map_err(|e| DataServerError::Engine(format!("decode time: {e}")))?;
+                        let value: Option<f64> = row
+                            .try_get(value_column)
+                            .map_err(|e| DataServerError::Engine(format!("decode value: {e}")))?;
+                        latest.push(at, time, value);
+                    }
+                    Ok::<_, DataServerError>(())
+                })
+                .await?;
         }
         Ok(unmatched)
-    })??;
+    })?;
     if unmatched > 0 {
         // As on the set-based area path: `<fk>::text` spelt no cached id.
         tracing::warn!(

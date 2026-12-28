@@ -4,6 +4,19 @@ use ds_core::feature::{Bbox, DatetimeInterval, SortDirection, SortKey};
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
 
+/// The most property filters one `/items` request may give, repeated names
+/// included; more is a 400. An engine that answers from memory tests every
+/// candidate feature against each one on the request worker, so the count
+/// bounds that work per feature. The request builder adds predicates one at
+/// a time, and a collection's useful conjunctions are a few properties.
+pub const MAX_PROPERTY_FILTERS: usize = 16;
+
+/// The longest property filter value, in bytes once percent-decoded; longer
+/// is a 400. Room for any exact string a feature property holds in practice,
+/// or several hundred numeric alternatives. Matching cost per feature does not
+/// grow with it: alternatives are parsed once per request.
+pub const MAX_PROPERTY_FILTER_BYTES: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct ItemsQueryParams {
     pub f: Option<String>,
@@ -90,7 +103,25 @@ impl ItemsQueryParams {
                         params.offset = Some(n);
                     }
                 }
-                _ => params.property_filters.push((name, value)),
+                _ => {
+                    if params.property_filters.len() == MAX_PROPERTY_FILTERS {
+                        return Err(ParameterError::new(
+                            &name,
+                            format!(
+                                "too many property filters: a request takes at most {MAX_PROPERTY_FILTERS}"
+                            ),
+                        ));
+                    }
+                    if value.len() > MAX_PROPERTY_FILTER_BYTES {
+                        return Err(ParameterError::new(
+                            &name,
+                            format!(
+                                "property filter '{name}' is too long: a value takes at most {MAX_PROPERTY_FILTER_BYTES} bytes"
+                            ),
+                        ));
+                    }
+                    params.property_filters.push((name, value))
+                }
             }
         }
         Ok(params)
@@ -266,29 +297,25 @@ pub fn parse_bbox_values(s: &str) -> Result<[f64; 4], DataServerError> {
     })
 }
 
+/// The `datetime` of an `/items` request, Features' and EDR's: absent or
+/// blank is no filter, as a form submits an empty field (#1500), and
+/// anything else is [`parse_datetime`]'s.
+pub fn parse_datetime_param(
+    raw: Option<&str>,
+) -> Result<Option<DatetimeInterval>, DataServerError> {
+    raw.filter(|raw| !raw.trim().is_empty())
+        .map(parse_datetime)
+        .transpose()
+}
+
 /// Parse an OGC datetime parameter value.
 /// Supports: instant ("2024-01-01T00:00:00Z"), interval ("start/end"),
-/// and open intervals ("../end", "start/..", "../..").
+/// and open intervals ("../end", "start/..", "../.."), a half-bounded one's
+/// open side also empty ("/end", "start/"), as
+/// [`ds_core::datetime::parse_interval_bounds`] reads them.
 pub fn parse_datetime(s: &str) -> Result<DatetimeInterval, DataServerError> {
     if let Some((start_str, end_str)) = s.split_once('/') {
-        let start = if start_str == ".." {
-            None
-        } else {
-            Some(
-                start_str
-                    .parse()
-                    .map_err(|e| DataServerError::InvalidDatetime(format!("{start_str}: {e}")))?,
-            )
-        };
-        let end = if end_str == ".." {
-            None
-        } else {
-            Some(
-                end_str
-                    .parse()
-                    .map_err(|e| DataServerError::InvalidDatetime(format!("{end_str}: {e}")))?,
-            )
-        };
+        let (start, end) = ds_core::datetime::parse_interval_bounds(start_str, end_str)?;
         let interval = DatetimeInterval { start, end };
         if let (Some(start), Some(end)) = (interval.start, interval.end) {
             if start > end {
@@ -407,7 +434,98 @@ mod tests {
     }
 
     #[test]
+    fn parse_datetime_empty_side_is_open() {
+        const T: &str = "2024-01-01T00:00:00Z";
+        for (empty, dots) in [
+            (format!("/{T}"), format!("../{T}")),
+            (format!("{T}/"), format!("{T}/..")),
+        ] {
+            assert_eq!(
+                parse_datetime(&empty).unwrap(),
+                parse_datetime(&dots).unwrap(),
+                "{empty}"
+            );
+        }
+        for bad in ["/", "../", "/.."] {
+            assert!(parse_datetime(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parse_datetime_invalid() {
         assert!(parse_datetime("not-a-date").is_err());
+    }
+
+    fn filters(n: usize, value: &str) -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("p{}", i % 3), value.to_owned()))
+            .collect()
+    }
+
+    /// Up to [`MAX_PROPERTY_FILTERS`] property filters, repeated names
+    /// included, are taken; one more is a 400 naming the filter and the
+    /// limit. Control parameters do not count.
+    #[test]
+    fn property_filters_are_capped_per_request() {
+        let mut pairs = filters(MAX_PROPERTY_FILTERS, "1");
+        pairs.push(("limit".into(), "5".into()));
+        pairs.push(("sortby".into(), "p0".into()));
+        let params = ItemsQueryParams::from_pairs(pairs.clone()).unwrap();
+        assert_eq!(params.property_filters.len(), MAX_PROPERTY_FILTERS);
+        assert_eq!(params.limit, Some(5));
+
+        pairs.push(("extra".into(), "1".into()));
+        let error = ItemsQueryParams::from_pairs(pairs).unwrap_err();
+        assert_eq!(error.parameter, "extra");
+        assert!(matches!(error.error, DataServerError::InvalidParameter(_)));
+        let message = error.error.to_string();
+        assert!(
+            message.contains(&format!("at most {MAX_PROPERTY_FILTERS}")),
+            "{message}"
+        );
+    }
+
+    /// A value of [`MAX_PROPERTY_FILTER_BYTES`] bytes once decoded is
+    /// taken, numeric alternatives or text; one byte more is a 400 naming
+    /// the filter and the limit.
+    #[test]
+    fn a_property_filter_value_is_capped_in_bytes() {
+        let at_limit = format!("{}12", "1,".repeat(MAX_PROPERTY_FILTER_BYTES / 2 - 1));
+        // Bytes, not characters: 'ä' is two.
+        let text = "ä".repeat(MAX_PROPERTY_FILTER_BYTES / 2);
+        assert_eq!(at_limit.len(), MAX_PROPERTY_FILTER_BYTES);
+        assert_eq!(text.len(), MAX_PROPERTY_FILTER_BYTES);
+        for value in [&at_limit, &text] {
+            let params =
+                ItemsQueryParams::from_pairs(vec![("code".into(), value.clone())]).unwrap();
+            assert_eq!(
+                params.property_filters,
+                [("code".to_owned(), value.clone())]
+            );
+        }
+
+        for value in [format!("{at_limit}9"), format!("{text}a")] {
+            let error = ItemsQueryParams::from_pairs(vec![("code".into(), value)]).unwrap_err();
+            assert_eq!(error.parameter, "code");
+            let message = error.error.to_string();
+            assert!(
+                message.contains(&format!("at most {MAX_PROPERTY_FILTER_BYTES} bytes")),
+                "{message}"
+            );
+        }
+    }
+
+    /// A blank `datetime` is no filter (#1500); any other value is
+    /// [`parse_datetime`]'s, its errors included.
+    #[test]
+    fn a_blank_datetime_param_is_absent() {
+        assert_eq!(parse_datetime_param(None).unwrap(), None);
+        assert_eq!(parse_datetime_param(Some("")).unwrap(), None);
+        assert_eq!(parse_datetime_param(Some(" ")).unwrap(), None);
+        assert_eq!(
+            parse_datetime_param(Some("2024-01-01T00:00:00Z")).unwrap(),
+            Some(parse_datetime("2024-01-01T00:00:00Z").unwrap())
+        );
+        assert!(parse_datetime_param(Some("not-a-date")).is_err());
     }
 }

@@ -1,10 +1,13 @@
 //! Object stores for tests: one that instruments LISTs, for the concurrent
-//! listing and catalog scan tests; one whose GETs are slow, for the batched
-//! range read tests; and one that answers HEADs from scripted metadata, for
-//! the template prober and request limit tests. Also a one-object HTTP
+//! listing and catalog scan tests; one that answers HEADs from
+//! scripted metadata, for the template prober and request limit tests; and
+//! one whose GETs advertise a scripted size, for the caps of whole-object
+//! reads. Also a one-object HTTP
 //! server and a JSON log sink, for the range read and `storage` span tests.
 //! The store whose GET bodies stall, for the fetch budget tests, is
-//! [`crate::test_util::StalledBody`], which other crates' tests use too.
+//! [`crate::test_util::StalledBody`], and the one whose GETs are slow, for
+//! the batched range read tests, [`crate::test_util::SlowReads`]: other
+//! crates' tests use them too.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -121,95 +124,6 @@ impl ObjectStore for ListProbe {
         })
         .flatten()
         .boxed()
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
-/// Wraps [`InMemory`]: every GET sleeps for `delay` while it counts as in
-/// flight, and records its key when it starts, for the batched range read
-/// tests (#1042).
-#[derive(Debug, Default)]
-pub(crate) struct SlowReads {
-    pub inner: InMemory,
-    pub delay: Duration,
-    /// GETs in flight now, and the most there ever were.
-    pub active: Arc<AtomicUsize>,
-    pub peak: Arc<AtomicUsize>,
-    /// Every key GET, in the order the GETs started.
-    pub started: Mutex<Vec<String>>,
-}
-
-impl std::fmt::Display for SlowReads {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SlowReads")
-    }
-}
-
-/// Counts one GET in flight until it finishes or is dropped.
-struct InFlight(Arc<AtomicUsize>);
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for SlowReads {
-    async fn put_opts(
-        &self,
-        path: &Path,
-        payload: PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(path, payload, options).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        path: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
-    }
-
-    async fn get_opts(
-        &self,
-        path: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.started.lock().unwrap().push(path.to_string());
-        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(now, Ordering::SeqCst);
-        let _in_flight = InFlight(self.active.clone());
-        tokio::time::sleep(self.delay).await;
-        self.inner.get_opts(path, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(paths)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(
@@ -396,6 +310,104 @@ impl ObjectStore for MetaStore {
         _options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
         unimplemented!("MetaStore is read-only")
+    }
+}
+
+/// Answers a HEAD of any key with `head_size` bytes, and a GET with a
+/// response advertising `get_size` bytes whose body is `frames`, one frame
+/// at a time, counting the frames a reader takes: for the caps of the
+/// whole-object reads, a GET and a HEAD that disagree, and a GET whose
+/// advertised size and body disagree.
+#[derive(Debug, Default)]
+pub(crate) struct Advertising {
+    pub head_size: u64,
+    pub get_size: u64,
+    pub frames: Vec<&'static [u8]>,
+    /// Body frames handed to a reader.
+    pub frames_read: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for Advertising {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Advertising")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Advertising {
+    async fn put_opts(
+        &self,
+        _path: &Path,
+        _payload: PutPayload,
+        _options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        unimplemented!("Advertising is read-only")
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _path: &Path,
+        _options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        unimplemented!("Advertising is read-only")
+    }
+
+    async fn get_opts(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let (size, payload) = match options.head {
+            true => (self.head_size, futures::stream::empty().boxed()),
+            false => {
+                let read = self.frames_read.clone();
+                let frames = self.frames.clone().into_iter().map(move |frame| {
+                    read.fetch_add(1, Ordering::SeqCst);
+                    Ok(bytes::Bytes::from_static(frame))
+                });
+                (self.get_size, futures::stream::iter(frames).boxed())
+            }
+        };
+        Ok(object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(payload),
+            meta: ObjectMeta {
+                location: path.clone(),
+                last_modified: DateTime::UNIX_EPOCH,
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        paths.boxed()
+    }
+
+    fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        futures::stream::empty().boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        unimplemented!("Advertising does not list")
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &Path,
+        _to: &Path,
+        _options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        unimplemented!("Advertising is read-only")
     }
 }
 

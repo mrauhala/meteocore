@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -85,17 +86,38 @@ fn coverage_json_response(
             tracing::error!("{label} CoverageJSON serialise error: {e}");
         }));
     }
-    Ok((
-        [(header::CONTENT_TYPE, COVERAGE_JSON_MEDIA_TYPE)],
-        writer.into_bytes(),
+    Ok(data_response(COVERAGE_JSON_MEDIA_TYPE, writer.into_bytes()))
+}
+
+/// A data query's 200: `body`, typed `content_type`, with its ETag
+/// ([`api_common::caching::etag`]) hashed here, on the query executor
+/// inside the query's slot, and never by `caching::conditional_get` on the
+/// request runtime after the slot is released (#1500): a 9 MB area body is
+/// about 12 ms of hashing. The middleware honours the tag it finds. Every
+/// data-query body, in every format, goes through here; `items` and
+/// `/locations` tag theirs on the executor too.
+fn data_response(content_type: &'static str, body: impl Into<axum::body::Bytes>) -> Response {
+    let body = body.into();
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static(content_type),
+            ),
+            (header::ETAG, api_common::caching::etag(&body)),
+        ],
+        body,
     )
-        .into_response())
+        .into_response()
 }
 
 /// The error of a response body the EDR response budget stopped (#1041):
-/// a body that does not fit is a 503 `ServerBusy` to retry, a query past
-/// its deadline the 504. Any other failure (`None`, or a size cap only
-/// `/locations` has and maps itself) is a 500, after `log`.
+/// a body that does not fit now is a 503 `ServerBusy` to retry, an HTML
+/// page that could not fit even an idle budget a 400 naming its
+/// CoverageJSON, any other body that could not a 400 asking for less
+/// (#1500), a query past its deadline the 504. Any other failure (`None`,
+/// a body that could not be built, or a size cap only `/locations` has and
+/// maps itself) is a 500, after `log`.
 fn response_budget_error(
     failure: Option<crate::response_budget::Failure>,
     log: impl FnOnce(),
@@ -109,7 +131,17 @@ fn response_budget_error(
             ),
         ),
         Some(Failure::Cancelled) => query_timeout(),
-        Some(Failure::Limit) | None => {
+        Some(Failure::Oversize) => bad_request(&DataServerError::QueryTooLarge(
+            "This answer is too large for an HTML page: request it with f=CoverageJSON, or \
+             narrow the area, the datetime window or the parameters"
+                .into(),
+        )),
+        Some(Failure::BodyOversize) => bad_request(&DataServerError::QueryTooLarge(
+            "This answer is too large for the server to send: narrow the area, the datetime \
+             window or the parameters, or set limit"
+                .into(),
+        )),
+        Some(Failure::Limit | Failure::Internal) | None => {
             log();
             server_error()
         }
@@ -426,11 +458,10 @@ fn render_station_geojson(
             tracing::error!("EDR GeoJSON serialise error: {e}");
         }),
     })?;
-    Ok((
-        [(header::CONTENT_TYPE, EdrFormat::GeoJson.media_type())],
+    Ok(data_response(
+        EdrFormat::GeoJson.media_type(),
         writer.into_bytes(),
-    )
-        .into_response())
+    ))
 }
 
 /// Encode a station-series result as CSV (#1066), each coverage's rows named
@@ -440,11 +471,18 @@ fn render_station_csv(
     req: &GeoJsonRequest,
 ) -> Result<Response, HandlerError> {
     let names = req.station_names()?;
+    // Why the budget refused the counted body, which the writer reports as
+    // `Busy`: a body past the whole budget is a 400, not a 503 (#1500).
+    let refusal = std::cell::Cell::new(crate::response_budget::Failure::Memory);
     let (body, reservation) = crate::csv::write_station_series(
         result,
         |i, q| names.identify(i, q),
         crate::csv::MAX_BYTES,
-        |size| crate::response_budget::reserve(size).ok(),
+        |size| {
+            crate::response_budget::reserve_body(size)
+                .map_err(|failure| refusal.set(failure))
+                .ok()
+        },
     )
     .map_err(|e| match e {
         crate::csv::CsvError::TooLarge => bad_request(&DataServerError::QueryTooLarge(format!(
@@ -461,14 +499,12 @@ fn render_station_csv(
             );
             server_error()
         }
-        crate::csv::CsvError::Busy => {
-            response_budget_error(Some(crate::response_budget::Failure::Memory), || ())
-        }
+        crate::csv::CsvError::Busy => response_budget_error(Some(refusal.get()), || ()),
     })?;
     let body = reservation
         .into_bytes(body.into_bytes())
         .map_err(|failure| response_budget_error(Some(failure), || ()))?;
-    Ok(([(header::CONTENT_TYPE, crate::csv::CONTENT_TYPE)], body).into_response())
+    Ok(data_response(crate::csv::CONTENT_TYPE, body))
 }
 
 /// Serialise an EDR coverage response in the requested output format.
@@ -504,13 +540,18 @@ fn render_coverage_response(
                 tracing::error!("EDR plot render error: {e}");
                 server_error()
             })?;
-            Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
+            Ok(data_response("image/png", png))
         }
         EdrFormat::Html => {
             let locations = geojson.html_locations(&result, number_matched)?;
-            crate::html::coverage_page(&result, &geojson.html_page(&result), locations.as_ref())
-                .map(crate::html::response)
-                .map_err(|failure| response_budget_error(Some(failure), || ()))
+            crate::html::coverage_page(
+                &result,
+                &geojson.html_page(&result),
+                locations.as_ref(),
+                expired,
+            )
+            .map(|page| data_response(crate::html::CONTENT_TYPE, page))
+            .map_err(|failure| response_budget_error(Some(failure), || ()))
         }
     }
 }
@@ -673,9 +714,13 @@ pub(crate) fn with_vary(mut resp: Response) -> Response {
 /// [`ds_core::http_cache::data_cache_control`]. Metadata endpoints don't call
 /// this — they fall through to the middleware's short default
 /// (`caching::conditional_get`).
+///
+/// `runs` ([`Runs`]): on a collection with runs, an answer a run can still
+/// change gets the short policy whatever its window (#1500).
 fn with_data_cache_control(
     mut resp: Response,
     datetime: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+    runs: Runs,
 ) -> Response {
     let (start, end) = match datetime {
         Some((s, e)) => (
@@ -684,12 +729,56 @@ fn with_data_cache_control(
         ),
         None => (None, None),
     };
-    let cc = ds_core::http_cache::data_cache_control(start, end, chrono::Utc::now());
+    let cc = if runs.may_still_change(end) {
+        ds_core::http_cache::CACHE_CONTROL_SHORT
+    } else {
+        ds_core::http_cache::data_cache_control(start, end, chrono::Utc::now())
+    };
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static(cc),
     );
     resp
+}
+
+/// What a data query's `Cache-Control` needs of the collection's model
+/// runs (#337, #1500): the newest run's reference time
+/// ([`EdrEngine::latest_reference_time`], O(1)), and the run an
+/// `/instances/{id}/…` route names.
+#[derive(Clone, Copy, Debug)]
+struct Runs {
+    newest: Option<chrono::DateTime<chrono::Utc>>,
+    named: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Runs {
+    /// The runs of `engine` for a request naming the run `named`
+    /// (`resolve_instance`; `None` on a no-instance route).
+    fn of(engine: &Arc<dyn EdrEngine>, named: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+        Self {
+            newest: engine.latest_reference_time(),
+            named,
+        }
+    }
+
+    /// Whether a run can still change the answer of a window ending at
+    /// `end` (`None`: open), however long ago that was. A run is published
+    /// before all its steps are in, so the newest run's answers can still
+    /// change; a later run covers valid times from its reference time on,
+    /// so can a no-instance route's, which answers from the newest run
+    /// covering the window, when the window ends at or after the newest
+    /// run's reference time. An older run, or a window ending before the
+    /// newest run, keeps the window's policy; so does a collection
+    /// without runs.
+    fn may_still_change(self, end: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+        let Some(newest) = self.newest else {
+            return false;
+        };
+        match self.named {
+            Some(run) => run >= newest,
+            None => end.is_none_or(|end| end >= newest),
+        }
+    }
 }
 
 /// Shared state for the EDR API: a registry of collection engines + metadata.
@@ -718,7 +807,7 @@ pub struct EdrState {
     /// Used as-is unless `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
 }
 
 pub type AppState = Arc<ArcSwap<EdrState>>;
@@ -1233,6 +1322,83 @@ fn cube_operation(
     })
 }
 
+/// The OpenAPI operation of collection `id`'s trajectory query, in the
+/// variant its engine's `shape` answers (along a path, or a radar
+/// cross-section), on the collection or, with `instance_id_param`, on one
+/// of its model runs (#924). `formats` are the ones the handler
+/// negotiates for that shape.
+fn trajectory_operation(
+    title: &str,
+    id: &str,
+    instance_id_param: Option<serde_json::Value>,
+    shape: TrajectoryShape,
+    formats: &[EdrFormat],
+) -> serde_json::Value {
+    let (operation_id, on_run) = match instance_id_param {
+        Some(_) => (
+            format!("getInstanceTrajectory_{id}"),
+            " against a model run",
+        ),
+        None => (format!("getTrajectory_{id}"), ""),
+    };
+    let mut parameters: Vec<serde_json::Value> = instance_id_param.into_iter().collect();
+    let ok = |description: &str| {
+        responses(
+            json!({"description": description, "content": data_response_content(formats)}),
+            QUERY_ERRORS,
+        )
+    };
+    match shape {
+        TrajectoryShape::AlongPath => {
+            parameters.extend([
+                json!({"$ref": "#/components/parameters/coords-trajectory"}),
+                json!({"$ref": "#/components/parameters/datetime"}),
+                json!({"$ref": "#/components/parameters/parameter-name"}),
+                json!({"$ref": "#/components/parameters/z"}),
+                json!({"$ref": "#/components/parameters/crs"}),
+                data_format_parameter(formats),
+                json!({"$ref": "#/components/parameters/limit"}),
+            ]);
+            json!({
+                "get": {
+                    "summary": format!("Trajectory query{on_run} for {title}"),
+                    "description": "Values sampled along the path at about the source grid spacing (one sample per grid cell crossed, the path's vertices kept), interpolated the way a position query is. Segments follow the short great circle. A 2-D or Z path returns one CoverageJSON Trajectory coverage per timestep that `datetime` selects; a 2-D or M path one per level that `z` selects (all levels when omitted on a collection with a vertical extent). Samples at the same place and step appear once.",
+                    "operationId": operation_id,
+                    "tags": [id],
+                    "parameters": parameters,
+                    "responses": ok(
+                        "Coverage data: a CoverageJSON Trajectory coverage, or a CoverageCollection of them",
+                    )
+                }
+            })
+        }
+        TrajectoryShape::CrossSection => {
+            let mut format = data_format_parameter(formats);
+            format["description"] = json!("Output format: CoverageJSON (default), PNG (a colour-mapped distance×height cross-section heatmap) or HTML (a page of the response). Case-insensitive; the media types are accepted too (encode + as %2B). Without f, the Accept header chooses among them.");
+            parameters.extend([
+                json!({"$ref": "#/components/parameters/coords-linestring"}),
+                json!({"$ref": "#/components/parameters/datetime"}),
+                json!({"$ref": "#/components/parameters/parameter-name"}),
+                json!({"$ref": "#/components/parameters/z-trajectory"}),
+                json!({"$ref": "#/components/parameters/crs"}),
+                format,
+                json!({"$ref": "#/components/parameters/limit"}),
+            ]);
+            json!({
+                "get": {
+                    "summary": format!("Trajectory cross-section{on_run} for {title}"),
+                    "operationId": operation_id,
+                    "tags": [id],
+                    "parameters": parameters,
+                    "responses": ok(
+                        "Coverage data — CoverageJSON Section domain or PNG heatmap. The Section domain carries the per-node lowest-beam coverage floor (metres above antenna) in the `meteocore:beamCoverage` foreign member; the PNG draws it as a hatched-below overlay line. Below the floor the volume is unobserved, not echo-free.",
+                    )
+                }
+            })
+        }
+    }
+}
+
 pub async fn api_definition(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1464,59 +1630,13 @@ pub async fn api_definition(
         // along-path sampling (gridded) or a radar cross-section.
         if supported.contains("trajectory") {
             let trajectory_path = format!("/edr/collections/{id}/trajectory");
-            // The formats this shape offers, the ones the handler negotiates.
-            let trajectory_formats = formats("trajectory");
-            let trajectory_responses = |description: &str| {
-                responses(
-                    json!({"description": description, "content": data_response_content(trajectory_formats)}),
-                    QUERY_ERRORS,
-                )
-            };
-            collection_paths[&trajectory_path] = match trajectory_shape {
-                TrajectoryShape::AlongPath => json!({
-                    "get": {
-                        "summary": format!("Trajectory query for {}", config.title),
-                        "description": "Values sampled along the path at about the source grid spacing (one sample per grid cell crossed, the path's vertices kept), interpolated the way a position query is. Segments follow the short great circle. A 2-D or Z path returns one CoverageJSON Trajectory coverage per timestep that `datetime` selects; a 2-D or M path one per level that `z` selects (all levels when omitted on a collection with a vertical extent). Samples at the same place and step appear once.",
-                        "operationId": format!("getTrajectory_{id}"),
-                        "tags": [id],
-                        "parameters": [
-                            {"$ref": "#/components/parameters/coords-trajectory"},
-                            {"$ref": "#/components/parameters/datetime"},
-                            {"$ref": "#/components/parameters/parameter-name"},
-                            {"$ref": "#/components/parameters/z"},
-                            {"$ref": "#/components/parameters/crs"},
-                            data_format_parameter(trajectory_formats),
-                            {"$ref": "#/components/parameters/limit"}
-                        ],
-                        "responses": trajectory_responses(
-                            "Coverage data: a CoverageJSON Trajectory coverage, or a CoverageCollection of them",
-                        )
-                    }
-                }),
-                TrajectoryShape::CrossSection => {
-                    let mut format = data_format_parameter(trajectory_formats);
-                    format["description"] = json!("Output format: CoverageJSON (default), PNG (a colour-mapped distance×height cross-section heatmap) or HTML (a page of the response). Case-insensitive; the media types are accepted too (encode + as %2B). Without f, the Accept header chooses among them.");
-                    json!({
-                        "get": {
-                            "summary": format!("Trajectory cross-section for {}", config.title),
-                            "operationId": format!("getTrajectory_{id}"),
-                            "tags": [id],
-                            "parameters": [
-                                {"$ref": "#/components/parameters/coords-linestring"},
-                                {"$ref": "#/components/parameters/datetime"},
-                                {"$ref": "#/components/parameters/parameter-name"},
-                                {"$ref": "#/components/parameters/z-trajectory"},
-                                {"$ref": "#/components/parameters/crs"},
-                                format,
-                                {"$ref": "#/components/parameters/limit"}
-                            ],
-                            "responses": trajectory_responses(
-                                "Coverage data — CoverageJSON Section domain or PNG heatmap. The Section domain carries the per-node lowest-beam coverage floor (metres above antenna) in the `meteocore:beamCoverage` foreign member; the PNG draws it as a hatched-below overlay line. Below the floor the volume is unobserved, not echo-free.",
-                            )
-                        }
-                    })
-                }
-            };
+            collection_paths[&trajectory_path] = trajectory_operation(
+                &config.title,
+                id,
+                None,
+                trajectory_shape,
+                formats("trajectory"),
+            );
         }
 
         // Items (#928): only collections whose engine also serves features,
@@ -1635,6 +1755,16 @@ pub async fn api_definition(
                     formats("cube"),
                 );
             }
+            if supported.contains("trajectory") {
+                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/trajectory");
+                collection_paths[&p] = trajectory_operation(
+                    &config.title,
+                    id,
+                    Some(instance_id_param.clone()),
+                    trajectory_shape,
+                    formats("trajectory"),
+                );
+            }
             if supported.contains("area") {
                 let p = format!("/edr/collections/{id}/instances/{{instanceId}}/area");
                 collection_paths[&p] = json!({
@@ -1710,7 +1840,7 @@ pub async fn api_definition(
                     "schema": {"type": "string"},
                     "style": "form",
                     "explode": false,
-                    "description": "Either a date-time, an interval (open or closed), a list of date-times, or a repeating interval. Date and time expressions adhere to RFC 3339; open intervals use double dots. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z,2018-02-14T12:00:00Z; R4/2018-02-12T00:00:00Z/PT6H. A list names at most 16 instants, each matched exactly as a request for that instant alone would be; the answers merge into one response (a series gains every instant's steps) bounded to 1000000 values, and an instant with no data contributes nothing. A repeating interval Rn/date-time/duration is the list of its n instants, the start and then one ISO 8601 duration apart: R4/2018-02-12T00:00:00Z/PT6H is 00:00, 06:00, 12:00 and 18:00 on 2018-02-12. n is 1 to 16; the duration is positive and in weeks or days, hours, minutes and whole seconds, since calendar years and months have no fixed length."
+                    "description": "Either a date-time, an interval (open or closed), a list of date-times, or a repeating interval. Date and time expressions adhere to RFC 3339; open intervals use double dots, or leave the open side empty. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z,2018-02-14T12:00:00Z; R4/2018-02-12T00:00:00Z/PT6H. A list names at most 16 instants, each matched exactly as a request for that instant alone would be; the answers merge into one response (a series gains every instant's steps) bounded to 1000000 values, and an instant with no data contributes nothing. A repeating interval Rn/date-time/duration is the list of its n instants, the start and then one ISO 8601 duration apart: R4/2018-02-12T00:00:00Z/PT6H is 00:00, 06:00, 12:00 and 18:00 on 2018-02-12. n is 1 to 16; the duration is positive and in weeks or days, hours, minutes and whole seconds, since calendar years and months have no fixed length."
                 },
                 "parameter-name": {
                     "name": "parameter-name",
@@ -1921,7 +2051,7 @@ pub async fn api_definition(
                 "datetime-locations": {
                     "name": "datetime",
                     "in": "query",
-                    "description": "Either a date-time, an interval (open or closed), or a list of date-times, in the grammar of the data queries' datetime. Date and time expressions adhere to RFC 3339; open intervals use double dots. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z. Only locations with at least one observation in the interval are listed, each date-time of a list matched exactly; the list is filtered before it is paged, so numberMatched and the paging links count those locations, and the links repeat datetime. A malformed value, or an interval that ends before it starts, is a 400, and so is any datetime on a collection whose locations carry no per-location time.",
+                    "description": "Either a date-time, an interval (open or closed), or a list of date-times, in the grammar of the data queries' datetime. Date and time expressions adhere to RFC 3339; open intervals use double dots, or leave the open side empty. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z. Only locations with at least one observation in the interval are listed, each date-time of a list matched exactly; the list is filtered before it is paged, so numberMatched and the paging links count those locations, and the links repeat datetime. A malformed value, or an interval that ends before it starts, is a 400, and so is any datetime on a collection whose locations carry no per-location time.",
                     "required": false,
                     "schema": {"type": "string"},
                     "style": "form",
@@ -2687,15 +2817,20 @@ pub async fn locations(
             });
             locations_to_writer(page_locs, &ctx, page.as_ref(), &mut writer).map_err(Into::into)
         };
+        // A body past the whole budget is past a smaller cap: the same
+        // answer, which names how to page it, as its own cap's.
         written.map_err(|_| match writer.failure {
-            Some(crate::response_budget::Failure::Limit) => JsonError(
+            Some(
+                crate::response_budget::Failure::Limit
+                | crate::response_budget::Failure::BodyOversize,
+            ) => JsonError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"code": "ResponseLimit", "description": too_large})),
             ),
             failure => response_budget_error(failure, || ()),
         })?;
         let body = writer.into_bytes();
-        let etag = ds_core::http_cache::etag_of(&body);
+        let etag = api_common::caching::etag(&body);
         Ok((body, etag))
     })
     .await?;
@@ -2706,7 +2841,10 @@ pub async fn locations(
     Ok(with_format_vary(
         (
             [
-                (header::CONTENT_TYPE, content_type.to_owned()),
+                (
+                    header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(content_type),
+                ),
                 (header::ETAG, etag),
             ],
             body,
@@ -2871,6 +3009,8 @@ pub async fn location_query(
         offered,
         location_ids: Vec::new(),
     };
+    // No instance route: the engine's newest run, where it has runs.
+    let runs = Runs::of(engine, None);
     let engine = engine.clone();
     if !list {
         // One id, a repeat-only list included: the response it always was.
@@ -2879,19 +3019,15 @@ pub async fn location_query(
         // Rendering stays on the query executor: GeoJSON reads the engine's
         // location inventory to label the station.
         let response = execute_query(false, move |budget| {
-            let result = crate::datetime_list::run(
-                datetime.as_ref(),
-                || budget.expired(),
-                |datetime| {
-                    engine.query_location(
-                        &loc_id,
-                        datetime,
-                        param_names.as_deref(),
-                        z.as_deref(),
-                        None,
-                    )
-                },
-            )
+            let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
+                engine.query_location(
+                    &loc_id,
+                    datetime,
+                    param_names.as_deref(),
+                    z.as_deref(),
+                    None,
+                )
+            })
             .map_err(|e| map_query_error(&e, "Location"))?;
             let matched = coverage_count(&result);
             render_coverage_response(
@@ -2906,22 +3042,21 @@ pub async fn location_query(
         })
         .await?;
         return Ok(with_format_vary(
-            with_data_cache_control(response, window),
+            with_data_cache_control(response, window, runs),
             format,
         ));
     }
 
     let limit = limit.unwrap_or(usize::MAX);
     let response = execute_query(false, move |budget| {
-        let expired = || budget.expired();
         let found = query_location_list(
-            engine.as_ref(),
+            &engine,
             &ids,
             datetime.as_ref(),
             param_names.as_deref(),
             z.as_deref(),
             limit,
-            &expired,
+            &budget,
         )?;
         if found.coverages.is_empty() {
             // `/req/edr/REQ_rc-locationid-response` C.
@@ -2943,7 +3078,7 @@ pub async fn location_query(
     })
     .await?;
     Ok(with_format_vary(
-        with_data_cache_control(response, window),
+        with_data_cache_control(response, window, runs),
         format,
     ))
 }
@@ -2974,14 +3109,15 @@ struct LocationList {
 /// id fails the whole list with a 404 naming it, ids past `limit` included.
 /// No coverages means every id is known and none has data, the 204.
 fn query_location_list(
-    engine: &dyn EdrEngine,
+    engine: &Arc<dyn EdrEngine>,
     ids: &[String],
     datetime: Option<&DatetimeSelector>,
     parameters: Option<&[String]>,
     z: Option<&[f64]>,
     limit: usize,
-    expired: &dyn Fn() -> bool,
+    budget: &crate::executor::QueryBudget,
 ) -> Result<LocationList, HandlerError> {
+    let expired = || budget.expired();
     let mut known = None;
     let mut found = LocationList {
         coverages: Vec::new(),
@@ -2994,17 +3130,22 @@ fn query_location_list(
             return Err(query_timeout());
         }
         if found.coverages.len() >= limit {
-            require_known_location(engine, &mut known, id)?;
+            require_known_location(engine.as_ref(), &mut known, id)?;
             found.dropped = true;
             continue;
         }
-        let response = crate::datetime_list::run(datetime, expired, |window| {
-            engine.query_location(id, window, parameters, z, None)
-        });
+        let query = {
+            let (engine, id) = (engine.clone(), id.clone());
+            let (parameters, z) = (parameters.map(<[String]>::to_vec), z.map(<[f64]>::to_vec));
+            move |window| {
+                engine.query_location(&id, window, parameters.as_deref(), z.as_deref(), None)
+            }
+        };
+        let response = crate::datetime_list::run(datetime, budget, query);
         let response = match response {
             Ok(response) => response,
             Err(DataServerError::LocationNotFound(_)) => {
-                require_known_location(engine, &mut known, id)?;
+                require_known_location(engine.as_ref(), &mut known, id)?;
                 continue;
             }
             Err(e) => return Err(map_query_error(&e, "Location")),
@@ -3164,6 +3305,13 @@ impl DataRequest {
     }
 }
 
+/// A position response's value budget, a `datetime` list's instants
+/// together included, and the 400 refusing more.
+const POSITION_BUDGET: crate::datetime_list::ValueBudget = crate::datetime_list::ValueBudget {
+    max: crate::params::MAX_POSITION_VALUES,
+    refuse: ds_core::feature::position_too_large,
+};
+
 async fn run_position_query(
     id: String,
     request: DataRequest,
@@ -3174,6 +3322,7 @@ async fn run_position_query(
     let (engine, config) = lookup_collection(&state, &id)?;
     require_query_type(engine, &id, "position", "position")?;
     let reference_time = resolve_instance(engine, request.instance_id.as_deref())?;
+    let runs = Runs::of(engine, reference_time);
 
     let datetime = request_datetime(params.datetime.as_deref())?;
     let window = datetime.as_ref().map(DatetimeSelector::envelope);
@@ -3228,70 +3377,71 @@ async fn run_position_query(
     let geojson = request.geojson(&state, engine, config, "position");
     let engine = engine.clone();
     let response = execute_query(false, move |budget| {
-        // Shared by every instant of a datetime list, so the budget bounds
-        // the whole response.
-        let mut values = 0usize;
         // Whether `limit` dropped a coverage before the final cap (a point
         // never queried, or an instant's batch trimmed): the matches are then
         // uncounted, and a GeoJSON response leaves `numberMatched` out.
-        let mut dropped = skipped_points;
+        let dropped = Arc::new(AtomicBool::new(skipped_points));
         if budget.expired() {
             return Err(query_timeout());
         }
-        // One engine batch over every point for one datetime window.
-        let mut query = |datetime| -> Result<CoverageResponse, DataServerError> {
-            let values_before = values;
-            let mut coverages = Vec::with_capacity(points.len());
-            let mut collection_response = !single;
-            let mut emit = |response| {
-                if budget.expired() {
-                    return Err(DataServerError::DeadlineExceeded);
-                }
-                collection_response |= matches!(&response, CoverageResponse::Collection(_));
-                let mut batch = match response {
-                    CoverageResponse::Single(q) => vec![q],
-                    CoverageResponse::Collection(v) => v,
-                };
-                // Drop what `limit` excludes before it counts against the budget.
-                let produced = batch.len();
-                batch.truncate(limit.saturating_sub(coverages.len()));
-                dropped |= batch.len() < produced;
-                for q in &batch {
-                    for range in q.ranges.values() {
-                        values = values.saturating_add(range.values.len());
+        // One engine batch over every point for one datetime window. A
+        // datetime list's instants run side by side (#1522): each counts
+        // its own values here, and `run_within` holds their sum to the same
+        // budget in the instants' order. So up to `INSTANT_CONCURRENCY`
+        // instants may each hold up to `MAX_POSITION_VALUES` before the
+        // sum refuses the list, one query slot each, as separate requests
+        // would.
+        let query = {
+            let (dropped, expiry) = (dropped.clone(), budget.expiry());
+            move |datetime| -> Result<CoverageResponse, DataServerError> {
+                let mut values = 0usize;
+                let mut coverages = Vec::with_capacity(points.len());
+                let mut collection_response = !single;
+                let mut emit = |response| {
+                    if expiry.expired() {
+                        return Err(DataServerError::DeadlineExceeded);
                     }
-                }
-                if values > crate::params::MAX_POSITION_VALUES {
-                    return Err(DataServerError::QueryTooLarge(format!(
-                        "Position response exceeds {} values",
-                        crate::params::MAX_POSITION_VALUES
-                    )));
-                }
-                coverages.extend(batch);
-                Ok(())
-            };
-            let queried = engine.query_positions(
-                &points,
-                datetime,
-                param_names.as_deref(),
-                z.as_deref(),
-                reference_time,
-                &mut emit,
-            );
-            if let Err(e) = queried {
-                // A datetime-list instant without data is skipped: its
-                // partial batch no longer counts against the budget.
-                values = values_before;
-                return Err(e);
+                    collection_response |= matches!(&response, CoverageResponse::Collection(_));
+                    let mut batch = match response {
+                        CoverageResponse::Single(q) => vec![q],
+                        CoverageResponse::Collection(v) => v,
+                    };
+                    // Drop what `limit` excludes before it counts against the budget.
+                    let produced = batch.len();
+                    batch.truncate(limit.saturating_sub(coverages.len()));
+                    if batch.len() < produced {
+                        dropped.store(true, Ordering::Relaxed);
+                    }
+                    for q in &batch {
+                        for range in q.ranges.values() {
+                            values = values.saturating_add(range.values.len());
+                        }
+                    }
+                    if values > POSITION_BUDGET.max {
+                        return Err((POSITION_BUDGET.refuse)());
+                    }
+                    coverages.extend(batch);
+                    Ok(())
+                };
+                engine.query_positions(
+                    &points,
+                    datetime,
+                    param_names.as_deref(),
+                    z.as_deref(),
+                    reference_time,
+                    &mut emit,
+                )?;
+                Ok(if !collection_response && coverages.len() == 1 {
+                    CoverageResponse::Single(coverages.remove(0))
+                } else {
+                    CoverageResponse::Collection(coverages)
+                })
             }
-            Ok(if !collection_response && coverages.len() == 1 {
-                CoverageResponse::Single(coverages.remove(0))
-            } else {
-                CoverageResponse::Collection(coverages)
-            })
         };
-        let result = crate::datetime_list::run(datetime.as_ref(), || budget.expired(), &mut query)
-            .map_err(|e| map_query_error(&e, "Position"))?;
+        let result =
+            crate::datetime_list::run_within(datetime.as_ref(), &budget, POSITION_BUDGET, query)
+                .map_err(|e| map_query_error(&e, "Position"))?;
+        let dropped = dropped.load(Ordering::Relaxed);
         if budget.expired() {
             return Err(query_timeout());
         }
@@ -3312,7 +3462,7 @@ async fn run_position_query(
     })
     .await?;
     Ok(with_format_vary(
-        with_data_cache_control(response, window),
+        with_data_cache_control(response, window, runs),
         format,
     ))
 }
@@ -3375,6 +3525,7 @@ async fn run_area_query(
     request_crs(params.crs.as_deref())?;
 
     let reference_time = resolve_instance(engine, request.instance_id.as_deref())?;
+    let runs = Runs::of(engine, reference_time);
 
     let datetime = request_datetime(params.datetime.as_deref())?;
     let window = datetime.as_ref().map(DatetimeSelector::envelope);
@@ -3389,20 +3540,20 @@ async fn run_area_query(
     // Rendering stays on the query executor: CSV reads the engine's location
     // inventory to name the stations.
     let response = execute_query(false, move |budget| {
-        let result = crate::datetime_list::run(
-            datetime.as_ref(),
-            || budget.expired(),
-            |datetime| {
-                engine.query_area(
-                    &params.coords,
-                    datetime,
-                    param_names.as_deref(),
-                    z.as_deref(),
-                    reference_time,
-                )
-            },
-        )
-        .map_err(|e| map_query_error(&e, "Area"))?;
+        let coords = params.coords;
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_area(
+                &coords,
+                datetime,
+                param_names.as_deref(),
+                z.as_deref(),
+                reference_time,
+            )
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Area"))?;
         render_coverage_response(
             limit_coverages(result, limit),
             None,
@@ -3416,7 +3567,7 @@ async fn run_area_query(
     .await?;
 
     Ok(with_format_vary(
-        with_data_cache_control(response, window),
+        with_data_cache_control(response, window, runs),
         format,
     ))
 }
@@ -3486,6 +3637,7 @@ async fn run_radius_query(
         parse_within_metres(&params.within, &params.within_units).map_err(|e| bad_request(&e))?;
 
     let reference_time = resolve_instance(engine, request.instance_id.as_deref())?;
+    let runs = Runs::of(engine, reference_time);
 
     let datetime = request_datetime(params.datetime.as_deref())?;
     let window = datetime.as_ref().map(DatetimeSelector::envelope);
@@ -3500,21 +3652,21 @@ async fn run_radius_query(
     // Rendering stays on the query executor: GeoJSON reads the engine's
     // location inventory to name the stations.
     let response = execute_query(false, move |budget| {
-        let result = crate::datetime_list::run(
-            datetime.as_ref(),
-            || budget.expired(),
-            |datetime| {
-                engine.query_radius(
-                    &params.coords,
-                    within_m,
-                    datetime,
-                    param_names.as_deref(),
-                    z.as_deref(),
-                    reference_time,
-                )
-            },
-        )
-        .map_err(|e| map_query_error(&e, "Radius"))?;
+        let coords = params.coords;
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_radius(
+                &coords,
+                within_m,
+                datetime,
+                param_names.as_deref(),
+                z.as_deref(),
+                reference_time,
+            )
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Radius"))?;
         let matched = coverage_count(&result);
         render_coverage_response(
             limit_coverages(result, limit),
@@ -3528,7 +3680,7 @@ async fn run_radius_query(
     })
     .await?;
     Ok(with_format_vary(
-        with_data_cache_control(response, window),
+        with_data_cache_control(response, window, runs),
         format,
     ))
 }
@@ -3618,6 +3770,7 @@ async fn run_cube_query(
     }
 
     let reference_time = resolve_instance(engine, request.instance_id.as_deref())?;
+    let runs = Runs::of(engine, reference_time);
 
     // A datetime list runs the cube once per instant; the per-instant
     // `[t, z, y, x]` grids share x, y and z, so the merge joins them along t.
@@ -3641,20 +3794,16 @@ async fn run_cube_query(
     let page = request.geojson(&state, engine, config, "cube");
     let engine = engine.clone();
     let response = execute_query(false, move |budget| {
-        let result = crate::datetime_list::run(
-            datetime.as_ref(),
-            || budget.expired(),
-            |datetime| {
-                engine.query_cube(
-                    &bbox,
-                    datetime,
-                    param_names.as_deref(),
-                    z.as_deref(),
-                    resolution,
-                    reference_time,
-                )
-            },
-        )
+        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
+            engine.query_cube(
+                &bbox,
+                datetime,
+                param_names.as_deref(),
+                z.as_deref(),
+                resolution,
+                reference_time,
+            )
+        })
         .map_err(|e| map_query_error(&e, "Cube"))?;
         render_coverage_response(
             limit_coverages(result, limit),
@@ -3669,7 +3818,7 @@ async fn run_cube_query(
     .await?;
 
     Ok(with_format_vary(
-        with_data_cache_control(response, window),
+        with_data_cache_control(response, window, runs),
         format,
     ))
 }
@@ -3680,6 +3829,39 @@ pub async fn trajectory_query(
     RawQuery(raw_query): RawQuery,
     State(state): State<AppState>,
     headers: HeaderMap,
+) -> Result<Response, HandlerError> {
+    let request = DataRequest {
+        instance_id: None,
+        raw_query,
+        headers,
+    };
+    run_trajectory_query(id, request, params, state).await
+}
+
+/// `GET /collections/{id}/instances/{instanceId}/trajectory` — trajectory
+/// query against a specific forecast model run (#924). The engine samples
+/// that run only: a time or level the run lacks is its answer for the run,
+/// never another run's.
+pub async fn instance_trajectory_query(
+    Path((id, instance_id)): Path<(String, String)>,
+    JsonQuery(params): JsonQuery<TrajectoryQueryParams>,
+    RawQuery(raw_query): RawQuery,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, HandlerError> {
+    let request = DataRequest {
+        instance_id: Some(instance_id),
+        raw_query,
+        headers,
+    };
+    run_trajectory_query(id, request, params, state).await
+}
+
+async fn run_trajectory_query(
+    id: String,
+    request: DataRequest,
+    params: TrajectoryQueryParams,
+    state: AppState,
 ) -> Result<Response, HandlerError> {
     let state = state.load_full();
     let (engine, config) = lookup_collection(&state, &id)?;
@@ -3701,7 +3883,7 @@ pub async fn trajectory_query(
         engine,
         "trajectory",
         params.f.as_deref(),
-        &headers,
+        &request.headers,
         "trajectory queries",
     )?;
     let format = negotiated.format;
@@ -3747,117 +3929,109 @@ pub async fn trajectory_query(
         }
     }
 
-    // A cross-section engine drives its remote reads through an explicit
-    // runtime handle and needs a blocking thread; along-path sampling runs
+    // After the request's own checks, so an instance route rejects a
+    // malformed request as the collection's route does.
+    let reference_time = resolve_instance(engine, request.instance_id.as_deref())?;
+    let runs = Runs::of(engine, reference_time);
+
+    // A cross-section engine drives its remote reads with `handle.block_on`
+    // on the runtime it finds, which needs a thread outside the runtime's
+    // workers: the blocking pool here. A `datetime` list's instants run as
+    // field jobs instead, on query-runtime workers inside `block_in_place`
+    // (#1522), where `handle.block_on` is valid too. Along-path sampling runs
     // on the query runtime's workers like position and area.
     let blocking = shape == TrajectoryShape::CrossSection;
     // The CoverageJSON and the HTML page (#971) are written on the query
     // worker under the response budget, as every query's are.
-    let page = (format == EdrFormat::Html).then(|| {
-        DataRequest {
-            instance_id: None,
-            raw_query,
-            headers,
-        }
-        .geojson(&state, engine, config, "trajectory")
-    });
+    let page =
+        (format == EdrFormat::Html).then(|| request.geojson(&state, engine, config, "trajectory"));
     let engine = engine.clone();
     let coords = params.coords.clone();
-    // What the executor hands back: a written body, or the result the plot
-    // is drawn from.
-    enum Rendered {
-        Body(Response),
-        Plot(CoverageResponse),
-    }
-    let rendered = execute_query(blocking, move |budget| {
+    let (width, height) = (params.width, params.height);
+    let response = execute_query(blocking, move |budget| {
         // A `datetime` list runs one query per instant and merges them
         // (one coverage per instant for an along-path 2-D or Z path; an M
         // path never gets here with a `datetime`).
-        let result = crate::datetime_list::run(
-            datetime.as_ref(),
-            || budget.expired(),
-            |datetime| {
-                engine.query_trajectory(
-                    &coords,
-                    datetime,
-                    param_names.as_deref(),
-                    z.as_deref(),
-                    None,
-                )
-            },
-        )
+        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
+            engine.query_trajectory(
+                &coords,
+                datetime,
+                param_names.as_deref(),
+                z.as_deref(),
+                reference_time,
+            )
+        })
         .map_err(|e| map_query_error(&e, "Trajectory"))?;
         let result = limit_coverages(result, limit);
-        Ok(match (format, page) {
+        // Every body, the cross-section PNG included, is written here on
+        // the executor, within the query's slot and deadline, never on the
+        // request runtime after the `.await` (#1498).
+        match (format, page) {
             (EdrFormat::CoverageJson, _) => {
-                Rendered::Body(coverage_json_response(&result, "Trajectory", &|| {
-                    budget.expired()
-                })?)
+                coverage_json_response(&result, "Trajectory", &|| budget.expired())
             }
-            (EdrFormat::Html, Some(page)) => Rendered::Body(
-                crate::html::coverage_page(&result, &page.html_page(&result), None)
-                    .map(crate::html::response)
-                    .map_err(|failure| response_budget_error(Some(failure), || ()))?,
-            ),
-            _ => Rendered::Plot(result),
-        })
+            (EdrFormat::Html, Some(page)) => {
+                crate::html::coverage_page(&result, &page.html_page(&result), None, &|| {
+                    budget.expired()
+                })
+                .map(|page| data_response(crate::html::CONTENT_TYPE, page))
+                .map_err(|failure| response_budget_error(Some(failure), || ()))
+            }
+            (EdrFormat::Png, _) => render_section_png(&result, &state.styles, &id, width, height),
+            // `query_formats` never offers GeoJSON or CSV for a trajectory,
+            // and the HTML page is built whenever HTML was negotiated.
+            (format, _) => {
+                tracing::error!(
+                    "EDR trajectory: {} negotiated but not rendered",
+                    format.name()
+                );
+                Err(server_error())
+            }
+        }
     })
     .await?;
-    let result = match rendered {
-        Rendered::Body(body) => {
-            return Ok(with_format_vary(
-                with_data_cache_control(body, window),
-                negotiated,
-            ))
-        }
-        Rendered::Plot(result) => result,
-    };
+    Ok(with_format_vary(
+        with_data_cache_control(response, window, runs),
+        negotiated,
+    ))
+}
 
-    let response = match format {
-        // Written on the executor above; `query_formats` never offers
-        // GeoJSON or CSV for a trajectory.
-        EdrFormat::CoverageJson | EdrFormat::Html | EdrFormat::GeoJson | EdrFormat::Csv => {
-            tracing::error!(
-                "EDR trajectory: {} negotiated but not rendered",
-                format.name()
-            );
-            return Err(server_error());
-        }
-        EdrFormat::Png => {
-            // Render the cross-section as colour-mapped heatmaps, each
-            // parameter with its own style: its `{collection}/{parameter}`
-            // layer's default, the one WMS, Maps and Tiles draw it with,
-            // else the collection's (#1159), or a data-scaled viridis
-            // fallback when the collection has none.
-            // A failure here is an internal inconsistency (the engine
-            // already returned a Section for this trajectory query), not
-            // a client mistake — log it and return a generic 500 rather
-            // than leaking the internal message in a 400.
-            let heatmaps =
-                section_response_to_heatmaps(&result, &state.styles, &id).map_err(|e| {
-                    tracing::error!("Trajectory PNG section conversion error: {e}");
-                    server_error()
-                })?;
-            // One panel per parameter: the default height grows with them,
-            // and a height they cannot fit is a 400 naming `parameter-name`.
-            let (w, h) = section_plot_dimensions(params.width, params.height, heatmaps.len())
-                .map_err(|e| bad_request(&e))?;
-            let png = render_heatmap(&heatmaps, w, h).map_err(|e| {
-                tracing::error!("Trajectory PNG render error: {e}");
-                server_error()
-            })?;
-            with_data_cache_control(
-                ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
-                window,
-            )
-        }
-    };
-    Ok(with_format_vary(response, negotiated))
+/// Draw a radar cross-section as a PNG: one colour-mapped heatmap panel
+/// per parameter, each with its own style: its `{collection}/{parameter}`
+/// layer's default, the one WMS, Maps and Tiles draw it with, else the
+/// collection's (#1159), or a data-scaled viridis fallback when the
+/// collection has none. Called on the query executor, after the query
+/// (#1498). Like the other plots it is not admitted by the response budget.
+fn render_section_png(
+    result: &CoverageResponse,
+    styles: &HashMap<String, HashMap<String, ds_render::StyleInfo>>,
+    collection_id: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<Response, HandlerError> {
+    // A failure here is an internal inconsistency (the engine already
+    // returned a Section for this trajectory query), not a client mistake:
+    // log it and return a generic 500 rather than leaking the internal
+    // message in a 400.
+    let heatmaps = section_response_to_heatmaps(result, styles, collection_id).map_err(|e| {
+        tracing::error!("Trajectory PNG section conversion error: {e}");
+        server_error()
+    })?;
+    // One panel per parameter: the default height grows with them, and a
+    // height they cannot fit is a 400 naming `parameter-name`.
+    let (w, h) =
+        section_plot_dimensions(width, height, heatmaps.len()).map_err(|e| bad_request(&e))?;
+    let png = render_heatmap(&heatmaps, w, h).map_err(|e| {
+        tracing::error!("Trajectory PNG render error: {e}");
+        server_error()
+    })?;
+    Ok(data_response("image/png", png))
 }
 
 /// The data queries with an `/instances/{instanceId}/…` route, so the only
-/// ones an instance document advertises.
-const INSTANCE_QUERY_TYPES: [&str; 4] = ["position", "area", "radius", "cube"];
+/// ones an instance document advertises. Not `locations`: no engine with
+/// model runs has named locations (#924).
+const INSTANCE_QUERY_TYPES: [&str; 5] = ["position", "area", "radius", "cube", "trajectory"];
 
 /// An EDR `extent.temporal` object: the interval, the Gregorian TRS and,
 /// when known, the individual timesteps.
@@ -4014,12 +4188,12 @@ struct CollectionMetadata<'a> {
     discovery: &'a Discovery,
     base_url: &'a str,
     items: bool,
-    /// `get_parameter_descriptions`, sorted by name: serde_json's
+    /// The engine's `get_parameter_descriptions` snapshot, shared, never
+    /// copied (#1500). It iterates in name order: serde_json's
     /// workspace-enabled `preserve_order` makes insertion order the wire
-    /// order, and the engine builds a fresh HashMap per call — unsorted,
-    /// byte-identical requests would serialize differently and the
-    /// content-derived ETag would never revalidate (#499).
-    parameters: Vec<(String, ds_core::model::ParameterDescription)>,
+    /// order, so byte-identical requests serialize identically and the
+    /// content-derived ETag revalidates (#499).
+    parameters: std::sync::Arc<ds_core::model::ParameterDescriptions>,
     /// A CRS84-domain extent: engine bounds can be grid cell edges past the
     /// domain, or an empty-accumulator sentinel.
     spatial: Option<[f64; 4]>,
@@ -4042,8 +4216,7 @@ impl<'a> CollectionMetadata<'a> {
         base_url: &'a str,
         items: bool,
     ) -> Self {
-        let mut parameters: Vec<_> = engine.get_parameter_descriptions().into_iter().collect();
-        parameters.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let parameters = engine.get_parameter_descriptions();
         Self {
             engine,
             config,
@@ -4352,6 +4525,41 @@ mod tests {
         assert_eq!(description("cube", true), description("cube", false));
     }
 
+    /// #1500: which answers a run can still change. The newest run's,
+    /// and a no-instance window reaching its reference time (or open);
+    /// never an older run's, a window ending before the newest run, or a
+    /// collection without runs.
+    #[test]
+    fn only_answers_a_run_can_still_change_are_never_settled() {
+        let at = |h: u32| {
+            chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+        let runs = |named| Runs {
+            newest: Some(at(6)),
+            named,
+        };
+        // No instance: the newest run covering the window answers.
+        assert!(!runs(None).may_still_change(Some(at(5))));
+        assert!(runs(None).may_still_change(Some(at(6))));
+        assert!(runs(None).may_still_change(Some(at(9))));
+        assert!(runs(None).may_still_change(None));
+        // The newest run is still filling in; an older one keeps the window.
+        assert!(runs(Some(at(6))).may_still_change(Some(at(1))));
+        assert!(!runs(Some(at(0))).may_still_change(Some(at(9))));
+        assert!(!runs(Some(at(0))).may_still_change(None));
+        // No runs: the window's policy alone.
+        let none = Runs {
+            newest: None,
+            named: None,
+        };
+        assert!(!none.may_still_change(Some(at(9))));
+        assert!(!none.may_still_change(None));
+    }
+
     /// A log sink a `fmt` subscriber writes its lines to.
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
@@ -4367,11 +4575,29 @@ mod tests {
         }
     }
 
-    /// A data source that kept refusing the read (#1355) is logged at WARN,
-    /// not ERROR: the line holds the whole error, the upstream and its
-    /// status included, which the 503's body does not.
-    #[test]
-    fn an_unavailable_source_is_logged_at_warn_with_the_upstream_status() {
+    /// Installs a global subscriber that enables nothing, once.
+    ///
+    /// tracing decides whether an event is wanted once per callsite, when a
+    /// thread first reaches it. While the process has one subscriber it asks
+    /// only that thread's default, so a test with none reaching a callsite first
+    /// during a capture on another thread turns the callsite off for the
+    /// capture. With two it asks them all. This subscriber is that second one
+    /// for good (as `ds-storage`'s `JsonLog`, #1414).
+    fn install_second_subscriber() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                    .finish(),
+            )
+            .expect("nothing else sets a global subscriber in these tests");
+        });
+    }
+
+    /// The result of `run`, and what it logs, at any level.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        install_second_subscriber();
         let lines = Lines::default();
         let sink = lines.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -4379,18 +4605,39 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || sink.clone())
             .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    /// A callsite another thread, with no subscriber, reaches first during a
+    /// capture is still captured.
+    #[test]
+    fn a_callsite_another_thread_reaches_first_is_captured() {
+        fn log() {
+            tracing::warn!("reached");
+        }
+        let ((), logged) = logged(|| {
+            std::thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+    }
+
+    /// A data source that kept refusing the read (#1355) is logged at WARN,
+    /// not ERROR: the line holds the whole error, the upstream and its
+    /// status included, which the 503's body does not.
+    #[test]
+    fn an_unavailable_source_is_logged_at_warn_with_the_upstream_status() {
         let error = DataServerError::Unavailable(
             "Failed to fetch GRIB message 10u/sfc: Error performing GET \
              https://bucket.example/10u.grib2 - Server returned non-2xx status code: \
              503 Service Unavailable: SlowDown"
                 .into(),
         );
-        let response = tracing::subscriber::with_default(subscriber, || {
-            map_query_error(&error, "Area").into_response()
-        });
+        let (response, logged) = logged(|| map_query_error(&error, "Area").into_response());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "10");
-        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert_eq!(logged.lines().count(), 1, "{logged}");
         assert!(logged.contains(" WARN "), "{logged}");
         assert!(

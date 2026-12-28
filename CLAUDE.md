@@ -5,7 +5,7 @@ OGC API - Maps, OGC API - Tiles, OGC WMS 1.3.0, and OGC 3D Tiles servers for
 weather data (radar, NWP models, observations, alerts).
 
 Crates: `ds-core` (traits + types + shared utilities, directory `crates/core`),
-`ds-storage` (S3/HTTP/local object store, directory `crates/storage`; its
+`ds-storage` (S3/Azure Blob/HTTP/local object store, directory `crates/storage`; its
 `discovery` module is the one home for time windows, strftime prefix
 expansion, the filename → timestamp (and `{lead}`) matcher, the catalog scan
 with bounded concurrent prefix LISTs (#816/#817), listing-free template
@@ -16,7 +16,16 @@ per-host request limits for files read in place; every remote operation
 runs in a `storage{collection, store, path}` span, and an engine names its
 collection with `DataStore::for_collection(id)` where it builds the store,
 #1233; its `throttle` module is the one home for HTTP host back-off on
-429: `Retry-After` and the adaptive host limit, #1235; THREDDS catalog
+429: `Retry-After` and the adaptive host limit, #1235, and for an S3
+bucket's on `503 SlowDown` (`bucket.rs`, one throttle and limit per
+bucket for every store on it; `DataStore::back_off` tells an engine its
+source is backing off, #1530); `azure.rs` is the one home for Azure Blob
+containers read with a SAS token, fetched, renewed and shared per container,
+which back off as an S3 bucket does, #1560: never log or format a token;
+`fallback.rs` makes one store of a primary and a fallback source
+(`DataStore::with_fallback`, #1560): failover belongs there, never in an
+engine;
+THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with
 `DataStore::get_documents`, never a second client: object_store's GET fails
@@ -28,10 +37,12 @@ query runtime EDR and WMS GetFeatureInfo share; API-facing infrastructure,
 plus `budget::ByteBudget`, the fail-fast byte budget each engine's source-read
 admission is an instance of — never another copy, #1067 — and
 `field_jobs::run_field_jobs`, the bounded field-read scheduler of an EDR
-query that GRIB and NetCDF share),
+query that GRIB and NetCDF share, and GeoTIFF and ODIM composites for their
+frames, #1495),
 `ds-poll` (shared poll-loop lifecycle: the `Shutdown` handle + `PollTicker`
 every engine's background poll loop uses — never hand-roll a
-`tokio::select!` shutdown signal, #481),
+`tokio::select!` shutdown signal, #481 — and `supervise`, which runs a
+`PollLoop` and starts it again after a panic; never spawn one bare),
 `ds-wis2` (WMO WIS2 consumer client: Global Broker MQTT subscription,
 notification parsing, dedup, payload download — shared by every engine
 with a `[….wis2]` source; see `crates/ds-wis2/CLAUDE.md`),
@@ -129,8 +140,12 @@ Violating these has caused production incidents. Never break them.
    vector geometry.
 6. **Engine poll/scan loops run on the dedicated background runtime**
    (`poll_runtime()` in `server/src/main.rs`), never on the request-serving
-   runtime (#221). Use explicit-runtime `ds-storage` APIs for blocking-pool
-   work (see rule 7).
+   runtime (#221), spawned by `poll_loops::spawn` in the server, which
+   restarts a loop that panicked on the same engine. So a poll must stand
+   being cut short anywhere: recover a poisoned lock
+   (`unwrap_or_else(|e| e.into_inner())`, never `unwrap()`), and record work
+   as done only once it is published, or undo it on unwind. Use
+   explicit-runtime `ds-storage` APIs for blocking-pool work (see rule 7).
 7. **`ds-storage` (`DataStore`) is a sync bridge over async object_store**
    (`block_in_place(|| handle.block_on(..))`). Keep its runtime context
    explicit:
@@ -182,7 +197,11 @@ Violating these has caused production incidents. Never break them.
      120 s), so object_store's own retry of a stalled 30 s attempt can run.
      Anything a request can wait on, a single-flight cache fill included,
      keeps `FetchBudget::Request` (30 s or the render deadline). See
-     `crates/storage/README.md` (#1011). A new budgeted call gets a test over
+     `crates/storage/README.md` (#1011). The budget is not who waits: work
+     no request waits on (polls, scans, ingest, pre-warms) reads through
+     `DataStore::for_background()`, which holds at most half a limited
+     host's or a bucket's permits; a read a request waits on never does,
+     whatever its budget (engine-netcdf's detached fills, #1530). A new budgeted call gets a test over
      `ds_storage::test_util::{StalledBody, run_stalled}` (feature `test-util`,
      dev-dependencies only) that fails when its budget is swapped (#1055).
    - Never wait on a runtime worker for work that needs that runtime: a
@@ -280,6 +299,12 @@ declaration and licence files.
   crate's declared licence covers only its Rust code. blosc-src ships no
   licence files, so `third-party/c-blosc.txt` holds C-Blosc's, copied from
   the release blosc-src bundles; the script fails when that release changes.
+- `third-party/libaec-sys` is crates.io's libaec-sys kept in the repository
+  to build libaec 1.1.8, put in its place by the root `[patch.crates-io]`;
+  not a workspace member, it keeps its own licence. A path crate has no
+  `source`, so cargo-about's lists and `bundled_licences` leave it out: the
+  script's section 4 names its licences and libaec's, as for ds-bufr. Its
+  README holds the provenance and the update steps.
 
 ### CodeQL scanning
 
@@ -404,7 +429,10 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
   it, or the fills after it push it out of the cold ring (#1340).
   The memory plan sizes a cache by its class (`ds_cache::plan::grant::class`,
   #1312: demand, working set, traffic-driven with a weight, else fixed):
-  a new cache gets one there.
+  a new cache gets one there. Each grant carries its rule's floor and
+  ceiling (`floor_bytes`, `ceiling_bytes`, #1314: 8 × today for a traffic
+  cache, `WORKING_SET_MAX`, demand + 15 %, never past a range; its grant
+  for a cache no rule sizes), which bound what elastic memory moves.
   Every cache and admission budget is entered in the memory plan,
   `ds_cache::plan` (#1306), under its `/metrics` family as id
   (`metatile_cache`, `geotiff_decode`), a scope and its size source. A
@@ -448,15 +476,44 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
   own engine registered after it, never a replaced engine's;
   `cache_plan::snapshot` covers the rest. A disabled cache (0) is never
   short. Never hand-roll a per-engine "cache too small" WARN.
+  The least elastic memory leaves a cache is its keep floor (#1314): an
+  engine publishes it like a demand, a `CacheDemand::keep` through a
+  slot of its own (`DemandSlot::keep`, beside its demand slot; it never
+  shadows it), with `.when_quiet(bytes)` for the smaller floor once the
+  cache has gone `QUIET_FOR` (a day) without a lookup, which
+  `Row::quiet_for` counts from the registry's samples. The plan's sizes,
+  suggestions and shortfalls ignore keeps; `governor::keep_of` adds the
+  fixed one (64 MiB: meta-tile, rendered, vector-tile) and a demand
+  cache's demand or a published floor. A new engine cache filled ahead
+  of reads or holding a first view's data publishes one: weigh it with
+  the cache's own weight function (`ByteBoundedCache::weight_where` for
+  what it holds), and test it against the fixture's cache.
   Every cache counts churn (#1308, `ds_cache::Churn`) in its `quick_cache`
   `Lifecycle`: evictions by ring, admitted and evicted bytes, refusals
   (heavier than a shard's hot target, not evictions) and bypasses. The hooks
   only move entries into the request state; counting happens after the shard
   lock is released, so never weigh, hash or lock under it. `with_ghosts()`
-  adds an opt-in ring of evicted key hashes (2 × capacity, 16 stripes, about
-  10–20 ns per miss) for ghost hits at 0.5, 1 and 2 × capacity; count such a
-  cache's misses with `record_miss_for(key)`. `prewarmed()` marks a cache
-  filled ahead of its reads.
+  adds a ring of evicted key hashes (2 × capacity, 16 stripes, about
+  10–20 ns per miss) for ghost hits at 0.5, 1 and 2 × capacity: every cache
+  the memory plan sizes keeps one (#1314). Count its misses with the key,
+  `record_miss_for(key)` or `record_claimed_miss(&claim)`, never the keyless
+  `record_miss()` unless the key is resident (a GRIB point-index extension:
+  a ghost lookup of a resident key would count a ghost hit for a key a
+  larger cache would not have kept any longer). `prewarmed()` marks a cache filled ahead of its reads.
+  **Time your fills** (#1314): `Churn::fills`/`fill_nanos` are the cache's
+  miss cost, which #1314 multiplies by ghost hits. The `get_or_insert_with*`
+  fills and claims (`CacheFillGuard`, timed from the claim; `restart()` it
+  after an admission wait, `insert_batched` for one GET of several claims)
+  time themselves. A cache filled by `get` then `insert` takes a
+  `fill_timer()` at the miss and `finish()`es it after the insert
+  (`finish_many(n)` when one computation filled n entries); a failed fill
+  drops it and counts nothing. A fill counts at its full cost, a
+  pre-warm's included: one that fetches before it claims takes the timer
+  before the fetch and inserts with `insert_untimed`; one that times
+  itself (a batch read, a download shared by several) calls
+  `record_fills(n, elapsed)`. A ring's heap is `Churn::ghost_ring_bytes`
+  (about 35 to 70 B an eviction, 50 MiB at the cap), which the plan counts
+  with the stores (`cache_ghost_ring_bytes`).
   Every cache resizes in place (`set_capacity`, #1311), keeping what fits,
   and returns the capacity it applied. A shrink goes in steps of at most a
   tenth of the capacity. quick_cache calls `end_request` under the shard
@@ -529,15 +586,24 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
 7. Obey the Performance & Concurrency rules — especially: spawn the poll loop
    on the background runtime, and never project per output pixel.
    **A `MapEngine` returns `Err` for a deadline or a failed read** —
-   `DeadlineExceeded`, or `ResourceExhausted` (503) for a storage failure
-   that outlived its retries, with the detail logged — never an `Ok` tile
+   `DeadlineExceeded`, or for a storage failure that outlived its retries
+   `Unavailable` (503 `SourceUnavailable`, `Retry-After: 10`) when the
+   store's last answer was a 429, 502, 503 or 504, kept through
+   `with_storage_context`, else `ResourceExhausted` (503 `ServerBusy`),
+   with the detail logged (#1523) — never an `Ok` tile
    with nodata in its place: the rendered and meta-tile caches keep every
    `Ok` tile with no TTL, so a gap from a short outage would outlive it
    (#993, #1051). Only a tile or field the source itself declares empty
    (a COG tile with `byte_count == 0`) or bytes that do not decode are
-   nodata. A missing object is engine-specific: engine-odim draws a typed
-   `NotFound` as nodata (#993/#996), GeoTIFF answers 503 until the next scan
-   drops the entry.
+   nodata. A missing object is engine-specific: an ODIM PVOL draws a typed
+   `NotFound` as nodata (#993/#996), an ODIM composite answers 503 until the
+   next scan drops the entry (#1506). GeoTIFF draws a gone remote object's
+   tiles as nodata (EDR: nulls) and drops its entry at once, so the time
+   snaps past it; a forbidden object or a fetch out of retries is
+   `ResourceExhausted` (503); a local file deleted after the scan serves
+   the bytes catalogued, through the handle the scan opened, until the
+   next scan (#1074), and a read past the end of one shortened in place
+   is `ResourceExhausted` until the next scan reads it again.
    **If the engine snaps a requested time to an available timestep**
    (latest-not-after, nearest, …) instead of exact-matching, it MUST
    override `MapEngine::resolve_time` with the SAME selection logic
@@ -592,8 +658,10 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `resolve_parameters_reference_time`, the run several parameters render
    together from (`DerivedWind`'s u and v; GRIB, #1026). And override
    `MapEngine::run_times` with each run's own valid times, an `Arc` from
-   the snapshot: a Maps map or map tile naming a run selects its time on
-   them, and `RasterInfo.times` is not one run's (#337).
+   the snapshot: a Maps map, a map tile or a WMS layer naming a run
+   selects its time on them, and `RasterInfo.times` is not one run's
+   (#337). A parameter a run lacks has an empty axis there, so a request
+   naming the run is no data, with a time or without (#1451).
    **If the engine's content for a fixed `(time, reference_time)` can be
    revised in place** (a push-fed alert set: a warning published later is
    active at instants already rendered), it MUST override
@@ -616,13 +684,25 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `resolve_reference_time` name only the step drawn, so the engine MUST
    move `content_version` when the other step changes under the same
    (time, run), such as a lead filled in inside a run.
-   **If the engine's map layers have levels** (`RasterInfo.vertical`) and
-   it draws another level than the requested `z`, or than the first
-   advertised level without one, it MUST override
-   `MapEngine::resolve_elevation` with the SAME selection
-   `get_raster_tile` uses (GRIB: the run's own first level; ODIM PVOL: the
-   nearest sweep carrying the quantity). WMS GetFeatureInfo passes that
-   level to the position query as `z` (#1064).
+   **If the engine's map layers have levels** (`RasterInfo.vertical`), a
+   map passed a `z` between them draws the nearest level it can draw
+   (WMS declares `nearestValue="1"`), selected through
+   `ds_core::vertical::nearest`, whose tie rule (midway: the level nearer
+   the ground) every engine shares (#1477). If it draws another level than
+   the requested `z`, or than the first advertised level without one, it
+   MUST override `MapEngine::resolve_elevation` with the SAME selection
+   `get_raster_tile` uses (NetCDF: the nearest level; GRIB: the nearest,
+   else first, of the parameter's own levels in the selected run; ODIM
+   PVOL: the nearest sweep carrying the quantity), `None` where it has no
+   level to draw. WMS, Maps and Tiles all resolve every layer's level
+   through it after the run and time (Maps and Tiles in
+   `api_common::subset::resolve_frame`), render at that level and key the
+   no-TTL caches on it (#1477, the level twin of #507); a `None` for a WMS
+   `ELEVATION` is `InvalidDimensionValue`. A derived parameter's inputs
+   are all drawn at its first input's level (`ds_core::derive`). A per-frame
+   `content_version_for` selects the level with the same helper. WMS
+   GetFeatureInfo passes that level to the position query as `z` (#1064).
+   EDR `z` stays exact.
    **If a map layer is an overlay** whose values the engine's EDR position
    query does not answer (ODIM `CELLS`), override
    `MapEngine::layer_shows_values` (O(1)) to return `false` for it.
@@ -794,6 +874,8 @@ they were found. Critical Rules 5–7, 9 and 10 above are part of this set.
   longitude meets at the pole, so plain `build_2d` interpolates straight
   through both in any Arctic view (#323; engine-grib does this, and
   `SourceGrid` does it for engine-netcdf and engine-querydata, #1188).
+  Near a pole such a grid splits only the cells within a quarter of the
+  image of it, down to a pixel, instead of refining the whole grid (#1195).
 - **A new gridded engine renders through `ds_core::resample::SourceGrid`**
   (#1067), not a sampler of its own: decode the field to a row-major
   `&[f32]`, north row first, on its `GeoTransform`, and call `render_f32`
@@ -846,14 +928,18 @@ one never implies the other.
 | `ds_executor::budget::RENDER_MEMORY` | output px × 32 B, every WMS/Maps/Tiles cache miss; an RGB composite adds 16 B per band plane past the first (`acquire_raster_planes`); a WMS GetMap of several layers adds 4 B for the image below, once (`acquire_layered_raster`) | `[memory.caches] render_budget`, 1024 MiB ⇒ 33 554 432 px; unset in `[memory] mode = "auto"`, the plan's 10 % of the total, 128 MiB–4 GiB (128 MiB ⇒ 4 194 304 px) | 503 "Server busy, try again later" + `Retry-After: 1`: after queueing to the deadline, or at once if larger than the whole budget |
 | engine-period `max_pixels` (`geometry::MAX_CELLS` cap) | cells of a period collection's working grid, 6 B each per window | 40 M default (a 4963 × 7316 composite stays native, 218 MB per window), 64 M cap | never at serve time: past it the source grid is halved along the longer axis at load; outside 65 536..=64 M a load error |
 | `engine_geotiff::reader::MAX_MAP_PIXELS` | native source px of one full-resolution map read | 64 M | Maps/Tiles 400 "Invalid parameter: Map render source area N pixels exceeds maximum 64000000."; WMS red error tile, HTTP 200 `x-cache: ERROR` |
+| `engine_grib::catalog::MAX_MESSAGE_LEN` | bytes of one GRIB2 message as an index, a catalog snapshot or a HEAD states them, before any GET (#1613) | 1 GiB (the largest seen is 3.8 MB) | never at serve time for an indexed length: the entry (ECMWF JSON) or the file (wgrib2) is left out with a WARN. A wgrib2 index's last record: a `Storage` error, as a failed read |
+| `engine_grib::MAX_INDEX_BYTES` | bytes of one GRIB index file a scan reads, eight at once | 16 MiB (the largest seen is 2.1 MB) | never at serve time: the file is skipped with a WARN until it is listed changed |
+| `engine_grib::reader::MAX_GRID_NODES` | nodes of one GRIB2 message's grid (Section 3), before anything is decoded | 64 M (a global 0.1° grid has 6.5 M) | never for a request, which cannot change it: the message is undecodable data, an `Engine` error as for an unsupported grid (WMS red tile, 500 elsewhere, a null EDR position field) |
 | `engine_geotiff::decode_budget::BUDGET` (a `ByteBudget`) | bytes per source tile fetched or decoded | `[memory.caches] geotiff_decode`, 1024 MiB | 503 in every API |
 | engine-zarr `read_budget::BUDGET` (over a `ByteBudget`) | bytes of native reads + conversion buffers | `[memory.caches] zarr_read`, 1024 MiB | 503 |
 | engine-netcdf `decode_budget::BUDGET` (a `ByteBudget`) | bytes of one field read in progress: 3 × decoded + 3 × compressed, the decoded chunk bounding the compressed one (~24 MB per MEPS field); cache waiters and hits reserve nothing; a remote fill detached from its request and a poll's prewarm reserve it too | `[memory.caches] netcdf_read`, 1024 MiB | 503 |
-| engine-odim `read_budget::BUDGET` (a `ByteBudget`) | bytes a PVOL EDR walk (`walk_volumes`, GetFeatureInfo's position query included) holds per volume, reserved before its file is read: the bytes fetched (a read ahead's whole file, else the moments' byte ranges or the whole file) until decoded, and the moments decoded at 4 B/sample until the walk moves on; resident moments cost nothing; at most four volumes per walk; map, 3D Tiles and cell reads not counted | `[memory.caches] pvol_read`, 1024 MiB: an all-quantity profile of a 41 MB FMI volume reserves ~196 MB, ~750 MB for a walk reading three ahead | 503 in EDR and GetFeatureInfo; a read ahead with no room is not started, not rejected |
+| engine-odim `read_budget::BUDGET` (a `ByteBudget`) | bytes a PVOL EDR walk (`walk_volumes`, GetFeatureInfo's position query included) holds per volume, reserved before its file is read: the bytes fetched (a read ahead's whole file, else the moments' byte ranges or the whole file) until decoded, and the moments decoded at 4 B/sample until the walk moves on; resident moments cost nothing; at most four volumes per walk. Also each COMP EDR composite read beside a query's first, its file and 1.25 × its decoded grid until cached, in the background half (#1495); map, 3D Tiles and cell reads not counted | `[memory.caches] pvol_read`, 1024 MiB: an all-quantity profile of a 41 MB FMI volume reserves ~196 MB, ~750 MB for a walk reading three ahead | 503 in EDR and GetFeatureInfo; a read ahead with no room is not started, not rejected; a COMP read with no room waits for the query's unbudgeted read, never refused |
 | engine-netcdf `edr::QUERY_BYTES` | decoded bytes of the reads one EDR query plans (`edr::Job::bytes`), from the file metadata: a whole field `FieldRead::decoded_bytes` (4.06 MB for MEPS), an OPeNDAP window its cells × the stored levels of its hyperslab × 4 B; only fields read count (a trajectory each (step, level) its plan reads, a cube the levels its z positions take, a per-step amount's steps before) | `MC_NETCDF_EDR_QUERY_MB`, 544 MiB: read whole, one parameter over one MEPS run (67 leads) as the client sees it, including a derived wind speed, which reads both components (134 fields); not three variables over a run, nor one over a run at all 13 MEPS pressure levels (871 fields). OPeNDAP windows hardly count | 400 "Query too large: Query would decode N fields …", before any read |
 | engine-netcdf `edr::QUERY_FIELD_READS` | reads one EDR query plans, any access: a field of one level is one read, an OPeNDAP request one, holding the windows of a step's variables, each over every level asked, up to `edr::MAX_REQUEST_PLANES` (16) planes | `MC_NETCDF_EDR_QUERY_READS`, 200: through OPeNDAP a six-variable surface meteogram over a MEPS run is 67, one variable at all 13 levels 67, a derived wind speed at all 13 134, three variables at all 13 201 (refused); ≤ 0.55 s per request of ≤ 16 planes (0.25 s + 0.016 s per plane, measured), four at once, ~27 s inside the 30 s deadline. Read whole, `QUERY_BYTES` binds first (140 MEPS fields) | 400 "Query too large: Query would make N field reads …", before any read |
 | `ds_core::feature::MAX_AREA_VALUES` | EDR area output values per response (timesteps × cells × parameters) | 1 M | engines on `QueryPolygon::fit_grid` (ODIM, QueryData, Satellite, Zarr, NetCDF, station grids): coarsened evenly to fit, the domain's `meteocore:resolution` member saying so; 400 "Query too large: …" only when one cell cannot fit. GRIB, GeoTIFF: 400 |
-| api-edr `response_budget` (a `ByteBudget`) | bytes of every EDR response body in memory, each buffer charged before it is allocated and until the body is delivered or dropped: CoverageJSON (serialised straight into it), EDR GeoJSON, CSV (its counted size), an HTML data page (its estimate, before it renders) and `/locations`; not PNG plots, `items`, metadata, the engine result or the HTML page's `Value` document | `[memory.caches] edr_response`, 512 MiB; `/locations` also `MC_EDR_LOCATIONS_MAX_BYTES`, 16 MiB per body | 503 `ServerBusy` + `Retry-After: 1` at once; a `/locations` body over its cap 503 `ResponseLimit` |
+| `ds_core::feature::MAX_AREA_POINT_COVERAGES` | EDR area or radius coverages per response where each item is a coverage of its own, which the value budgets do not bound: a `Point` per event (PostGIS events), a `PointSeries` per station the polygon matches, data or not (PostGIS stations, BUFR; #1501) | 100 000: a lightning client's whole-box windows; about five 1 M-value grid answers as CoverageJSON | engine-postgis: the events statement's `LIMIT` is one past it; a window holding more is 400 "Query too large: response would exceed the 100000-event budget …", read no further. Stations: both PostGIS prefilters (SQL `LIMIT`, in-memory `.take`) and BUFR's polygon count stop one past it; more is 400 "Query too large: area query matched more than 100000 stations …" (`check_area_station_count`), before any observation is read |
+| api-edr `response_budget` (a `ByteBudget`) | bytes of every EDR response body in memory, each buffer charged before it is allocated and until the body is delivered or dropped: CoverageJSON (serialised straight into it), EDR GeoJSON, CSV (its counted size), an HTML data page (its CoverageJSON and parsed document at `response::DocumentBound`, counted from a first pass, and its page estimated from the result, all before anything is built) and `/locations`; not PNG plots, `items`, metadata or the engine result | `[memory.caches] edr_response`, 512 MiB; `/locations` also `MC_EDR_LOCATIONS_MAX_BYTES`, 16 MiB per body | 503 `ServerBusy` + `Retry-After: 1` at once; a `/locations` body over its cap 503 `ResponseLimit`; an HTML page over the whole budget a 400 naming `f=CoverageJSON`, before anything is built and not counted in `edr_response_rejected_total` |
 | `engine_geotiff::STAC_REQUEST_MAX_COLD_ITEMS` | STAC items whose header one EDR query reads (items in its window with no metadata yet; without `datetime`, in the whole catalog) | 400 (a closed day of 5-minute frames is 289) | 400 "Query too large: …", counted from the STAC response before it is installed or anything loads (#889) |
 | EDR `f=png` plot, WMS `GetLegendGraphic` | output px | 160–2000 × 120–2000 / ≤ 512 × 1024 | never: clamped silently |
 
@@ -1016,23 +1102,28 @@ one never implies the other.
   - `build_instances(&runs, |rt, run| valid_times)`.
   - Engine contract: store runs in `BTreeMap<DateTime<Utc>, _>` keyed by
     reference time; implement `EdrEngine::get_instances()` (default empty =
-    non-forecast), with `has_instances`, `find_instance` and
-    `instance_reference_times` (the map's keys, #1006) from the same
-    snapshot; honour the trailing `reference_time` parameter on query
+    non-forecast), with `has_instances`, `find_instance`,
+    `instance_reference_times` (the map's keys, #1006) and
+    `latest_reference_time` (its last key, O(1): every data query's
+    `Cache-Control` reads it, #1500) from the same snapshot, forwarded by
+    every wrapper; honour the trailing `reference_time` parameter on query
     methods and `MapEngine::get_raster_tile` (`None` ⇒ latest); populate
     `RasterInfo.reference_times`. GRIB, QueryData, Zarr (forecast stores),
     NetCDF (`forecast_reference_time`) and Nowcast (generations = runs,
     #661) implement this; other engines accept-and-ignore.
   - API surface: EDR `/instances` (listed newest first: the handler sorts
     it, engines and `build_instances` stay ascending), `/instances/{id}`,
-    `/instances/{id}/{position,area}` — gated on `get_instances()` being
-    non-empty; no-instance routes default to the latest run. WMS exposes
+    `/instances/{id}/{position,area,radius,cube,trajectory}` — gated on
+    `get_instances()` being non-empty; no-instance routes default to the
+    latest run. WMS exposes
     `DIM_REFERENCE_TIME` (see `crates/api-wms/CLAUDE.md`). Maps maps and map
     tiles take `subset=reference_time("<instance id>")` and advertise the
     runs as the extent's `reference_time` dimension (#337), through one
     resolution, `api_common::subset::resolve_frame`. A named run is drawn
     exactly and selects its time on its own valid times,
-    `MapEngine::run_times`, which every engine with runs overrides.
+    `MapEngine::run_times`, which every engine with runs overrides. WMS
+    `DIM_REFERENCE_TIME` resolves through the same
+    `resolve_time_and_run`, the latest run named included (#1451).
 - **`ds_core::time_axis`** — the one rule for long time axes (#1006): up to
   `MAX_LISTED_VALUES` (500) values a list, WMS byte-identical to before; past it,
   ranges of equally spaced values, lossless. WMS writes them as Annex C
@@ -1220,6 +1311,10 @@ one never implies the other.
     `Storage(format!(…{e}))`, which turns the 503 into a 500.
   - GRIB position and trajectory queries fail with it, instead of sampling
     the field as null.
+  - An engine reading a host with its own HTTP client types its answers
+    by `ds_storage::is_unavailable_status`, as GeoTIFF's STAC asset reads
+    do (#1523). `ds_storage::test_util::FailingReads` fails a store's reads
+    with one status, for a test of what a caller answers.
   - S3 stores retry per `S3_RETRY` in `crates/storage/src/lib.rs`.
 - **`DataServerError::class()`** (#17) is the one map from a variant to how
   every API answers it (`ds_core::error::ErrorClass`): `BadRequest` 400 with
@@ -1261,9 +1356,11 @@ one never implies the other.
 host = "0.0.0.0"
 port = 8000
 # base_url = "https://api.example.com"  # optional, static fallback for absolute links behind a proxy
-# trust_proxy_headers = true            # optional, per-request link base from proxy headers, incl. a
-                                        # stripped X-Forwarded-Prefix (default false). The proxy must
-                                        # set or remove every one of them, X-Forwarded-Prefix included
+# trust_proxy_headers = "x-forwarded"   # optional, per-request link base from the headers the proxy
+                                        # sets: "x-forwarded" (incl. a stripped X-Forwarded-Prefix) or
+                                        # "forwarded" (RFC 7239); the other family is ignored (default
+                                        # false; true = both, deprecated, #1609). The proxy must set or
+                                        # remove every header of the family, X-Forwarded-Prefix included
 # collections_dir = "collections.d"     # optional, directory of per-collection .toml files
 # watch_collections_dir = true          # optional, auto-reload on collections_dir + colormaps_dir changes (default false)
 # watch_debounce_ms = 500               # optional, coalesce-window for the watcher (default 500)
@@ -1280,11 +1377,15 @@ port = 8000
                                  # .toml (ColormapDef), GMT .cpt, GRLevelX .pal,
                                  # GDAL color-relief .txt/.clr, SLD .sld (ColorMap). Re-read on reload;
                                  # missing dir = hard error; other extensions skipped.
-# state_dir = "/var/lib/meteocore"  # optional, engine state snapshots (#1000, #1002): a WIS2
-                                 # CAP collection keeps its alert set in <state_dir>/<id>.cap.state,
+# state_dir = "/var/lib/meteocore"  # optional, engine state snapshots (#1000, #1002, #1559): a
+                                 # WIS2 CAP collection keeps its alert set in <state_dir>/<id>.cap.state,
                                  # a WIS2 BUFR collection its report store in <id>.bufr.state
-                                 # (gzip JSON, ~8 MB global), across restarts. File-fed sources
-                                 # re-read their files instead. Relative = to the config file's dir;
+                                 # (gzip JSON, ~8 MB global), across restarts; a GRIB collection
+                                 # its catalog in <id>.grib.state (gzip JSON, ~1.2 MB for three
+                                 # IFS runs, flushed at shutdown too), so a restart fetches no
+                                 # index file it lists unchanged.
+                                 # Other file-fed sources re-read their files instead. Relative =
+                                 # to the config file's dir;
                                  # created at boot; needs a WRITABLE mount (a failed write is
                                  # a rate-limited WARN, never a load error). Unset = no
                                  # persistence. Fixed at boot (reload WARNs, restart to change).
@@ -1308,7 +1409,8 @@ token_env = "MCP_TOKEN"     # env var holding the bearer token (never inline)
                             # base_url must be correct or nothing works.
 rate_limit_per_min = 60     # PER BUCKET — authenticated requests and failed
                             # auth attempts are budgeted separately, so the
-                            # endpoint total is up to 2x this. 0 disables both.
+                            # endpoint total is up to 2x this. 0 lifts only the
+                            # first: failed attempts keep 60 a minute.
 # A reload can turn MCP OFF (a disabled endpoint 404s) and back on again, but
 # cannot introduce it on a server that started without it — the route is built
 # at boot. Enabling for the first time, and changing token_env or
@@ -1323,6 +1425,18 @@ rate_limit_per_min = 60     # PER BUCKET — authenticated requests and failed
 [memory]
 total_mb = 28672
 # mode = "auto"
+# elastic = "report"   # #1314, only with mode = "auto" (else nothing moves),
+                       # re-read on reload; an unknown value is a load error.
+                       # "off": weighs nothing. "report" (default): proposes
+                       # moves of memory between caches at each re-plan tick,
+                       # resizes nothing. "apply": makes them, booked as loans
+                       # in a ledger kept in memory only (a restart starts
+                       # every cache at its plan); leaving "apply" ends every
+                       # loan. Under pressure the valve takes back what caches
+                       # borrowed first, only the excess, then holds borrowing
+                       # off for the restore's 10 minutes under 90 %; its
+                       # restore climbs to the planned size, and caches borrow
+                       # above it again only by elastic steps.
 
 # Optional: the one home for process-wide cache and budget sizes (#1313),
 # one key per /metrics family without `_cache` (keys:
@@ -1723,12 +1837,20 @@ An experiment for the OGC MetOcean Common profile: a WIS2 topic as a
   (poll loop untouched, no re-bootstrap); only added/changed/removed ones
   rebuild, and their cached tiles are evicted per collection. See
   `crates/server/CLAUDE.md` for the rules.
-- **Health:** `GET /health` — per-collection ready/degraded/failed status.
-  HTTP 503 only when all collections failed. `data_age_secs` (and the
-  `collection_data_age_seconds` gauge) is now minus the newest data a
-  collection serves, never the time since its last poll (#1007); see
+- **Health:** `GET /health` — per-collection loading/ready/degraded/failed
+  status. The server serves from boot and publishes each collection once
+  built (#317, `crates/server/CLAUDE.md` "Startup load"): 200 while
+  collections load, 503 only once none is loading and all failed;
+  `/health?loaded`, the readiness check, is 503 while collections load,
+  within `[server] startup_readiness_grace_secs`.
+  `data_age_secs` (and the `collection_data_age_seconds` gauge) is now
+  minus the newest data a collection serves, never the time since its last
+  poll (#1007); see
   `crates/server/CLAUDE.md`. A collection holding no data has no age and
-  `collection_has_data` 0 (#1055).
+  `collection_has_data` 0 (#1055). A collection whose poll loop panicked is
+  `degraded` until a restarted loop has run on
+  (`server/src/poll_loops.rs`); `poll_loop_panics_total` counts them and
+  `PollLoopPanicking` alerts.
 - **Metrics:** `GET /metrics` — Prometheus format. Path labels use route
   patterns, never raw URLs (cardinality explosion).
 - **Memory plan:** `GET /admin/cache-plan` (behind `ADMIN_TOKEN`) lists
@@ -1745,8 +1867,11 @@ An experiment for the OGC MetOcean Common profile: a WIS2 topic as a
   (`plan::take_peaks` → `<budget>_reserved_peak_bytes`).
   Each cache row also carries `churn` and a `last_hour` label (#1308):
   `idle`, `thrashing`, `scan`, `churning` (no ghost ring to tell) or
-  `healthy`, with the hit ratio at 1.5, 2 and 3 × the size; the Grafana Cache
-  churn row mirrors it. A cache whose engines publish a demand (#1309) also
+  `healthy`, with the hit ratio at 1.5, 2 and 3 × the size, and its miss
+  cost and average value per byte (#1314: `miss_cost_ms`, `value_ms_per_mib_hour`
+  = ghost hits within a depth, cumulative, × miss cost ÷ the depth's
+  bytes: the average up to the depth, `Activity::value_per_byte`; a step's
+  marginal value is the hits between two depths over the bytes between); the Grafana Cache churn row mirrors it. A cache whose engines publish a demand (#1309) also
   carries `demand_bytes`, `demand_rule`, `demand_kind`, `suggested_bytes`
   and `demand_inputs`; `/metrics` has `cache_demand_bytes` and
   `cache_demand_ratio`, one series per such cache, labelled as
@@ -1762,8 +1887,32 @@ An experiment for the OGC MetOcean Common profile: a WIS2 topic as a
   `apply_tick`, the reload's own fit-and-apply code, with
   `governor::decide::tick_target` as the filter. Decisions live in
   `governor/decide.rs`, pure (inputs in, actions out, no clock): test
-  them there. #1314's elastic sharing adds a step to this loop, never a
-  second loop. Every size change counts in `cache_plan_changes_total`
+  them there. #1314's elastic sharing is a step of this loop, never a
+  second loop, as `[memory] elastic` says (`off`, `report`, `apply`;
+  `AcceptedLoad::memory_elastic`, off outside `auto`): `decide::elastic`
+  decides recalls (a cache filled ahead of reads, read again, takes back
+  what tier 2 took), returns (a cache read again takes back what it lent
+  the pool, never more than it is owed; both at the restore's pace, under
+  90 %), reclaims (a cache below its grant takes back what it lent, never
+  the tick's dead band, at 1 ×, from borrowers, then tier 2 from idle
+  caches filled ahead of reads), borrows (the pool's headroom first, then
+  caches at 2 ×) and idle decays by value per byte;
+  `Grant::ceiling_bytes`, the plan's floors and the keep floors bound
+  them, within the headroom the caches leave where they are
+  (`held_use`). A cache filled ahead of its reads (spared,
+  or `Churn::prewarmed`) neither lends nor decays: its keep floor covers
+  a first view, not its pre-warm; mark a cache `prewarmed` wherever a
+  pre-warm or read-ahead fills it. Applied, each is a loan in
+  `governor/ledger.rs` (pure; either side may be the pool), whose offsets
+  the tick and a reload's plan add to the grants, a cache with loans held
+  to its target exactly; anything that ends a cache's loans ends both
+  sides, so borrowed always equals lent (`Ledger::balanced`,
+  `ledger_holds`). The valve takes loans back first, only the excess
+  (`relief`, `take_back`), holds borrowing off for the restore's 10
+  minutes after, and ends the loans of a cache it lowers.
+  `cache_elastic_proposed_bytes` shows the moves,
+  `cache_elastic_offset_bytes` the ledger, `cache_keep_bytes` the keep
+  floors, `cache_elastic_moves_total` counts the moves. Every size change counts in `cache_plan_changes_total`
   (`memory_plan::count_changes`; a reload's staged resizes through
   `memory_plan::counting_resizes`); a new resize path counts there too.
   A valve ceiling never takes a cache below the plan's floor or its

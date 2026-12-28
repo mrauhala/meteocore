@@ -4,7 +4,7 @@
 use super::{reload_handler, serve_reload, AdminState};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,17 +44,13 @@ apis = ["features"]
 }
 
 /// `POST /admin/collections/reload` with a valid token.
-async fn post_reload(
-    state: &AdminState,
-) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+async fn post_reload(state: &AdminState) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
         format!("Bearer {TOKEN}").parse().unwrap(),
     );
-    reload_handler(State(state.clone()), headers)
-        .await
-        .map(IntoResponse::into_response)
+    reload_handler(State(state.clone()), headers).await
 }
 
 /// A client that disconnects takes the handler's future with it, not the
@@ -91,10 +87,12 @@ async fn a_reload_keeps_the_lock_after_its_client_disconnects() {
         state.reload_lock.try_lock().is_err(),
         "the lock went with the handler while its reload still runs"
     );
-    let (status, Json(body)) = post_reload(&state)
+    let busy = post_reload(&state).await;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(busy.into_body(), usize::MAX)
         .await
-        .expect_err("a second reload must not start while the first runs");
-    assert_eq!(status, StatusCode::CONFLICT);
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "A reload is already in progress");
 
     release.send(()).unwrap();
@@ -111,7 +109,7 @@ async fn a_reload_keeps_the_lock_after_its_client_disconnects() {
 
     // A client that stays hears only after the lock is free, so it can reload
     // again at once.
-    let response = post_reload(&state).await.expect("the next reload runs");
+    let response = post_reload(&state).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(state.reload_lock.try_lock().is_ok());
 }
@@ -130,7 +128,7 @@ async fn a_panicking_reload_answers_500_and_frees_the_lock() {
     assert_eq!(body["error"], "Reload task failed");
     assert!(state.reload_lock.try_lock().is_ok());
 
-    let response = post_reload(&state).await.expect("the next reload runs");
+    let response = post_reload(&state).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -147,14 +145,12 @@ async fn a_reload_waits_out_a_brief_hold_of_the_lock() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(held);
     });
-    let response = post_reload(&state).await.expect("it waited for the lock");
+    let response = post_reload(&state).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let _held = state.reload_lock.clone().lock_owned().await;
     let started = std::time::Instant::now();
-    let (status, _) = post_reload(&state)
-        .await
-        .expect_err("the lock stays held past the wait");
+    let status = post_reload(&state).await.status();
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(started.elapsed() >= super::RELOAD_LOCK_WAIT);
 }

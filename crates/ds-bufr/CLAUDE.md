@@ -15,6 +15,14 @@ six-bit increment width after its reference (#1008). Operator state (201/202/
 in `tables/corrections.rs`, never in the generated files, and only from an
 independent table (ecCodes `definitions/bufr/tables/0/wmo/<version>`).
 
+Decoding work and output are bounded per message: resolution by
+`MAX_RESOLVED_DESCRIPTORS` and `MAX_NESTING_DEPTH` (`descriptor.rs`), the
+reader by `Limits`, so many events and decoded values per byte of section 4
+(`reader.rs`), and `MAX_ASSOCIATED_FIELD_BITS` and `MAX_REDEFINED_REFERENCES`
+bound the operator state a subset holds. `read_event` counts every call; anything new that yields
+values counts them with `count_values` before building them. Size a change
+to a limit against the real fixtures, which the constants' docs quote.
+
 Validate format changes with independently encoded ecCodes fixtures, including
 missing values, following-field alignment, and unsupported/truncated messages.
 Run `cargo test -p ds-bufr -p engine-bufr` and workspace Clippy before committing.

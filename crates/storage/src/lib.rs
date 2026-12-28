@@ -1,12 +1,15 @@
 //! Shared storage abstraction for the data server.
 //!
 //! Provides a synchronous `DataStore` over the `object_store` crate,
-//! supporting local filesystem, S3, and HTTP backends.
+//! supporting local filesystem, S3, Azure Blob, and HTTP backends.
 
 mod admitted;
+mod azure;
+mod bucket;
 pub mod discovery;
 mod document;
 mod error;
+mod fallback;
 mod gauge;
 mod retryable;
 #[cfg(test)]
@@ -29,8 +32,10 @@ use object_store::path::Path as ObjectPath;
 // They must be in scope even though we only ever hold an `Arc<dyn ObjectStore>`.
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
+pub use azure::build_azure_store;
 pub use bytes;
-pub use error::StorageError;
+pub use error::{is_unavailable_status, StorageError};
+pub use fallback::{failovers, forget_failovers, Failovers};
 pub use gauge::HostRequests;
 pub use object_store;
 pub use retryable::{forget_retryable_responses, retryable_responses, RetryableResponses};
@@ -220,23 +225,45 @@ pub struct DataStore {
     inner: Arc<dyn ObjectStore>,
     /// `None` for a local or in-memory store, whose `inner` has no span.
     remote: Option<Arc<Remote>>,
+    /// The two sources of a store with a fallback
+    /// ([`DataStore::with_fallback`]): `inner` is this, and `remote` is
+    /// `None`, each source having its own.
+    sources: Option<Arc<fallback::Sources>>,
     bytes_read: Arc<AtomicU64>,
 }
 
-/// A remote store's store without the `storage` span, and what the span
-/// names.
+/// A remote store's store without the `storage` span, what the span
+/// names, and the throttle of its host or S3 bucket.
 struct Remote {
     /// [`DataStore::with_request_limit`] and [`DataStore::for_collection`]
     /// build on it, so a span never nests in another.
     base: Arc<dyn ObjectStore>,
     labels: traced::Labels,
+    /// `None` for a store built elsewhere ([`DataStore::remote`]).
+    throttle: Option<Arc<throttle::HostThrottle>>,
+}
+
+/// What a store's host, or an S3 store's bucket, has asked for with its
+/// throttling answers ([`DataStore::back_off`], #1530): 429 Too Many
+/// Requests from an HTTP host, `503 SlowDown` (or a 429) from a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostBackOff {
+    /// The throttling answers the host has given, to every store on it,
+    /// since the first was built: compare two readings to tell whether it
+    /// throttled in between.
+    pub throttled: u64,
+    /// Whether its requests are paced or paused now: from a throttling
+    /// answer until 30 s to 2 min of quiet have taken the pace off, and
+    /// while a `Retry-After` lasts. Background work that can wait, such as
+    /// a pre-warm, waits for this to clear.
+    pub backing_off: bool,
 }
 
 impl DataStore {
     /// A store whose operations run in no span of their own: a local or
     /// in-memory one, which never retries.
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self::layered(store, None, Arc::new(AtomicU64::new(0)))
+        Self::layered(store, None, None, Arc::new(AtomicU64::new(0)))
     }
 
     /// A store reading a remote `source`, an HTTP server or an S3 bucket:
@@ -244,33 +271,115 @@ impl DataStore {
     /// `source` is what a log line shows, `host[:port]` of a server or
     /// `host[:port]/bucket` of a bucket, so it must carry no credentials
     /// or query string. Every `build_*` function of this crate that makes
-    /// a remote store labels it.
+    /// a remote store labels it. A store built elsewhere has no host
+    /// back-off of this crate's ([`Self::back_off`] is `None`).
     pub fn remote(store: Arc<dyn ObjectStore>, source: &str) -> Self {
+        Self::remote_throttled(store, source, None)
+    }
+
+    /// [`Self::remote`] of a store whose requests go through `throttle`,
+    /// its host's or its bucket's.
+    fn remote_throttled(
+        store: Arc<dyn ObjectStore>,
+        source: &str,
+        throttle: Option<Arc<throttle::HostThrottle>>,
+    ) -> Self {
         let labels = traced::Labels {
             store: source.into(),
             collection: None,
+            background: false,
         };
-        Self::layered(store, Some(labels), Arc::new(AtomicU64::new(0)))
+        Self::layered(store, Some(labels), throttle, Arc::new(AtomicU64::new(0)))
     }
 
-    /// `base`, inside the span `labels` name when there are any.
+    /// `base`, inside the span `labels` name when there are any, its host
+    /// backing off through `throttle`.
     fn layered(
         base: Arc<dyn ObjectStore>,
         labels: Option<traced::Labels>,
+        throttle: Option<Arc<throttle::HostThrottle>>,
         bytes_read: Arc<AtomicU64>,
     ) -> Self {
         let Some(labels) = labels else {
             return Self {
                 inner: base,
                 remote: None,
+                sources: None,
                 bytes_read,
             };
         };
         Self {
             inner: traced::layer(base.clone(), labels.clone()),
-            remote: Some(Arc::new(Remote { base, labels })),
+            remote: Some(Arc::new(Remote {
+                base,
+                labels,
+                throttle,
+            })),
+            sources: None,
             bytes_read,
         }
+    }
+
+    /// This store, with `fallback` holding the same objects under the same
+    /// keys (#1560): an operation this one cannot serve for now, since its
+    /// host or bucket throttles or cannot be reached, goes to `fallback`.
+    /// `fallback.rs` has the rules.
+    ///
+    /// Each source keeps its span, limits and back-off, and the methods
+    /// that change a store ([`Self::for_collection`],
+    /// [`Self::for_background`], [`Self::with_request_limit`]) change
+    /// both. Not for reads that compare versions
+    /// ([`Self::get_range_if_unmodified`]): the copies have their own.
+    #[must_use]
+    pub fn with_fallback(self, fallback: DataStore) -> DataStore {
+        let bytes_read = self.bytes_read.clone();
+        Self::paired(fallback::Sources::new(self, fallback), bytes_read)
+    }
+
+    fn paired(sources: fallback::Sources, bytes_read: Arc<AtomicU64>) -> Self {
+        let sources = Arc::new(sources);
+        Self {
+            inner: sources.clone(),
+            remote: None,
+            sources: Some(sources),
+            bytes_read,
+        }
+    }
+
+    /// Whether this store has a fallback ([`Self::with_fallback`]). An
+    /// object's modification time then depends on which source listed it.
+    pub fn has_fallback(&self) -> bool {
+        self.sources.is_some()
+    }
+
+    /// The throttle of this store's host or bucket, if it has one.
+    fn throttle(&self) -> Option<&Arc<throttle::HostThrottle>> {
+        self.remote.as_ref()?.throttle.as_ref()
+    }
+
+    /// What this store's host, or its S3 bucket, has asked for with its
+    /// throttling answers, shared by every store on it (#1530): `None` for
+    /// a local or in-memory store, or one built elsewhere. O(1): a counter
+    /// and the host's back-off state, no I/O. A store with a fallback backs
+    /// off while each of its sources does or cools down after an outage:
+    /// until then one of them serves.
+    pub fn back_off(&self) -> Option<HostBackOff> {
+        if let Some(sources) = &self.sources {
+            let (primary, fallback) = (sources.primary.back_off()?, sources.fallback.back_off()?);
+            return Some(HostBackOff {
+                throttled: primary.throttled + fallback.throttled,
+                backing_off: [(&sources.primary, primary), (&sources.fallback, fallback)]
+                    .iter()
+                    .all(|(store, host)| {
+                        host.backing_off || store.throttle().is_some_and(|host| host.cooling_down())
+                    }),
+            });
+        }
+        let throttle = self.throttle()?;
+        Some(HostBackOff {
+            throttled: throttle.answers(),
+            backing_off: throttle.backing_off(),
+        })
     }
 
     /// The store without the `storage` span.
@@ -292,14 +401,54 @@ impl DataStore {
     /// in-memory store has no span and is returned as it is.
     #[must_use]
     pub fn for_collection(self, id: &str) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(|store| store.for_collection(id));
+            return Self::paired(sources, self.bytes_read);
+        }
         let Some(remote) = &self.remote else {
             return self;
         };
         let labels = traced::Labels {
             store: remote.labels.store.clone(),
             collection: Some(id.into()),
+            background: remote.labels.background,
         };
-        Self::layered(remote.base.clone(), Some(labels), self.bytes_read.clone())
+        Self::layered(
+            remote.base.clone(),
+            Some(labels),
+            remote.throttle.clone(),
+            self.bytes_read.clone(),
+        )
+    }
+
+    /// This store, its reads background work (#1530): polls, scans, ingest
+    /// and pre-warms, which no request waits on. They may hold at most half
+    /// of a throttling host's or bucket's request limit, so requests always
+    /// have room; otherwise they wait their turn for permits and paced
+    /// sends as any read does. A read a request may wait on, such as a
+    /// fill a request started and left to finish, is no background work,
+    /// whatever its [`FetchBudget`]. The store, its limits, its collection
+    /// and its byte counter are kept; a local or in-memory store, which no
+    /// host limits, is returned as it is.
+    #[must_use]
+    pub fn for_background(self) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(DataStore::for_background);
+            return Self::paired(sources, self.bytes_read);
+        }
+        let Some(remote) = &self.remote else {
+            return self;
+        };
+        let labels = traced::Labels {
+            background: true,
+            ..remote.labels.clone()
+        };
+        Self::layered(
+            remote.base.clone(),
+            Some(labels),
+            remote.throttle.clone(),
+            self.bytes_read.clone(),
+        )
     }
 
     /// Whether `self` and `other` read through one store, whatever
@@ -307,6 +456,10 @@ impl DataStore {
     /// built for one host do, and so does a store and the result of
     /// [`Self::for_collection`] on it.
     pub fn same_store(&self, other: &DataStore) -> bool {
+        if let (Some(ours), Some(theirs)) = (&self.sources, &other.sources) {
+            return ours.primary.same_store(&theirs.primary)
+                && ours.fallback.same_store(&theirs.fallback);
+        }
         Arc::ptr_eq(self.base(), other.base())
     }
 
@@ -323,15 +476,28 @@ impl DataStore {
         path: &ObjectPath,
         budget: FetchBudget,
     ) -> Result<Bytes, DataServerError> {
-        let result = self.block_on_with(None, budget, Some(path), self.whole(path))?;
+        let result = self.block_on_result(None, budget, Some(path), self.whole(path, None))?;
         self.bytes_read
             .fetch_add(result.len() as u64, Ordering::Relaxed);
         Ok(result)
     }
 
-    /// The whole object at `path`, body included.
-    async fn whole(&self, path: &ObjectPath) -> Result<Bytes, object_store::Error> {
-        self.inner.get(path).await?.bytes().await
+    /// The whole object at `path`, body included, in one buffer of the size
+    /// its GET advertises, reserved fallibly: a GET advertising more than
+    /// `max_bytes` is refused before any of its body is read, and a body
+    /// running past what it advertised is refused before the buffer grows
+    /// ([`admitted::collect_whole`]).
+    async fn whole(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<Bytes, DataServerError> {
+        let result = self
+            .inner
+            .get(path)
+            .await
+            .map_err(|e| DataServerError::from(StorageError::from(e)))?;
+        admitted::collect_whole(path, result, max_bytes).await
     }
 
     /// Get a byte range from an object, under [`FetchBudget::Request`].
@@ -606,11 +772,11 @@ impl DataStore {
         path: &ObjectPath,
         handle: &tokio::runtime::Handle,
     ) -> Result<Bytes, DataServerError> {
-        let result = self.block_on_with(
+        let result = self.block_on_result(
             Some(handle),
             FetchBudget::Request,
             Some(path),
-            self.whole(path),
+            self.whole(path, None),
         )?;
         self.bytes_read
             .fetch_add(result.len() as u64, Ordering::Relaxed);
@@ -637,16 +803,36 @@ impl DataStore {
         self.block_on(path, async { Ok(self.inner.head(path).await?) })
     }
 
+    /// Like [`Self::head`], but a refusal that no retry can change is a
+    /// [`ReadAnswer::Refused`] rather than an error, as
+    /// [`Self::get_or_refusal`] answers one: a missing object (404) is
+    /// `NotFound`, a key these credentials may not read (401/403)
+    /// `Forbidden`. Every other failure stays an `Err`, an `Unavailable`
+    /// store included, so a caller tells "the object is gone" from "this
+    /// read failed" without matching error strings (#1496). Under
+    /// [`FetchBudget::Request`].
+    pub fn head_or_refusal(
+        &self,
+        path: &ObjectPath,
+    ) -> Result<ReadAnswer<ObjectMeta>, DataServerError> {
+        self.block_on(path, async {
+            match self.inner.head(path).await {
+                Ok(meta) => Ok(ReadAnswer::Read(meta)),
+                Err(e) => refusal_or(e),
+            }
+        })
+    }
+
     /// Like [`Self::get`], but a **missing** object (`NotFound` / HTTP 404)
     /// maps to `Ok(None)` rather than an error. Zarr stores treat an absent key
     /// (an unwritten chunk, an optional metadata file) as "use the fill value"
     /// / "not present", so the engine needs this distinction.
     pub fn get_opt(&self, path: &ObjectPath) -> Result<Option<Bytes>, DataServerError> {
-        self.block_on_with(None, FetchBudget::Request, Some(path), async {
+        self.block_on_result(None, FetchBudget::Request, Some(path), async {
             let bytes = match self.inner.get(path).await {
-                Ok(res) => res.bytes().await?,
+                Ok(res) => admitted::collect_whole(path, res, None).await?,
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) => return Err(StorageError::from(e).into()),
             };
             self.bytes_read
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -663,12 +849,20 @@ impl DataStore {
     /// so a caller tells "the object is gone" or "it is not ours to read"
     /// from "this read failed" without matching error strings. Under
     /// [`FetchBudget::Request`].
-    pub fn get_or_refusal(&self, path: &ObjectPath) -> Result<ReadAnswer, DataServerError> {
-        self.block_on_with(
+    ///
+    /// With `max_bytes`, an object whose GET advertises more is an `Err`
+    /// before any of its body is read, as in [`Self::get_many`]: the cap
+    /// holds whatever an earlier HEAD or listing said.
+    pub fn get_or_refusal(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<ReadAnswer, DataServerError> {
+        self.block_on_result(
             None,
             FetchBudget::Request,
             Some(path),
-            self.whole_or_refusal(path),
+            self.whole_or_refusal(path, max_bytes),
         )
     }
 
@@ -677,22 +871,29 @@ impl DataStore {
     pub fn get_or_refusal_on(
         &self,
         path: &ObjectPath,
+        max_bytes: Option<u64>,
         handle: &tokio::runtime::Handle,
     ) -> Result<ReadAnswer, DataServerError> {
-        self.block_on_with(
+        self.block_on_result(
             Some(handle),
             FetchBudget::Request,
             Some(path),
-            self.whole_or_refusal(path),
+            self.whole_or_refusal(path, max_bytes),
         )
     }
 
-    /// The whole object at `path`, or the store's lasting refusal; counted
-    /// in [`Self::bytes_read`].
-    async fn whole_or_refusal(&self, path: &ObjectPath) -> Result<ReadAnswer, object_store::Error> {
+    /// The whole object at `path`, read as [`Self::whole`] reads it, or the
+    /// store's lasting refusal; counted in [`Self::bytes_read`].
+    async fn whole_or_refusal(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<ReadAnswer, DataServerError> {
         let bytes = match self.inner.get(path).await {
-            Ok(res) => res.bytes().await?,
-            Err(e) => return refusal_or(e),
+            Ok(res) => admitted::collect_whole(path, res, max_bytes).await?,
+            Err(e) => {
+                return refusal_or(e).map_err(|e| DataServerError::from(StorageError::from(e)))
+            }
         };
         self.bytes_read
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -719,13 +920,16 @@ impl DataStore {
     /// `handle` must be a multi-thread runtime: a current-thread runtime
     /// runs the task only while something drives it, so the reads would not
     /// progress while the caller works.
+    ///
+    /// `max_bytes` caps the object as in [`Self::get_or_refusal`].
     pub fn start_get_or_refusal(
         &self,
         path: &ObjectPath,
+        max_bytes: Option<u64>,
         handle: &tokio::runtime::Handle,
     ) -> PendingGet {
-        self.start(path, handle, |store, object| async move {
-            store.whole_or_refusal(&object).await
+        self.start(path, handle, move |store, object| async move {
+            store.whole_or_refusal(&object, max_bytes).await
         })
     }
 
@@ -746,7 +950,10 @@ impl DataStore {
     ) -> PendingGet<Vec<Bytes>> {
         let ranges: Vec<Range<u64>> = ranges.iter().cloned().map(to_u64).collect();
         self.start(path, handle, |store, object| async move {
-            store.ranges_or_refusal(&object, &ranges).await
+            store
+                .ranges_or_refusal(&object, &ranges)
+                .await
+                .map_err(|e| DataServerError::from(StorageError::from(e)))
         })
     }
 
@@ -760,9 +967,7 @@ impl DataStore {
     ) -> PendingGet<T>
     where
         T: Clone + Send + Sync + 'static,
-        F: std::future::Future<Output = Result<ReadAnswer<T>, object_store::Error>>
-            + Send
-            + 'static,
+        F: std::future::Future<Output = Result<ReadAnswer<T>, DataServerError>> + Send + 'static,
     {
         use futures::FutureExt;
         debug_assert_eq!(
@@ -778,13 +983,8 @@ impl DataStore {
         }
         let read = read(self.clone(), path.clone());
         let object = path.clone();
-        let task = handle.spawn(async move {
-            within(FetchBudget::Request, None, Some(&object), async move {
-                read.await
-                    .map_err(|e| DataServerError::from(StorageError::from(e)))
-            })
-            .await
-        });
+        let task = handle
+            .spawn(async move { within(FetchBudget::Request, None, Some(&object), read).await });
         let abort = task.abort_handle();
         let result = async move {
             match task.await {
@@ -825,9 +1025,12 @@ impl DataStore {
     /// `concurrency` bounds in-flight requests (`buffer_unordered`), which
     /// also bounds peak memory to ~`concurrency × object size` — so call
     /// this with a bounded batch (a chunk), not thousands of paths at once.
-    /// When `max_bytes` is set, each object's size is checked with `head`
-    /// before `get`, so an object that grew past the cap isn't pulled into
-    /// memory.
+    /// When `max_bytes` is set, it caps each object's GET itself: one that
+    /// advertises more is that slot's `Err` before any of its body is read,
+    /// so an object that grew past the cap since it was listed, or whose
+    /// GET and HEAD disagree, isn't pulled into memory. Every body is read
+    /// as [`Self::get`] reads it, into a buffer of its advertised size
+    /// reserved fallibly and never grown past it.
     ///
     /// Drives the whole batch on ONE bridge call, so — like every other
     /// [`DataStore`] method — it is safe at startup and on a multi-thread
@@ -890,26 +1093,9 @@ impl DataStore {
         use futures::StreamExt;
 
         let conc = concurrency.max(1);
-        let inner = &self.inner;
         let mut results: Vec<(usize, Result<Bytes, DataServerError>)> =
             futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
-                let fetch = async {
-                    if let Some(cap) = max_bytes {
-                        let meta = inner
-                            .head(p)
-                            .await
-                            .map_err(|e| DataServerError::from(StorageError::from(e)))?;
-                        if meta.size > cap {
-                            return Err(DataServerError::Storage(format!(
-                                "object `{p}` is {} bytes — exceeds the {cap}-byte limit",
-                                meta.size
-                            )));
-                        }
-                    }
-                    self.whole(p)
-                        .await
-                        .map_err(|e| DataServerError::from(StorageError::from(e)))
-                };
+                let fetch = self.whole(p, max_bytes);
                 let r = match tokio::time::timeout(budget.timeout(), fetch).await {
                     Ok(r) => r,
                     Err(_) => Err(DataServerError::Storage(format!(
@@ -1032,13 +1218,28 @@ impl DataStore {
                 query: None,
             })
             .collect();
-        let documents = self.documents(None, &requests, concurrency, max_bytes, budget)?;
+        self.get_query_documents(&requests, concurrency, max_bytes, budget)
+    }
+
+    /// [`Self::get_documents`] of `requests`, each with its own query
+    /// string (#1613): one batch of the documents a feed links to by URLs
+    /// that differ in their query. A missing document (404) is an error, as
+    /// there; see [`Self::get_documents_on`] for the stores that send one.
+    #[allow(clippy::type_complexity)]
+    pub fn get_query_documents(
+        &self,
+        requests: &[DocumentRequest],
+        concurrency: usize,
+        max_bytes: u64,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<Bytes, DataServerError>>, DataServerError> {
+        let documents = self.documents(None, requests, concurrency, max_bytes, budget)?;
         Ok(documents
             .into_iter()
-            .zip(paths)
-            .map(|(document, path)| match document {
+            .zip(requests)
+            .map(|(document, request)| match document {
                 Ok(Some(document)) => Ok(document.bytes),
-                Ok(None) => Err(StorageError::NotFound(path.to_string()).into()),
+                Ok(None) => Err(StorageError::NotFound(request.path.to_string()).into()),
                 Err(e) => Err(e),
             })
             .collect())
@@ -1374,12 +1575,21 @@ impl DataStore {
     /// the request itself. The byte counter and the `storage` span's labels
     /// are this store's.
     pub fn with_request_limit(&self, max_requests: usize) -> DataStore {
+        if let Some(sources) = &self.sources {
+            let sources = sources.map(|store| store.with_request_limit(max_requests));
+            return Self::paired(sources, self.bytes_read.clone());
+        }
         let base = Arc::new(object_store::limit::LimitStore::new(
             self.base().clone(),
             max_requests.max(1),
         ));
         let labels = self.remote.as_ref().map(|remote| remote.labels.clone());
-        Self::layered(base, labels, self.bytes_read.clone())
+        Self::layered(
+            base,
+            labels,
+            self.throttle().cloned(),
+            self.bytes_read.clone(),
+        )
     }
 }
 
@@ -1585,13 +1795,18 @@ pub fn build_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServe
 /// (a 5xx, 429 Too Many Requests, 408, or a transport error, #1355).
 ///
 /// A public bucket answers `503 SlowDown` to a large share of GETs while a
-/// few are in flight (#1336). object_store's default back-off starts at
-/// 0.1 s, and its 10 retries gave up within 2.5–11 s. From 0.5 s, doubling
-/// with jitter up to 4 s, the 10 back-offs add up to about 13 s at the
-/// median and 24 s at the 95th percentile. A request's deadline still
-/// bounds its fetch (EDR's 30 s, past which the query answers its 504), and
-/// a read that outlasts every retry is [`StorageError::Unavailable`], each
-/// API's 503.
+/// few are in flight (#1336), and refuses every GET for minutes after a
+/// model run is published (#1530). object_store retries each request on
+/// its own: the back-off starts at 0.5 s, doubling with jitter up to 4 s,
+/// the same for every retryable answer (its retry policy has no per-status
+/// setting). 6 retries, 7 attempts, span 6 s at the median and 11 s at the
+/// 95th percentile, room for a 500, a 502 or 504 or a dropped connection
+/// to pass, where the 10 of 0.5–4 s took 13 s and 24 s. Against a bucket
+/// that throttles (`bucket.rs`) a retry also waits 2 s from the refusal
+/// and its turn under the bucket's pace: 9 s and 12 s, which leaves a
+/// request's 30 s budget room for the pace's turns, so a read that outlasts
+/// the retries is [`StorageError::Unavailable`], each API's 503 with
+/// `Retry-After`, rather than a timeout.
 ///
 /// `retry_timeout` is the background fetch budget: no fetch waits longer,
 /// and a first attempt that stalls until its 30 s timeout still leaves room
@@ -1603,7 +1818,7 @@ pub(crate) const S3_RETRY: object_store::RetryConfig = object_store::RetryConfig
         max_backoff: std::time::Duration::from_secs(4),
         base: 2.0,
     },
-    max_retries: 10,
+    max_retries: 6,
     retry_timeout: FetchBudget::Background.timeout(),
 };
 
@@ -1615,6 +1830,11 @@ pub(crate) const S3_RETRY: object_store::RetryConfig = object_store::RetryConfig
 ///
 /// Skips request signing (for public buckets). Add credential support later
 /// if needed.
+///
+/// Like every S3 store this crate builds, it is one of its bucket's
+/// (`bucket.rs`, #1530): every store on the bucket shares one request
+/// limit, and a `503 SlowDown` backs the bucket off as a 429 backs off an
+/// HTTP host ([`build_http_store_limited`]).
 pub fn build_s3_store_from_parts(
     endpoint: &str,
     bucket: &str,
@@ -1630,29 +1850,34 @@ fn s3_store_from_parts(
     retry: object_store::RetryConfig,
 ) -> Result<DataStore, DataServerError> {
     let allow_http = has_scheme(endpoint, "http://");
-
-    let store = object_store::aws::AmazonS3Builder::new()
+    let builder = object_store::aws::AmazonS3Builder::new()
         .with_bucket_name(bucket)
         .with_region("auto")
         .with_endpoint(endpoint)
         .with_allow_http(allow_http)
         .with_skip_signature(true)
-        .with_retry(retry)
-        .with_http_connector(retryable::CountingConnector)
-        .build()
-        .map_err(|e| {
-            DataServerError::Storage(format!(
-                "Cannot create S3 store for endpoint={endpoint} bucket={bucket}: {e}"
-            ))
-        })?;
-
-    tracing::info!("S3 store: endpoint={endpoint}, bucket={bucket}");
+        .with_retry(retry);
     let source = traced::s3_label(Some(endpoint), None, bucket);
-    Ok(DataStore::remote(Arc::new(store), &source))
+    let path = bucket::endpoint_path(Some(endpoint));
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
+        let store = builder
+            .with_http_connector(bucket::Connector(throttle.clone()))
+            .build()
+            .map_err(|e| {
+                DataServerError::Storage(format!(
+                    "Cannot create S3 store for endpoint={endpoint} bucket={bucket}: {e}"
+                ))
+            })?;
+        Ok(Arc::new(store))
+    })?;
+    tracing::info!("S3 store: endpoint={endpoint}, bucket={bucket}");
+    Ok(store)
 }
 
 /// Detect S3-style HTTP URLs like https://s3-eu-west-1.amazonaws.com/bucket/...
-/// or https://bucket.s3.region.amazonaws.com/...
+/// or https://bucket.s3.region.amazonaws.com/... Every AWS or CloudFerro
+/// host is taken as one, and [`S3Url::parse`] rejects the forms it cannot
+/// place: never a plain HTTP store, nor a guessed endpoint.
 fn is_s3_http_url(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
@@ -1691,74 +1916,183 @@ fn build_s3_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServer
 
     let builder = object_store::aws::AmazonS3Builder::from_env()
         .with_bucket_name(bucket)
-        .with_retry(S3_RETRY)
-        .with_http_connector(retryable::CountingConnector);
+        .with_retry(S3_RETRY);
     // The endpoint and region object_store will use (`AWS_ENDPOINT_URL_S3`
-    // over `AWS_ENDPOINT`), for the span's label only.
+    // over `AWS_ENDPOINT`), for the span's label and the bucket's back-off.
     let config = |key| builder.get_config_value(&key);
+    let endpoint =
+        config(AmazonS3ConfigKey::S3Endpoint).or_else(|| config(AmazonS3ConfigKey::Endpoint));
     let source = traced::s3_label(
-        config(AmazonS3ConfigKey::S3Endpoint)
-            .or_else(|| config(AmazonS3ConfigKey::Endpoint))
-            .as_deref(),
+        endpoint.as_deref(),
         config(AmazonS3ConfigKey::Region).as_deref(),
         bucket,
     );
-    let store = builder.build().map_err(|e| {
-        DataServerError::Storage(format!("Cannot create S3 store for bucket '{bucket}': {e}"))
+    let path = bucket::endpoint_path(endpoint.as_deref());
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
+        let store = builder
+            .with_http_connector(bucket::Connector(throttle.clone()))
+            .build()
+            .map_err(|e| {
+                DataServerError::Storage(format!(
+                    "Cannot create S3 store for bucket '{bucket}': {e}"
+                ))
+            })?;
+        Ok(Arc::new(store))
     })?;
 
     let prefix_path = ObjectPath::from(prefix.trim_end_matches('/'));
-    Ok((DataStore::remote(Arc::new(store), &source), prefix_path))
+    Ok((store, prefix_path))
 }
 
-/// Parse an S3 HTTP URL into bucket + prefix and build an S3 store.
-/// Handles both path-style (s3-region.amazonaws.com/bucket/prefix)
-/// and virtual-hosted (bucket.s3.region.amazonaws.com/prefix) formats.
-fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), DataServerError> {
-    let url = url::Url::parse(data_path)
-        .map_err(|e| DataServerError::Storage(format!("Invalid URL {data_path}: {e}")))?;
+/// Where an S3 HTTP URL points: what [`build_s3_from_http_url`] gives the
+/// store builder.
+#[derive(Debug, PartialEq, Eq)]
+struct S3Url {
+    /// `scheme://host` the requests go to, holding the bucket when
+    /// `virtual_hosted`.
+    endpoint: String,
+    /// The bucket is named by the endpoint's host, else by the request path.
+    virtual_hosted: bool,
+    bucket: String,
+    prefix: String,
+    region: String,
+}
 
-    let host = url.host_str().unwrap_or("");
-    let path = url.path().trim_start_matches('/');
-
-    // Determine endpoint, bucket, prefix, and region
-    let (endpoint, bucket, prefix, region) =
-        if host.starts_with("s3") && host.contains(".amazonaws.com") {
-            // Path-style: s3-eu-west-1.amazonaws.com/bucket/prefix
-            // or s3.eu-west-1.amazonaws.com/bucket/prefix
-            let region = host
-                .trim_start_matches("s3-")
-                .trim_start_matches("s3.")
-                .trim_end_matches(".amazonaws.com")
-                .to_string();
-            let parts: Vec<&str> = path.splitn(2, '/').collect();
-            let bucket = parts[0].to_string();
-            let prefix = if parts.len() > 1 { parts[1] } else { "" };
-            let endpoint = format!("{}://{}", url.scheme(), host);
-            (endpoint, bucket, prefix.to_string(), region)
-        } else if host.contains(".s3.") && host.ends_with(".amazonaws.com") {
-            // Virtual-hosted: bucket.s3.region.amazonaws.com/prefix
-            let bucket = host.split(".s3.").next().unwrap_or("").to_string();
-            let region = host
-                .split(".s3.")
-                .nth(1)
-                .unwrap_or("")
-                .trim_end_matches(".amazonaws.com")
-                .to_string();
-            let endpoint = format!("{}://s3.{}.amazonaws.com", url.scheme(), region);
-            (endpoint, bucket, path.to_string(), region)
-        } else if host.contains(".cloudferro.com") {
-            // CloudFerro S3-compatible: s3.waw3-1.cloudferro.com/bucket/prefix
-            let parts: Vec<&str> = path.splitn(2, '/').collect();
-            let bucket = parts[0].to_string();
-            let prefix = if parts.len() > 1 { parts[1] } else { "" };
-            let endpoint = format!("{}://{}", url.scheme(), host);
-            (endpoint, bucket, prefix.to_string(), "auto".to_string())
-        } else {
-            return Err(DataServerError::Storage(format!(
-                "Cannot parse S3 URL: {data_path}"
-            )));
+impl S3Url {
+    /// Place an AWS or CloudFerro URL by its host, path-style
+    /// (`s3.region.amazonaws.com/bucket/prefix`) or virtual-hosted
+    /// (`bucket.s3.region.amazonaws.com/prefix`). A regional virtual host
+    /// is read path-style on its endpoint, whose certificate also covers a
+    /// bucket name with dots.
+    ///
+    /// A virtual host on AWS's global endpoint
+    /// (`bucket.s3.amazonaws.com`) stays one: the URL does not say where the
+    /// bucket is, and AWS routes that host to the bucket's region by DNS,
+    /// where `s3.amazonaws.com/bucket` answers a 301 for every region but
+    /// us-east-1. Only an `https` bucket name with dots, which AWS's
+    /// wildcard certificate does not match, goes path-style. The region
+    /// is only for signing, and these requests are unsigned.
+    ///
+    /// CloudFerro documents both forms, `s3.waw3-1.cloudferro.com` and
+    /// `%(bucket)s.s3.fra1-3.cloudferro.com`.
+    fn parse(data_path: &str) -> Result<Self, DataServerError> {
+        let url = url::Url::parse(data_path)
+            .map_err(|e| DataServerError::Config(format!("Invalid URL {data_path}: {e}")))?;
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or("");
+        let path = url.path().trim_start_matches('/');
+        let unplaced = |why: &str| {
+            DataServerError::Config(format!(
+                "Cannot read an S3 bucket from the URL host '{host}': {why}; use \
+                 https://s3.<region>.amazonaws.com/<bucket>/<prefix>, or the same \
+                 path-style form on another provider's endpoint"
+            ))
         };
+
+        // The bucket the host names, the host without it, and the region.
+        let (bucket, service, region) = if let Some(name) = host.strip_suffix(".amazonaws.com") {
+            let (bucket, service, region) = split_aws_host(name)
+                .ok_or_else(|| unplaced("not an S3 endpoint this server knows"))?;
+            (bucket, format!("{service}.amazonaws.com"), region)
+        } else if let Some(name) = host.strip_suffix(".cloudferro.com") {
+            // The last `.s3.`: a bucket name may hold one itself.
+            match name.rsplit_once(".s3.") {
+                Some((bucket, region)) => {
+                    (Some(bucket), format!("s3.{region}.cloudferro.com"), "auto")
+                }
+                None => (None, host.to_string(), "auto"),
+            }
+        } else {
+            return Err(unplaced("neither an AWS nor a CloudFerro host"));
+        };
+
+        let (bucket, prefix, from_host) = match bucket {
+            Some(bucket) => (bucket, path, true),
+            None => {
+                let (bucket, prefix) = path.split_once('/').unwrap_or((path, ""));
+                (bucket, prefix, false)
+            }
+        };
+        if bucket.is_empty() {
+            return Err(unplaced("neither the host nor the path names a bucket"));
+        }
+        let virtual_hosted = from_host
+            && service == "s3.amazonaws.com"
+            && !(scheme == "https" && bucket.contains('.'));
+        Ok(Self {
+            endpoint: if virtual_hosted {
+                format!("{scheme}://{bucket}.{service}")
+            } else {
+                format!("{scheme}://{service}")
+            },
+            virtual_hosted,
+            bucket: bucket.to_string(),
+            prefix: prefix.trim_end_matches('/').to_string(),
+            region: region.to_string(),
+        })
+    }
+}
+
+/// An AWS host without its `.amazonaws.com` as the bucket it names, if any,
+/// the S3 endpoint after it and that endpoint's region. The endpoint alone
+/// first: `s3.dualstack.eu-west-1` is one, while `s3-data.s3.eu-west-1` is
+/// a bucket on one. `None` when no S3 endpoint ends the host.
+fn split_aws_host(name: &str) -> Option<(Option<&str>, &str, &str)> {
+    if let Some(region) = aws_service_region(name) {
+        return Some((None, name, region));
+    }
+    name.match_indices('.').find_map(|(dot, _)| {
+        let service = &name[dot + 1..];
+        aws_service_region(service).map(|region| (Some(&name[..dot]), service, region))
+    })
+}
+
+/// The region of an S3 endpoint that takes path-style requests, without its
+/// `.amazonaws.com`: `s3` (global) and `s3-external-1`, both us-east-1's,
+/// `s3.region`, the legacy `s3-region`, dual-stack and FIPS. `None` for
+/// any other, S3's website, acceleration and access point hosts among them.
+fn aws_service_region(service: &str) -> Option<&str> {
+    if matches!(service, "s3" | "s3-external-1") {
+        return Some("us-east-1");
+    }
+    let region = [
+        "s3.dualstack.",
+        "s3-fips.dualstack.",
+        "s3-fips.",
+        "s3.",
+        "s3-",
+    ]
+    .into_iter()
+    .find_map(|prefix| service.strip_prefix(prefix))?;
+    is_aws_region(region).then_some(region)
+}
+
+/// Whether `name` is written as an AWS region code: `eu-west-1`,
+/// `us-gov-east-1`.
+fn is_aws_region(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('-').collect();
+    let [area, places @ .., number] = parts.as_slice() else {
+        return false;
+    };
+    let letters = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    area.len() == 2
+        && letters(area)
+        && !places.is_empty()
+        && places.iter().all(|place| letters(place))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Build the unsigned S3 store an S3 HTTP URL names ([`S3Url::parse`]), and
+/// its prefix.
+fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), DataServerError> {
+    let S3Url {
+        endpoint,
+        virtual_hosted,
+        bucket,
+        prefix,
+        region,
+    } = S3Url::parse(data_path)?;
 
     tracing::info!(
         "S3 store: endpoint={}, bucket={}, prefix={}, region={}",
@@ -1768,25 +2102,26 @@ fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), Da
         region
     );
 
-    let mut builder = object_store::aws::AmazonS3Builder::new()
+    // For public buckets, skip signing
+    let builder = object_store::aws::AmazonS3Builder::new()
         .with_bucket_name(&bucket)
         .with_region(&region)
         .with_endpoint(&endpoint)
-        .with_allow_http(url.scheme() == "http");
-
-    // For public buckets, skip signing
-    builder = builder
+        .with_virtual_hosted_style_request(virtual_hosted)
+        .with_allow_http(has_scheme(&endpoint, "http://"))
         .with_skip_signature(true)
-        .with_retry(S3_RETRY)
-        .with_http_connector(retryable::CountingConnector);
-
-    let store = builder
-        .build()
-        .map_err(|e| DataServerError::Storage(format!("Cannot create S3 store: {e}")))?;
-
-    let prefix_path = ObjectPath::from(prefix.trim_end_matches('/'));
+        .with_retry(S3_RETRY);
     let source = traced::s3_label(Some(&endpoint), None, &bucket);
-    Ok((DataStore::remote(Arc::new(store), &source), prefix_path))
+    let store = bucket::store(&source, throttle::Kind::bucket(&bucket, ""), |throttle| {
+        let store = builder
+            .with_http_connector(bucket::Connector(throttle.clone()))
+            .build()
+            .map_err(|e| DataServerError::Storage(format!("Cannot create S3 store: {e}")))?;
+        Ok(Arc::new(store))
+    })?;
+
+    let prefix_path = ObjectPath::from(prefix);
+    Ok((store, prefix_path))
 }
 
 /// The generic HTTP backend must not follow an operator-trusted URL to an
@@ -1827,7 +2162,11 @@ fn http_store(
 ) -> Result<(DataStore, ObjectPath), DataServerError> {
     let (base_url, path) = http_base(data_path)?;
     let store = connect(&base_url)?;
-    Ok((DataStore::remote(store, &http_label(&base_url)), path))
+    let throttle = Some(throttle::for_url(&base_url));
+    Ok((
+        DataStore::remote_throttled(store, &http_label(&base_url), throttle),
+        path,
+    ))
 }
 
 /// A host store [`build_http_store_limited`] built: its configured limit,
@@ -1899,6 +2238,7 @@ fn limited_http_store(
             let adaptive = Arc::new(throttle::AdaptiveLimit::new(
                 http_label(&base_url),
                 max_requests,
+                &throttle::Kind::Http,
             ));
             let throttle = throttle::for_url(&base_url);
             throttle.add_limit(adaptive.clone());
@@ -1927,7 +2267,9 @@ fn limited_http_store(
             host.limit
         );
     }
-    Ok((DataStore::remote(host.store, &http_label(&base_url)), path))
+    let store =
+        DataStore::remote_throttled(host.store, &http_label(&base_url), Some(host.throttle));
+    Ok((store, path))
 }
 
 /// The requests in flight and waiting under each limit
@@ -1935,8 +2277,11 @@ fn limited_http_store(
 /// configured one, or less while the host backs off from a 429 (#1235),
 /// and the 429s the host has answered (#1290). One entry per host and
 /// port: the bases of one host that differ in their query strings are
-/// summed, their 429s counted once. One entry per configured host, so a
-/// bounded label set for `/metrics`.
+/// summed, their 429s counted once. And one per S3 bucket a store was
+/// built for (#1530), labelled `host[:port]/bucket`, its limit
+/// [`bucket::S3_REQUEST_LIMIT`] until it throttles, its `throttled` the
+/// bucket's `503 SlowDown`s and 429s. One entry per configured host or
+/// bucket, so a bounded label set for `/metrics`.
 pub fn host_requests() -> Vec<HostRequests> {
     requests_to(|_| true)
 }
@@ -1982,6 +2327,8 @@ fn requests_to(wanted: impl Fn(&str) -> bool) -> Vec<HostRequests> {
             counted.push((label, host.throttle.clone()));
         }
     }
+    drop(hosts);
+    bucket::requests_to(&wanted, &mut by_host);
     by_host.into_values().collect()
 }
 
@@ -2013,10 +2360,16 @@ fn http_base(data_path: &str) -> Result<(url::Url, ObjectPath), DataServerError>
 /// A no-redirect HTTP object store on `base_url`, under its host's
 /// throttle.
 fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataServerError> {
+    throttled_http_store(base_url, no_redirect_client(base_url)?)
+}
+
+/// The client of every store whose requests must not follow a redirect,
+/// for the scheme of `base_url`: https only unless that is http.
+fn no_redirect_client(base_url: &url::Url) -> Result<reqwest::Client, DataServerError> {
     // Own all transport options here rather than using ClientOptions (whose
     // reqwest builder is private). Disable transparent decompression to keep
     // GRIB/COG byte ranges and Content-Length exact even with feature unification.
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(base_url.scheme() != "http")
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -2026,8 +2379,7 @@ fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataSe
         .no_zstd()
         .no_deflate()
         .build()
-        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))?;
-    throttled_http_store(base_url, client)
+        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))
 }
 
 /// An HTTP object store on `base_url` sending every request, object_store's
@@ -2078,6 +2430,273 @@ mod tests {
             "https://bucket.s3.eu-west-1.amazonaws.com/doc.xml?X-Amz-Signature=abc",
         ] {
             assert!(!is_s3_http_url(value), "{value}");
+        }
+    }
+
+    /// The store an S3 HTTP URL builds is on the bucket and prefix the URL
+    /// names, whatever form its host takes.
+    #[test]
+    fn s3_url_forms_build_a_store_on_their_bucket() {
+        let mut wrong = Vec::new();
+        for (url, label, prefix) in [
+            (
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs/",
+                "s3.us-east-1.amazonaws.com/noaa-gfs-bdp-pds",
+                "gfs",
+            ),
+            (
+                "https://s3-data.s3.eu-west-1.amazonaws.com/x",
+                "s3.eu-west-1.amazonaws.com/s3-data",
+                "x",
+            ),
+            (
+                "https://radar.s3.waw3-1.cloudferro.com/odim/2026",
+                "s3.waw3-1.cloudferro.com/radar",
+                "odim/2026",
+            ),
+        ] {
+            let (store, path) = build_store(url).unwrap();
+            let actual = store.remote.as_ref().unwrap().labels.store.to_string();
+            if (actual.as_str(), path.as_ref()) != (label, prefix) {
+                wrong.push(format!("{url}: {actual} at {path}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Every S3 URL form [`is_s3_http_url`] accepts, placed: the endpoint
+    /// the requests go to, whether its host holds the bucket, the bucket,
+    /// the prefix and the region.
+    #[test]
+    fn s3_urls_parse_by_their_host_form() {
+        for (url, endpoint, virtual_hosted, bucket, prefix, region) in [
+            // Path-style: dotted, legacy dashed, dual-stack, FIPS, global.
+            (
+                "https://s3.eu-west-1.amazonaws.com/b/a/c/",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a/c",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-eu-west-1.amazonaws.com/b/a",
+                "https://s3-eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://s3.dualstack.eu-west-1.amazonaws.com/b",
+                "https://s3.dualstack.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-fips.us-gov-west-1.amazonaws.com/b",
+                "https://s3-fips.us-gov-west-1.amazonaws.com",
+                false,
+                "b",
+                "",
+                "us-gov-west-1",
+            ),
+            (
+                "https://s3.amazonaws.com/b/a",
+                "https://s3.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "https://s3-external-1.amazonaws.com/b/a",
+                "https://s3-external-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "us-east-1",
+            ),
+            // Virtual-hosted on a regional endpoint: read path-style there.
+            (
+                "https://b.s3.eu-west-1.amazonaws.com/a/c",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a/c",
+                "eu-west-1",
+            ),
+            (
+                "http://b.s3.eu-west-1.amazonaws.com/a",
+                "http://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://b.s3-eu-west-1.amazonaws.com/a",
+                "https://s3-eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://b.s3.dualstack.eu-west-1.amazonaws.com/a",
+                "https://s3.dualstack.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            // Virtual-hosted on the global endpoint: AWS's DNS knows the
+            // region, so the host stays, but for a name TLS cannot match.
+            (
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com/a",
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com",
+                true,
+                "noaa-gfs-bdp-pds",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "https://my.data.s3.amazonaws.com/a",
+                "https://s3.amazonaws.com",
+                false,
+                "my.data",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "http://my.data.s3.amazonaws.com/a",
+                "http://my.data.s3.amazonaws.com",
+                true,
+                "my.data",
+                "a",
+                "us-east-1",
+            ),
+            // Bucket names that look like an endpoint, or hold dots.
+            (
+                "https://s3-data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "s3-data",
+                "x",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-data.s3.amazonaws.com/x",
+                "https://s3-data.s3.amazonaws.com",
+                true,
+                "s3-data",
+                "x",
+                "us-east-1",
+            ),
+            (
+                "https://s3.data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "s3.data",
+                "x",
+                "eu-west-1",
+            ),
+            (
+                "https://my.s3.data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "my.s3.data",
+                "x",
+                "eu-west-1",
+            ),
+            // CloudFerro, both documented forms, and its other endpoints.
+            (
+                "https://s3.waw3-1.cloudferro.com/b/a/",
+                "https://s3.waw3-1.cloudferro.com",
+                false,
+                "b",
+                "a",
+                "auto",
+            ),
+            (
+                "https://b.s3.waw3-1.cloudferro.com/a/c",
+                "https://s3.waw3-1.cloudferro.com",
+                false,
+                "b",
+                "a/c",
+                "auto",
+            ),
+            (
+                "https://s3-data.s3.fra1-3.cloudferro.com/a",
+                "https://s3.fra1-3.cloudferro.com",
+                false,
+                "s3-data",
+                "a",
+                "auto",
+            ),
+            (
+                "https://eodata.cloudferro.com/b/a",
+                "https://eodata.cloudferro.com",
+                false,
+                "b",
+                "a",
+                "auto",
+            ),
+        ] {
+            assert!(is_s3_http_url(url), "{url}");
+            assert_eq!(
+                S3Url::parse(url).unwrap(),
+                S3Url {
+                    endpoint: endpoint.into(),
+                    virtual_hosted,
+                    bucket: bucket.into(),
+                    prefix: prefix.into(),
+                    region: region.into(),
+                },
+                "{url}"
+            );
+            build_store(url).unwrap();
+        }
+    }
+
+    /// An AWS or CloudFerro URL that names no bucket on a known S3 endpoint
+    /// is a config error naming its host, never a store on a wrong one.
+    #[test]
+    fn s3_urls_without_a_place_are_config_errors() {
+        for (url, host) in [
+            (
+                "https://b.s3-website-us-east-1.amazonaws.com/a",
+                "b.s3-website-us-east-1",
+            ),
+            (
+                "https://s3-website.eu-central-1.amazonaws.com/b",
+                "s3-website.eu-central-1",
+            ),
+            ("https://b.s3-accelerate.amazonaws.com/a", "b.s3-accelerate"),
+            (
+                "https://ap-1.s3-accesspoint.eu-west-1.amazonaws.com/a",
+                "s3-accesspoint",
+            ),
+            (
+                "https://x1.execute-api.eu-west-1.amazonaws.com/a",
+                "execute-api",
+            ),
+            ("https://s3.nowhere.amazonaws.com/b", "s3.nowhere"),
+            ("https://s3.eu-west-1.amazonaws.com/", "s3.eu-west-1"),
+            (
+                "https://s3.waw3-1.cloudferro.com",
+                "s3.waw3-1.cloudferro.com",
+            ),
+        ] {
+            assert!(is_s3_http_url(url), "{url}");
+            match build_store(url).map(|_| ()) {
+                Err(DataServerError::Config(message)) => {
+                    assert!(message.contains(host), "{url}: {message}");
+                }
+                other => panic!("{url}: {other:?}"),
+            }
         }
     }
 
@@ -2315,6 +2934,51 @@ mod deadline_tests {
         }
     }
 
+    /// #1496: `head_or_refusal` answers a missing object and one these
+    /// credentials may not read as refusals, as `get_or_refusal` does, with
+    /// the object's metadata otherwise; a failed HEAD stays an error, and an
+    /// expired deadline is `DeadlineExceeded`, never a refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn head_or_refusal_separates_refusals_from_failures() {
+        use crate::test_store::MetaStore;
+        let meta = MetaStore::default();
+        meta.put_body("present.h5", &b"data"[..]);
+        for key in ["forbidden.h5", "failing.h5"] {
+            meta.set(key, 4, None);
+        }
+        meta.forbidden.lock().unwrap().insert("forbidden.h5".into());
+        meta.failing.lock().unwrap().insert("failing.h5".into());
+        let store = DataStore::new(Arc::new(meta));
+        let path = ObjectPath::from;
+        assert_eq!(
+            read(store.head_or_refusal(&path("present.h5")).unwrap()).size,
+            4
+        );
+        assert_eq!(
+            store.head_or_refusal(&path("missing.h5")).unwrap(),
+            ReadAnswer::Refused(RangeRefusal::NotFound)
+        );
+        assert_eq!(
+            store.head_or_refusal(&path("forbidden.h5")).unwrap(),
+            ReadAnswer::Refused(RangeRefusal::Forbidden)
+        );
+        assert!(matches!(
+            store.head_or_refusal(&path("failing.h5")),
+            Err(DataServerError::Storage(_))
+        ));
+        tokio::task::spawn_blocking(move || {
+            let _scope = ds_core::deadline::enter(Some(std::time::Instant::now()));
+            for key in ["missing.h5", "present.h5"] {
+                assert!(matches!(
+                    store.head_or_refusal(&path(key)),
+                    Err(DataServerError::DeadlineExceeded)
+                ));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     /// #1046: `get_or_refusal[_on]` answers "the object is gone" and "these
     /// credentials may not read it" as refusals, apart from "this read
     /// failed" (`Err`): a 5xx is an error, and an expired deadline is
@@ -2339,9 +3003,12 @@ mod deadline_tests {
             ObjectPath::from("forbidden.h5"),
             ObjectPath::from("failing.h5"),
         );
-        assert_eq!(read(store.get_or_refusal(&present).unwrap()), &b"data"[..]);
         assert_eq!(
-            store.get_or_refusal(&forbidden).unwrap(),
+            read(store.get_or_refusal(&present, None).unwrap()),
+            &b"data"[..]
+        );
+        assert_eq!(
+            store.get_or_refusal(&forbidden, None).unwrap(),
             ReadAnswer::Refused(RangeRefusal::Forbidden)
         );
         assert_eq!(
@@ -2351,7 +3018,7 @@ mod deadline_tests {
             ReadAnswer::Refused(RangeRefusal::Forbidden)
         );
         assert!(matches!(
-            store.get_or_refusal(&failing),
+            store.get_or_refusal(&failing, None),
             Err(DataServerError::Storage(_))
         ));
         assert!(
@@ -2361,21 +3028,21 @@ mod deadline_tests {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             assert_eq!(
-                store.get_or_refusal_on(&missing, &handle).unwrap(),
+                store.get_or_refusal_on(&missing, None, &handle).unwrap(),
                 ReadAnswer::Refused(RangeRefusal::NotFound)
             );
             assert_eq!(
-                store.get_or_refusal_on(&forbidden, &handle).unwrap(),
+                store.get_or_refusal_on(&forbidden, None, &handle).unwrap(),
                 ReadAnswer::Refused(RangeRefusal::Forbidden)
             );
             assert_eq!(
-                read(store.get_or_refusal_on(&present, &handle).unwrap()),
+                read(store.get_or_refusal_on(&present, None, &handle).unwrap()),
                 &b"data"[..]
             );
             let _scope = ds_core::deadline::enter(Some(std::time::Instant::now()));
             for path in [&missing, &present, &forbidden] {
                 assert!(matches!(
-                    store.get_or_refusal_on(path, &handle),
+                    store.get_or_refusal_on(path, None, &handle),
                     Err(DataServerError::DeadlineExceeded)
                 ));
             }
@@ -2454,7 +3121,8 @@ mod deadline_tests {
         let handle = tokio::runtime::Handle::current();
         let on_worker = (store.clone(), handle.clone());
         tokio::task::spawn_blocking(move || {
-            let start = |key: &str| store.start_get_or_refusal(&ObjectPath::from(key), &handle);
+            let start =
+                |key: &str| store.start_get_or_refusal(&ObjectPath::from(key), None, &handle);
             let reads: Vec<_> = ["a", "b", "c", "missing", "failing", "forbidden"]
                 .into_iter()
                 .map(start)
@@ -2541,7 +3209,7 @@ mod deadline_tests {
         let (store, handle) = on_worker;
         let collected = tokio::spawn(async move {
             store
-                .start_get_or_refusal(&ObjectPath::from("b"), &handle)
+                .start_get_or_refusal(&ObjectPath::from("b"), None, &handle)
                 .wait(None)
         });
         assert!(matches!(collected.await.unwrap(), Ok(ReadAnswer::Read(_))));
@@ -2644,7 +3312,8 @@ mod budget_tests {
         );
         assert_eq!(FetchBudget::Request.timeout(), Duration::from_secs(30));
         // S3's longer back-off (#1355) keeps that room: object_store retries
-        // for as long as the background budget runs.
+        // for as long as the background budget runs. Six retries: a
+        // throttling bucket's back-off waits between them too (#1530).
         let s3 = &S3_RETRY.backoff;
         assert_eq!(
             (
@@ -2653,7 +3322,7 @@ mod budget_tests {
                 s3.base,
                 S3_RETRY.max_retries
             ),
-            (Duration::from_millis(500), Duration::from_secs(4), 2.0, 10)
+            (Duration::from_millis(500), Duration::from_secs(4), 2.0, 6)
         );
         assert_eq!(S3_RETRY.retry_timeout, FetchBudget::Background.timeout());
         assert!(S3_RETRY.retry_timeout >= 2 * DataStore::ATTEMPT_TIMEOUT + s3.init_backoff);
@@ -2785,11 +3454,8 @@ mod budget_tests {
 
     /// `count` objects `k0`, `k1`, …, object `i` holding ten bytes of `i`,
     /// every GET taking `delay`.
-    async fn slow_reads(count: usize, delay: Duration) -> Arc<crate::test_store::SlowReads> {
-        let store = crate::test_store::SlowReads {
-            delay,
-            ..Default::default()
-        };
+    async fn slow_reads(count: usize, delay: Duration) -> Arc<crate::test_util::SlowReads> {
+        let store = crate::test_util::SlowReads::new(delay);
         for i in 0..count {
             store
                 .inner

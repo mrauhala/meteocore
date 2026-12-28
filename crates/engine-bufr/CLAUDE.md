@@ -36,6 +36,19 @@ live decode failure fixed in #1008; its README names the cause of each).
   with its `data_id` (a sample to fetch from a Global Cache) and an hourly
   per-centre summary (`decode failures in the last 60 min: …`); the metric
   stays per collection, since centres are unbounded.
+- A message past one of ds-bufr's decoding budgets (resolved descriptors,
+  nesting depth, events and decoded values per byte of section 4; see
+  `crates/ds-bufr/CLAUDE.md`) fails alone, as `unsupported`. A compressed
+  message's subsets are created from its first decoded values, never from
+  the count section 3 declares. Pinned by
+  `a_message_past_its_decoding_budget_fails_alone`.
+- **One payload, a WIS2 payload or a polled file, decodes to at most
+  `decode::MAX_PAYLOAD_VALUES` values** across its messages, which bounds
+  the `Element`s held until it is ingested. The message that would pass it
+  and every later one fail as `unsupported`, counted per message; the
+  messages before it are kept. The scan WARNs once per file naming it, the
+  WIS2 source once per payload naming its topic, never the `data_id`.
+  Pinned by `a_payload_past_its_value_ceiling_keeps_the_messages_before`.
 - **NIL bulletins are not failures (#1043).** A payload whose text is
   `NIL` once whitespace and control characters are trimmed (a centre with
   no report to send) is recognised before decoding
@@ -90,6 +103,10 @@ live decode failure fixed in #1008; its README names the cause of each).
   precipitation / extremes each have their own preceding period. If a
   producer needs a different rule, add a `[[bufr.parameters]]` override,
   don't change the walker.
+- Every scaled value (`Value::Decimal(m, s)`) goes through
+  `decode::scaled`: a negative scale divides by the exact power of ten, so
+  a position is the decimal the report states (`122.85125`, never the
+  `122.85125000000001` that multiplying by `10^s` gave, #1500).
 - ecCodes key names are not Table B names: its `pressure` is the `007004`
   standard-level coordinate; station pressure `010004` is
   `nonCoordinatePressure`. Trust the descriptor, not the label.
@@ -108,8 +125,11 @@ default lapse rate reads it, #1206); a config entry's free-text
 `observed_property` states none.
 `[[bufr.parameters]]` replaces by name or appends; `builtin_parameters =
 false` serves only the config entries. Column order = table order; the
-store row is a dense `Box<[f32]>` (`NaN` = missing); output widens through
-`round_stored` so `16.97` stays `16.97`.
+store row is a dense `Box<[f32]>` (`NaN` = missing). EDR widens it exactly
+and tags every range `ValuePrecision::F32` (#1341, #1497), so CoverageJSON,
+GeoJSON, CSV and HTML write the shortest `f32` text: `1013.4`, never
+`1013.40002`. Rounding to a decimal is no substitute for the tag:
+above about 100 an `f32`'s error exceeds 1e-5, which an `F64` tag writes.
 
 **Units are source-driven, then mechanically converted for display.**
 Every entry (built-in or config) names the **BUFR Table B unit** the
@@ -149,12 +169,18 @@ no opt-out, as for GRIB; a client wanting kelvin converts back.
 - `position` = nearest station within `position_radius_km` (25) by
   `ds_core::geo::great_circle_distance_m` — never a local haversine;
   `area` = `parse_area_coords` + `check_mask_budget` + exact
-  `QueryPolygon::contains`, bounded only by the `MAX_RESPONSE_VALUES`
-  (500 000) budget → `QueryTooLarge` (400) naming it. No station ceiling
-  (#1062): the store already bounds the stations (`max_stations`), and
-  every station of a 20 000-station network at one instant must fit. An
-  empty area is an empty `CoverageCollection`, not 404; `radius` is the
-  trait default (point + `within` → area).
+  `QueryPolygon::contains`, bounded by the `MAX_RESPONSE_VALUES` (500 000)
+  budget and by coverages, each a `QueryTooLarge` (400) naming its limit:
+  a polygon matching more than `ds_core::feature::MAX_AREA_POINT_COVERAGES`
+  (100 000) stations, reports in the window or not, is
+  `check_area_station_count`'s 400 before any coverage is built (#1501),
+  since each station's coverage may hold one value; the count stops one
+  past the cap. Every station of a 20 000-station network at one instant
+  must still fit (#1062). `[bufr] max_stations` has no upper bound at
+  load: the query cap bounds the answers, and a new load error could stop
+  a deployed config from restarting. An empty area is an empty
+  `CoverageCollection`, not 404; `radius` is the trait default (point +
+  `within` → area).
 - Features: `bbox` = station point inside; `datetime` = station has a
   report inside the interval — the snapshot's `[first_report, last_report]`
   overlap is only the prefilter, the rows decide (one store read lock per
@@ -211,11 +237,18 @@ fact, download policy). Engine-side specifics:
   scanned file.
 - **Deletions:** the `(station, time)` rows every `data_id` produced are
   remembered (bounded, 200 k) so a `rel=deletion` withdraws exactly those
-  rows. The store keys rows by `(station, time)` alone, so ownership is
-  tracked **per key** (`Produced::owner`) and moves to the latest producer:
-  when a second `data_id` re-produces a key (overlapping bulletins, a
-  correction under a new id) the row is replaced and a later deletion of
-  the first, stale `data_id` leaves it alone; deleting the owner removes it.
+  rows. The index keys each `data_id` by its notification's centre-id
+  (`Notification::scoped`: `<centre>/<data_id>`, read
+  `crates/ds-wis2/CLAUDE.md`), so with several centres in one collection
+  (the `+` SYNOP topic) a deletion withdraws only rows its own centre
+  recorded under that `data_id`. The store keys rows by `(station, time)`
+  alone, so ownership is tracked **per key** (`Produced::owner`) and moves
+  to the latest producer: when a second `data_id` re-produces a key
+  (overlapping bulletins, a correction under a new id, another centre
+  reporting the same station, whose identity stays the decoded BUFR's) the
+  row is replaced and a later deletion of the first, stale `data_id` leaves
+  it alone; deleting the owner removes it. Nothing here orders on
+  `pubtime`; ds-wis2 drops one past its skew before it arrives.
 - **Health:** `Ready` = subscribed ∧ not disconnected for longer than
   `degrade_after_secs` ∧ a notification accepted within `stale_after`
   (default PT2H — hourly SYNOP with slack) ∧ at least one report ever
@@ -347,7 +380,8 @@ at boot and ignores the state store.
   axis here. One layer per table parameter with its display unit.
 - A frame iterates the SNAPSHOT's stations (sorted by id, its positions)
   and reads each station's rows under the store read lock: reverse range
-  walk from `TIME`, first finite value wins (`round_stored`, as EDR),
+  walk from `TIME`, first finite value wins (`round_stored`: to 1e-5, so
+  a value at a step palette's decimal stop colours in its class),
   `MAX_FRAME_ROWS` scanned rows at most (`QueryTooLarge` naming
   `[bufr.map] max_age`).
 - `content_version` = the snapshot `version` (`.max(1)`): it moves at the

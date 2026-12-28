@@ -211,6 +211,34 @@ fn collections_on_one_host_share_its_limit_share_and_counter() {
     assert!(Arc::ptr_eq(&sfc.gets, &pl.gets));
 }
 
+/// #1314: a remote collection keeps its default field of the newest run
+/// in the chunk cache: what a map without a parameter or a time reads of
+/// it there, as the cache weighs it, is within the keep floor, which counts
+/// it as stored uncompressed; a quiet day drops it. A local collection,
+/// which the chunk cache never holds, keeps none.
+#[test]
+fn the_chunk_keep_holds_the_default_field_of_the_newest_run() {
+    let server = server();
+    let remote = engine(&server, "");
+    assert_eq!(local().chunk_cache_keep(), None);
+    let keep = remote.chunk_cache_keep().expect("published");
+    assert_eq!((keep.keep, keep.quiet_bytes), (true, 0));
+    let extent = remote.raster_info().spatial_extent.unwrap();
+    remote
+        .get_raster_tile(extent, 8, 8, None, &OutputCrs::Wgs84, None, None, None)
+        .unwrap();
+    let url = format!("{}/{}", server.url, key(slot(), 1));
+    let held = crate::remote::chunk_weight_of(&url);
+    assert!(held > 0, "the default field read into the cache");
+    assert!(held <= keep.bytes, "{held} > {keep:?}");
+    assert_eq!(keep.inputs[1], ("chunks", 1), "one chunk a field");
+    assert_eq!(
+        keep.bytes,
+        crate::remote::chunk_weight(keep.inputs[0].1, &url),
+        "the field as the cache weighs a chunk of it"
+    );
+}
+
 /// Every map drawn over HTTP ranges equals the same map read from the
 /// local files: every GET is ranged and answered 206, never the whole file.
 #[test]
@@ -513,6 +541,9 @@ fn a_replacement_the_prober_finds_moves_the_content_version() {
 fn prewarm_fetches_the_newest_runs_chunks_before_requests() {
     let server = server();
     let engine = engine(&server, r#"prewarm_variables = ["wind_speed_of_gust"]"#);
+    // Filled ahead of its reads from now on (#1314): elastic memory
+    // neither lends nor decays it.
+    assert!(crate::remote::chunk_cache_metrics().churn.prewarmed);
     server.take();
     engine.poll_once();
     let prewarmed = server.take();
@@ -635,6 +666,35 @@ fn reads_run_on_the_poll_runtime_render_jobs_and_async_workers() {
     assert!(on_async.iter().all(Option::is_some));
     assert_eq!(engine.field_decodes(), 2);
     assert_eq!(gets(&server.take()).len(), 2, "one chunk per field");
+}
+
+/// A read longer than [`MAX_READ_BYTES`], as a chunk index or a heap in a
+/// file's metadata may state, is refused before any GET: here of a file
+/// listed larger than the cap, so the listed size alone would not refuse
+/// it. It is not a failed read: an open it fails is skipped until the file
+/// changes, not tried again every poll.
+#[test]
+fn a_read_past_the_cap_is_refused_before_any_get() {
+    let server = server();
+    let data_path = format!("{}/thredds/fileServer/meps25epsarchive/", server.url);
+    let (host, _) = host("remote-cap", &data_path).unwrap();
+    let file = RemoteFile::new(
+        host,
+        origin(&server.url),
+        &key(slot(), 0),
+        ObjectVersion::sized(2 * MAX_READ_BYTES),
+        0,
+        TUNING,
+        Arc::default(),
+    );
+    let refused = file.read_range(0, MAX_READ_BYTES as usize + 1);
+    assert!(
+        matches!(refused, Err(hdf5_reader::error::Error::ResourceLimit(_))),
+        "{:?}",
+        refused.err()
+    );
+    assert!(gets(&server.take()).is_empty());
+    assert!(!file.read_failed());
 }
 
 /// The failure behind a reader's error is found through netcdf-reader's

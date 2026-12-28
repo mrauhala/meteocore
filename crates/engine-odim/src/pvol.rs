@@ -15,7 +15,8 @@
 //! - `/dataset1` .. `/datasetN` — one group per elevation sweep,
 //!   enumerated by probing until `file.group()` errors.
 //!   - `/datasetN/where` — `elangle`, `nbins`, `nrays`, `rscale`,
-//!     `rstart` (default 0.0), `a1gate` (default 0).
+//!     `rstart` (default 0.0; kilometres before V2.4, see
+//!     `rstart_metres`), `a1gate` (default 0).
 //!   - `/datasetN/data1` .. `/datasetN/dataM` — one group per radar
 //!     moment, enumerated by probing until it errors.
 //!     - `/datasetN/dataM/what` — `quantity`, `gain`, `offset`,
@@ -271,6 +272,10 @@ pub fn read_polar_volume(bytes: &Bytes) -> Result<PolarVolume, ReadError> {
         wmo,
     };
 
+    // The version decides the unit of `rstart`.
+    let conventions = read_string_attr("/", "Conventions").ok();
+    let rstart_scale = rstart_metres(conventions.as_deref());
+
     // Enumerate /dataset1, /dataset2, … by probing until a group is
     // absent. ODIM numbers datasets contiguously from 1.
     let mut sweeps = Vec::new();
@@ -283,6 +288,7 @@ pub fn read_polar_volume(bytes: &Bytes) -> Result<PolarVolume, ReadError> {
         sweeps.push(read_sweep(
             &file,
             &ds_path,
+            rstart_scale,
             &read_string_attr,
             &read_f64_attr,
         )?);
@@ -308,10 +314,37 @@ pub fn read_polar_volume(bytes: &Bytes) -> Result<PolarVolume, ReadError> {
     })
 }
 
+/// Metres per unit of `where/rstart` in a volume whose root `Conventions`
+/// attribute is `conventions`.
+///
+/// Table 4 of the ODIM_H5 specification changed the unit. V2.2 and V2.3:
+/// "The range (km) of the start of the first range bin". V2.4: unit
+/// "meters", "The range of the start of the first range bin". `rscale` is
+/// in metres in all of them.
+///
+/// A missing or unrecognised value reads as kilometres: only a file that
+/// declares V2.4 or later claims the metre definition. xradar and Py-ART
+/// also fall back to kilometres for a version they do not recognise.
+fn rstart_metres(conventions: Option<&str>) -> f64 {
+    let version = conventions.and_then(|c| {
+        let c = c.trim_end_matches('\0').trim();
+        let mut parts = c.strip_prefix("ODIM_H5/V")?.split('_');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next()?.parse().ok()?;
+        Some((major, minor))
+    });
+    match version {
+        Some(v) if v >= (2, 4) => 1.0,
+        _ => 1000.0,
+    }
+}
+
 /// Read one `/datasetN` elevation sweep, including every moment group.
+/// `rstart_scale` is the file's [`rstart_metres`].
 fn read_sweep(
     file: &Hdf5File,
     ds_path: &str,
+    rstart_scale: f64,
     read_string_attr: &impl Fn(&str, &str) -> Result<String, ReadError>,
     read_f64_attr: &impl Fn(&str, &str) -> Result<f64, ReadError>,
 ) -> Result<Sweep, ReadError> {
@@ -321,9 +354,9 @@ fn read_sweep(
     let nrays = read_f64_attr(&where_path, "nrays")? as usize;
     let rscale = read_f64_attr(&where_path, "rscale")?;
     // rstart / a1gate are optional with documented defaults.
-    // ODIM_H5 v2.4 Table 4 defines rstart in metres (same unit as
-    // rscale) — no km→m scaling, despite older OPERA conventions.
-    let rstart = read_f64_attr(&where_path, "rstart").unwrap_or(0.0);
+    // `Sweep::rstart` is in metres, as `rscale` is; the file's unit depends
+    // on its version (`rstart_metres`).
+    let rstart = read_f64_attr(&where_path, "rstart").unwrap_or(0.0) * rstart_scale;
     let a1gate = read_f64_attr(&where_path, "a1gate").unwrap_or(0.0) as usize;
 
     // Enumerate /datasetN/data1, /data2, … by probing.
@@ -405,22 +438,19 @@ fn read_moment(
     let nodata = read_scaling("nodata", None)?;
     let undetect = read_scaling("undetect", None)?;
 
-    // Validate the data array exists and matches the sweep's declared
-    // `(nrays, nbins)` at scan time — cheap (a shape/metadata check, not a
-    // decode), so a malformed file is rejected up front rather than only on
-    // first render. The array bytes are read lazily via `read_moment_pixels`.
+    // Validate the data array exists, is no larger than an ODIM grid may be
+    // (`grid_shape`) and matches the sweep's declared `(nrays, nbins)` at
+    // scan time — cheap (a shape/metadata check, not a decode), so a
+    // malformed file is rejected up front rather than only on first render.
+    // The array bytes are read lazily via `read_moment_pixels`.
     let dataset_path = format!("{data_path}/data");
     let ds = file
         .dataset(&dataset_path)
         .map_err(|_| ReadError::MissingGroup(dataset_path.clone()))?;
-    let shape = ds.shape();
-    if shape.len() != 2 {
-        return Err(ReadError::UnsupportedRank(shape.len()));
-    }
-    if shape[0] as usize != nrays || shape[1] as usize != nbins {
+    let shape = crate::reader::grid_shape(&ds, &dataset_path)?;
+    if shape != (nrays, nbins) {
         return Err(ReadError::DatasetRead(format!(
-            "{dataset_path}: array shape {:?} doesn't match sweep metadata {nrays}x{nbins}",
-            (shape[0], shape[1])
+            "{dataset_path}: array shape {shape:?} doesn't match sweep metadata {nrays}x{nbins}"
         )));
     }
 
@@ -559,6 +589,46 @@ mod tests {
         );
     }
 
+    /// A sweep whose moments' dataspaces, and its `nrays` and `nbins`,
+    /// all declare more cells than an ODIM grid may hold is refused when
+    /// the volume is parsed, before any moment is decoded: the fixture with
+    /// every 4 × 8 shape made 20 000 × 20 000.
+    #[test]
+    fn a_sweep_past_the_grid_caps_is_refused_at_parse() {
+        use crate::reader::tests::{dims, replace_all};
+        let mut bytes = COLD_BATCH.to_vec();
+        // Every moment's dataspace: its size and maximum size.
+        assert_eq!(
+            replace_all(&mut bytes, &dims(4, 8), &dims(20_000, 20_000)),
+            8
+        );
+        // Each sweep's `nrays` and `nbins`, `i64` attributes whose value
+        // follows the name within the attribute message.
+        for (name, old) in [(&b"nrays\0\0\0"[..], 4i64), (b"nbins\0\0\0", 8)] {
+            let mut at = 0;
+            let mut found = 0;
+            while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name) {
+                let message = at + i..at + i + 48;
+                assert_eq!(
+                    replace_all(
+                        &mut bytes[message.clone()],
+                        &old.to_le_bytes(),
+                        &20_000i64.to_le_bytes()
+                    ),
+                    1
+                );
+                at = message.end;
+                found += 1;
+            }
+            assert_eq!(found, 2);
+        }
+        match read_polar_volume(&Bytes::from(bytes)) {
+            Err(ReadError::GridTooLarge(_)) => {}
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("parsed"),
+        }
+    }
+
     /// #1309: a moment's `cell_bytes`, read from its HDF5 type at parse
     /// time, is the size of a decoded cell: the decode of each moment of
     /// the fixture (`u8`) holds exactly rays × bins × it.
@@ -686,6 +756,51 @@ mod tests {
                 assert_eq!(px.dim(), (4, 8), "{path}");
                 assert!(px.iter().all(|&v| v == n * 10 + m), "{path}: {px:?}");
             }
+        }
+    }
+
+    /// The committed V2_3 volume with `rstart` 0.0 and 1.5
+    /// (`testdata/make_pvol_rstart.py`).
+    const RSTART: &[u8] = include_bytes!("../../../testdata/pvol-rstart.h5");
+
+    /// Each sweep's `rstart` in the [`RSTART`] volume with the one
+    /// occurrence of `from` in the file replaced by `to`.
+    fn rstarts_with(from: &[u8], to: &[u8]) -> Vec<f64> {
+        let mut bytes = RSTART.to_vec();
+        assert_eq!(crate::reader::tests::replace_all(&mut bytes, from, to), 1);
+        let volume = read_polar_volume(&Bytes::from(bytes)).unwrap();
+        volume.sweeps.iter().map(|s| s.rstart).collect()
+    }
+
+    /// `where/rstart` is in kilometres up to V2.3 and in metres from V2.4
+    /// (Table 4 of each specification), and in kilometres in a file that
+    /// names no known version. Zero is zero in all of them.
+    #[test]
+    fn rstart_unit_follows_the_file_version() {
+        const V: &[u8] = b"ODIM_H5/V2_3";
+        for km in [&b"ODIM_H5/V2_0"[..], b"ODIM_H5/V2_2", V, b"ODIM_H5/Vx_4"] {
+            assert_eq!(rstarts_with(V, km), [0.0, 1500.0], "{km:?}");
+        }
+        for m in [b"ODIM_H5/V2_4", b"ODIM_H5/V3_0"] {
+            assert_eq!(rstarts_with(V, m), [0.0, 1.5], "{m:?}");
+        }
+        // The attribute under another name: missing.
+        assert_eq!(rstarts_with(b"Conventions", b"Xonventions"), [0.0, 1500.0]);
+    }
+
+    #[test]
+    fn rstart_metres_parses_the_version() {
+        for (conventions, scale) in [
+            (Some("ODIM_H5/V2_3"), 1000.0),
+            (Some("ODIM_H5/V2_4"), 1.0),
+            (Some("ODIM_H5/V2_4\0"), 1.0),
+            (Some("ODIM_H5/V2_4_1"), 1.0),
+            (Some("ODIM_H5/V2_10"), 1.0),
+            (Some("CF-1.7"), 1000.0),
+            (Some(""), 1000.0),
+            (None, 1000.0),
+        ] {
+            assert_eq!(rstart_metres(conventions), scale, "{conventions:?}");
         }
     }
 

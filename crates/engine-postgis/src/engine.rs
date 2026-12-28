@@ -2,10 +2,12 @@
 //! of a [`deadpool_postgres`] pool and a [`MetadataCache`].
 //!
 //! DB work is async; the trait is sync. The bridge is
-//! `tokio::task::block_in_place(|| Handle::current().block_on(..))` — safe
-//! from axum handlers because axum runs on a multi-thread runtime. The
-//! engine never calls `block_on` from an async context without first
-//! entering `block_in_place`.
+//! `tokio::task::block_in_place(|| Handle::current().block_on(..))` on the
+//! shared query runtime, where EDR, Features and GetFeatureInfo run these
+//! calls. The engine never calls `block_on` from an async context without
+//! first entering `block_in_place`. Every statement path goes through
+//! [`Checkouts::block_on`], which ends the call's statements at the
+//! request deadline and cancels them in the database (#1500).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -20,13 +22,13 @@ use deadpool_postgres::Pool;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{
-    check_mask_budget, parse_area_coords, Feature, FeaturePage, FeatureQuery, Geometry,
-    PropertyValue, QueryPolygon,
+    check_area_station_count, check_mask_budget, parse_area_coords, Feature, FeaturePage,
+    FeatureQuery, Geometry, PropertyValue, QueryPolygon, MAX_AREA_POINT_COVERAGES,
 };
 use ds_core::feature_pick::{FeaturePick, PickedFeature, PickedFeatures};
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_poll::Shutdown;
 use tokio_postgres::Row;
@@ -37,11 +39,13 @@ use crate::metadata::{CollectionMeta, LocationsCut, MetadataCache};
 use crate::query::{
     build_area_set, build_events_area, build_events_feature, build_events_features,
     build_events_pick, build_events_window, build_location, build_position,
-    build_stations_in_polygon, first_observation_column, params_as_refs, BuiltQuery, EventIdMatch,
-    EventsSelection, WindowAttrs, DEFAULT_POSITION_RADIUS_M, MAX_AREA_QUERIES, MAX_EVENTS_PAGE,
-    MAX_OBSERVATION_ROWS, MAX_RESPONSE_VALUES, MAX_STATIONS_IN_POLYGON, SET_BASED_MAX_WINDOW,
+    build_stations_in_polygon, events_area_allowed, first_observation_column, params_as_refs,
+    BuiltQuery, EventIdMatch, EventsSelection, WindowAttrs, DEFAULT_POSITION_RADIUS_M,
+    MAX_AREA_QUERIES, MAX_EVENTS_PAGE, MAX_OBSERVATION_ROWS, MAX_RESPONSE_VALUES,
+    MAX_STATIONS_IN_POLYGON, SET_BASED_MAX_WINDOW,
 };
 use crate::schema::{EventsShape, ObservationSchema};
+use crate::statement_deadline::Checkouts;
 use crate::station_map::StationSymbols;
 
 /// Time-ordered observation values for a single parameter. Exists to
@@ -505,7 +509,8 @@ impl PostgisEngine {
     /// Events-shape area query: one SQL statement over the event table, one
     /// `Point` coverage per returned event row. An empty window is a valid
     /// empty `CoverageCollection` (no strikes in the area is an answer, not
-    /// a 404 — unlike a missing station).
+    /// a 404 — unlike a missing station). The answer holds at most
+    /// [`MAX_AREA_POINT_COVERAGES`] events ([`events_area_allowed`]).
     fn query_area_events(
         &self,
         shape: &EventsShape,
@@ -513,34 +518,35 @@ impl PostgisEngine {
         datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
         parameters: Option<&[String]>,
     ) -> Result<CoverageResponse, DataServerError> {
-        let source_keys = resolve_source_keys(&self.config, parameters)?;
-        let key_refs: Vec<&str> = source_keys.iter().map(String::as_str).collect();
-        let polygon_wkt = normalize_area_wkt(coords)?;
-
-        // No `datetime` never means full history — fall back to the
-        // configured window ending "now", as Features does (#503).
-        let (t0, t1) = datetime.unwrap_or_else(|| self.events_default_range());
-
-        let per_row = key_refs.len().max(1);
-        // +1 sentinel row: crossing the budget is detected as "one more row
-        // than fits" rather than silently truncating an over-budget window.
-        let row_limit = MAX_RESPONSE_VALUES / per_row + 1;
-        let built = build_events_area(
+        self.query_area_events_within(
             shape,
-            &self.config.parameters,
-            &polygon_wkt,
-            (t0, t1),
-            &key_refs,
-            row_limit,
+            coords,
+            datetime,
+            parameters,
+            MAX_AREA_POINT_COVERAGES,
         )
-        .map_err(|e| DataServerError::Engine(format!("build_events_area: {e}")))?;
+    }
 
+    /// [`Self::query_area_events`] bounded by `cap` events: the statement
+    /// reads one row more, and a window that holds it is the 400, checked
+    /// before any row is decoded.
+    fn query_area_events_within(
+        &self,
+        shape: &EventsShape,
+        coords: &str,
+        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        parameters: Option<&[String]>,
+        cap: usize,
+    ) -> Result<CoverageResponse, DataServerError> {
+        let (built, source_keys) =
+            self.events_area_query(shape, coords, datetime, parameters, cap)?;
+        let key_refs: Vec<&str> = source_keys.iter().map(String::as_str).collect();
         let rows = run_single_query_sync(&self.pool, built)?;
+        if rows.len() > events_area_allowed(key_refs.len(), cap) {
+            return Err(events_budget_exceeded(key_refs.len(), cap));
+        }
         for row in &rows {
             self.check_geometry_row(row)?;
-        }
-        if rows.len() * per_row > MAX_RESPONSE_VALUES {
-            return Err(events_budget_exceeded());
         }
         let events = decode_event_rows(&rows, &key_refs)?;
         Ok(CoverageResponse::Collection(assemble_event_coverages(
@@ -550,10 +556,101 @@ impl PostgisEngine {
         )))
     }
 
+    /// The statement an events area query bounded by `cap` events runs,
+    /// and the source keys it reads. Its `LIMIT` is one row past
+    /// [`events_area_allowed`]: a window holding more events is detected as
+    /// that one row, never truncated silently, and nothing past it is read.
+    fn events_area_query(
+        &self,
+        shape: &EventsShape,
+        coords: &str,
+        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        parameters: Option<&[String]>,
+        cap: usize,
+    ) -> Result<(BuiltQuery, Vec<String>), DataServerError> {
+        let source_keys = resolve_source_keys(&self.config, parameters)?;
+        let key_refs: Vec<&str> = source_keys.iter().map(String::as_str).collect();
+        let polygon_wkt = area_wkt(coords)?;
+
+        // No `datetime` never means full history — fall back to the
+        // configured window ending "now", as Features does (#503).
+        let (t0, t1) = datetime.unwrap_or_else(|| self.events_default_range());
+
+        let row_limit = events_area_allowed(key_refs.len(), cap) + 1;
+        let built = build_events_area(
+            shape,
+            &self.config.parameters,
+            &polygon_wkt,
+            (t0, t1),
+            &key_refs,
+            row_limit,
+        )
+        .map_err(|e| DataServerError::Engine(format!("build_events_area: {e}")))?;
+        Ok((built, source_keys))
+    }
+
+    /// The events shape, or the 400 of a station collection.
+    fn events_shape(&self) -> Result<&EventsShape, DataServerError> {
+        match &self.config.observations {
+            ObservationSchema::Events(shape) => Ok(shape),
+            _ => Err(DataServerError::InvalidParameter(
+                "not an events collection".into(),
+            )),
+        }
+    }
+
+    /// The statement [`EdrEngine::query_area`] runs for this request on an
+    /// events collection, bounded by [`MAX_AREA_POINT_COVERAGES`]. Not part
+    /// of the engine contract: public so the tests can check its `LIMIT`.
+    #[doc(hidden)]
+    pub fn events_area_statement(
+        &self,
+        coords: &str,
+        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        parameters: Option<&[String]>,
+    ) -> Result<BuiltQuery, DataServerError> {
+        self.events_area_statement_within(coords, datetime, parameters, MAX_AREA_POINT_COVERAGES)
+    }
+
+    /// [`Self::events_area_statement`] bounded by `cap` events instead. Not
+    /// part of the engine contract, and never a request's, which is always
+    /// bounded by [`MAX_AREA_POINT_COVERAGES`]: the database tests pass a
+    /// small `cap`, so a window past it holds few rows.
+    #[doc(hidden)]
+    pub fn events_area_statement_within(
+        &self,
+        coords: &str,
+        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        parameters: Option<&[String]>,
+        cap: usize,
+    ) -> Result<BuiltQuery, DataServerError> {
+        self.events_area_query(self.events_shape()?, coords, datetime, parameters, cap)
+            .map(|(built, _)| built)
+    }
+
+    /// The area query of an events collection bounded by `cap` events
+    /// instead of [`MAX_AREA_POINT_COVERAGES`], as
+    /// [`Self::events_area_statement_within`]: for the database tests only.
+    #[doc(hidden)]
+    pub fn events_area_within(
+        &self,
+        coords: &str,
+        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        parameters: Option<&[String]>,
+        cap: usize,
+    ) -> Result<CoverageResponse, DataServerError> {
+        self.require_validated()?;
+        self.query_area_events_within(self.events_shape()?, coords, datetime, parameters, cap)
+    }
+
     /// WMS GetFeatureInfo on the events layer (#1100): the events whose
     /// disc a map frame at `pick.time` draws over the picked pixel. The
     /// frame's window is the render's, `(end - window, end]` with `end` from
     /// [`crate::maps::resolve_window_end`]; no data yet is an empty answer.
+    /// The pick reads the table on every request while the frame draws a
+    /// cached read, so on an unsettled frame it can list a strike written
+    /// late that the frame draws only from the next refresh bringing a
+    /// newer strike (#1432); a settled frame and its picks agree.
     /// The place is [`crate::maps::pick_region`]: the picked pixel grown by
     /// the disc each strike is drawn as, on the map's grid, so a click
     /// anywhere on a drawn disc finds its strike. One statement
@@ -577,10 +674,8 @@ impl PostgisEngine {
         else {
             return Ok(PickedFeatures::default());
         };
-        let window = self
-            .config
-            .events_default_window
-            .unwrap_or_else(|| chrono::Duration::hours(crate::config::DEFAULT_EVENTS_WINDOW_HOURS));
+        // The window the frame draws (`maps::window_key`).
+        let window = crate::maps::frame_window(&self.config);
         let source_keys = resolve_source_keys(&self.config, None)?;
         let key_refs: Vec<&str> = source_keys.iter().map(String::as_str).collect();
         let built = build_events_pick(
@@ -770,6 +865,24 @@ impl PostgisEngine {
             .events_default_window
             .unwrap_or_else(|| chrono::Duration::hours(crate::config::DEFAULT_EVENTS_WINDOW_HOURS));
         (now - window, now)
+    }
+}
+
+impl ds_poll::PollLoop for PostgisEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.config.metadata_refresh_secs)
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -1009,8 +1122,8 @@ impl EdrEngine for PostgisEngine {
             .collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        (*self.load_meta().parameters).clone()
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.load_meta().parameters)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -1154,12 +1267,14 @@ impl PostgisEngine {
         let source_keys = resolve_source_keys(&self.config, parameters)?;
         let key_refs: Vec<&str> = source_keys.iter().map(String::as_str).collect();
 
+        // Every mode reads the polygon with the shared parser first, so a
+        // polygon it refuses is its 400 before any statement runs (#1494).
         // Observations-derived modes (A/B) select stations in-memory from the
         // cached set with an exact point-in-polygon test (the bbox prefilter
         // is inside `QueryPolygon::contains`; #671). Stations-only mode keeps
-        // the live `ST_Within` prefilter.
+        // the live `ST_Within` prefilter, over the polygon written out again.
+        let polygon = parse_area_coords(coords)?;
         let stations = if self.config.location_source.uses_observations() {
-            let polygon = parse_area_coords(coords)?;
             let meta = self.load_meta();
             // Same cells × vertices bound the gridded engines apply: every
             // cached station is ray-cast against the ring before `take` can
@@ -1167,8 +1282,7 @@ impl PostgisEngine {
             check_mask_budget(meta.locations.len(), &polygon)?;
             stations_in_polygon(&meta.locations, &polygon)
         } else {
-            let polygon_wkt = normalize_area_wkt(coords)?;
-            run_stations_in_polygon_sync(self, &self.config, &polygon_wkt)?
+            run_stations_in_polygon_sync(self, &self.config, &polygon_wkt(&polygon))?
         };
         if stations.is_empty() {
             return Ok(CoverageResponse::Collection(vec![]));
@@ -1206,10 +1320,10 @@ impl PostgisEngine {
 // ─── helpers ───────────────────────────────────────────────────────────────
 
 /// The observations-derived area prefilter: cached stations inside the
-/// polygon (exact point-in-polygon, boundary inclusive; #671). Stops at the
-/// cap + nothing more — mirrors the SQL path's `LIMIT MAX_STATIONS_IN_POLYGON`,
-/// so a huge polygon over a dense dataset never materialises an unbounded
-/// Vec just to error out.
+/// polygon (exact point-in-polygon, boundary inclusive; #671). Stops one
+/// past the coverage cap — mirrors the SQL path's `LIMIT
+/// MAX_STATIONS_IN_POLYGON`, so a huge polygon over a dense dataset never
+/// materialises an unbounded Vec just to error out.
 fn stations_in_polygon(locations: &[Location], polygon: &QueryPolygon) -> Vec<Location> {
     locations
         .iter()
@@ -1239,19 +1353,15 @@ fn distinct_stations(mut stations: Vec<Location>) -> Vec<Location> {
     stations
 }
 
-/// Both area prefilters (SQL `LIMIT`, in-memory `.take`) fetch one station
-/// past the [`MAX_STATIONS_IN_POLYGON`] memory guard; a full batch means the
-/// polygon matched more stations than it allows. The gate on a request's
-/// size is the response-value budget (#1062): this only bounds the
-/// prefilter buffer and the station id list. `QueryTooLarge` → HTTP 400.
+/// Both area prefilters (SQL `LIMIT`, in-memory `.take`) fetch
+/// [`MAX_STATIONS_IN_POLYGON`] stations, one past
+/// [`MAX_AREA_POINT_COVERAGES`]; a full batch means the polygon matched more
+/// stations than an answer may hold coverages (#1501), refused here before
+/// any observation is read. Within it, the response-value budget bounds the
+/// values (#1062). `QueryTooLarge` → HTTP 400 naming the cap.
 fn check_station_count(matched: usize) -> Result<(), DataServerError> {
-    if matched >= MAX_STATIONS_IN_POLYGON {
-        return Err(DataServerError::QueryTooLarge(format!(
-            "area query matched more than the {} station ceiling — narrow the polygon",
-            MAX_STATIONS_IN_POLYGON - 1
-        )));
-    }
-    Ok(())
+    const { assert!(MAX_STATIONS_IN_POLYGON == MAX_AREA_POINT_COVERAGES + 1) };
+    check_area_station_count(matched)
 }
 
 /// The path an area query takes when the caller does not force one (#1062).
@@ -1322,10 +1432,17 @@ fn budget_exceeded() -> DataServerError {
     budget_exceeded_for("stations × parameters × timesteps")
 }
 
-/// Events-shape budget breach — there are no stations or timesteps here,
-/// the budget is rows × selected parameter columns.
-fn events_budget_exceeded() -> DataServerError {
-    budget_exceeded_for("events × parameters")
+/// Events-shape budget breach — there are no stations or timesteps here.
+/// An answer is bounded by its events, `cap` ([`MAX_AREA_POINT_COVERAGES`]
+/// for every request), and by rows × selected parameter columns where that
+/// binds first ([`events_area_allowed`]).
+fn events_budget_exceeded(values_per_row: usize, cap: usize) -> DataServerError {
+    if events_area_allowed(values_per_row, cap) < cap {
+        return budget_exceeded_for("events × parameters");
+    }
+    DataServerError::QueryTooLarge(format!(
+        "response would exceed the {cap}-event budget — narrow the time range or the polygon"
+    ))
 }
 
 /// Station-keyed queries (position, location) are meaningless on an events
@@ -1339,6 +1456,10 @@ fn reject_station_query_on_events(cfg: &PostgisEngineConfig) -> Result<(), DataS
     Ok(())
 }
 
+/// The source keys an EDR query reads, in request order. The names follow
+/// the shared rule (`select_parameters`, #1493): matched case-insensitively
+/// against the configured names, each once, and an unknown one is a 400
+/// listing them.
 fn resolve_source_keys(
     cfg: &PostgisEngineConfig,
     parameters: Option<&[String]>,
@@ -1352,18 +1473,13 @@ fn resolve_source_keys(
             .map(|p| p.source_key.clone())
             .collect());
     }
-    let mut out = Vec::with_capacity(requested.len());
-    for name in requested {
-        let p = cfg
-            .parameters
-            .iter()
-            .find(|p| &p.name == name)
-            .ok_or_else(|| {
-                DataServerError::InvalidParameter(format!("unknown parameter: {name}"))
-            })?;
-        out.push(p.source_key.clone());
-    }
-    Ok(out)
+    let names: Vec<&str> = cfg.parameters.iter().map(|p| p.name.as_str()).collect();
+    let selected = ds_core::edr_engine::select_parameters(Some(requested), &names)?;
+    Ok(selected
+        .into_iter()
+        .filter_map(|name| cfg.parameters.iter().find(|p| p.name == name))
+        .map(|p| p.source_key.clone())
+        .collect())
 }
 
 fn source_key_to_param_name(cfg: &PostgisEngineConfig, key: &str) -> String {
@@ -1395,22 +1511,15 @@ fn run_queries_budgeted_sync(
     pool: &Pool,
     mut queries: Vec<BuiltQuery>,
 ) -> Result<Vec<Vec<Row>>, DataServerError> {
-    let pool = pool.clone();
-    block_on_async(async move {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+    let checkouts = Checkouts::current();
+    checkouts.block_on(async {
+        let client = checkouts.get(pool).await?;
         let mut remaining = MAX_RESPONSE_VALUES;
         let mut out = Vec::with_capacity(queries.len());
         for q in &mut queries {
             let per_row = q.values_per_row.max(1);
             q.set_row_limit(remaining / per_row + 1);
-            let refs = params_as_refs(&q.params);
-            let rows = client
-                .query(&q.sql, &refs)
-                .await
-                .map_err(|e| map_pg_error(e, q))?;
+            let rows = client.rows(q).await?;
             let values = rows.len() * per_row;
             if values > remaining {
                 return Err(budget_exceeded());
@@ -1438,7 +1547,7 @@ static FANOUT_LIMITERS: std::sync::OnceLock<
 pub(crate) fn fanout_limiter(pool_key: &str, width: usize) -> Arc<tokio::sync::Semaphore> {
     let map = FANOUT_LIMITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     map.lock()
-        .expect("fanout limiter mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .entry(pool_key.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(width)))
         .clone()
@@ -1479,10 +1588,10 @@ fn run_area_fanout(
     let decoder = RowDecoder::new(config, source_keys, false)?;
     let decoder = &decoder;
     let spent = AtomicUsize::new(0);
-    let pool = pool.clone();
-    let results: Vec<Option<QueryResult>> = block_on_async(async {
+    let checkouts = Checkouts::current();
+    let checkouts = &checkouts;
+    let results: Vec<Option<QueryResult>> = checkouts.block_on(async {
         futures::stream::iter(stations.iter().map(|station| {
-            let pool = pool.clone();
             let config = Arc::clone(config);
             let limiter = Arc::clone(&limiter);
             let spent = &spent;
@@ -1499,10 +1608,7 @@ fn run_area_fanout(
                     MAX_OBSERVATION_ROWS,
                 )
                 .map_err(|e| DataServerError::Engine(format!("build_location: {e}")))?;
-                let client = pool
-                    .get()
-                    .await
-                    .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+                let client = checkouts.get(pool).await?;
                 let mut rows_per_query = Vec::with_capacity(queries.len());
                 for q in &queries {
                     // A sibling already breached the budget — don't add
@@ -1510,11 +1616,7 @@ fn run_area_fanout(
                     if spent.load(Ordering::Relaxed) > MAX_RESPONSE_VALUES {
                         return Err(budget_exceeded());
                     }
-                    let refs = params_as_refs(&q.params);
-                    let rows = client
-                        .query(&q.sql, &refs)
-                        .await
-                        .map_err(|e| map_pg_error(e, q))?;
+                    let rows = client.rows(q).await?;
                     if rows.len() >= MAX_OBSERVATION_ROWS {
                         // Report VALUES, not rows: a wide-shape row carries
                         // one value per selected column.
@@ -1617,42 +1719,45 @@ fn run_area_set(
         .take(stations.len())
         .collect();
     let limiter = fanout_limiter(pool_key, fanout_width(pool));
-    let pool = pool.clone();
-    let unmatched = block_on_async(async {
+    let checkouts = Checkouts::current();
+    let unmatched = checkouts.block_on(async {
         let _permit = limiter
             .acquire()
             .await
             .map_err(|_| DataServerError::Engine("fanout limiter closed".into()))?;
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+        let client = checkouts.get(pool).await?;
         let mut remaining = MAX_RESPONSE_VALUES;
         let mut unmatched = 0usize;
         for i in 0..queries.len() {
             let per_row = queries[i].values_per_row.max(1);
             queries[i].set_row_limit(remaining / per_row + 1);
             let q = &queries[i];
-            let rows = client
-                .query_raw(&q.sql, params_as_refs(&q.params))
-                .await
-                .map_err(|e| map_pg_error(e, q))?;
-            futures::pin_mut!(rows);
-            while let Some(row) = rows.try_next().await.map_err(|e| map_pg_error(e, q))? {
-                if per_row > remaining {
-                    return Err(budget_exceeded());
-                }
-                remaining -= per_row;
-                let id: &str = row
-                    .try_get(0)
-                    .map_err(|e| DataServerError::Engine(format!("decode station: {e}")))?;
-                let Some(&at) = index.get(id) else {
-                    unmatched += 1;
-                    continue;
-                };
-                let station = series[at].get_or_insert_with(|| decoder.station(&queries));
-                decoder.push(station, q, &row)?;
-            }
+            // The statement runs until its last row is read.
+            client
+                .run(q, async {
+                    let rows = client
+                        .query_raw(&q.sql, params_as_refs(&q.params))
+                        .await
+                        .map_err(|e| map_pg_error(e, q))?;
+                    futures::pin_mut!(rows);
+                    while let Some(row) = rows.try_next().await.map_err(|e| map_pg_error(e, q))? {
+                        if per_row > remaining {
+                            return Err(budget_exceeded());
+                        }
+                        remaining -= per_row;
+                        let id: &str = row
+                            .try_get(0)
+                            .map_err(|e| DataServerError::Engine(format!("decode station: {e}")))?;
+                        let Some(&at) = index.get(id) else {
+                            unmatched += 1;
+                            continue;
+                        };
+                        let station = series[at].get_or_insert_with(|| decoder.station(&queries));
+                        decoder.push(station, q, &row)?;
+                    }
+                    Ok::<_, DataServerError>(())
+                })
+                .await?;
         }
         Ok::<_, DataServerError>(unmatched)
     })?;
@@ -1684,18 +1789,8 @@ fn run_area_set(
 /// events area path — a single statement, no fan-out, no budget rewrite
 /// (the LIMIT bind already carries the budget sentinel).
 fn run_single_query_sync(pool: &Pool, built: BuiltQuery) -> Result<Vec<Row>, DataServerError> {
-    let pool = pool.clone();
-    block_on_async(async move {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
-        let refs = params_as_refs(&built.params);
-        client
-            .query(&built.sql, &refs)
-            .await
-            .map_err(|e| map_pg_error(e, &built))
-    })
+    let checkouts = Checkouts::current();
+    checkouts.block_on(async { checkouts.get(pool).await?.rows(&built).await })
 }
 
 /// An event key's id bound in its column's type (#503).
@@ -1751,14 +1846,11 @@ fn run_event_by_key_sync(
     text: BuiltQuery,
     id: &str,
 ) -> Result<Vec<Row>, DataServerError> {
-    let pool = pool.clone();
-    block_on_async(async move {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
+    let checkouts = Checkouts::current();
+    checkouts.block_on(async {
+        let client = checkouts.get(pool).await?;
         let statement = client
-            .prepare(&column.sql)
+            .run(&column, client.prepare(&column.sql))
             .await
             .map_err(|e| map_pg_error(e, &column))?;
         let bind = statement
@@ -1770,15 +1862,12 @@ fn run_event_by_key_sync(
                 let mut refs = params_as_refs(&column.params);
                 refs[1] = bind.as_sql();
                 client
-                    .query(&statement, &refs)
+                    .run(&column, client.query(&statement, &refs))
                     .await
                     .map_err(|e| map_pg_error(e, &column))
             }
             Some(None) => Ok(Vec::new()),
-            None => client
-                .query(&text.sql, &params_as_refs(&text.params))
-                .await
-                .map_err(|e| map_pg_error(e, &text)),
+            None => client.rows(&text).await,
         }
     })
 }
@@ -1790,42 +1879,33 @@ fn run_stations_in_polygon_sync(
 ) -> Result<Vec<Location>, DataServerError> {
     let built = build_stations_in_polygon(cfg, polygon_wkt)
         .map_err(|e| DataServerError::Engine(format!("build_stations_in_polygon: {e}")))?;
-    let pool = engine.pool.clone();
-    block_on_async(async move {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
-        let refs = params_as_refs(&built.params);
-        let rows = client
-            .query(&built.sql, &refs)
-            .await
-            .map_err(|e| map_pg_error(e, &built))?;
+    let checkouts = Checkouts::current();
+    let rows =
+        checkouts.block_on(async { checkouts.get(&engine.pool).await?.rows(&built).await })?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            engine.check_geometry_row(row)?;
-            let id: String = row
-                .try_get("id")
-                .map_err(|e| DataServerError::Engine(format!("decode station id: {e}")))?;
-            let label: String = row
-                .try_get("label")
-                .map_err(|e| DataServerError::Engine(format!("decode station label: {e}")))?;
-            let lat: f64 = row
-                .try_get("lat")
-                .map_err(|e| DataServerError::Engine(format!("decode lat: {e}")))?;
-            let lon: f64 = row
-                .try_get("lon")
-                .map_err(|e| DataServerError::Engine(format!("decode lon: {e}")))?;
-            out.push(Location {
-                id,
-                label,
-                latitude: lat,
-                longitude: lon,
-            });
-        }
-        Ok(out)
-    })
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        engine.check_geometry_row(row)?;
+        let id: String = row
+            .try_get("id")
+            .map_err(|e| DataServerError::Engine(format!("decode station id: {e}")))?;
+        let label: String = row
+            .try_get("label")
+            .map_err(|e| DataServerError::Engine(format!("decode station label: {e}")))?;
+        let lat: f64 = row
+            .try_get("lat")
+            .map_err(|e| DataServerError::Engine(format!("decode lat: {e}")))?;
+        let lon: f64 = row
+            .try_get("lon")
+            .map_err(|e| DataServerError::Engine(format!("decode lon: {e}")))?;
+        out.push(Location {
+            id,
+            label,
+            latitude: lat,
+            longitude: lon,
+        });
+    }
+    Ok(out)
 }
 
 fn resolve_nearest_station(
@@ -1836,28 +1916,19 @@ fn resolve_nearest_station(
 ) -> Result<String, DataServerError> {
     let built = build_position(cfg, lon, lat, DEFAULT_POSITION_RADIUS_M)
         .map_err(|e| DataServerError::Engine(format!("build_position: {e}")))?;
-    let pool = engine.pool.clone();
-    block_on_async(async move {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
-        let refs = params_as_refs(&built.params);
-        let opt = client
-            .query_opt(&built.sql, &refs)
-            .await
-            .map_err(|e| map_pg_error(e, &built))?;
-        let Some(row) = opt else {
-            return Err(DataServerError::LocationNotFound(format!(
-                "no station within {DEFAULT_POSITION_RADIUS_M:.0} m of ({lon}, {lat})"
-            )));
-        };
-        engine.check_geometry_row(&row)?;
-        let id: String = row
-            .try_get("id")
-            .map_err(|e| DataServerError::Engine(format!("decode station id: {e}")))?;
-        Ok(id)
-    })
+    let checkouts = Checkouts::current();
+    let row =
+        checkouts.block_on(async { checkouts.get(&engine.pool).await?.row_opt(&built).await })?;
+    let Some(row) = row else {
+        return Err(DataServerError::LocationNotFound(format!(
+            "no station within {DEFAULT_POSITION_RADIUS_M:.0} m of ({lon}, {lat})"
+        )));
+    };
+    engine.check_geometry_row(&row)?;
+    let id: String = row
+        .try_get("id")
+        .map_err(|e| DataServerError::Engine(format!("decode station id: {e}")))?;
+    Ok(id)
 }
 
 // ─── in-memory station selection (observations-derived modes) ──────────────
@@ -2308,54 +2379,79 @@ fn wide_coverage(
     }
 }
 
-// ─── sync ↔ async bridge ───────────────────────────────────────────────────
+// ─── area polygons for PostGIS ─────────────────────────────────────────────
 
-fn block_on_async<F, T>(fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-        Err(_) => {
-            // No current runtime — spin up a temporary one. Used in unit
-            // tests outside tokio, never in production where axum always
-            // provides one.
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build tokio runtime")
-                .block_on(fut)
-        }
-    }
+/// An area's `coords` as the WKT PostGIS tests events against, a bind of
+/// `ST_GeomFromText(.., 4326)`, never SQL text. The shared
+/// [`parse_area_coords`] reads it first, so a polygon it refuses is its 400,
+/// with the length and vertex caps every engine applies, before any
+/// statement runs (#1494): PostGIS never sees text it could fail to parse,
+/// which it would answer with an error the API hides as a 500. The polygon
+/// is then written out again by [`polygon_wkt`].
+fn area_wkt(coords: &str) -> Result<String, DataServerError> {
+    parse_area_coords(coords).map(|polygon| polygon_wkt(&polygon))
 }
 
-// ─── area-query WKT normalization ──────────────────────────────────────────
+/// A polygon of [`parse_area_coords`] as WKT PostGIS reads: `POLYGON((x
+/// y,…),(…))`, each ring by [`ring_wkt`], the numbers as Rust writes an
+/// `f64` (the shortest text that reads back as the same value, without an
+/// exponent).
+///
+/// The `west,south,east,north` form across the antimeridian (`west >
+/// east`) is its box's two halves, a `MULTIPOLYGON` on either side of ±180,
+/// as [`footprint_wkt`] writes a pick across it: PostGIS compares
+/// longitudes as plane numbers, so the ring itself would be the box the
+/// other way round the Earth. It is the only polygon the parser returns
+/// across the seam, since a WKT ring's box is its own least and greatest
+/// longitude.
+fn polygon_wkt(polygon: &QueryPolygon) -> String {
+    let bbox = &polygon.bbox;
+    if bbox.crosses_antimeridian() {
+        let half = |west: f64, east: f64| {
+            ring_wkt(&[
+                [west, bbox.south],
+                [east, bbox.south],
+                [east, bbox.north],
+                [west, bbox.north],
+            ])
+        };
+        return format!(
+            "MULTIPOLYGON(({}),({}))",
+            half(bbox.west, 180.0),
+            half(-180.0, bbox.east)
+        );
+    }
+    let rings: Vec<String> = std::iter::once(&polygon.exterior)
+        .chain(&polygon.holes)
+        .map(|ring| ring_wkt(ring))
+        .collect();
+    format!("POLYGON({})", rings.join(","))
+}
 
-/// Accept either a WKT POLYGON directly (pass-through after light trim)
-/// or a `west,south,east,north` bbox string (converted to a closed
-/// POLYGON). Everything goes into `ST_GeomFromText` as a bind so no
-/// request data reaches SQL as text.
-fn normalize_area_wkt(coords: &str) -> Result<String, DataServerError> {
-    let s = coords.trim();
-    if s.starts_with("POLYGON") {
-        return Ok(s.to_string());
+/// One ring, `(x y,…)`, as PostGIS takes it: closed, and of at least four
+/// points. The shared parser takes a ring of three pairs or more, closed or
+/// not, and every engine reads it closed. So the first point is written
+/// again at the end unless the last one is the same value, bit for bit
+/// (PostGIS compares the two bytewise, so `-0` does not close a ring opened
+/// at `0`), and once more while the ring is short of four points: the same
+/// point set either way.
+fn ring_wkt(ring: &[[f64; 2]]) -> String {
+    // The parser's rings hold three points or more; an empty one is
+    // written empty rather than panicking.
+    let Some(&first) = ring.first() else {
+        return "()".to_string();
+    };
+    let is_first =
+        |p: &[f64; 2]| p[0].to_bits() == first[0].to_bits() && p[1].to_bits() == first[1].to_bits();
+    let mut points = ring.to_vec();
+    if !ring.last().is_some_and(is_first) {
+        points.push(first);
     }
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() == 4 {
-        let vals: Result<Vec<f64>, _> = parts.iter().map(|p| p.trim().parse::<f64>()).collect();
-        if let Ok(v) = vals {
-            return Ok(format!(
-                "POLYGON(({w} {s_},{e} {s_},{e} {n},{w} {n},{w} {s_}))",
-                w = v[0],
-                s_ = v[1],
-                e = v[2],
-                n = v[3]
-            ));
-        }
+    while points.len() < 4 {
+        points.push(first);
     }
-    Err(DataServerError::InvalidParameter(format!(
-        "cannot parse area coordinates: {s}"
-    )))
+    let text: Vec<String> = points.iter().map(|[x, y]| format!("{x} {y}")).collect();
+    format!("({})", text.join(","))
 }
 
 // ─── coord parsing (WKT POINT or "lon,lat") ────────────────────────────────
@@ -2406,18 +2502,180 @@ mod tests {
         assert_eq!(parse_coords("POINT(-180 -90)").unwrap(), (-180.0, -90.0));
     }
 
+    // ---- #1494: area polygons are parsed before PostGIS sees them --------
+
+    /// Every spelling the shared parser reads is written out in one: the
+    /// keyword in capitals, no spaces but between a point's numbers, each
+    /// ring closed, holes kept, the bbox form as its closed rectangle.
     #[test]
-    fn normalize_area_wkt_passes_polygon_through() {
-        let wkt = "POLYGON((0 0,10 0,10 10,0 10,0 0))";
-        assert_eq!(normalize_area_wkt(wkt).unwrap(), wkt);
+    fn area_wkt_writes_the_parsed_polygon() {
+        let canonical = "POLYGON((24 60,25 60,25 61,24 61,24 60))";
+        for spelling in [
+            canonical,
+            "POLYGON((24 60, 25 60, 25 61, 24 61, 24 60))",
+            "POLYGON ((24 60, 25 60, 25 61, 24 61, 24 60))",
+            "polygon((24 60,25 60,25 61,24 61,24 60))",
+            "Polygon ( ( 24 60 , 25 60 , 25 61 , 24 61 , 24 60 ) )",
+            "  POLYGON((24.0 60.0,25 60,25 61,24 61,24 60))  ",
+            // Open: every engine reads a ring closed.
+            "POLYGON((24 60, 25 60, 25 61, 24 61))",
+        ] {
+            assert_eq!(area_wkt(spelling).unwrap(), canonical, "{spelling}");
+        }
+        assert_eq!(
+            area_wkt("POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0), (5 5, 15 5, 15 15, 5 15))").unwrap(),
+            "POLYGON((0 0,20 0,20 20,0 20,0 0),(5 5,15 5,15 15,5 15,5 5))"
+        );
+        assert_eq!(
+            area_wkt("0,0,10,10").unwrap(),
+            "POLYGON((0 0,10 0,10 10,0 10,0 0))"
+        );
+        // Numbers read back as the same value: shortest text, no exponent.
+        assert_eq!(
+            area_wkt("POLYGON((24.1 60, 1e-5 60, 25 6.1e1))").unwrap(),
+            "POLYGON((24.1 60,0.00001 60,25 61,24.1 60))"
+        );
     }
 
+    /// PostGIS refuses a ring that is not closed bytewise, or holds fewer
+    /// than four points, where the shared parser reads one: the writer closes
+    /// it so PostGIS reads the same point set.
     #[test]
-    fn normalize_area_wkt_converts_bbox_to_closed_polygon() {
-        let out = normalize_area_wkt("0,0,10,10").unwrap();
-        assert!(out.starts_with("POLYGON(("));
-        // 5 points: 4 corners + closing repeat.
-        assert_eq!(out.matches(',').count(), 4);
+    fn area_wkt_writes_rings_postgis_reads() {
+        // Three pairs, closed: the first point once more.
+        assert_eq!(
+            area_wkt("POLYGON((24 60, 25 61, 24 60))").unwrap(),
+            "POLYGON((24 60,25 61,24 60,24 60))"
+        );
+        // Three pairs, open: closed, four points.
+        assert_eq!(
+            area_wkt("POLYGON((24 60, 25 60, 25 61))").unwrap(),
+            "POLYGON((24 60,25 60,25 61,24 60))"
+        );
+        // `-0` equals `0` but is not the same bytes, so it does not close a
+        // ring opened at `0`.
+        assert_eq!(
+            area_wkt("POLYGON((0 0, 1 0, 1 1, -0 0))").unwrap(),
+            "POLYGON((0 0,1 0,1 1,-0 0,0 0))"
+        );
+    }
+
+    /// The bbox form across the antimeridian is its two halves, one on each
+    /// side of ±180, so PostGIS finds what the in-memory test finds.
+    #[test]
+    fn area_wkt_splits_a_box_across_the_antimeridian() {
+        assert_eq!(
+            area_wkt("170,10,-170,20").unwrap(),
+            "MULTIPOLYGON(((170 10,180 10,180 20,170 20,170 10)),\
+             ((-180 10,-170 10,-170 20,-180 20,-180 10)))"
+        );
+        // A polygon ring never crosses: its box is its own least and greatest
+        // longitude, as `QueryPolygon::contains` reads it.
+        assert_eq!(
+            area_wkt("POLYGON((170 10, -170 10, -170 20, 170 20, 170 10))").unwrap(),
+            "POLYGON((170 10,-170 10,-170 20,170 20,170 10))"
+        );
+    }
+
+    /// What the shared parser refuses is refused with its own message,
+    /// a 400: malformed text, Z and M coordinates, an empty polygon, a
+    /// multipolygon, coordinates out of range, and text past the length or
+    /// vertex caps.
+    #[test]
+    fn area_wkt_refuses_what_the_shared_parser_refuses() {
+        // Past the vertex cap inside the length cap: empty pairs count.
+        let too_many = format!("POLYGON(({}))", ",".repeat(10_001));
+        let too_long = format!("POLYGON((24 60,{}25 61,24 60))", " ".repeat(10_240));
+        for bad in [
+            "not-coords",
+            "1,2,3",
+            "POLYGON((24 60, 25 x, 25 61, 24 60))",
+            "POLYGON((24 60, 25 60, 25 61, 24 60)",
+            "POLYGON((24 60, 25 60))",
+            "POLYGON Z((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+            "POLYGON M((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+            "POLYGON ZM((24 60 0 0, 25 60 0 0, 25 61 0 0, 24 60 0 0))",
+            "POLYGON((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+            "POLYGON EMPTY",
+            "MULTIPOLYGON(((24 60, 25 60, 25 61, 24 60)))",
+            "POLYGON((24 60, 25 60, 25 91, 24 60))",
+            "POLYGON((24 60, 181 60, 25 61, 24 60))",
+            "POLYGON((24 60, 25 NaN, 25 61, 24 60))",
+            "0,0,200,10",
+            too_many.as_str(),
+            too_long.as_str(),
+        ] {
+            let ours = area_wkt(bad).unwrap_err();
+            let shared = parse_area_coords(bad).unwrap_err();
+            assert_eq!(ours.to_string(), shared.to_string(), "{bad:.80}");
+            assert_eq!(
+                ours.class(),
+                ds_core::error::ErrorClass::BadRequest,
+                "{bad:.80}"
+            );
+        }
+    }
+
+    /// The events statement binds the written polygon, never its text, and
+    /// keeps its `LIMIT` one row past the event budget (#1487); a polygon
+    /// the parser refuses builds no statement.
+    #[test]
+    fn events_area_statement_binds_the_parsed_polygon() {
+        let engine = engine_with(events_engine_config());
+        let built = engine
+            .events_area_statement("polygon ((24 60, 25 60, 25 61, 24 61))", None, None)
+            .unwrap();
+        use crate::query::SqlParam;
+        assert_eq!(
+            built.params[2],
+            SqlParam::Text("POLYGON((24 60,25 60,25 61,24 61,24 60))".into())
+        );
+        assert!(built.sql.contains("ST_GeomFromText($3, 4326)"));
+        assert!(!built.sql.contains("24 60"), "{}", built.sql);
+        assert_eq!(built.row_limit(), Some(MAX_AREA_POINT_COVERAGES + 1));
+        assert_eq!(
+            built.params[3],
+            SqlParam::Int(MAX_AREA_POINT_COVERAGES as i64 + 1)
+        );
+        for bad in [
+            "POLYGON((24 60, 25 x, 25 61, 24 60))",
+            "POLYGON Z((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+        ] {
+            assert!(
+                matches!(
+                    engine.events_area_statement(bad, None, None),
+                    Err(DataServerError::InvalidParameter(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Events and stations-only areas refuse a polygon the parser refuses
+    /// before reaching the pool: its database is unreachable, so a statement
+    /// would fail with an `Engine` error instead of the parser's 400.
+    #[test]
+    fn sql_areas_refuse_a_bad_polygon_before_any_statement() {
+        let mut stations = stations_engine_config(&[]);
+        stations.parameters = events_engine_config().parameters;
+        stations.parameters[0].source_key = "TEMP".into();
+        for config in [events_engine_config(), stations] {
+            let engine = engine_with(config);
+            engine.schema_state.store(SCHEMA_VALID, Ordering::Release);
+            for bad in [
+                "POLYGON((24 60, 25 x, 25 61, 24 60))",
+                "POLYGON Z((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+                "POLYGON EMPTY",
+            ] {
+                let err = engine.query_area(bad, None, None, None, None).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    parse_area_coords(bad).unwrap_err().to_string(),
+                    "{bad}"
+                );
+                assert!(matches!(err, DataServerError::InvalidParameter(_)), "{bad}");
+            }
+        }
     }
 
     /// #1446: a pick keeps the bare id and every property Features reports,
@@ -2516,12 +2774,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_area_wkt_rejects_garbage() {
-        assert!(normalize_area_wkt("not-coords").is_err());
-        assert!(normalize_area_wkt("1,2,3").is_err()); // wrong arity
-    }
-
-    #[test]
     fn resolve_source_keys_expands_none_to_all() {
         use crate::config::ValidatedParameter;
         let cfg = PostgisEngineConfig {
@@ -2563,6 +2815,19 @@ mod tests {
         assert_eq!(keys, vec!["TEMP"]);
 
         assert!(resolve_source_keys(&cfg, Some(&["unknown".into()])).is_err());
+
+        // The shared EDR rule (#1493): a case variant names the configured
+        // parameter (it used to be a 400), in request order, each once, and
+        // an unknown name is a 400 listing the configured ones.
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let keys = resolve_source_keys(&cfg, Some(&names(&["WS", "T2M", "ws"]))).unwrap();
+        assert_eq!(keys, ["WIND", "TEMP"]);
+        match resolve_source_keys(&cfg, Some(&names(&["t2m", "unknown"]))) {
+            Err(DataServerError::InvalidParameter(m)) => {
+                assert_eq!(m, "Unknown parameter 'unknown'; available: t2m, ws")
+            }
+            other => panic!("expected a 400, got {other:?}"),
+        }
     }
 
     /// Build a full engine (lazy pool — no DB I/O until a query needs a
@@ -2722,6 +2987,56 @@ mod tests {
         assert!(stations.summary_properties().is_empty());
         assert!(stations.items_description().is_none());
         assert_eq!(stations.default_datetime(now), None);
+    }
+
+    /// An events area answer is bounded by its events: a request's statement
+    /// reads one row past [`MAX_AREA_POINT_COVERAGES`], a test's past its own
+    /// cap, and that row is the 400, whose message names the event budget
+    /// and what to narrow.
+    #[test]
+    fn events_area_statement_reads_one_row_past_the_event_budget() {
+        let engine = engine_with(events_engine_config());
+        let window = Some((
+            "2026-01-01T00:00:00Z".parse().unwrap(),
+            "2026-01-02T00:00:00Z".parse().unwrap(),
+        ));
+        for parameters in [None, Some(vec!["peak_current".to_string()])] {
+            let built = engine
+                .events_area_statement(
+                    "POLYGON((20 60,21 60,21 61,20 61,20 60))",
+                    window,
+                    parameters.as_deref(),
+                )
+                .unwrap();
+            assert_eq!(built.row_limit(), Some(MAX_AREA_POINT_COVERAGES + 1));
+        }
+        // A smaller cap, as the database tests pass, reads one row past it.
+        let small = engine
+            .events_area_statement_within("0,0,1,1", window, None, 100)
+            .unwrap();
+        assert_eq!(small.row_limit(), Some(101));
+        let message = events_budget_exceeded(1, MAX_AREA_POINT_COVERAGES).to_string();
+        assert!(
+            message.contains(&format!("{MAX_AREA_POINT_COVERAGES}-event budget"))
+                && message.contains("narrow the time range or the polygon"),
+            "{message}"
+        );
+        // Where the parameters an event carries make the value budget bind
+        // first, the message names that budget, as before.
+        let wide = MAX_RESPONSE_VALUES / MAX_AREA_POINT_COVERAGES + 1;
+        assert!(events_budget_exceeded(wide, MAX_AREA_POINT_COVERAGES)
+            .to_string()
+            .contains(&format!(
+                "{MAX_RESPONSE_VALUES}-value budget (events × parameters)"
+            )));
+
+        // A station collection has no events statement.
+        let mut stations = events_engine_config();
+        stations.location_source = crate::schema::LocationSource::Stations(dummy_stations());
+        stations.observations = dummy_long_obs();
+        assert!(engine_with(stations)
+            .events_area_statement("0,0,1,1", window, None)
+            .is_err());
     }
 
     /// #503: an id is bound in its column's type only in the form that
@@ -3018,7 +3333,7 @@ mod tests {
             feature_stations: std::sync::Arc::new(stations),
             locations: std::sync::Arc::new(LocationSnapshot::new(locations)),
             station_idx: std::sync::Arc::new(station_idx),
-            parameters: std::sync::Arc::new(HashMap::new()),
+            parameters: std::sync::Arc::default(),
             temporal_extent: None,
             future_latest: None,
             spatial_extent: None,
@@ -3063,22 +3378,50 @@ mod tests {
 
     #[test]
     fn station_cap_maps_to_query_too_large_not_engine_error() {
-        // The guard sits at 200 000 stations (#1062), far above the old
-        // 10 000 ceiling a 20 000-station network used to hit.
-        const { assert!(MAX_STATIONS_IN_POLYGON > 20_000) };
+        // #1501: the cap is the coverage cap, 100 000 stations, still far
+        // above the old 10 000 ceiling a 20 000-station network used to hit
+        // (#1062).
+        assert_eq!(MAX_AREA_POINT_COVERAGES, 100_000);
         assert!(check_station_count(20_000).is_ok());
-        // A full-ceiling batch stays under the limit untouched.
-        assert!(check_station_count(MAX_STATIONS_IN_POLYGON - 1).is_ok());
+        // Exactly the cap is answered.
+        assert!(check_station_count(MAX_AREA_POINT_COVERAGES).is_ok());
 
-        // A full sentinel batch signals the ceiling was breached →
-        // QueryTooLarge (HTTP 400 with the message), never Engine
-        // (opaque HTTP 500).
+        // A full prefilter batch, one past the cap, is QueryTooLarge (HTTP
+        // 400 with the message naming the cap), never Engine (opaque HTTP
+        // 500).
         match check_station_count(MAX_STATIONS_IN_POLYGON).unwrap_err() {
             DataServerError::QueryTooLarge(msg) => {
-                assert!(msg.contains("narrow the polygon"), "message: {msg}")
+                assert!(msg.contains("100000 stations"), "message: {msg}");
+                assert!(msg.contains("narrow the polygon"), "message: {msg}");
             }
             other => panic!("expected QueryTooLarge, got: {other:?}"),
         }
+    }
+
+    /// #1501: the observations-derived prefilter stops one past the coverage
+    /// cap, however many cached stations the polygon holds.
+    #[test]
+    fn stations_in_polygon_takes_one_past_the_coverage_cap() {
+        let held = MAX_AREA_POINT_COVERAGES + 10;
+        let stations: Vec<Location> = (0..held)
+            .map(|n| {
+                loc(
+                    &n.to_string(),
+                    (n % 1000) as f64 * 0.001,
+                    (n / 1000) as f64 * 0.001,
+                )
+            })
+            .collect();
+        let all = parse_area_coords("-1,-1,2,2").unwrap();
+        let found = stations_in_polygon(&stations, &all);
+        assert_eq!(found.len(), MAX_STATIONS_IN_POLYGON);
+        assert_eq!(found.last().map(|l| l.id.as_str()), Some("100000"));
+        assert!(check_station_count(found.len()).is_err());
+        // Rows 0..=99 of the grid: exactly the cap, answered.
+        let at_cap = parse_area_coords("-0.0005,-0.0005,1,0.0995").unwrap();
+        let found = stations_in_polygon(&stations, &at_cap);
+        assert_eq!(found.len(), MAX_AREA_POINT_COVERAGES);
+        assert!(check_station_count(found.len()).is_ok());
     }
 
     /// #1062: a stations view without a unique id lists a station twice.
@@ -3302,9 +3645,11 @@ mod tests {
     }
 
     /// The EDR descriptions of `t2m` (labelled) and `ws` (no label, so the
-    /// name stands in), as configured.
+    /// name stands in), as configured, from the metadata snapshot: two
+    /// reads share one `Arc` (#1500).
     fn assert_configured_parameters_described(engine: &PostgisEngine) {
         let params = engine.get_parameter_descriptions();
+        assert!(Arc::ptr_eq(&params, &engine.get_parameter_descriptions()));
         assert_eq!(params.len(), 2, "descriptions: {params:?}");
         let t2m = &params["t2m"];
         assert_eq!(t2m.label, "Air temperature");
@@ -3455,6 +3800,94 @@ mod tests {
         );
     }
 
+    /// #1432: an unsettled events frame's version, and the strike window it
+    /// is read under, move with the newest strike the snapshot holds, so a
+    /// refresh that brings a newer strike reads the frame again instead of
+    /// drawing its first read until it settles. A refresh that found
+    /// nothing new keeps both. Settling changes the key to version `0`,
+    /// which no read made before the frame settled holds, and a settled
+    /// frame keeps that key over every later refresh, so the long tail's
+    /// windows and renders are never orphaned. `content_version_for` and
+    /// the window key report the same version.
+    #[test]
+    fn an_unsettled_events_frame_follows_the_newest_strike() {
+        use crate::maps::window_key;
+        use ds_core::map_engine::MapEngine;
+        let at = |s: &str| -> DateTime<Utc> { s.parse().unwrap() };
+        let cfg = events_engine_config();
+        let shape = cfg.events().expect("events shape").clone();
+        let engine = engine_with(cfg.clone());
+        let refresh = |newest: &str, version: u64| {
+            engine.cache().store(CollectionMeta::build(
+                &cfg,
+                crate::metadata::LocationSet::default(),
+                crate::metadata::TemporalRead {
+                    extent: Some((at(newest) - chrono::Duration::days(3), at(newest))),
+                    future_latest: None,
+                },
+                version,
+            ));
+        };
+        // The frame at 20:00, asked for as 20:00:30; one an hour and a half
+        // older; one past the newest strike.
+        let frame = at("2026-07-11T20:00:00Z");
+        let older = at("2026-07-11T18:30:00Z");
+        let future = at("2026-07-12T06:00:00Z");
+        // The version the API layers key the frame on, and the strike
+        // window `get_raster_tile` reads, which carries the same version.
+        let keyed = |end: DateTime<Utc>| {
+            let resolved = engine.resolve_parameter_time(None, Some(end), None);
+            let version = engine.content_version_for(None, resolved, None, None);
+            let key = window_key(&engine, &shape, &engine.cache().load(), end);
+            assert_eq!(key.3, version, "the window key and the frame agree");
+            assert_eq!(key.2 - key.1, chrono::Duration::hours(1), "the window");
+            (version, key)
+        };
+        assert_eq!(
+            engine.resolve_parameter_time(None, Some(at("2026-07-11T20:00:30Z")), None),
+            Some(frame)
+        );
+
+        // No strike yet: nothing settled, one version.
+        let (empty, _) = keyed(frame);
+        assert_ne!(empty, 0);
+
+        // 20:20:37: the frame is unsettled.
+        refresh("2026-07-11T20:20:37Z", 1);
+        let (first, first_key) = keyed(frame);
+        let (older_version, older_key) = keyed(older);
+        let (future_first, _) = keyed(future);
+        assert_ne!(first, 0);
+        assert_ne!(first, empty, "the first strike moves it");
+        assert_ne!(future_first, 0);
+        assert_eq!(older_version, 0, "settled");
+
+        // A refresh that found nothing new keeps the version and the key.
+        refresh("2026-07-11T20:20:37Z", 2);
+        assert_eq!(keyed(frame), (first, first_key.clone()));
+
+        // A newer strike, 20:40: still unsettled, read again.
+        refresh("2026-07-11T20:40:00Z", 3);
+        let (second, second_key) = keyed(frame);
+        let (future_second, _) = keyed(future);
+        assert_ne!(second, 0);
+        assert_ne!(second, first, "a newer strike moves the version");
+        assert_ne!(second_key, first_key, "and the window is read again");
+        assert_ne!(future_second, future_first, "a future frame too");
+
+        // 21:00, an hour after the frame: settled, a key no earlier read has.
+        refresh("2026-07-11T21:00:00Z", 4);
+        let (settled, settled_key) = keyed(frame);
+        assert_eq!(settled, 0);
+        assert_ne!(settled_key, first_key);
+        assert_ne!(settled_key, second_key);
+
+        // Later strikes move neither a settled frame nor an older one.
+        refresh("2026-07-12T02:00:00Z", 5);
+        assert_eq!(keyed(frame), (0, settled_key));
+        assert_eq!(keyed(older), (0, older_key));
+    }
+
     /// #1063, #507: a station layer renders the instant `resolve_time` and
     /// `resolve_parameter_time` key the caches on — the latest advertised
     /// step without `TIME`, the `[postgis.map] time_step` an explicit one
@@ -3526,6 +3959,155 @@ mod tests {
             render(Some("nope")),
             Err(DataServerError::InvalidParameter(_))
         ));
+    }
+
+    // ---- map-layer cache fills end with the render that started them ------
+
+    /// The frame both map-layer fill tests draw: on the station layers'
+    /// 10-minute step and the events layer's minute.
+    fn map_fill_end() -> DateTime<Utc> {
+        "2026-07-11T20:00:00Z".parse().unwrap()
+    }
+
+    /// A station engine whose snapshot holds two stations and whose tables
+    /// are validated, on a fan-out limiter of its own (`label`).
+    fn map_fill_station_engine(label: &str) -> Arc<PostgisEngine> {
+        let mut cfg = crate::station_map::tests::station_config();
+        cfg.pool_label = Some(label.into());
+        let engine = engine_with(cfg);
+        let set = crate::metadata::LocationSet::of_station_rows(
+            engine.config(),
+            vec![station("a"), station("b")],
+        );
+        engine.cache().store(CollectionMeta::build(
+            engine.config(),
+            set,
+            crate::metadata::TemporalRead::default(),
+            1,
+        ));
+        engine.schema_state.store(SCHEMA_VALID, Ordering::Release);
+        Arc::new(engine)
+    }
+
+    /// An events engine with strikes up to half an hour after
+    /// [`map_fill_end`], validated, on a fan-out limiter of its own.
+    fn map_fill_events_engine(label: &str) -> Arc<PostgisEngine> {
+        let mut cfg = events_engine_config();
+        cfg.pool_label = Some(label.into());
+        let engine = engine_with(cfg);
+        let end = map_fill_end();
+        engine.cache().store(CollectionMeta::build(
+            engine.config(),
+            crate::metadata::LocationSet::default(),
+            crate::metadata::TemporalRead {
+                extent: Some((
+                    end - chrono::Duration::days(3),
+                    end + chrono::Duration::minutes(30),
+                )),
+                future_latest: None,
+            },
+            1,
+        ));
+        engine.schema_state.store(SCHEMA_VALID, Ordering::Release);
+        Arc::new(engine)
+    }
+
+    /// Every permit of `engine`'s fan-out limiter, held by the caller.
+    fn hold_fanout(engine: &PostgisEngine) -> tokio::sync::OwnedSemaphorePermit {
+        let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(engine.pool()));
+        let width = limiter.available_permits() as u32;
+        limiter
+            .try_acquire_many_owned(width)
+            .expect("no one else holds the test's limiter")
+    }
+
+    /// `engine`'s layer at [`map_fill_end`] drawn on a thread of its own
+    /// under a request deadline 50 ms away, as the render executor runs it:
+    /// whether it drew, and when it answered.
+    fn render_under_deadline(
+        engine: &Arc<PostgisEngine>,
+        parameter: Option<&'static str>,
+    ) -> (Result<(), DataServerError>, Duration) {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let engine = Arc::clone(engine);
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let _deadline = ds_core::deadline::enter(Some(started + Duration::from_millis(50)));
+            let tile = engine.get_raster_tile(
+                [0.0, 0.0, 30.0, 70.0],
+                8,
+                8,
+                Some(map_fill_end()),
+                &OutputCrs::Wgs84,
+                parameter,
+                None,
+                None,
+            );
+            let _ = answer.send((tile.map(drop), started.elapsed()));
+        });
+        answered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the render answers at its deadline")
+    }
+
+    fn assert_ended_at_the_request_deadline(answer: (Result<(), DataServerError>, Duration)) {
+        let (tile, elapsed) = answer;
+        assert!(
+            matches!(tile, Err(DataServerError::DeadlineExceeded)),
+            "{tile:?}"
+        );
+        assert!(
+            elapsed < crate::MAP_FILL_GRACE,
+            "answered after {elapsed:?}: a fill that has not started ends at the request deadline"
+        );
+    }
+
+    /// A station frame's read waits for the pool key's fan-out permit until
+    /// the render's request deadline, then is `DeadlineExceeded`, and a
+    /// render waits for another's read of its frame no longer either.
+    #[test]
+    fn a_station_frame_fill_waits_no_longer_than_the_request_deadline() {
+        let engine = map_fill_station_engine("test-map-fill-station-permit");
+        let held = hold_fanout(&engine);
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, Some("t2m")));
+        drop(held);
+
+        let engine = map_fill_station_engine("test-map-fill-station-claim");
+        let parameter =
+            crate::station_map::layer_parameter(engine.config(), Some("t2m")).expect("t2m");
+        let key = crate::station_map::frame_key(&engine, parameter, map_fill_end());
+        let cache = ds_render::station_symbols::frame_cache();
+        let ds_cache::CacheEntry::Vacant(claim) =
+            cache.get_value_or_guard_untracked(&key, Duration::ZERO)
+        else {
+            panic!("the frame is neither cached nor being read");
+        };
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, Some("t2m")));
+        drop(claim);
+    }
+
+    /// An events window's read takes one of the pool key's fan-out permits,
+    /// as the station frames and the EDR area paths do, and waits for it
+    /// until the render's request deadline; a render waits for another's
+    /// read of its window no longer either.
+    #[test]
+    fn an_events_window_fill_takes_a_fanout_permit_and_waits_no_longer_than_the_deadline() {
+        let engine = map_fill_events_engine("test-map-fill-events-permit");
+        let held = hold_fanout(&engine);
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, None));
+        drop(held);
+
+        let engine = map_fill_events_engine("test-map-fill-events-claim");
+        let shape = engine.config().events().expect("events shape").clone();
+        let key = crate::maps::window_key(&engine, &shape, &engine.cache().load(), map_fill_end());
+        let ds_cache::CacheEntry::Vacant(claim) =
+            crate::maps::strike_window_cache().get_value_or_guard_untracked(&key, Duration::ZERO)
+        else {
+            panic!("the window is neither cached nor being read");
+        };
+        assert_ended_at_the_request_deadline(render_under_deadline(&engine, None));
+        drop(claim);
     }
 
     // ---- #1061: a station list cut at max_locations ------------------------

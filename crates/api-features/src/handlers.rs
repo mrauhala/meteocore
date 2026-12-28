@@ -18,7 +18,7 @@ use ds_core::feature_engine::FeatureEngine;
 
 use crate::crs::{FeatureCrs, ResponseCrs};
 use crate::params::{
-    parse_bbox_values, parse_datetime, parse_sortby, ItemQueryParams, ItemsQueryParams,
+    parse_bbox_values, parse_datetime_param, parse_sortby, ItemQueryParams, ItemsQueryParams,
     DEFAULT_LIMIT, MAX_LIMIT,
 };
 use crate::response::{
@@ -37,7 +37,7 @@ pub struct FeaturesState {
     /// Used as-is unless `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// Collections the Tiles service encodes as vector tiles. The
     /// `tilesets-vector` link is advertised only for these, so it never names
     /// a tileset list that does not exist or holds map tiles (#789).
@@ -462,7 +462,7 @@ pub(crate) fn items_openapi_paths(
                     "name": filterable,
                     "in": "query",
                     "required": false,
-                    "description": "Exact, case-sensitive property equality (OGC API Features Part 1 §7.15.5–6). Lists match any element; numbers and booleans use canonical string form. Numeric values also accept comma-separated alternatives (OR within that predicate, no spaces); commas in strings remain literal. Null/missing never match. All predicates, including repeated names, are ANDed before paging.",
+                    "description": format!("Exact, case-sensitive property equality (OGC API Features Part 1 §7.15.5–6). Lists match any element; numbers and booleans use canonical string form. Numeric values also accept comma-separated alternatives (OR within that predicate, no spaces); commas in strings remain literal. Null/missing never match. All predicates, including repeated names, are ANDed before paging. A request takes at most {} property filters and a value at most {} bytes; more is a 400.", crate::params::MAX_PROPERTY_FILTERS, crate::params::MAX_PROPERTY_FILTER_BYTES),
                     "style": "form",
                     "explode": false,
                     "schema": {"type": "string"}
@@ -606,7 +606,7 @@ pub(crate) fn openapi_components(name: ComponentName) -> Value {
                 "style": "form",
                 "explode": false,
                 "schema": {"type": "string"},
-                "description": "RFC 3339 datetime or interval (start/end, ../end, start/..)"
+                "description": "RFC 3339 datetime or interval (start/end, ../end, start/..; the double dots may be left out: /end, start/)"
             }),
         ),
         // `crs` and `bbox-crs` reproduced verbatim from OGC API - Features
@@ -1070,7 +1070,7 @@ pub async fn items(
     let (etag, mut resp) = match wanted {
         ds_core::html::Wanted::Json => {
             let blank = serde_json::to_string(&doc).expect("GeoJSON Value serializes");
-            let etag = ds_core::http_cache::etag_of(blank.as_bytes());
+            let etag = api_common::caching::etag(blank.as_bytes());
             doc["timeStamp"] = json!(time_stamp);
             (etag, GeoJsonResponse(doc).into_response())
         }
@@ -1083,15 +1083,12 @@ pub async fn items(
                 root,
                 &html_controls(engine.as_ref()),
             );
-            let etag = ds_core::http_cache::etag_of(page.as_bytes());
+            let etag = api_common::caching::etag(page.as_bytes());
             crate::html::stamp_generation_time(&mut page, &time_stamp);
             (etag, Html(page).into_response())
         }
     };
-    resp.headers_mut().insert(
-        header::ETAG,
-        HeaderValue::from_str(&etag).expect("quoted-hex etag is a valid header value"),
-    );
+    resp.headers_mut().insert(header::ETAG, etag);
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
@@ -1159,11 +1156,7 @@ fn items_request(
         .transpose()
         .map_err(|e| Rejected::at("bbox", bad_request(e)))?;
 
-    let datetime = params
-        .datetime
-        .as_deref()
-        .map(parse_datetime)
-        .transpose()
+    let datetime = parse_datetime_param(params.datetime.as_deref())
         .map_err(|e| Rejected::at("datetime", bad_request_msg(&e.to_string())))?;
     // A collection whose features carry no time cannot filter by it: a 400,
     // not the full set with 200 (#682).

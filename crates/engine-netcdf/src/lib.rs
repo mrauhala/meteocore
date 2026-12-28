@@ -124,6 +124,9 @@ pub struct NetcdfEngine {
     /// What the collection needs of the field cache (#1309), published by
     /// each scan.
     field_demand: ds_cache::plan::DemandSlot,
+    /// The least elastic memory leaves the chunk cache of the collection's
+    /// default field (#1314).
+    chunk_keep: ds_cache::plan::DemandSlot,
     shutdown: Shutdown,
 }
 
@@ -410,6 +413,11 @@ impl NetcdfEngine {
                 ds_cache::plan::Scope::Engine("netcdf"),
                 collection_id,
             ),
+            chunk_keep: ds_cache::plan::DemandSlot::keep(
+                "netcdf_chunk_cache",
+                ds_cache::plan::Scope::Engine("netcdf"),
+                collection_id,
+            ),
             shutdown: Shutdown::new(),
         };
         if let Err(e) = engine.initial_scan() {
@@ -477,6 +485,9 @@ impl NetcdfEngine {
                 }
             }
         };
+        if !config.prewarm_variables.is_empty() {
+            remote::mark_chunks_prewarmed();
+        }
         Ok(Remote {
             host,
             origin: remote::origin(data_path).to_string(),
@@ -596,6 +607,12 @@ impl NetcdfEngine {
     /// (#1309).
     pub fn field_cache_demand(&self) -> Option<ds_cache::plan::CacheDemand> {
         self.field_demand.get()
+    }
+
+    /// What the collection last published as its keep floor on the chunk
+    /// cache (#1314).
+    pub fn chunk_cache_keep(&self) -> Option<ds_cache::plan::CacheDemand> {
+        self.chunk_keep.get()
     }
 
     /// The estimated heap the catalog's open files hold (#1307): each
@@ -770,6 +787,12 @@ impl NetcdfEngine {
             catalog.info.times.len()
         );
         let demand = field::field_demand(&catalog);
+        match field::chunk_keep(&catalog) {
+            Some(keep) => {
+                self.chunk_keep.publish(keep);
+            }
+            None => self.chunk_keep.clear(),
+        }
         self.catalog.store(Arc::new(catalog));
         if let Some(demand) = demand {
             // Entered in the plan, so the publish finds its size.
@@ -1546,14 +1569,17 @@ impl NetcdfEngine {
             );
         }
         let info = catalog::raster_info(layout.as_deref(), &runs, &self.titles);
-        Catalog {
+        let mut catalog = Catalog {
             layout,
             run_times: catalog::run_times(&runs),
             runs,
             info: Arc::new(info),
+            descriptions: Arc::default(),
             content_version: state.content_version,
             polled_at: Some(Utc::now()),
-        }
+        };
+        catalog.descriptions = Self::all_descriptions(&catalog);
+        catalog
     }
 
     /// The parameter served as `parameter`, the first variable for `None`.
@@ -1609,6 +1635,24 @@ impl NetcdfEngine {
     }
 }
 
+impl ds_poll::PollLoop for NetcdfEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// `param` drawn onto `map` (`size` pixels) from the fields
 /// [`NetcdfEngine::fields_of`] read: a variable's field sampled in its
 /// served unit, a per-step amount by [`sample_step_amount`].
@@ -1646,7 +1690,7 @@ impl MapEngine for NetcdfEngine {
         let layout = catalog
             .layout
             .as_ref()
-            .ok_or_else(|| DataServerError::Engine("No NetCDF data available yet".to_string()))?;
+            .ok_or_else(DataServerError::no_data_yet)?;
         let param = Self::param(layout, parameter)?;
         let level = layout.map_level(z)?;
         let fields = self.fields_of(layout, &selected, param, level)?;
@@ -1677,7 +1721,7 @@ impl MapEngine for NetcdfEngine {
         let layout = catalog
             .layout
             .as_ref()
-            .ok_or_else(|| DataServerError::Engine("No NetCDF data available yet".to_string()))?;
+            .ok_or_else(DataServerError::no_data_yet)?;
         let params = parameters
             .iter()
             .map(|&p| Self::param(layout, Some(p)))
@@ -1736,6 +1780,28 @@ impl MapEngine for NetcdfEngine {
             Ok(selected) => selected.reference_time,
             Err(_) => reference_time,
         }
+    }
+
+    /// The level `get_raster_tile` draws, through the SAME
+    /// [`Layout::map_level`]: the level nearest `z`, else the bottom one
+    /// (#1477). Every variable is on the one axis, at every step and run,
+    /// so neither the parameter nor the frame changes it. `None` without
+    /// an axis, or for a `z` that selects no level; before the first
+    /// layout, `z`, whose render fails as it would.
+    fn resolve_elevation(
+        &self,
+        _parameter: Option<&str>,
+        z: Option<f64>,
+        _time: Option<DateTime<Utc>>,
+        _reference_time: Option<DateTime<Utc>>,
+    ) -> Option<f64> {
+        let catalog = self.catalog.load();
+        let Some(layout) = catalog.layout.as_ref() else {
+            return z;
+        };
+        let vertical = layout.vertical.as_ref()?;
+        let level = layout.map_level(z).ok()?;
+        vertical.levels.get(level).copied()
     }
 
     /// Moves when a catalogued file is replaced (#1067 decision 7): found

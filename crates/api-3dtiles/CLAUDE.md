@@ -145,11 +145,17 @@ Opened from disk, the viewer targets the public instance.
   restyles a quantity must miss) **plus a data-version hashed from
   `VolumeInfo.times`** (new volume ⇒ new version — "latest"/nearest-time
   invalidate without duplicating engine selection logic). Exact advertised
-  times use a stable version so new arrivals retain archived frames. Per-key
-  shared-result flights coalesce successes AND errors (including with retention
-  disabled). A cache-owned task finishes and caches an encode even if HTTP
-  waiters disconnect; RAII cleans up flights on panic. Blocking encodes own
-  semaphore permits through completion.
+  times use a stable version so new arrivals retain archived frames.
+  Voxel content keys the volume the engine selects instead of the requested
+  instant: `VolumeEngine::resolve_volume_time` (the PVOL view's is
+  `MapEngine::resolve_time`, one `select_volume_entry`), and the computation
+  reads at that time. Every instant nearest one volume then shares one
+  flight and one entry, so distinct instants cannot start computations of
+  their own (`voxel_instants_selecting_one_volume_share_one_computation`).
+  Per-key shared-result flights coalesce successes AND errors (including
+  with retention disabled). A cache-owned task finishes and caches an encode
+  even if HTTP waiters disconnect; RAII cleans up flights on panic. Blocking
+  encodes own semaphore permits through completion.
   `[memory.caches] tiles3d_content` (default 512, 0 disables retention).
 - The engine-side `VOXEL_GRID_CACHE` is the second layer (see engine-odim
   notes).
@@ -171,11 +177,16 @@ Viewer regression tests: `node --test crates/api-3dtiles/tests/viewer.test.cjs`
 (delay metadata/content and check scheduling, failure, cancellation, refresh).
 These run in CI; WebGL/render verification remains a separate check.
 
-Point/mesh computations use `ds-executor` admission
-(`RenderJob::acquire_volume`) over the content pool: slots come from that pool,
-waiters still count against the process-wide bounded render queue, and a 30 s
-queue/compute deadline applies. The raster 3 s default does not apply to these
-larger products. Voxels take a plain content-pool permit, with no queue bound
-or deadline. All three workers retain CPU permits on client disconnection.
+Point, mesh and voxel computations all use `ds-executor` admission
+(`RenderJob::acquire_volume`, run with `RenderJob::run`) over the content
+pool: slots come from that pool, waiters count against the process-wide
+bounded render queue (a full queue sheds at once), and a 30 s deadline covers
+the queue wait, the engine read (entered as the `ds_core::deadline` the
+voxel-grid cache fill waits under) and the encode. The raster 3 s default does
+not apply to these larger products. Never take a bare content-pool permit:
+the flight is cache-owned and outlives its HTTP waiters, so the queue bound
+and the deadline are what end work nobody will read
+(`a_queued_voxel_computation_ends_at_the_volume_deadline`, on a paused
+clock). Running workers retain CPU permits on client disconnection.
 Admission/deadline failures are 503 + Retry-After. Coalesced cache waiters
 share the cache-owned result flight.

@@ -13,7 +13,13 @@ pub(super) struct Discovery {
     pub views: BTreeMap<Option<GribLevelType>, Arc<RasterInfo>>,
     /// Each view's wind components (#897), rebuilt with `views`.
     pub wind: BTreeMap<Option<GribLevelType>, Arc<WindFacts>>,
+    /// Each view's EDR parameter descriptions (#1500), rebuilt with
+    /// `views`: a header probe or decode that adds a parameter's metadata
+    /// refreshes them, as it does the map layers' titles and units.
+    pub descriptions: BTreeMap<Option<GribLevelType>, Arc<ParameterDescriptions>>,
     pub empty: Arc<RasterInfo>,
+    /// What a view without a catalog describes: nothing.
+    pub no_descriptions: Arc<ParameterDescriptions>,
     // At most one representative per view. Cache unknown/unsupported geometry
     // too, so a successful header probe is not repeated every poll.
     grids: HashMap<MessageId, Option<GridGeometry>>,
@@ -25,6 +31,8 @@ impl Default for Discovery {
         Self {
             views: BTreeMap::new(),
             wind: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
+            no_descriptions: Arc::default(),
             grids: HashMap::new(),
             wanted: HashSet::new(),
             empty: Arc::new(RasterInfo {
@@ -90,6 +98,38 @@ pub(super) fn demand_slot(cache: &'static str, collection_id: &str) -> DemandSlo
     )
 }
 
+/// A slot for a source's keep floor on its cache `cache` (#1314), beside
+/// its demand slot.
+pub(super) fn keep_slot(cache: &'static str, collection_id: &str) -> DemandSlot {
+    DemandSlot::keep(
+        cache,
+        Scope::Source {
+            engine: "grib",
+            id: collection_id.to_string(),
+        },
+        collection_id,
+    )
+}
+
+/// How the compressed-message cache's keep floor is computed (#1314).
+const MESSAGE_KEEP_RULE: &str = "the default parameter's message at the default time of the \
+                                 newest run; none after a day without a lookup";
+
+/// The compressed-message cache's keep floor in `catalog` (#1314): the
+/// message a map without a parameter or a time draws, weighed as the cache
+/// weighs it, which a quiet day drops. `None` before a run, or for a
+/// message of unknown length.
+pub(super) fn message_keep(catalog: &Catalog) -> Option<CacheDemand> {
+    let (_, _, file) = super::select_run_step(catalog, &[], None, None).ok()?;
+    let entry = file.default_message()?;
+    let bytes = crate::message_cache::message_weight(file.message_url(entry), entry.length?);
+    Some(
+        CacheDemand::keep(bytes, MESSAGE_KEEP_RULE)
+            .when_quiet(0)
+            .input("message_bytes", bytes),
+    )
+}
+
 /// The decoded-grid cache's demand for fields of `nodes` values (#1309):
 /// [`DEMAND_FIELDS`] of them, each weighed as the cache weighs it.
 pub(super) fn grid_demand(nodes: u64) -> CacheDemand {
@@ -113,7 +153,10 @@ pub(super) fn message_demand(catalog: &Catalog) -> Option<CacheDemand> {
     for file in catalog.latest_run()?.steps.values() {
         for entry in &file.messages {
             if let Some(length) = entry.length {
-                bytes += crate::message_cache::message_weight(file.message_url(entry), length);
+                bytes = bytes.saturating_add(crate::message_cache::message_weight(
+                    file.message_url(entry),
+                    length,
+                ));
                 messages += 1;
             }
         }
@@ -132,11 +175,30 @@ pub(super) fn message_demand(catalog: &Catalog) -> Option<CacheDemand> {
 }
 
 impl GribEngine {
+    /// Publish the message cache's keep floor (#1314) from the catalog,
+    /// with each catalog. The point-index cache keeps none: its size is
+    /// fixed, never one elastic memory moves.
+    pub(super) fn publish_keeps(&self) {
+        match message_keep(&self.source.catalog.load()) {
+            Some(keep) if self.source.message_cache.is_some() => {
+                self.source.message_keep.publish(keep);
+            }
+            _ => self.source.message_keep.clear(),
+        }
+    }
+
+    /// What the source last published as its message cache's keep floor
+    /// (#1314).
+    pub fn message_cache_keep(&self) -> Option<CacheDemand> {
+        self.source.message_keep.get()
+    }
+
     pub(super) fn publish_catalog(&self, catalog: Catalog) {
         if let Some(demand) = message_demand(&catalog) {
             self.publish_demand(&self.source.message_demand, demand);
         }
         self.source.catalog.store(Arc::new(catalog));
+        self.publish_keeps();
         // A new run may pack a parameter differently: let the CCSDS point
         // path try each parameter again (#1300).
         if let Some(index) = &self.source.point_index {
@@ -152,7 +214,11 @@ impl GribEngine {
     pub(super) fn refresh_discovery(&self) {
         // Serialize rebuilds before loading the catalog. A late query/header
         // completion cannot overwrite a newer poll's descriptors.
-        let mut discovery = self.source.discovery.write().unwrap();
+        let mut discovery = self
+            .source
+            .discovery
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let catalog = self.source.catalog.load_full();
         let wanted: HashSet<_> = catalogs(&catalog)
             .filter_map(|(_, c)| representative(c))
@@ -161,6 +227,7 @@ impl GribEngine {
         discovery.grids.retain(|id, _| wanted.contains(id));
         discovery.wanted = wanted;
         let mut wind = BTreeMap::new();
+        let mut descriptions = BTreeMap::new();
         discovery.views = catalogs(&catalog)
             .map(|(family, catalog)| {
                 let geometry = representative(catalog).and_then(|(file, entry)| {
@@ -176,10 +243,12 @@ impl GribEngine {
                     source: self.source.clone(),
                 };
                 wind.insert(family, Arc::new(view.build_wind_facts(catalog)));
+                descriptions.insert(family, Arc::new(view.build_descriptions(catalog)));
                 (family, Arc::new(view.build_raster_info(catalog, geometry)))
             })
             .collect();
         discovery.wind = wind;
+        discovery.descriptions = descriptions;
         let nodes = discovery
             .views
             .values()
@@ -207,7 +276,11 @@ impl GribEngine {
         &self,
         catalog: &'a Catalog,
     ) -> Vec<(&'a StepFile, &'a MessageEntry)> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         catalogs(catalog)
             .filter_map(|(_, c)| representative(c))
             .filter(|(file, entry)| {
@@ -230,12 +303,16 @@ impl GribEngine {
             .source
             .discovery
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .needs_geometry(url, entry.offset, geometry)
         {
             return false;
         }
-        let mut discovery = self.source.discovery.write().unwrap();
+        let mut discovery = self
+            .source
+            .discovery
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !discovery.needs_geometry(url, entry.offset, geometry) {
             return false;
         }
@@ -291,6 +368,26 @@ impl GribEngine {
             grid: GridAxes::NorthAligned,
             parameters,
         }
+    }
+
+    /// Each advertised parameter's EDR description from its cached
+    /// metadata, at the canonical key of the newest run that has it: the
+    /// label and the served unit the map layers report (#1500).
+    fn build_descriptions(&self, catalog: &Catalog) -> ParameterDescriptions {
+        catalog
+            .all_params()
+            .into_iter()
+            .map(|p| {
+                let meta = self.param_metadata(catalog, &p);
+                let description = ParameterDescription {
+                    label: meta.label(),
+                    unit: meta.display.display_unit.to_string(),
+                    observed_property: p.clone(),
+                    standard_name: None,
+                };
+                (p, description)
+            })
+            .collect()
     }
 
     fn build_raster_info(
@@ -431,7 +528,90 @@ mod tests {
         let mean = messages.inputs[2].1;
         let length = message(0, 280.0, [0; 4], 103, 2).len() as u64;
         assert!((length + 1..length + 1024).contains(&mean), "{mean}");
+
+        // Lengths no index may name sum to the largest number, not past it.
+        let mut catalog = (*engine.catalog()).clone();
+        for run in catalog.runs.values_mut() {
+            for message in run.steps.values_mut().flat_map(|file| &mut file.messages) {
+                message.length = Some(u64::MAX);
+            }
+        }
+        assert_eq!(message_demand(&catalog).unwrap().bytes, u64::MAX);
         assert_eq!(messages.bytes, 16 * mean);
+    }
+
+    /// #1314: a message cache a map's read-ahead or the pre-warm fills is
+    /// filled ahead of its reads, so elastic memory neither lends nor
+    /// decays it; with neither, it is filled by reads alone.
+    #[test]
+    fn a_message_cache_read_ahead_or_prewarmed_is_marked_so() {
+        let source = TestSource::new();
+        source.write(
+            "f000",
+            &[("TMP", "2 m above ground", message(0, 280.0, [0; 4], 103, 2))],
+            0,
+        );
+        for (prewarm, read_ahead, marked) in [(false, 3, true), (true, 0, true), (false, 0, false)]
+        {
+            let mut config = source.config();
+            config.message_cache_mb = Some(ds_core::config::CacheSize::Mib(16));
+            config.prewarm = prewarm;
+            config.read_ahead = read_ahead;
+            let engine = GribEngine::new("marked", &config).unwrap();
+            assert_eq!(
+                engine.message_cache_metrics().churn.prewarmed,
+                marked,
+                "prewarm {prewarm}, read_ahead {read_ahead}"
+            );
+        }
+    }
+
+    /// #1314: with a message cache, a source keeps the default message of
+    /// the newest run's default step, as the cache weighs it once a map has
+    /// read it, and none after a quiet day; without one, nothing.
+    #[test]
+    fn a_source_keeps_its_default_message() {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let source = TestSource::new();
+        for (name, step) in [("f000", 0), ("f003", 3)] {
+            source.write(
+                name,
+                &[
+                    ("TMP", "2 m above ground", message(0, 280.0, [0; 4], 103, 2)),
+                    ("TAIL", "surface", message(0, 0.0, [0; 4], 1, 0)),
+                ],
+                step,
+            );
+        }
+        let none = GribEngine::new("keep-none", &source.config()).unwrap();
+        assert_eq!(none.message_cache_keep(), None, "no message cache");
+        let mut config = source.config();
+        config.message_cache_mb = Some(ds_core::config::CacheSize::Mib(16));
+        config.grid_cache_mb = Some(ds_core::config::CacheSize::Mib(0));
+        let engine = GribEngine::new("keep", &config).unwrap();
+        let keep = engine.message_cache_keep().expect("published");
+        let length = message(0, 280.0, [0; 4], 103, 2).len() as u64;
+        assert!((length + 1..length + 512).contains(&keep.bytes), "{keep:?}");
+        assert_eq!(keep.inputs, [("message_bytes", keep.bytes)]);
+        assert_eq!((keep.keep, keep.quiet_bytes), (true, 0));
+        // A map at the default time reads that message into the cache.
+        engine
+            .get_raster_tile(
+                [-1.0, -1.0, 2.0, 2.0],
+                4,
+                4,
+                None,
+                &OutputCrs::Wgs84,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.message_cache_metrics().bytes,
+            keep.bytes,
+            "the cache's weight"
+        );
     }
 
     #[test]
@@ -473,11 +653,24 @@ mod tests {
         let engine = GribEngine::new("retry", &source.config()).unwrap();
         let unknown = engine.raster_info_shared();
         assert!(unknown.spatial_extent.is_none());
+        // The EDR descriptions are a snapshot published with the view
+        // (#1500): unprobed, the placeholder, shared by every read.
+        let placeholder = engine.get_parameter_descriptions();
+        assert_eq!(placeholder["TMP"].unit, "");
+        assert!(Arc::ptr_eq(
+            &placeholder,
+            &engine.get_parameter_descriptions()
+        ));
         std::fs::write(source.dir.join("f000.grib2"), bytes).unwrap();
         engine.scan_once().unwrap();
         let first = engine.raster_info_shared();
         assert_eq!(first.spatial_extent, Some([0.0, 0.0, 1.0, 1.0]));
         assert!(!Arc::ptr_eq(&unknown, &first));
+        // The probe that read the header published its label and unit.
+        let probed = engine.get_parameter_descriptions();
+        assert_eq!(probed["TMP"].unit, "°C");
+        assert!(probed["TMP"].label.contains("2 m above ground"));
+        assert!(Arc::ptr_eq(&probed, &engine.get_parameter_descriptions()));
         let mut shifted = message(0, 280.0, [0; 4], 103, 2);
         shifted[87..91].copy_from_slice(&20_000_000u32.to_be_bytes());
         shifted[96..100].copy_from_slice(&21_000_000u32.to_be_bytes());

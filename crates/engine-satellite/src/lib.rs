@@ -37,14 +37,13 @@ use ds_core::map_engine::{
 };
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_core::native_grid::NativeGrid;
 use ds_core::resample::ProjectionGrid;
 use ds_poll::{FirstTick, Shutdown};
 use ds_storage::discovery::TimeWindow;
 use ds_storage::object_store::path::Path as ObjectPath;
-use ds_storage::FetchBudget;
 
 pub use cache::{
     frame_metrics, frame_reingests, resize_frame_cache, resize_strip_cache, strip_metrics,
@@ -163,6 +162,9 @@ pub struct SatelliteEngine {
     source: Source,
     products: Vec<Product>,
     parameters: Vec<ParameterInfo>,
+    /// `parameters` described, built once: collection metadata reads them
+    /// per request (#1500).
+    descriptions: Arc<ParameterDescriptions>,
     /// RGB composites served as their own layers, in config order.
     composites: Arc<[CompositeDef]>,
     /// Per composite: the product indices of its bands, in
@@ -175,6 +177,16 @@ pub struct SatelliteEngine {
     /// by each poll.
     demand: DemandSlot,
     shutdown: Shutdown,
+}
+
+/// A product's EDR description: its configured title and unit.
+fn describe(parameter: &ParameterInfo) -> ParameterDescription {
+    ParameterDescription {
+        label: parameter.title.clone(),
+        unit: parameter.unit.clone(),
+        observed_property: parameter.name.clone(),
+        standard_name: None,
+    }
 }
 
 /// The scan cache's demand rule (#1309), for every satellite collection.
@@ -275,6 +287,12 @@ impl SatelliteEngine {
                     .collect()
             })
             .collect();
+        let descriptions = Arc::new(
+            parameters
+                .iter()
+                .map(|p| (p.name.clone(), describe(p)))
+                .collect(),
+        );
         let empty = vec![BTreeMap::new(); products.len()];
         let catalog = Catalog::build(
             empty,
@@ -291,6 +309,7 @@ impl SatelliteEngine {
             source,
             products,
             parameters,
+            descriptions,
             composites,
             composite_bands,
             window,
@@ -630,7 +649,7 @@ impl SatelliteEngine {
         };
         // The request budget: a request for this scan waits on the fill
         // claimed above, so a stalled download must not hold it longer.
-        match self.open(index, &held.paths, FetchBudget::Request) {
+        match self.open(index, &held.paths, source::Reader::Request) {
             Ok(frame) => {
                 let _ = guard.insert(Arc::new(frame));
                 cache::count_reingest();
@@ -678,17 +697,18 @@ impl SatelliteEngine {
     ) -> Result<Arc<Frame>, DataServerError> {
         // A new scan is not in the published catalog yet, so no request
         // waits on this download.
-        let frame = Arc::new(self.open(index, scan, FetchBudget::Background)?);
+        let frame = Arc::new(self.open(index, scan, source::Reader::Ingest)?);
         FRAMES.insert(self.frame_key(index, time), frame.clone());
         Ok(frame)
     }
 
-    /// Download a scan's files, each limited to `budget`, and parse them.
+    /// Download a scan's files for `reader` ([`source::Source::fetch`]) and
+    /// parse them.
     fn open(
         &self,
         index: usize,
         scan: &Scan,
-        budget: FetchBudget,
+        reader: source::Reader,
     ) -> Result<Frame, DataServerError> {
         let product = &self.products[index];
         let options = FrameOptions {
@@ -696,7 +716,7 @@ impl SatelliteEngine {
             variable: &product.variable,
             valid_fallback: product.valid_fallback,
         };
-        Frame::open(self.source.fetch(scan, budget)?, options).map_err(DataServerError::Engine)
+        Frame::open(self.source.fetch(scan, reader)?, options).map_err(DataServerError::Engine)
     }
 
     fn frame_key(&self, index: usize, time: DateTime<Utc>) -> FrameKey {
@@ -809,6 +829,9 @@ impl SatelliteEngine {
     /// The products an EDR query names (all for `None`), each with the scans
     /// it addresses, and the query's time axis: the union of those scans. A
     /// product without a scan at one of the union's times reads null there.
+    /// The names follow the shared rule (`select_parameters`, #1493):
+    /// matched case-insensitively, and an unknown one is a 400 listing the
+    /// products, except a composite, whose 400 says what it is.
     #[allow(clippy::type_complexity)]
     fn query_plan(
         &self,
@@ -818,10 +841,20 @@ impl SatelliteEngine {
     ) -> Result<(Vec<(usize, Vec<DateTime<Utc>>)>, Vec<DateTime<Utc>>), DataServerError> {
         let mut indices: Vec<usize> = match parameters {
             None => (0..self.products.len()).collect(),
-            Some(names) => names
-                .iter()
-                .map(|name| self.product_index(Some(name)))
-                .collect::<Result<_, _>>()?,
+            Some(names) => {
+                let products: Vec<&str> = self.products.iter().map(|p| &*p.parameter).collect();
+                ds_core::edr_engine::select_parameters(Some(names), &products)
+                    .map_err(|unknown| {
+                        names
+                            .iter()
+                            .find(|n| !products.iter().any(|p| p.eq_ignore_ascii_case(n)))
+                            .filter(|n| self.composite_index(n).is_some())
+                            .map_or(unknown, |n| self.not_a_band(n))
+                    })?
+                    .into_iter()
+                    .filter_map(|name| products.iter().position(|p| *p == name))
+                    .collect()
+            }
         };
         indices.sort_unstable();
         indices.dedup();
@@ -875,13 +908,7 @@ impl SatelliteEngine {
     }
 
     fn description(&self, index: usize) -> ParameterDescription {
-        let parameter = &self.parameters[index];
-        ParameterDescription {
-            label: parameter.title.clone(),
-            unit: parameter.unit.clone(),
-            observed_property: parameter.name.clone(),
-            standard_name: None,
-        }
+        describe(&self.parameters[index])
     }
 
     /// The scan, from the cache or fetched again after eviction. A request
@@ -897,9 +924,30 @@ impl SatelliteEngine {
         FRAMES.get_or_insert_with_until(
             &self.frame_key(index, time),
             ds_core::deadline::current(),
-            || self.open(index, scan, FetchBudget::Request).map(Arc::new),
+            || {
+                self.open(index, scan, source::Reader::Request)
+                    .map(Arc::new)
+            },
             || DataServerError::DeadlineExceeded,
         )
+    }
+}
+
+impl ds_poll::PollLoop for SatelliteEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -1075,10 +1123,8 @@ impl EdrEngine for SatelliteEngine {
         self.parameters.iter().map(|p| p.name.clone()).collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        (0..self.parameters.len())
-            .map(|index| (self.parameters[index].name.clone(), self.description(index)))
-            .collect()
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {

@@ -54,7 +54,9 @@ use crate::{CacheMetrics, Churn, MIB};
 pub mod demand;
 pub mod grant;
 pub mod keys;
-pub use demand::{check_rows, CacheDemand, Demand, DemandSlot, Shortfall, DEMAND_FIELDS};
+pub use demand::{
+    check_rows, CacheDemand, Demand, DemandSlot, Keep, Shortfall, DEMAND_FIELDS, QUIET_FOR,
+};
 
 /// A cache holds entries for reuse; a budget admits transient work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -328,6 +330,13 @@ pub struct Row {
     /// The least capacity the plan can resize it to now ([`Resize::least`]):
     /// its capacity when it cannot be resized, 0 for a budget.
     pub least_bytes: u64,
+    /// The least elastic memory leaves the cache, as its engines last
+    /// published it (#1314, [`DemandSlot::keep`]). `None` for a budget, and
+    /// for a cache no engine publishes a keep for.
+    pub keep: Option<Keep>,
+    /// How long the cache has gone without a lookup, as sampled: since it
+    /// was first sampled when it never had one. `None` for a budget.
+    pub quiet_for: Option<Duration>,
 }
 
 impl Row {
@@ -352,11 +361,27 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(300);
 /// that long: up to [`SAMPLE_EVERY`] more, as samples fall.
 pub const WINDOW: Duration = Duration::from_secs(3600);
 
-/// A cache's counters as sampled, oldest first.
+/// A cache's counters as sampled, oldest first, and when it was last seen
+/// looked up: the snapshot that found its hits or misses grown, or, before
+/// any, the first that sampled it (#1314).
 #[derive(Default)]
-struct History(VecDeque<(Instant, Usage)>);
+struct History(VecDeque<(Instant, Usage)>, Option<(Instant, u64)>);
 
 impl History {
+    /// Note the lookups `usage` counts at `now`, and how long the cache has
+    /// gone without one since: a rebuilt cache, whose counters went back,
+    /// starts over.
+    fn quiet_for(&mut self, now: Instant, usage: &Usage) -> Option<Duration> {
+        usage.churn?;
+        let lookups = usage.hits?.saturating_add(usage.misses?);
+        let at = match self.1 {
+            Some((at, seen)) if lookups == seen => at,
+            _ => now,
+        };
+        self.1 = Some((at, lookups));
+        Some(now.saturating_duration_since(at))
+    }
+
     /// Sample `usage` at `now` if the last sample is [`SAMPLE_EVERY`] old,
     /// keep the newest sample at least [`WINDOW`] old and those after it,
     /// and return what the cache did since the oldest kept.
@@ -398,6 +423,10 @@ pub struct Activity {
     pub misses: u64,
     pub churn: Churn,
 }
+
+/// [`crate::GHOST_DEPTHS`] as multiples of the capacity: the memory each
+/// depth adds.
+pub const GHOST_DEPTH_FACTORS: [f64; 3] = [0.5, 1.0, 2.0];
 
 /// Fewer lookups an hour than this: no demand yet, so fill and hit ratio
 /// say nothing ([`Label::Idle`]). Like the thresholds below, a starting
@@ -471,7 +500,7 @@ impl Activity {
 
     pub fn hit_ratio(&self) -> Option<f64> {
         let lookups = self.lookups();
-        (lookups > 0).then(|| self.hits as f64 / lookups as f64)
+        (lookups > 0).then_some(self.hits as f64 / lookups as f64)
     }
 
     /// Capacities admitted per hour; `None` for a disabled cache.
@@ -494,6 +523,35 @@ impl Activity {
         let ghost_hits = self.churn.ghost_hits?;
         let lookups = self.lookups();
         (lookups > 0).then(|| ghost_hits.map(|ghosts| (self.hits + ghosts) as f64 / lookups as f64))
+    }
+
+    /// What a miss cost over the span: the mean time of its fills, in
+    /// seconds (#1314). `None` without a fill.
+    pub fn miss_cost_seconds(&self) -> Option<f64> {
+        self.churn.mean_fill_seconds()
+    }
+
+    /// The fill time the memory at each of [`crate::GHOST_DEPTHS`] would
+    /// have saved, per hour and per byte it adds, on average over that
+    /// depth's bytes: the ghost hits within that depth (cumulative over the
+    /// shallower depths) times the miss cost, over all the depth's bytes
+    /// (0.5 ×, 1 × and 2 × the capacity), at the span's rate (#1314).
+    /// Seconds an hour per byte. The average from the capacity up to each
+    /// depth, not the marginal value of the step to it: that is the ghost
+    /// hits between two depths over the bytes between them. `None` without
+    /// a ghost ring, a fill or a capacity.
+    pub fn value_per_byte(&self) -> Option<[f64; 3]> {
+        let ghost_hits = self.churn.ghost_hits?;
+        let cost = self.miss_cost_seconds()?;
+        let capacity = self.capacity_bytes as f64;
+        (capacity > 0.0).then(|| {
+            let mut value = [0.0; 3];
+            for (depth, (value, hits)) in value.iter_mut().zip(ghost_hits).enumerate() {
+                let bytes = capacity * GHOST_DEPTH_FACTORS[depth];
+                *value = self.per_hour(hits) * cost / bytes;
+            }
+            value
+        })
     }
 
     /// The cache's [`Label`]; `None` for a disabled cache that has demand.
@@ -904,6 +962,7 @@ fn snapshot_at(now: Instant) -> Vec<Row> {
         registry.clone()
     };
     let demands = demand::demands();
+    let keeps = demand::keeps();
     // Read outside the lock: a cache's usage takes its own shard locks.
     let mut rows: Vec<(u64, Row)> = registered
         .iter()
@@ -926,14 +985,14 @@ fn snapshot_at(now: Instant) -> Vec<Row> {
                 Some(resize) => (resize.least)().unwrap_or(usage.capacity_bytes),
                 None => usage.capacity_bytes,
             };
-            let window = r
-                .history
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .observe(now, &usage);
-            let demand = match r.entry.kind {
-                Kind::Cache => demands.get(&(r.entry.id, r.entry.scope.clone())).cloned(),
-                Kind::Budget => None,
+            let (window, quiet_for) = {
+                let mut history = r.history.lock().unwrap_or_else(|e| e.into_inner());
+                (history.observe(now, &usage), history.quiet_for(now, &usage))
+            };
+            let key = (r.entry.id, r.entry.scope.clone());
+            let (demand, keep) = match r.entry.kind {
+                Kind::Cache => (demands.get(&key).cloned(), keeps.get(&key).cloned()),
+                Kind::Budget => (None, None),
             };
             Some((
                 r.seq,
@@ -945,6 +1004,8 @@ fn snapshot_at(now: Instant) -> Vec<Row> {
                     configured_bytes,
                     planned,
                     least_bytes,
+                    keep,
+                    quiet_for,
                 },
             ))
         })
@@ -1239,6 +1300,42 @@ mod tests {
         }
     }
 
+    /// #1314: the value per byte is the ghost hits within each depth times
+    /// the mean fill time, an hour, over the bytes the depth adds.
+    #[test]
+    fn the_value_per_byte_is_ghost_hits_times_the_miss_cost_over_the_depths_bytes() {
+        let mut half_hour = hour(900, 100, 0, Some([10, 30, 60]));
+        half_hour.secs = 1800;
+        half_hour.capacity_bytes = 1000 * MIB;
+        half_hour.churn.fills = 100;
+        half_hour.churn.fill_nanos = 100 * 300_000_000;
+        assert_eq!(half_hour.miss_cost_seconds(), Some(0.3));
+        let [half, one, two] = half_hour.value_per_byte().unwrap();
+        // 10 ghost hits in half an hour are 20 an hour, at 0.3 s each, over
+        // the 500 MiB that 1.5 × the capacity adds.
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12 * b.abs();
+        assert!(close(half, 20.0 * 0.3 / (500.0 * MIB as f64)), "{half}");
+        assert!(close(one, 60.0 * 0.3 / (1000.0 * MIB as f64)), "{one}");
+        assert!(close(two, 120.0 * 0.3 / (2000.0 * MIB as f64)), "{two}");
+
+        let mut no_cost = half_hour;
+        no_cost.churn.fills = 0;
+        assert_eq!(no_cost.value_per_byte(), None, "no fill timed");
+        let no_ring = Activity {
+            churn: Churn {
+                ghost_hits: None,
+                ..half_hour.churn
+            },
+            ..half_hour
+        };
+        assert_eq!(no_ring.value_per_byte(), None);
+        let disabled = Activity {
+            capacity_bytes: 0,
+            ..half_hour
+        };
+        assert_eq!(disabled.value_per_byte(), None);
+    }
+
     /// #1308 acceptance: a cache with no lookups in the hour is idle,
     /// whatever its fill and turnover; so is one under 60 lookups an hour.
     #[test]
@@ -1346,6 +1443,49 @@ mod tests {
         assert_eq!(budget.observe(at(0), &reserved), None);
         assert_eq!(budget.observe(at(61), &reserved), None);
         assert!(budget.0.is_empty());
+    }
+
+    /// #1314: a cache's quiet time is since the snapshot that last found
+    /// its lookups grown, since its first sample before any; a rebuilt
+    /// cache starts over; a budget has none.
+    #[test]
+    fn a_cache_is_quiet_since_its_last_lookup() {
+        let usage = |hits: u64, misses: u64| Usage {
+            capacity_bytes: 100,
+            hits: Some(hits),
+            misses: Some(misses),
+            churn: Some(Churn::default()),
+            ..Usage::default()
+        };
+        let start = Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let mut history = History::default();
+        assert_eq!(history.quiet_for(at(0), &usage(0, 0)), Some(Duration::ZERO));
+        assert_eq!(
+            history.quiet_for(at(30), &usage(0, 0)),
+            Some(Duration::from_secs(30 * 60))
+        );
+        assert_eq!(
+            history.quiet_for(at(31), &usage(0, 1)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            history.quiet_for(at(31 + 24 * 60), &usage(0, 1)),
+            Some(QUIET_FOR)
+        );
+        assert_eq!(
+            history.quiet_for(at(2000), &usage(5, 1)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            history.quiet_for(at(2001), &usage(0, 0)),
+            Some(Duration::ZERO),
+            "rebuilt"
+        );
+        assert_eq!(
+            History::default().quiet_for(at(0), &Usage::budget(100, 10)),
+            None
+        );
     }
 
     struct Hits(AtomicU64);

@@ -57,6 +57,18 @@ pub(crate) const HOST_REQUEST_LIMIT: usize = 8;
 /// a poll leaves the rest to requests.
 pub(crate) const BACKGROUND_SHARE: usize = 2;
 
+/// The most bytes one read of a remote file may ask for, checked by
+/// [`RemoteFile::read_range`] before any GET. The reader asks for the
+/// lengths the file's own metadata states (a chunk's stored size from its
+/// index, a heap's size), and a read is fetched and held whole, outside
+/// the decode budget ([`crate::decode_budget`]), which counts decoded
+/// bytes. A MEPS field's chunk is about 1.5 MB stored and 4.06 MB decoded
+/// (a fill reserves ~24 MB); 128 MiB holds a chunk of about 33 such
+/// decoded fields, or a global 0.05° `float` field stored contiguous and
+/// uncompressed (7 200 × 3 600 cells, 103.7 MB), and is an eighth of the
+/// default 1 GiB budget. A whole MEPS surface file (168 MB) is past it.
+pub(crate) const MAX_READ_BYTES: u64 = 128 * 1024 * 1024;
+
 /// The sizes of a remote file's reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tuning {
@@ -121,7 +133,12 @@ pub(crate) fn host(
         Some(index) => index,
         None => {
             hosts.push(Host {
-                background: requests.with_request_limit(BACKGROUND_SHARE),
+                // Ingest and prewarm: no request waits on them (#1530).
+                // A detached fill, which requests wait on, reads through
+                // `requests`.
+                background: requests
+                    .with_request_limit(BACKGROUND_SHARE)
+                    .for_background(),
                 requests,
                 gets: Arc::default(),
             });
@@ -185,6 +202,7 @@ static BLOCKS: LazyLock<ByteBoundedCache<BlockKey, Bytes>> = LazyLock::new(|| {
     )
     // The memory plan's resizes too (#1312).
     .with_min_capacity(MIN_BLOCK_CACHE_MB.saturating_mul(ds_cache::MIB))
+    .with_ghosts()
     .registered(
         "netcdf_block_cache",
         ds_cache::plan::Scope::Engine("netcdf"),
@@ -206,14 +224,36 @@ static CHUNKS: LazyLock<ByteBoundedCache<ChunkKey, Bytes>> = LazyLock::new(|| {
             Part::Range { .. } => 0,
             Part::Dap(constraint) => constraint.len(),
         };
-        (bytes.len() + key.file.url.len() + constraint) as u64 + 96
+        chunk_weight(bytes.len() as u64, &key.file.url) + constraint as u64
     })
+    .with_ghosts()
     .registered(
         "netcdf_chunk_cache",
         ds_cache::plan::Scope::Engine("netcdf"),
         source,
     )
 });
+
+/// Mark the chunk cache as filled ahead of its reads (#1314): a collection
+/// prewarms its newest run's fields into it (`prewarm_variables`), so it
+/// neither lends nor decays in elastic memory. It stays marked.
+pub(crate) fn mark_chunks_prewarmed() {
+    CHUNKS.mark_prewarmed();
+}
+
+/// The weight of a chunk of `bytes` of the file at `url` in the chunk
+/// cache, an OPeNDAP reply's constraint aside: what its keep floor counts
+/// (#1314).
+pub(crate) fn chunk_weight(bytes: u64, url: &str) -> u64 {
+    bytes + url.len() as u64 + 96
+}
+
+/// The weight of the byte ranges the chunk cache holds of the file at
+/// `url`.
+#[cfg(test)]
+pub(crate) fn chunk_weight_of(url: &str) -> u64 {
+    CHUNKS.weight_where(|key, _| key.file.url == url && matches!(key.part, Part::Range { .. }))
+}
 
 /// The block cache's counters and occupancy.
 pub fn block_cache_metrics() -> ds_cache::CacheMetrics {
@@ -337,6 +377,11 @@ pub(crate) struct RemoteFile {
 }
 
 impl RemoteFile {
+    /// The file's URL, which every cache keys on.
+    pub(crate) fn url(&self) -> &str {
+        &self.id.url
+    }
+
     /// `key` under `host`, at `version`, for the ingest `ingest`. `origin`
     /// is the source URL's scheme and authority ([`origin`]).
     pub(crate) fn new(
@@ -407,14 +452,16 @@ impl RemoteFile {
             let span = block_range(low).start..block_range(high).end;
             // An error drops the claims: a waiting reader fetches its own.
             let bytes = self.fetch(span.clone())?;
+            let batch = u32::try_from(claimed.len()).unwrap_or(u32::MAX);
             for (index, guard) in claimed {
                 let range = block_range(index);
                 let at = (range.start - span.start) as usize;
                 // A copy, so no block keeps the whole span allocated.
                 let block =
                     Bytes::copy_from_slice(&bytes[at..at + (range.end - range.start) as usize]);
-                BLOCKS.record_miss();
-                let _ = guard.insert(block.clone());
+                BLOCKS.record_claimed_miss(&guard);
+                // One GET filled the batch: each block counts its share.
+                let _ = guard.insert_batched(block.clone(), batch);
                 found[(index - first) as usize] = Some(block);
             }
         }
@@ -600,6 +647,16 @@ impl Storage for RemoteFile {
                 needed: len as u64,
                 available: self.len().saturating_sub(offset),
             })?;
+        // The file's metadata sized this read: refused past the cap, before
+        // any GET. Not a failed read: an open it fails is skipped until the
+        // file changes, not tried again every poll.
+        if len as u64 > MAX_READ_BYTES {
+            return Err(hdf5_reader::error::Error::ResourceLimit(format!(
+                "{}: a read of {len} bytes at offset {offset} exceeds the \
+                 {MAX_READ_BYTES}-byte limit of one remote read",
+                self.id.url
+            )));
+        }
         if len == 0 {
             return Ok(StorageBuffer::from_vec(Vec::new()));
         }

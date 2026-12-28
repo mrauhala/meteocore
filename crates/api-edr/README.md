@@ -28,8 +28,9 @@ GeoJSON, CSV, a PNG plot or an HTML page.
   worker (2 to 8, from the CPU count), 32 more waiting, and a 30-second
   deadline that includes the wait. A full queue answers 503 at once; a
   missed deadline answers 504. Radar cross-sections run on the same
-  runtime's blocking pool. Response bodies are encoded there too, under
-  the response memory budget (see [Responses and limits](#responses-and-limits)).
+  runtime's blocking pool. Response bodies are encoded there too, PNG
+  plots included, and all but the plots under the response memory budget
+  (see [Responses and limits](#responses-and-limits)).
 - `params::query_formats` is the one list of formats each query offers. The
   handlers negotiate over it and `data_queries` advertises it, so the two
   agree.
@@ -75,7 +76,7 @@ Part 1 `core` and Part 2 `collections` with `https://` URIs, the form EDR
 | `/collections/{id}/{position,area,radius,trajectory,cube}` | data queries |
 | `/collections/{id}/items`, `/items/{itemId}` | the collection's features |
 | `/collections/{id}/instances`, `/instances/{instanceId}` | model runs |
-| `/collections/{id}/instances/{instanceId}/{position,area,radius,cube}` | data queries against one run |
+| `/collections/{id}/instances/{instanceId}/{position,area,radius,cube,trajectory}` | data queries against one run |
 
 A query type the collection's engine does not support has no resource: its
 route answers 404 and `/api` omits the path.
@@ -208,7 +209,7 @@ is capped at 1 million values.
 engine has one (CSV, BUFR, PostGIS stations, nowcast), whether or not the
 collection also lists `features`. Filtering is the Features API's: `bbox` in
 CRS84 (`west > east` crosses the antimeridian) and `datetime` as an instant
-or interval, a 400 on features without time; see the
+or interval, blank as absent, a 400 on features without time; see the
 [Features engine matrix](../api-features/README.md#per-engine-matrix).
 `limit` defaults to 10 and is clamped to 10 000; `offset` pages. Only
 `bbox`, `datetime`, `limit`, `offset` and `f` are accepted, and
@@ -236,9 +237,19 @@ with a 404.
   `offset` page any list; `offset` without `limit`, or any parameter other
   than these and `f`, is a 400. A page carries `numberMatched`,
   `numberReturned` and `next`/`prev` links.
+- The runs listed are those the engine retains. A GRIB collection with
+  `max_runs` lists one more while its newest run is still publishing, so
+  the run that covers the rest of the horizon stays an instance until no
+  new index file of the new run has been seen for 30 minutes.
 - An instance document has its collection's title and description and the
   run's own extent. A query under `/instances/{instanceId}/` reads that
   run; the same query without an instance path reads the latest run.
+- A run serves the collection's `position`, `area`, `radius`, `cube` and
+  `trajectory`, each where the collection offers it, and reads that run
+  alone: a `datetime` with no step of the run is a 404 and an `M` path
+  vertex time outside it a 400, where the collection's query may read
+  another run. No engine with model runs has named locations, so a run has
+  no `locations`; `items` are the collection's features, never a run's.
 - The run axis is not advertised as an `extent.custom` dimension, and data
   queries take no `reference_time` parameter: select a run by its instance
   path.
@@ -252,9 +263,9 @@ with a 404.
 
 | Parameter | Notes |
 |---|---|
-| `coords` | WKT for the query type, CRS84 |
-| `datetime` | RFC 3339 instant, `start/end`, `../end`, `start/..`; a list `T1,T2,…` of up to 16 instants; a repeating interval `Rn/start/duration` (`n` from 1 to 16 instants; the duration in weeks, days, hours, minutes or whole seconds, never years or months). Each listed instant is queried as if it were requested alone, and the answers merge along `t` (at most 1 million values together); an instant without data contributes nothing, and none with data is a 404. An interval that ends before it starts is a 400 |
-| `parameter-name` | comma-separated, case-insensitive; an unknown name is a 400 listing the valid ones. Absent or blank means every parameter |
+| `coords` | WKT for the query type, CRS84. A `POLYGON` is read as Simple Feature Access - Part 1 writes WKT: the keyword in any case, whitespace optional between tokens, so `POLYGON ((…), (…))` is `POLYGON((…),(…))` |
+| `datetime` | RFC 3339 instant, `start/end`, `../end`, `start/..`, the dots optional (`/end`, `start/`); blank is absent, here, on `/locations` and on `items`; a list `T1,T2,…` of up to 16 instants; a repeating interval `Rn/start/duration` (`n` from 1 to 16 instants; the duration in weeks, days, hours, minutes or whole seconds, never years or months). Each listed instant is queried as if it were requested alone, and the answers merge along `t` (at most 1 million values together); an instant without data contributes nothing, and none with data is a 404. In an `area` or `radius` of a station collection, stations at identical coordinates are not merged: each has one coverage per instant it has data at, `numberMatched` counting each, since a coverage does not say which station it is; an interval answers one coverage per station there. Up to 4 instants are queried at once, each past the first in an EDR query slot no other query holds or waits for, and never the last free one: an idle server whose EDR admits `n` queries (as many as its CPUs, 2 to 8) queries up to `n` − 1 of them at once, at most 4, so one admitting two, like a busy one, queries them one at a time. Whatever order the answers arrive in, the response, its ETag and its errors are those of querying the instants in turn: the first instant's error, or the budget's 400 at the instant that passes it. An error waits for the instants already running beside it, so the list is a 504 if one of them runs past the deadline. An instant refused with a 503 `ServerBusy` while others of the list ran, for memory or for a store read that failed after its retries, is queried again after them, one at a time, when the time left before the deadline covers the time its refusal took; otherwise the refusal is the answer. So a list that fits one instant at a time is not refused for running them together. Past the deadline no instant starts, and the list is a 504. An interval that ends before it starts is a 400 |
+| `parameter-name` | comma-separated, case-insensitive, a repeated name counted once; the exact spelling wins where two names differ only in case. The answer names each parameter as the collection advertises it. An unknown name is a 400 listing the valid ones, derived parameters included, on every engine and query type, never a range of nulls or an answer without it; the HTML error page offers each as a link. Absent or blank means every parameter. On an ODIM PVOL site the valid names are the site's advertised quantities and any other the selected volumes carry; a valid one that a selected volume lacks reads null there. A Satellite RGB composite is a 400 that names its bands |
 | `z` | a level, a list, `min/max`, `../max`, `min/..` or `Rn/min/step`; at most 1000 levels. Engines keep the levels they have, and none kept is a 400. The levels kept come back in the order the collection's `extent.vertical` lists them, each once, whatever the order or repeats in a list or the direction of an `Rn/min/step`, so a `z` axis is monotonic: bottom first on GRIB and NetCDF (the largest pressure or model level first), lowest sweep first on ODIM PVOL. Absent means every level, in the same order. A collection without a vertical extent ignores a well-formed `z`; a malformed one is always a 400. On ODIM PVOL sites `z` is an elevation angle matched within 0.05° |
 | `within`, `within-units` | radius only: `km`, `m` or `mi`, at most 1000 km |
 | `bbox` | `cube`, `/locations` and `items`: four or six numbers in CRS84; `/locations` and `items` ignore the heights |
@@ -281,30 +292,71 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   inventory included: 400, 404, 503 `ServerBusy`, 503 `SourceUnavailable`,
   or 500; a query past its deadline is EDR's 504, where the render APIs
   answer 503. So is a PostGIS statement the database cancels for its
-  `statement_timeout`; a PostGIS query before a metadata refresh has
-  checked the tables is a 503 `ServerBusy`. An inventory the engine
-  reports not found, as an ODIM PVOL site not in the network catalog yet,
-  is an empty `/locations` list, and each of its location ids a 404.
+  `statement_timeout`, and one still running at the deadline, which the
+  engine then cancels in the database; a PostGIS query before a metadata
+  refresh has checked the tables is a 503 `ServerBusy`. An inventory the
+  engine reports not found, as an ODIM PVOL site not in the network
+  catalog yet, is an empty `/locations` list, and each of its location ids
+  a 404.
+- **A collection without data yet.** A GRIB or NetCDF collection whose
+  source holds no file yet (a fresh source, a store unreachable since the
+  start, a mistyped prefix), or a Zarr store whose time axis is still
+  empty, answers every data query, position, area, radius, trajectory and
+  cube, with 404 `NotFound` and the description `No data available yet`,
+  a `datetime` list included; so would QueryData,
+  which does not start without a file. It is not logged: the collection's
+  health reports the condition.
 - **Upstream throttling.** An object store that keeps answering 429, 502,
   503 or 504 through all of its retries fails the query with 503
   `SourceUnavailable` and `Retry-After: 10`, whose description names no
   upstream. The server logs the whole error, the upstream's status
   included, at WARN. S3 stores retry ten times, backing off from 0.5 s to
   4 s, about 13 s in all at the median; a query that reaches its 30-second
-  deadline first answers 504. GRIB, NetCDF, Zarr and Satellite reads
-  answer this way, GRIB position and trajectory queries included, where a
-  field that cannot be read for any other reason samples null. GeoTIFF
-  and ODIM PVOL answer any remote read that keeps failing with 503
-  `ServerBusy` and `Retry-After: 1`.
-- **Caching.** Every 200 carries `Cache-Control` and a strong ETag, and
-  `If-None-Match` gets a 304. Metadata and open-ended queries get
-  `public, max-age=60`; a data query whose closed `datetime` window ended at
-  least an hour ago gets `public, max-age=86400`.
+  deadline first answers 504. GRIB, NetCDF, Zarr, Satellite, ODIM
+  composite and GeoTIFF reads answer this way, GRIB position and
+  trajectory queries included, where a field that cannot be read for any
+  other reason samples null. So does a GeoTIFF STAC asset host that
+  answers a tile range, header read, HEAD or download with one of those
+  statuses, a tile range after two retries. ODIM PVOL answers any remote
+  read that keeps failing with 503 `ServerBusy` and `Retry-After: 1`, and
+  so does a GeoTIFF or ODIM composite read that fails for another reason.
+- **A local file changed in place.** Local files are to be replaced by
+  rename. A QueryData run whose file has become shorter than it was when
+  loaded answers every query that reads it with 503 `ServerBusy` and
+  `Retry-After: 1`, checked before any value is read, and the next poll
+  loads the changed file again. A GeoTIFF read past the new end of a local
+  file shortened in place answers the same 503, until the next poll reads
+  the file again.
+- **Caching.** Every 200 carries `Cache-Control` and a weak ETag,
+  `W/"…"`, one tag for the plain and the gzipped body, and
+  `If-None-Match` gets a 304, compared weakly: `W/"x"` and `"x"` match each
+  other. Metadata and open-ended queries get `public, max-age=60`; a data
+  query whose closed `datetime` window ended at least an hour ago gets
+  `public, max-age=86400`, unless a model run can still change the answer:
+  a run is published before all its steps are in, and a later run covers
+  times from its reference time on. So on a collection with runs, an
+  `/instances/{instanceId}/…` query of the newest run, and a query without
+  an instance whose window is open or ends at or after the newest run's
+  reference time, stay `max-age=60`; an older run's, and a window ending
+  before the newest run, keep the window's policy. `items` reads no run and
+  keeps it too. A 304 repeats the 200's `Vary`, `accept-encoding` included,
+  and states no `Content-Length`. A data query's ETag is hashed with its
+  body, inside the query's slot.
 - **Value budgets.** Most answers are capped at 1 million values
   (timesteps × levels × cells × parameters), BUFR and PostGIS at 500 000
-  values per response. On most gridded engines, masking a polygon that is
-  not a rectangle is also capped at 20 million cell × vertex tests. Over a
-  cap is a 400 that says how to narrow the query.
+  values per response. An answer of one coverage per item, a PostGIS
+  events collection's area or radius (a `Point` per event) or a PostGIS
+  stations or BUFR collection's (a `PointSeries` per station), is capped
+  at 100 000 coverages (`MAX_AREA_POINT_COVERAGES`), about five 1
+  million-value grid answers as CoverageJSON; the HTML page of an answer
+  that large may not fit the response budget (see Response memory below).
+  A station area counts the stations inside the polygon, with data in the
+  window or not, before any observation is read. A Zarr position or
+  MULTIPOINT answer past the cap (points × parameters × steps, a derived
+  parameter counted as the one range it answers) is refused before any
+  chunk is read. On most gridded engines, masking a polygon that is not a
+  rectangle is also capped at 20 million cell × vertex tests. Over a cap
+  is a 400 that says how to narrow the query.
 - **Area resolution.** An `area` or `radius` answer of QueryData, Zarr,
   ODIM composites, Satellite, NetCDF, station grids and period products is
   a CRS84 grid at
@@ -329,12 +381,26 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   every `/locations` list is admitted by one process-wide budget,
   `[memory.caches] edr_response` (default 512 MiB). A body is charged for
   each buffer before it is allocated: CoverageJSON is serialised straight
-  into it, CSV is counted first, and an HTML page reserves its estimated
-  size before it renders. It stays charged until the client has read it
-  or gone away. A body that does not fit is a 503 `ServerBusy` with
-  `Retry-After: 1`. An area answer at the 1 M-value budget is about 9 MB
+  into it, CSV is counted first, and an HTML page is admitted once, before
+  anything is built, for all it holds at once: its CoverageJSON and the
+  document it lays out, parsed from that, at a bound counted from the
+  CoverageJSON's structure, and the page at its estimated size. A refused
+  page builds nothing, and one admitted is sure to finish, so two large
+  pages at once are one page and one 503, never two documents and two
+  503s. Once built, a page keeps only its own length of the estimate, an
+  events page under half of it. A body stays charged until the client has
+  read it or gone away. A body that does not fit is a 503 `ServerBusy`
+  with `Retry-After: 1`. One that the budget could not hold even idle is a
+  400 instead, not counted among the budget's rejected admissions, since
+  no retry would admit it: an HTML page, refused before anything is built,
+  says to request `f=CoverageJSON` or narrow the query; a CoverageJSON or
+  GeoJSON body whose next buffer, beside the one it grows from, passes the
+  budget, or a CSV body larger than it, to narrow the query or set
+  `limit`; a `/locations` list is the 503 `ResponseLimit` its own cap
+  answers. An area answer at the 1 M-value budget is about 9 MB
   of CoverageJSON and two to three times that as HTML, so the default
-  holds about 57 of them in flight; size the budget for the largest
+  holds about 57 of them in flight; an HTML page also holds its document,
+  so far fewer pages fit. Size the budget for the largest
   bodies slow clients may hold at once. PNG plots are not counted. `/locations` lists are also
   capped at `MC_EDR_LOCATIONS_MAX_BYTES` (default 16 MiB) each: a list over
   it is a 503 `ResponseLimit` suggesting `limit`. A body is never
@@ -355,9 +421,9 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   | Engine | Precision |
   |---|---|
   | GRIB | `f32`: every packing the engine reads decodes to `f32`; template 5.4 IEEE fields are not readable |
-  | QueryData, NetCDF, ODIM composite and PVOL, Station grid, Period | `f32`: QueryData stores `f32`, NetCDF decodes every stored type to `f32`, ODIM's raws are 8- or 16-bit or `f32`, the analysis and window grids are `f32` |
+  | QueryData, NetCDF, ODIM composite and PVOL, BUFR, Station grid, Period | `f32`: QueryData stores `f32`, NetCDF decodes every stored type to `f32`, ODIM's raws are 8- or 16-bit or `f32`, BUFR's report store holds `f32` in display units, the analysis and window grids are `f32` |
   | Zarr, GeoTIFF | the array's or file's data type: `float32` is `f32`; `float64`, and integers, whose unpacked type is not stated, are `f64` |
-  | CSV, BUFR, PostGIS, Satellite, Nowcast | `f64` |
+  | CSV, PostGIS, Satellite, Nowcast | `f64` |
 
 ## Parameter metadata
 
@@ -457,7 +523,9 @@ steps before included, and the `MC_NETCDF_EDR_QUERY_MB` and
 
 ## Per-engine query-type matrix
 
-✓ supported · – not supported · n/a no model runs.
+✓ supported · – not supported · n/a no model runs. An engine with model
+runs serves every query type of its row but `locations` and `items` under
+`/instances/{instanceId}/` too.
 
 | Engine | locations | position | area | radius | cube | trajectory | instances | items |
 |---|---|---|---|---|---|---|---|---|
@@ -492,16 +560,16 @@ need no engine code of their own; items serve the engine's own
 | Engine | Area and engine notes |
 |---|---|
 | CSV | stations inside the polygon with a row in the window; more than 500 stations is a 400 |
-| GeoTIFF | grid at native resolution: a geographic source's own pixels, a projected source's as a regular CRS84 grid over the bbox where the raster covers it, each cell the value of the pixel holding its centre, never interpolated; the pixel window read is at most 1 M pixels per timestep; on a STAC source, a window of more than 400 items whose metadata is not loaded yet is a 400, as is a window whose on-demand listing does not finish within 1000 pages or 10 minutes, and a query that reaches its deadline is a 504 while the listing and item loads it started, and another request's load it waited for, go on and are kept for a retry; an open-ended `datetime` window is listed open at that end, as the STAC API writes it |
+| GeoTIFF | grid at native resolution: a geographic source's own pixels, a projected source's as a regular CRS84 grid over the bbox where the raster covers it, each cell the value of the pixel holding its centre, never interpolated; the pixel window read is at most 1 M pixels per timestep. An EDR area across the antimeridian (`west > east`) answers one grid through it, the side a regional raster holds or both sides of a global one, each column once, and an EDR position near ±180° reads its own pixel, on a raster stored from 0° to 360° or a Lambert cone centred there too. A position query over an object store's frames, over a `datetime` interval or without one, reads up to 8 of them at once, one tile range each, so a window of 144 frames waits for 18 round trips rather than 144. A query holding a local file, a remote file the scan downloaded whole or a STAC asset reads one frame at a time, the STAC asset host having no request limit of its own, and so does every area query: an area frame's tiles are fetched on the tile pool the cold map renders share. A `datetime` list queries up to 4 instants at once (see `datetime`), one frame each, so 16 instants on an object store wait for 16 ÷ `n` round trips rather than 16, `n` the instants queried at once. No read starts past the deadline, and the query is then a 504; on a STAC source, a window of more than 400 items whose metadata is not loaded yet is a 400, as is a window whose on-demand listing does not finish within 1000 pages or 10 minutes, answered at once for the next 5 minutes, for that window and any holding it. A query that reaches its deadline is a 504. Its listing stops there and the next query over the same window goes on from where it stopped, while the item loads it started, and another request's load it waited for, go on and are kept for a retry. A window older than all a full `max_files` catalog keeps is a 404 without a listing; an open-ended `datetime` window is listed open at that end, as the STAC API writes it |
 | GRIB | native grid nodes over the bbox; `datetime` matches steps exactly; without `datetime`, the last step of the latest run that has every named parameter. Cube on the `<id>-pressure` and `<id>-model` views that `[grib] level_types` creates. A query that reaches its deadline while it waits for another request's read of a field is a 504, and that read goes on and is kept for a retry |
-| QueryData, Zarr, ODIM composite, Satellite | grid over the bbox at the source's resolution, coarsened evenly past the value budget (see [Responses and limits](#responses-and-limits)), cells outside the polygon null. Zarr reads at most 8 variables per area query. Satellite: each product has its own time axis, an instant matches only a scan at exactly that time, RGB composites are not EDR parameters, and a query fetches at most 8 evicted scans and decodes at most 133 million pixels of image blocks (1024 GOES-R 2 km strips or 70 GK2A chunks). ODIM composite and Satellite: a query that reaches its deadline while it waits for another request's read of the same file or scan is a 504, and that read goes on and is kept for a retry; an ODIM composite file that cannot be read is a null timestep, the deadline never is |
+| QueryData, Zarr, ODIM composite, Satellite | grid over the bbox at the source's resolution, coarsened evenly past the value budget (see [Responses and limits](#responses-and-limits)), cells outside the polygon null. Zarr reads at most 8 variables per area query. Satellite: each product has its own time axis, an instant matches only a scan at exactly that time, RGB composites are not EDR parameters, and a query fetches at most 8 evicted scans and decodes at most 133 million pixels of image blocks (1024 GOES-R 2 km strips or 70 GK2A chunks). ODIM composite: a position or area query over a remote catalog, over a `datetime` interval or without one, reads up to 8 composites at once, a local catalog one at a time, and a `datetime` list queries up to 4 instants at once (see `datetime`), each instant a query of its own, with its own first read, in an EDR query slot of its own. Each read that fetches a composite itself, beside a query's first, holds a reservation of `[memory.caches] pvol_read` for its file and its decode, about 1.25 × the decoded grid, until its composite is cached; a composite another request is reading is waited for and reserves nothing. A read that finds no room waits for the query's first instead, never a 503, and no read starts past the deadline, which is then a 504. ODIM composite and Satellite: a query that reaches its deadline while it waits for another request's read of the same file or scan is a 504, and that read goes on and is kept for a retry; an ODIM composite file whose bytes do not decode, or that is gone since the scan, is a null timestep in an area or position answer, while a read that fails fails the query, never a null: the deadline a 504, a store that kept answering 429, 502, 503 or 504 a 503 `SourceUnavailable`, any other failure a 503 `ServerBusy` |
 | NetCDF | CRS84 grid at the source's mean cell size, coarsened evenly past the value budget, over lat/lon or CF Lambert conformal conic, geostationary, polar and oblique stereographic, Lambert azimuthal equal-area and transverse Mercator grids, each on the earth figure it states, projected x/y in metres or kilometres, and curvilinear grids of 2-D latitude/longitude, each point placed by an inverse lookup over the nodes (a polar grid's extent reaches its pole, one across the antimeridian is `west > east`); pressure levels through `z`. Trajectory and cube sample each point like position; an M path reads the run that covers its earliest time; a cube has a `t` axis and, on pressure levels, a `z` axis, and its native cells are the area's, never coarsened. Before any read, a query is held to `MC_NETCDF_EDR_QUERY_MB` (default 544 MiB) of what its reads decode, a whole field its size and a window its cells, and to `MC_NETCDF_EDR_QUERY_READS` (default 200) reads, counting only the fields it reads: a trajectory's planned (step, level) fields, a cube's steps × the levels its positions take. Through OPeNDAP a query reads only the window of each field its points or cells sample, or the whole field when the window passes half of it, the levels it asks of a variable at one step in one request over the stored levels between them, while that reads at most half of what they hold whole (a Z path's levels, sampled at different cells, often read one by one), and the windows of a step's variables in one request of up to 16 planes (variables × levels), which the read cap counts once; the values are the whole field's. A 13-level position series over a 67-lead MEPS run is 67 requests and fits both caps, as does a six-variable surface meteogram (67 requests, not 402); read whole, the 13-level series is 871 fields and past the bytes |
-| ODIM PVOL site | polar sampling of each volume; `/locations` lists the site; trajectory is a vertical cross-section. A query over several volumes reads up to four at once, each the byte ranges of the moments it samples, or the whole file when those are most of it. What a query reads and the moments it decodes are admitted by `[memory.caches] pvol_read` (default 1024 MiB); a volume that does not fit is a 503 `ServerBusy`. A read the deadline cuts off goes on in the background and caches the moments it was for, so a retry does not read them again. A volume the store refuses (401/403) is a 503 and is not read again for a minute |
-| PostGIS stations | stations inside the polygon, one series each; `/locations` holds at most `max_locations` stations (default 200 000); a value outside its parameter's `valid_range` or equal to one of its `missing_values` is a null, its time kept; see [engine-postgis](../engine-postgis/README.md) |
-| PostGIS events | events inside the polygon as `Point` coverages, with the same `valid_range` and `missing_values` nulls |
-| BUFR | stations inside the polygon over the in-memory retention window; position is the nearest station within `position_radius_km` (default 25 km) |
-| Nowcast | the motion field (`motion_u`, `motion_v` in m/s, `motion_quality`) over the polygon's bbox; generations are instances; items are tracked cells |
-| Station grid | the analysis grid the map draws (each station's latest valid value within `[station_grid] max_age`, interpolated onto a CRS84 grid), read at the cell under each point; without `datetime` the latest analysis; an instant must be an analysis time; at most 96 analyses (times × parameters) per query; an analysis still computing at the deadline is a 503, and its computation goes on for a retry. With a terrain, lapse-rate corrected values; with a land/sea mask, null outside it; no analysis time (404) until both are sampled |
+| ODIM PVOL site | a station's semantics: `area` and `radius` answer only when the antenna lies inside the polygon or circle, sampled at the antenna, else a 404, as a station collection answers its stations; position samples each volume at the point, polar sampling within the radar's range; `/locations` lists the site; trajectory is a vertical cross-section. A query over several volumes reads up to four at once, each the byte ranges of the moments it samples, or the whole file when those are most of it. What a query reads and the moments it decodes are admitted by `[memory.caches] pvol_read` (default 1024 MiB); a volume that does not fit is a 503 `ServerBusy`. A read the deadline cuts off goes on in the background and caches the moments it was for, so a retry does not read them again. A volume the store refuses (401/403) is a 503 and is not read again for a minute |
+| PostGIS stations | stations inside the polygon, one series each; a polygon holding more than 100 000 stations is a 400, read no further than one station past it; `/locations` holds at most `max_locations` stations (default 200 000); a value outside its parameter's `valid_range` or equal to one of its `missing_values` is a null, its time kept; see [engine-postgis](../engine-postgis/README.md) |
+| PostGIS events | events inside the polygon as `Point` coverages, newest first, with the same `valid_range` and `missing_values` nulls; at most 100 000 events an answer, and a window holding more is a 400 read no further than one event past it |
+| BUFR | stations inside the polygon over the in-memory retention window; a polygon holding more than 100 000 stations is a 400; position is the nearest station within `position_radius_km` (default 25 km) |
+| Nowcast | the motion field (`motion_u`, `motion_v` in m/s, `motion_quality`) over the polygon's bbox; generations are instances, each valid at its anchor alone: a `datetime` holding no anchor, on an instance route or not, and a polygon off the motion grid are a 404, so a `datetime` list answers the instants that hold one; items are tracked cells, at most 1024 per generation as in the Features API |
+| Station grid | the analysis grid the map draws (each station's latest valid value within `[station_grid] max_age`, interpolated onto a CRS84 grid), read at the cell under each point; without `datetime` the latest analysis; an instant must be an analysis time; at most 96 analyses (times × parameters) per query; an analysis not ready at the deadline is a 503: one already computing goes on for a retry, and one still queued 2 s after the deadline is dropped unstarted. With a terrain, lapse-rate corrected values; with a land/sea mask, null outside it; no analysis time (404) until both are sampled |
 
 | Period | the window grids the map draws (rolling statistics over a gridded observation collection's frames, such as radar rain accumulation in mm; see [engine-period](../engine-period/README.md)), read at the cell under each point; area at the working grid's resolution, coarsened evenly past the value budget; each window serves its end, the source's latest frame, alone: without `datetime` that end, and a `datetime` that does not contain it is a 404; a window below `min_coverage` serves nothing, and `coverage_<window>` serves the share its frames cover |
 Each engine crate documents its own query details.
@@ -513,7 +581,10 @@ Each engine crate documents its own query details.
 - Every data query answers `f=html`, or a browser's `Accept`, with a page of
   its response: a summary, the PNG plot where the query offers one, every
   value in tables, the request as an editable form, and the full metadata
-  folded below. Nothing is truncated; the value caps bound the page.
+  folded below. Nothing is truncated; the value caps bound the page. The
+  page of an answer too large for the response budget is a 400 naming the
+  CoverageJSON alternative, `f=CoverageJSON`, and a 503 to retry while the
+  budget is busy with other bodies.
 - An HTML request to position, area, radius, trajectory or cube without
   coordinates (`coords`, or a cube's `bbox`) gets the query's form,
   prefilled with an example inside the collection's extent, instead of a
@@ -558,11 +629,15 @@ Settings: `[memory.caches] edr_response` (default 512; the deprecated
 - Data queries are served in CRS84 only.
 - No `corridor` query, no `MULTILINESTRING` trajectory, no
   `resolution-x`/`-y` on area.
-- No `locations`, `trajectory` or `items` under `/instances/{instanceId}/`.
+- No `locations` or `items` under `/instances/{instanceId}/`: no engine with
+  model runs has named locations, and items are the collection's features.
 - GeoJSON and CSV only on station collections; no GeoJSON for area; no
   NetCDF output.
 - Along-path trajectory only on GRIB, QueryData, Zarr and NetCDF; cube only
   on GRIB level views, NetCDF and station grids.
+- An `area` or `radius` with a `datetime` list answers stations at identical
+  coordinates with one coverage per station and instant, not one series per
+  station.
 - `parameter_names` entries carry no `dataType`, and every CoverageJSON
   range is encoded as `float`.
 - `position`, `area`, `radius`, `trajectory` and `/locations/{locId}` ignore
@@ -582,7 +657,7 @@ CoverageJSON they produce against `schemas/coveragejson.json`, metadata and
 `/api` against the OpenAPI 3.0 meta-schema, checking that every status a
 route answers is documented. End-to-end tests with real engines and
 fixtures are in `crates/server/tests/` (`edr_geojson.rs`,
-`edr_locations_filter.rs`, `grib_cube_edr.rs`, `netcdf_edr.rs`,
-`satellite_edr.rs`).
+`edr_locations_filter.rs`, `empty_catalog_edr.rs`, `grib_cube_edr.rs`,
+`netcdf_edr.rs`, `satellite_edr.rs`).
 
 Contributor rules are in [CLAUDE.md](CLAUDE.md).

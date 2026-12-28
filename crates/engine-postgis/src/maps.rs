@@ -14,29 +14,34 @@
 //! ## DB access contract
 //!
 //! `get_raster_tile` is dispatched inside `spawn_blocking` by every raster
-//! API, where the engine's usual `block_in_place` bridge PANICS (root
-//! CLAUDE.md Critical Rule 7). The window fetch therefore drives the pool
-//! via `Handle::block_on` (valid on a `spawn_blocking` pool thread — the
-//! ODIM PVOL pixel-fetch pattern), falling back to a throwaway
-//! current-thread runtime outside any runtime (unit tests).
+//! API, under the render's request deadline. The window fetch runs through
+//! `statement_deadline::Checkouts::for_fill`, as the station frames do: its
+//! bridge is `block_in_place` over the calling runtime, which runs in place
+//! on a `spawn_blocking` thread (root CLAUDE.md Critical Rule 7), and a
+//! throwaway current-thread runtime outside any runtime (unit tests). The
+//! fetch takes one of the pool key's fan-out permits, then a connection,
+//! waiting for each until the request deadline, and its statement runs at
+//! most [`crate::MAP_FILL_GRACE`] past it, then is canceled and its
+//! connection discarded: a window cannot hold a connection the EDR and
+//! Features collections on the same database need past the render that
+//! asked for it.
 //!
 //! One frame is ONE whole-extent DB fetch, cached: the meta-tile loop calls
 //! `get_raster_tile` up to ~200 times per viewport, so per-tile queries
 //! would hammer the pool. [`strike_window_cache`] (byte-bounded, #480,
 //! single-flight) holds decoded strike windows keyed
-//! `(collection, start, end, settled)`. A frame is settled an hour before
-//! the newest strike ([`frame_is_settled`], #1421): strikes can land late
-//! until then, so a window read earlier is never reused for the settled
-//! frame, which keeps content version `0` and is the only frame the API
-//! layers pin `immutable`. Staleness bounds for the live edge: an EXPLICIT
-//! TIME frame is bounded by the 1-minute quantum (a new minute ⇒ a new key),
-//! while a TIME-omitted request resolves to the latest ADVERTISED step —
-//! rebuilt on the metadata refresh cadence (`metadata_refresh_secs`,
-//! default 300; set 60 for a live lightning collection). Real-time
-//! clients should pass explicit TIME, like the animation clients do. An
-//! unsettled frame keeps the strikes its first read found until it
-//! settles: its responses revalidate, but get those same strikes until
-//! then.
+//! `(collection, start, end, version)`, the frame's content version
+//! ([`frame_version`]). A frame is settled an hour before the newest strike
+//! ([`frame_is_settled`], #1421) and then keeps version `0`, the only frame
+//! the API layers pin `immutable`. Until then strikes can land late, so its
+//! version moves with the newest strike the metadata snapshot holds
+//! (#1432): each refresh that brings a newer strike reads a frame a client
+//! asks for again, and a window read before the frame settled is never
+//! reused for it. Staleness bound for the live edge: an unsettled frame
+//! draws what its first read since the last refresh that brought a newer
+//! strike found (`metadata_refresh_secs`, default 300; set 60 for a live
+//! lightning collection), and a TIME-omitted request resolves to the
+//! latest ADVERTISED step, rebuilt on each refresh.
 
 use std::sync::{Arc, OnceLock};
 
@@ -45,13 +50,15 @@ use ds_cache::ByteBoundedCache;
 use ds_core::error::DataServerError;
 use ds_core::feature_pick::{FeaturePick, PickedFeatures};
 use ds_core::map_engine::{MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile};
+use futures::{Stream, TryStreamExt};
 use tokio_postgres::Row;
 
 use crate::config::PostgisEngineConfig;
-use crate::engine::PostgisEngine;
+use crate::engine::{fanout_limiter, fanout_width, map_pg_error, PostgisEngine};
 use crate::metadata::CollectionMeta;
 use crate::query::{build_events_window, params_as_refs, BuiltQuery, WindowAttrs};
 use crate::schema::EventsShape;
+use crate::statement_deadline::Checkouts;
 
 /// One strike ready to splat.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,11 +193,46 @@ pub(crate) fn resolve_window_end(
     ds_core::station_map::resolve_frame_end(&meta.wms_times, time, step)
 }
 
-/// The content version of an events frame strikes can still land in
-/// (#1421): never `0`, so the API layers send it with a short, revalidating
-/// `Cache-Control`. One value for every such frame, so its cached renders
-/// are not orphaned while it waits; it changes once, to `0`, as it settles.
-const UNSETTLED_FRAME_VERSION: u64 = 1;
+/// The strikes one events frame draws, and GetFeatureInfo picks from: those
+/// of the `default_datetime` window ending at the frame's end, one hour
+/// unless configured.
+pub(crate) fn frame_window(cfg: &PostgisEngineConfig) -> Duration {
+    cfg.events_default_window
+        .unwrap_or_else(|| Duration::hours(crate::config::DEFAULT_EVENTS_WINDOW_HOURS))
+}
+
+/// The content version of every events frame while the table holds no
+/// strike (#1421): no frame is settled then, and none has a newest strike
+/// to follow.
+const NO_STRIKE_FRAME_VERSION: u64 = 1;
+
+/// The content version of the events frame ending at `end`: what
+/// `content_version_for` reports for it, and what its strike window is
+/// cached under ([`window_key`]). From the snapshot alone, so O(1) on the
+/// render path (root CLAUDE.md Critical Rule 10).
+///
+/// - `0` once the frame is settled ([`frame_is_settled`], #1421): the
+///   only frame the API layers pin `immutable`. It never moves again, so a
+///   settled frame keeps its cached renders and window across refreshes.
+/// - While strikes can still land in it, the newest strike's time in
+///   microseconds, never `0` (#1432). It moves with each refresh that
+///   brings a newer strike, so a frame a client asks for again is read
+///   again and its renders keyed anew, and it holds over a refresh that
+///   found nothing new. A strike written late while no newer one arrives
+///   moves nothing: the frame draws it once a newer strike comes in, or
+///   once it settles.
+/// - [`NO_STRIKE_FRAME_VERSION`] before the first strike.
+///
+/// Settling therefore always changes the key: a window read before a frame
+/// settled, under a nonzero version, is never the one its `immutable`
+/// responses draw.
+pub(crate) fn frame_version(meta: &CollectionMeta, end: DateTime<Utc>) -> u64 {
+    match meta.temporal_extent {
+        None => NO_STRIKE_FRAME_VERSION,
+        Some(_) if frame_is_settled(meta, end) => 0,
+        Some((_, newest)) => (newest.timestamp_micros() as u64).max(1),
+    }
+}
 
 /// Whether the events frame ending at `end` is settled (#1421): it ends at
 /// least [`ds_core::http_cache::settled_horizon`] (an hour, the late-arrival
@@ -213,11 +255,13 @@ pub(crate) fn frame_is_settled(meta: &CollectionMeta, end: DateTime<Utc>) -> boo
 /// sharing the process AND invalidates naturally when a reload repoints a
 /// collection id at a different table or database — the collection id alone
 /// would keep serving the old table's cached windows until eviction.
-/// The last component is whether the window's frame was settled when it was
-/// read ([`frame_is_settled`], #1421): a settled frame, which the API layers
-/// pin `immutable`, never draws a window read while strikes could still land
-/// in it. Weight: see [`strike_window_weight`].
-type WindowKey = (String, DateTime<Utc>, DateTime<Utc>, bool);
+/// The last component is the frame's content version when the window was
+/// read ([`frame_version`]): `0` once settled (#1421), so a settled frame,
+/// which the API layers pin `immutable`, never draws a window read while
+/// strikes could still land in it; the newest strike's time before that
+/// (#1432), so a refresh that brings a newer strike reads an unsettled frame
+/// again. Weight: see [`strike_window_weight`].
+type WindowKey = (String, DateTime<Utc>, DateTime<Utc>, u64);
 
 /// The cache-key source component: collection id + qualified table + pool
 /// identity (`<user>@<host>:<port>/<db>` or the configured `pool_label`).
@@ -231,10 +275,27 @@ fn window_key_source(engine: &PostgisEngine, shape: &EventsShape) -> String {
     )
 }
 
+/// The strike window the events frame ending at `end` draws, `(end −
+/// window, end]`, under the snapshot `meta`: the key [`fetch_window`] reads
+/// it by, versioned by the same [`frame_version`] the frame's
+/// `content_version_for` reports.
+pub(crate) fn window_key(
+    engine: &PostgisEngine,
+    shape: &EventsShape,
+    meta: &CollectionMeta,
+    end: DateTime<Utc>,
+) -> WindowKey {
+    (
+        window_key_source(engine, shape),
+        end - frame_window(engine.config()),
+        end,
+        frame_version(meta, end),
+    )
+}
+
 /// Cache weight of one strike window: the key, the `Arc` header, and one
-/// `Strike` per slot the `Vec` **allocated** (#1052). The window reserves
-/// one slot per returned row and skips rows with an empty geometry, so the
-/// length can fall short of what the entry holds.
+/// `Strike` per slot the `Vec` **allocated** (#1052), which can exceed its
+/// length.
 fn strike_window_weight(k: &WindowKey, v: &Arc<Vec<Strike>>) -> u64 {
     (k.0.len() + 32 + v.capacity() * std::mem::size_of::<Strike>()) as u64
 }
@@ -243,11 +304,13 @@ pub fn strike_window_cache() -> &'static ByteBoundedCache<WindowKey, Arc<Vec<Str
     static CACHE: OnceLock<ByteBoundedCache<WindowKey, Arc<Vec<Strike>>>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let (bytes, source) = ds_cache::plan::env_bytes("MC_LIGHTNING_STRIKE_CACHE_MB", 32);
-        ByteBoundedCache::new(bytes, 64 * 1024, strike_window_weight).registered(
-            "lightning_strike_cache",
-            ds_cache::plan::Scope::Engine("postgis"),
-            source,
-        )
+        ByteBoundedCache::new(bytes, 64 * 1024, strike_window_weight)
+            .with_ghosts()
+            .registered(
+                "lightning_strike_cache",
+                ds_cache::plan::Scope::Engine("postgis"),
+                source,
+            )
     })
 }
 
@@ -267,56 +330,98 @@ pub fn resize_strike_window_cache(bytes: u64) -> u64 {
     strike_window_cache().set_capacity(bytes)
 }
 
-/// Run one built query on a pooled connection from a `spawn_blocking`
-/// thread. `Handle::block_on` is the ONLY valid bridge there — the engine's
-/// `block_in_place` helper panics off a runtime worker. Outside any runtime
-/// (unit tests) a throwaway current-thread runtime serves.
-fn run_query_from_blocking(
-    pool: &deadpool_postgres::Pool,
+/// Read one strike window's statement as a map-layer cache fill: one of
+/// the pool key's fan-out permits, then a connection, under the render's
+/// request deadline and [`crate::MAP_FILL_GRACE`] ([`Checkouts::for_fill`]).
+/// The permit keeps the pool's headroom for the EDR and Features
+/// collections on the same database, as the station frames and the EDR
+/// area paths do. The rows are streamed into [`collect_strikes`], so the
+/// fill holds the compact strikes, never the window's database rows (#1617).
+fn read_window(
+    engine: &PostgisEngine,
     built: &BuiltQuery,
-) -> Result<Vec<Row>, DataServerError> {
-    block_on_from_blocking(async {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| DataServerError::Engine(format!("pool acquire failed: {e}")))?;
-        let refs = params_as_refs(&built.params);
+) -> Result<WindowStrikes, DataServerError> {
+    let pool = engine.pool();
+    let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(pool));
+    let checkouts = Checkouts::for_fill();
+    checkouts.block_on(async {
+        let _permit = checkouts.permit(&limiter).await?;
+        let client = checkouts.get(pool).await?;
+        // The statement runs until its last row is read.
         client
-            .query(&built.sql, &refs)
+            .run(built, async {
+                let rows = client
+                    .query_raw(&built.sql, params_as_refs(&built.params))
+                    .await
+                    .map_err(|e| map_pg_error(e, built))?;
+                let rows = rows.map_err(|e| map_pg_error(e, built));
+                collect_strikes(rows, MAX_WINDOW_STRIKES, |row| decode_strike(engine, row)).await
+            })
             .await
-            .map_err(|e| crate::engine::map_pg_error(e, built))
-    })?
+    })
 }
 
-/// Drive `fut` to completion from a `spawn_blocking` thread, the bridge
-/// [`run_query_from_blocking`] and the station-map frame fetch (#1063)
-/// share. `Err` only when no runtime exists and none can be built.
-pub(crate) fn block_on_from_blocking<F: std::future::Future>(
-    fut: F,
-) -> Result<F::Output, DataServerError> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => Ok(handle.block_on(fut)),
-        Err(_) => Ok(tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| DataServerError::Engine(format!("runtime build failed: {e}")))?
-            .block_on(fut)),
+/// A strike window as read: its strikes in row order, newest first.
+struct WindowStrikes {
+    strikes: Vec<Strike>,
+    /// The window holds more rows than the cap; the newest are kept.
+    truncated: bool,
+}
+
+/// The first `cap` of `rows`, each decoded as it arrives and then dropped;
+/// a row past the cap ends the read, undecoded. `decode` answers `None` for
+/// a row that is no strike, which still counts toward the cap.
+async fn collect_strikes<R>(
+    rows: impl Stream<Item = Result<R, DataServerError>>,
+    cap: usize,
+    decode: impl Fn(&R) -> Result<Option<Strike>, DataServerError>,
+) -> Result<WindowStrikes, DataServerError> {
+    futures::pin_mut!(rows);
+    let mut strikes = Vec::new();
+    let mut read = 0usize;
+    let mut truncated = false;
+    while let Some(row) = rows.try_next().await? {
+        if read == cap {
+            truncated = true;
+            break;
+        }
+        read += 1;
+        strikes.extend(decode(&row)?);
     }
+    // The window cache weighs, and holds, the allocated slots.
+    strikes.shrink_to_fit();
+    Ok(WindowStrikes { strikes, truncated })
 }
 
-/// Fetch (or reuse) the strike window `(start, end]` for this collection.
-/// Single-flight per key: concurrent meta-tile renders of one frame share
-/// one DB query. `settled` is [`frame_is_settled`] for the frame.
+/// One strike-window row; `None` for a degenerate geometry (`ST_X` of
+/// `POINT EMPTY`), skipped as the EDR decode path does.
+fn decode_strike(engine: &PostgisEngine, row: &Row) -> Result<Option<Strike>, DataServerError> {
+    engine.check_geometry_row(row)?;
+    let time: DateTime<Utc> = row
+        .try_get("time")
+        .map_err(|e| DataServerError::Engine(format!("decode strike time: {e}")))?;
+    let lon: Option<f64> = row
+        .try_get("lon")
+        .map_err(|e| DataServerError::Engine(format!("decode strike lon: {e}")))?;
+    let lat: Option<f64> = row
+        .try_get("lat")
+        .map_err(|e| DataServerError::Engine(format!("decode strike lat: {e}")))?;
+    Ok(lon.zip(lat).map(|(lon, lat)| Strike { time, lon, lat }))
+}
+
+/// Fetch (or reuse) the strike window `(start, end]` of `key`
+/// ([`window_key`]). Single-flight per key: concurrent meta-tile renders of
+/// one frame share one DB query, and a render waits for another's read of
+/// its window until its own request deadline, then is `DeadlineExceeded`;
+/// none starts a read past it.
 fn fetch_window(
     engine: &PostgisEngine,
     shape: &EventsShape,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    settled: bool,
+    key: WindowKey,
 ) -> Result<Arc<Vec<Strike>>, DataServerError> {
     engine.require_validated()?;
-    let key: WindowKey = (window_key_source(engine, shape), start, end, settled);
-    strike_window_cache().get_or_insert_with(&key, || {
+    let (_, start, end, _) = key;
+    let fill = || {
         let built = build_events_window(
             shape,
             (start, end),
@@ -324,29 +429,12 @@ fn fetch_window(
             WindowAttrs::Omit,
         )
         .map_err(|e| DataServerError::Engine(format!("build_events_window: {e}")))?;
-        let rows = run_query_from_blocking(engine.pool(), &built)?;
-        let truncated = rows.len() > MAX_WINDOW_STRIKES;
-        let mut strikes = Vec::with_capacity(rows.len().min(MAX_WINDOW_STRIKES));
-        // Rows arrive newest-first (truncation keeps the newest); take the
-        // cap then reverse to ascending so the splat paints newest LAST.
-        for row in rows.iter().take(MAX_WINDOW_STRIKES) {
-            engine.check_geometry_row(row)?;
-            let time: DateTime<Utc> = row
-                .try_get("time")
-                .map_err(|e| DataServerError::Engine(format!("decode strike time: {e}")))?;
-            let lon: Option<f64> = row
-                .try_get("lon")
-                .map_err(|e| DataServerError::Engine(format!("decode strike lon: {e}")))?;
-            let lat: Option<f64> = row
-                .try_get("lat")
-                .map_err(|e| DataServerError::Engine(format!("decode strike lat: {e}")))?;
-            // Degenerate geometries (ST_X of POINT EMPTY) skip the strike,
-            // mirroring the EDR decode path.
-            let (Some(lon), Some(lat)) = (lon, lat) else {
-                continue;
-            };
-            strikes.push(Strike { time, lon, lat });
-        }
+        let WindowStrikes {
+            mut strikes,
+            truncated,
+        } = read_window(engine, &built)?;
+        // Rows arrive newest first, so truncation kept the newest; reverse
+        // to ascending so the splat paints the newest LAST.
         strikes.reverse();
         if truncated {
             tracing::warn!(
@@ -360,6 +448,9 @@ fn fetch_window(
             );
         }
         Ok(Arc::new(strikes))
+    };
+    strike_window_cache().get_or_insert_with_until(&key, ds_core::deadline::current(), fill, || {
+        DataServerError::DeadlineExceeded
     })
 }
 
@@ -475,12 +566,7 @@ impl MapEngine for PostgisEngine {
         let end = resolve_window_end(&meta, time, EVENTS_TIME_STEP).ok_or_else(|| {
             DataServerError::Engine("no event data available for the requested time".into())
         })?;
-        let window = self
-            .config()
-            .events_default_window
-            .unwrap_or_else(|| Duration::hours(crate::config::DEFAULT_EVENTS_WINDOW_HOURS));
-        let settled = frame_is_settled(&meta, end);
-        let strikes = fetch_window(self, &shape, end - window, end, settled)?;
+        let strikes = fetch_window(self, &shape, window_key(self, &shape, &meta, end))?;
         Ok(splat_strikes(
             &strikes, end, bbox, width, height, output_crs,
         ))
@@ -531,11 +617,13 @@ impl MapEngine for PostgisEngine {
         }
     }
 
-    /// An events frame is `0` once settled ([`frame_is_settled`]), and
-    /// [`UNSETTLED_FRAME_VERSION`] while strikes can still land in it, so
-    /// only a settled frame is ever `immutable` (#1421). `time` is the
-    /// window end the API layers resolved with `resolve_time`. The station
-    /// layers keep their collection-wide fingerprint.
+    /// An events frame's [`frame_version`], the version its strike window
+    /// is read under: `0` once settled, so only a settled frame is ever
+    /// `immutable` (#1421), and while strikes can still land in it a value
+    /// that moves with the newest strike (#1432). `time` is the window end
+    /// the API layers resolved with `resolve_time`, the one
+    /// `get_raster_tile` draws. The station layers keep their
+    /// collection-wide fingerprint.
     fn content_version_for(
         &self,
         _parameter: Option<&str>,
@@ -547,8 +635,9 @@ impl MapEngine for PostgisEngine {
             return self.content_version();
         }
         match time {
-            Some(end) if frame_is_settled(&self.cache().load(), end) => 0,
-            _ => UNSETTLED_FRAME_VERSION,
+            Some(end) => frame_version(&self.cache().load(), end),
+            // No frame to draw yet: the render errors and caches nothing.
+            None => NO_STRIKE_FRAME_VERSION,
         }
     }
 
@@ -582,9 +671,70 @@ impl MapEngine for PostgisEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
 
     fn ts(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    /// A result row that counts the rows held at once.
+    struct HeldRow<'a> {
+        n: i64,
+        held: &'a std::cell::Cell<usize>,
+    }
+
+    impl Drop for HeldRow<'_> {
+        fn drop(&mut self) {
+            self.held.set(self.held.get() - 1);
+        }
+    }
+
+    /// #1617: a window's rows are converted as they arrive, one held at a
+    /// time; the read stops at the first row past the cap, undecoded, and a
+    /// row without a position counts toward the cap.
+    #[tokio::test]
+    async fn strike_rows_are_converted_one_at_a_time_up_to_the_cap() {
+        use std::cell::Cell;
+        let (sent, held, most, decoded) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+        let rows = |count: i64| {
+            sent.set(0);
+            decoded.set(0);
+            futures::stream::iter(0..count).map(|n| {
+                sent.set(sent.get() + 1);
+                held.set(held.get() + 1);
+                most.set(most.get().max(held.get()));
+                Ok(HeldRow { n, held: &held })
+            })
+        };
+        let newest = ts("2026-07-11T20:20:00Z");
+        let strike = |n: i64| Strike {
+            time: newest - Duration::seconds(n),
+            lon: n as f64,
+            lat: 60.0,
+        };
+        // Row 1 has an empty geometry.
+        let decode = |row: &HeldRow| {
+            decoded.set(decoded.get() + 1);
+            Ok((row.n != 1).then(|| strike(row.n)))
+        };
+
+        let over = collect_strikes(rows(1000), 4, decode).await.unwrap();
+        assert!(over.truncated);
+        assert_eq!(over.strikes, [strike(0), strike(2), strike(3)]);
+        assert_eq!((sent.get(), decoded.get()), (5, 4), "one row past the cap");
+        assert_eq!((most.get(), held.get()), (1, 0));
+
+        let whole = collect_strikes(rows(4), 4, decode).await.unwrap();
+        assert!(!whole.truncated, "exactly the cap is complete");
+        assert_eq!(whole.strikes, over.strikes);
+
+        let failing = rows(3).chain(futures::stream::iter([Err(
+            DataServerError::DeadlineExceeded,
+        )]));
+        assert!(matches!(
+            collect_strikes(failing, 10, decode).await,
+            Err(DataServerError::DeadlineExceeded)
+        ));
     }
 
     /// #1052: the weight counts the slots the window reserved, not only
@@ -595,7 +745,7 @@ mod tests {
             "lightning|public.strikes|pool".into(),
             ts("2026-07-11T20:00:00Z"),
             ts("2026-07-11T20:20:00Z"),
-            true,
+            0,
         );
         // Reserved for 100 rows; 40 had an empty geometry and were skipped.
         let mut strikes = Vec::with_capacity(100);

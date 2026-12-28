@@ -60,6 +60,14 @@ impl Recorder {
         self.calls.lock().unwrap().clone()
     }
 
+    /// The calls by their window: a `datetime` list's instants run side by
+    /// side (#1522), so their calls arrive in any order.
+    fn calls_by_window(&self) -> Vec<Call> {
+        let mut calls = self.calls();
+        calls.sort_by_key(|call| call.datetime);
+        calls
+    }
+
     fn clear(&self) {
         self.calls.lock().unwrap().clear();
     }
@@ -245,7 +253,7 @@ fn router(flat: &Arc<Recorder>, levels: &Arc<Recorder>) -> axum::Router {
         styles: HashMap::new(),
         feature_engines: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }
@@ -415,7 +423,11 @@ async fn datetime_list_queries_each_instant_and_merges() {
         flat.clear();
         let (status, body, cache_control) = get(&app, uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-        let windows: Vec<Option<Window>> = flat.calls().into_iter().map(|c| c.datetime).collect();
+        let windows: Vec<Option<Window>> = flat
+            .calls_by_window()
+            .into_iter()
+            .map(|c| c.datetime)
+            .collect();
         assert_eq!(
             windows,
             vec![
@@ -436,9 +448,16 @@ async fn datetime_list_queries_each_instant_and_merges() {
             serde_json::json!([1.0, 3.0]),
             "{uri}"
         );
-        // Every listed instant is long past: the settled policy.
+        // Every listed instant is long past, but `flat`'s one run, at
+        // 00:00, is its newest: its instance route is still filling in,
+        // and the other routes' windows end after its reference time,
+        // where a later run can answer instead. So the short policy, not
+        // the settled one (#1500).
         assert!(
-            cache_control.as_deref().unwrap_or("").contains("86400"),
+            cache_control
+                .as_deref()
+                .unwrap_or("")
+                .contains("max-age=60"),
             "{uri}: {cache_control:?}"
         );
     }
@@ -456,6 +475,30 @@ async fn datetime_list_without_data_at_any_instant_is_404() {
     // Both elements name the same instant, so it is one query — and a 404.
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(flat.calls().len(), 1);
+}
+
+/// A blank `datetime` is absent on every data query (#1500), as a blank `z`
+/// is: the query form's free-text field submits it so without JavaScript.
+#[tokio::test]
+async fn a_blank_datetime_is_absent_on_every_route() {
+    let (flat, levels) = (Recorder::new(false), Recorder::new(true));
+    let app = router(&flat, &levels);
+    for template in ROUTES {
+        for blank in ["", "%20", "+"] {
+            flat.clear();
+            let uri = format!("{}&datetime={blank}", route(template, "flat", ""));
+            let (status, body, _) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(
+                flat.calls(),
+                [Call {
+                    datetime: None,
+                    z: None
+                }],
+                "{uri}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -523,10 +566,10 @@ async fn repeating_datetime_answers_like_the_equivalent_list() {
         flat.clear();
         let uri = template.replace("{dt}", repeating);
         let got = get(&app, &uri).await;
-        let got_calls = flat.calls();
+        let got_calls = flat.calls_by_window();
         flat.clear();
         let want = get(&app, &template.replace("{dt}", list)).await;
-        assert_eq!(got_calls, flat.calls(), "{uri}");
+        assert_eq!(got_calls, flat.calls_by_window(), "{uri}");
         assert_eq!(got, want, "{uri}");
         assert_eq!(got.0, StatusCode::OK, "{uri}: {}", got.1);
     }
@@ -585,4 +628,48 @@ async fn malformed_repeating_datetimes_are_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("320 position lookups"), "{body}");
     assert!(flat.calls().is_empty(), "rejected before any engine call");
+}
+
+/// A half-bounded interval with its open side left empty is the one with
+/// `..` there, on a data query and in the `/collections` search; an empty
+/// side beside no date-time stays a 400.
+#[tokio::test]
+async fn an_empty_open_side_answers_like_double_dots() {
+    let (flat, levels) = (Recorder::new(false), Recorder::new(true));
+    let app = router(&flat, &levels);
+    let position = "/collections/flat/position?coords=POINT(24%2060)&datetime=";
+    for (empty, dots, window) in [
+        (
+            "2024-01-01T01:00:00Z/",
+            "2024-01-01T01:00:00Z/..",
+            (at(1), DateTime::<Utc>::MAX_UTC),
+        ),
+        (
+            "/2024-01-01T01:00:00Z",
+            "../2024-01-01T01:00:00Z",
+            (DateTime::<Utc>::MIN_UTC, at(1)),
+        ),
+    ] {
+        flat.clear();
+        let (status, json, cache) = get(&app, &format!("{position}{empty}")).await;
+        assert_eq!(status, StatusCode::OK, "{empty}: {json}");
+        assert_eq!(flat.calls()[0].datetime, Some(window), "{empty}");
+        let (_, dotted, dotted_cache) = get(&app, &format!("{position}{dots}")).await;
+        assert_eq!((json, cache), (dotted, dotted_cache), "{empty}");
+
+        let (status, json, _) = get(&app, &format!("/collections?datetime={empty}")).await;
+        assert_eq!(status, StatusCode::OK, "{empty}: {json}");
+        assert_eq!(json["collections"].as_array().unwrap().len(), 2, "{empty}");
+    }
+    flat.clear();
+    for bad in ["/", "../", "/.."] {
+        for uri in [
+            format!("{position}{bad}"),
+            format!("/collections?datetime={bad}"),
+        ] {
+            let (status, _, _) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+    assert_eq!(flat.calls(), []);
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
 use ds_core::config::{ServerConfig, DEFAULT_METATILE_CACHE_MB};
 
 use super::*;
@@ -321,6 +321,30 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
         assert!(checked.contains(id), "{id} not on /metrics: {checked:?}");
     }
 
+    // #1314: every cache the plan sizes keeps a ghost ring, all but the
+    // solid-image memo, a constant; and every cache family counts its
+    // fills and their time, the miss cost.
+    for row in rows
+        .iter()
+        .filter(|row| row.entry.kind == Kind::Cache && row.usage.capacity_bytes > 0)
+    {
+        let (id, collection) = (row.entry.id, row.entry.scope.collection());
+        let ring = row
+            .usage
+            .churn
+            .is_some_and(|churn| churn.ghost_hits.is_some());
+        assert_eq!(ring, id != "solid_image_cache", "{id} {collection:?}");
+        for family in [
+            format!("{id}_fills_total"),
+            format!("{id}_fill_seconds_total"),
+        ] {
+            assert!(
+                metrics.lines().any(|line| line.starts_with(&family)),
+                "{family} not on /metrics"
+            );
+        }
+    }
+
     // Every budget has a high-water mark (#1307): its `*_reserved_peak_bytes`.
     for row in rows.iter().filter(|row| row.entry.kind == Kind::Budget) {
         let family = format!("{}_reserved_peak_bytes", row.entry.id);
@@ -419,11 +443,13 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
     }
 
     // Churn families (#1308): every cache's evictions; ghost hits for a
-    // cache with a ring only; GRIB reads around the grid cache by source.
+    // cache with a ring only, which since #1314 is every cache but the
+    // solid-image memo; GRIB reads around the grid cache by source.
     for series in [
         "metatile_cache_evictions_total{ring=\"cold\"} ",
         "metatile_cache_ghost_hits_total{depth=\"0.5\"} ",
         "station_frame_cache_inserted_bytes_total ",
+        "station_frame_cache_ghost_hits_total{depth=\"0.5\"} ",
         "grid_cache_ghost_hits_total{collection=\"grib-default\",depth=\"2\"} ",
         "grid_cache_bypass_total{collection=\"grib-default\"} ",
     ] {
@@ -432,7 +458,7 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
             "{series}"
         );
     }
-    assert!(!metrics.contains("station_frame_cache_ghost_hits_total{"));
+    assert!(!metrics.contains("solid_image_cache_ghost_hits_total{"));
     assert!(rows
         .iter()
         .filter(|row| row.entry.kind == Kind::Cache)
@@ -507,6 +533,23 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
     );
     assert!(!metrics
         .contains("cache_demand_ratio{cache=\"grib_message_cache\",collection=\"grib-default\"}"));
+    // #1314: one `cache_keep_bytes` series per cache that keeps anything:
+    // the fixed one of the render caches, a demand cache's demand, what
+    // an engine publishes (the plain Zarr store its default chunks).
+    let keeps = || {
+        rows.iter()
+            .filter(|row| row.entry.kind == Kind::Cache && crate::governor::keep_of(row) > 0)
+    };
+    assert_eq!(count("cache_keep_bytes"), keeps().count());
+    assert!(metrics.contains(&format!(
+        "cache_keep_bytes{{cache=\"metatile_cache\",collection=\"\"}} {}",
+        64 * MIB
+    )));
+    let zarr = row("zarr_object_cache", Some("zarr")).expect("a plain store");
+    let zarr_keep = zarr.keep.as_ref().expect("published at load").bytes;
+    assert!(metrics.contains(&format!(
+        "cache_keep_bytes{{cache=\"zarr_object_cache\",collection=\"zarr\"}} {zarr_keep}"
+    )));
 
     // The log block and the endpoint list the same entries and sizes.
     assert_log_and_json_agree(&rows, Some(&report));
@@ -637,6 +680,7 @@ fn row(id: &'static str, scope: Scope, kind: Kind, source: SizeSource, capacity:
                 evicted_cold: 2,
                 evicted_hot: 1,
                 evicted_bytes: capacity / 2,
+                ghost_ring_bytes: capacity / 1024,
                 ..Churn::default()
             }),
         },
@@ -645,6 +689,8 @@ fn row(id: &'static str, scope: Scope, kind: Kind, source: SizeSource, capacity:
         configured_bytes: capacity,
         planned: false,
         least_bytes: 0,
+        keep: None,
+        quiet_for: None,
     }
 }
 
@@ -717,6 +763,103 @@ fn sample_rows() -> Vec<Row> {
     ]
 }
 
+/// Collection metadata reads every EDR engine's parameter descriptions on
+/// each `/collections` request, so every engine shares one snapshot
+/// (#1500, Critical Rule 10): two reads return the same `Arc`, through the
+/// derived-parameter wrapper too. Over [`every_engine_config`] with EDR on
+/// every collection that serves it, and BUFR, QueryData, period and
+/// nowcast collections: one collection of each engine type that loads
+/// from committed fixtures, PostGIS aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_edr_engine_shares_its_parameter_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = every_engine_config(dir.path());
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("apis = [\"wms\"]\n", "apis = [\"wms\", \"edr\"]\n")
+        .replace(
+            "apis = [\"features\"]\n",
+            "apis = [\"features\", \"edr\"]\n",
+        )
+        + &format!(
+            r#"
+[[collections]]
+id = "synop"
+title = "SYNOP"
+description = "test"
+engine_type = "bufr"
+apis = ["edr"]
+[collections.bufr]
+data_path = {bufr:?}
+retention = "P36500D"
+
+[[collections]]
+id = "kenya"
+title = "Kenya"
+description = "test"
+engine_type = "querydata"
+data_path = {kenya:?}
+apis = ["edr"]
+
+[[collections]]
+id = "rain"
+title = "Rain"
+description = "test"
+engine_type = "period"
+apis = ["edr"]
+[collections.period]
+source = "radar"
+parameter = "reflectivity"
+statistic = "sum"
+windows = ["PT1H"]
+rain_rate = {{ a = 200.0, b = 1.6, min_dbz = 7.0 }}
+
+[[collections]]
+id = "nowcast"
+title = "Nowcast"
+description = "test"
+engine_type = "nowcast"
+apis = ["edr"]
+[collections.nowcast]
+source = "radar"
+"#,
+            bufr = testdata("bufr-synop").to_str().unwrap(),
+            kenya = testdata("ecmwf-kenya").to_str().unwrap(),
+        );
+    std::fs::write(&path, config).unwrap();
+    let state = crate::watcher::tests::build_state(&path);
+    let edr = state.edr.load();
+    let mut engines: Vec<&String> = edr.engines.keys().collect();
+    engines.sort();
+    for id in [
+        "radar",
+        "grib-default",
+        "zarr",
+        "netcdf",
+        "comp",
+        "pvol-test",
+        "goes",
+        "weather",
+        "grid",
+        "synop",
+        "kenya",
+        "rain",
+        "nowcast",
+    ] {
+        assert!(edr.engines.contains_key(id), "{id} not loaded: {engines:?}");
+    }
+    for (id, engine) in &edr.engines {
+        let first = engine.get_parameter_descriptions();
+        assert!(
+            Arc::ptr_eq(&first, &engine.get_parameter_descriptions()),
+            "{id} builds its parameter descriptions per call"
+        );
+    }
+    assert!(!edr.engines["grib-default"]
+        .get_parameter_descriptions()
+        .is_empty());
+}
+
 /// The document's shape: an object per cache and per budget with the
 /// fields the issue names, totals, and the memory gauges by name; a cache's
 /// demand, its rule and kind, the size it suggests and each collection's
@@ -754,7 +897,10 @@ fn the_endpoint_document_lists_caches_budgets_totals_and_memory() {
                 "bypasses": 0,
                 "ghost_hits": null,
                 "prewarmed": false,
+                "fills": 0,
+                "fill_seconds": 0.0,
             },
+            "ghost_ring_bytes": 1536 * MIB / 1024,
             "last_hour": null,
             "demand_bytes": 400 * MIB,
             "demand_rule": "16 × decoded field bytes",
@@ -765,6 +911,9 @@ fn the_endpoint_document_lists_caches_budgets_totals_and_memory() {
                 "bytes": 400 * MIB,
                 "inputs": {"fields": 16, "nodes": 3601 * 1801, "field_bytes": 25 * MIB},
             }],
+            "keep_bytes": 0,
+            "keep": null,
+            "quiet_secs": null,
             "planned_bytes": 1536 * MIB,
             "planned_reason": "pinned",
             "expected_bytes": 768 * MIB,
@@ -790,23 +939,68 @@ fn the_endpoint_document_lists_caches_budgets_totals_and_memory() {
             "hits": null,
             "misses": null,
             "churn": null,
+            "ghost_ring_bytes": null,
             "last_hour": null,
             "demand_bytes": null,
             "demand_rule": null,
             "demand_kind": null,
             "suggested_bytes": null,
             "demand_inputs": null,
+            "keep_bytes": null,
+            "keep": null,
+            "quiet_secs": null,
             "planned_bytes": 4096 * MIB,
             "planned_reason": "pinned",
             "expected_bytes": 4096 * MIB,
         }])
     );
+    // #1314: the meta-tile cache's fixed keep floor; a tile cache's
+    // published one, with its floor after a quiet day and each part.
+    assert_eq!(json["caches"][0]["keep_bytes"], 64 * MIB);
+    let mut keeping = rows[2].clone();
+    let part = ds_cache::plan::CacheDemand::keep(8 * MIB, "rule")
+        .when_quiet(MIB)
+        .input("frame_tile_bytes", 8 * MIB);
+    keeping.keep = Some(ds_cache::plan::Keep {
+        bytes: 8 * MIB,
+        quiet_bytes: MIB,
+        rule: "rule",
+        parts: vec![("opera".into(), part)],
+    });
+    keeping.quiet_for = Some(std::time::Duration::from_secs(90));
+    let kept = to_json(&[keeping], &memory, None);
+    assert_eq!(kept["caches"][0]["keep_bytes"], 8 * MIB);
+    assert_eq!(kept["caches"][0]["quiet_secs"], 90);
+    assert_eq!(
+        kept["caches"][0]["keep"],
+        json!({
+            "bytes": 8 * MIB,
+            "quiet_bytes": MIB,
+            "rule": "rule",
+            "parts": [{
+                "collection": "opera",
+                "bytes": 8 * MIB,
+                "quiet_bytes": MIB,
+                "inputs": {"frame_tile_bytes": 8 * MIB},
+            }],
+        })
+    );
     let caches = (8192 + 4096 + 256 + 1536) * MIB;
     assert_eq!(
         json["totals"],
         json!({
-            "caches": {"count": 4, "capacity_bytes": caches, "used_bytes": caches / 2},
-            "budgets": {"count": 1, "capacity_bytes": 4096 * MIB, "used_bytes": 2048 * MIB},
+            "caches": {
+                "count": 4,
+                "capacity_bytes": caches,
+                "used_bytes": caches / 2,
+                "ghost_ring_bytes": caches / 1024,
+            },
+            "budgets": {
+                "count": 1,
+                "capacity_bytes": 4096 * MIB,
+                "used_bytes": 2048 * MIB,
+                "ghost_ring_bytes": 0,
+            },
         })
     );
     assert_eq!(
@@ -933,6 +1127,9 @@ fn the_last_hour_says_whether_a_cache_needs_memory() {
             "estimated_hit_ratio": {"1.5x": 0.7, "2x": 0.8, "3x": 0.9},
             "label": "thrashing",
             "caveat": PREWARMED,
+            "fills": 0,
+            "miss_cost_ms": null,
+            "value_ms_per_mib_hour": null,
         })
     );
     // A full cache nobody asked: idle, and without a ring no estimate.
@@ -951,6 +1148,63 @@ fn the_last_hour_says_whether_a_cache_needs_memory() {
     assert_eq!(json["hit_ratio"], Value::Null);
     assert_eq!(json["estimated_hit_ratio"], Value::Null);
     assert_eq!(json["caveat"], Value::Null);
+}
+
+/// #1314: a cache's miss cost over its window, and at each depth the fill
+/// time a MiB of that much more memory would have saved an hour: the ghost
+/// hits within the depth × the miss cost ÷ the depth's MiB. In the
+/// document and at the end of the cache's log line.
+#[test]
+fn the_last_hour_values_a_mib_of_more_memory_by_ghost_hits_and_miss_cost() {
+    let window = plan::Activity {
+        secs: 1800,
+        capacity_bytes: 1000 * MIB,
+        hits: 900,
+        misses: 100,
+        churn: Churn {
+            ghost_hits: Some([10, 30, 60]),
+            fills: 100,
+            fill_nanos: 100 * 300_000_000,
+            ..Churn::default()
+        },
+    };
+    let json = last_hour_json(&window);
+    assert_eq!(json["fills"], 100);
+    assert_eq!(json["miss_cost_ms"], 300.0);
+    // 10 ghost hits in half an hour are 20 an hour, at 300 ms each, over
+    // the 500 MiB 0.5 × the capacity adds: 12 ms an hour per MiB.
+    assert_eq!(
+        json["value_ms_per_mib_hour"],
+        json!({"0.5": 12.0, "1": 18.0, "2": 18.0})
+    );
+    assert_eq!(
+        value_suffix(&window),
+        ", miss 300.000 ms, saves 12.000 / 18.000 / 18.000 ms an hour per MiB on average at 1.5 / 2 \
+         / 3 ×"
+    );
+    // No ring: a miss cost, no value; no fill timed: neither.
+    let no_ring = plan::Activity {
+        churn: Churn {
+            ghost_hits: None,
+            ..window.churn
+        },
+        ..window
+    };
+    assert_eq!(
+        last_hour_json(&no_ring)["value_ms_per_mib_hour"],
+        Value::Null
+    );
+    assert_eq!(value_suffix(&no_ring), ", miss 300.000 ms");
+    let untimed = plan::Activity {
+        churn: Churn {
+            fills: 0,
+            fill_nanos: 0,
+            ..window.churn
+        },
+        ..window
+    };
+    assert_eq!(last_hour_json(&untimed)["miss_cost_ms"], Value::Null);
+    assert_eq!(value_suffix(&untimed), "");
 }
 
 /// One line per entry, grouped by scope under a heading with the totals.
@@ -1144,10 +1398,7 @@ async fn the_endpoint_needs_the_admin_token_and_lists_live_collections() {
         }
         handler(State(state.clone()), headers)
     };
-    let status = |result: Result<Json<Value>, (StatusCode, Json<Value>)>| match result {
-        Ok(_) => StatusCode::OK,
-        Err((status, _)) => status,
-    };
+    let status = |response: Response| response.status();
     assert_eq!(status(call(&state, Some("t")).await), StatusCode::FORBIDDEN);
     Arc::get_mut(&mut state).unwrap().admin_token = Some("secret".into());
     assert_eq!(status(call(&state, None).await), StatusCode::UNAUTHORIZED);
@@ -1155,7 +1406,12 @@ async fn the_endpoint_needs_the_admin_token_and_lists_live_collections() {
         status(call(&state, Some("wrong")).await),
         StatusCode::UNAUTHORIZED
     );
-    let Json(plan) = call(&state, Some("secret")).await.unwrap();
+    let served = call(&state, Some("secret")).await;
+    assert_eq!(served.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let plan: Value = serde_json::from_slice(&body).unwrap();
     let tile_caches: Vec<&str> = plan["caches"]
         .as_array()
         .unwrap()

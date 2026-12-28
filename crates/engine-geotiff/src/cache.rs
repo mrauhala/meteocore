@@ -34,7 +34,13 @@ struct TileCacheKey {
 /// Weight function: count the compressed byte size of each entry
 /// (plus ~32 bytes of `Bytes` overhead).
 fn weigh_tile(_key: &TileCacheKey, val: &Bytes) -> u64 {
-    val.len() as u64 + 32
+    tile_weight(val.len())
+}
+
+/// The weight of a cached tile of `len` encoded bytes: what the pre-warm's
+/// keep floor counts it at (#1314).
+pub(crate) fn tile_weight(len: usize) -> u64 {
+    len as u64 + 32
 }
 
 /// Source of [`TileCache::namespace`] ids; never reused within a process.
@@ -69,6 +75,10 @@ const APPROX_TILE_BYTES: u64 = 32 * 1024;
 pub struct TileCache {
     inner: ByteBoundedCache<TileCacheKey, Bytes>,
     namespace: u64,
+    /// The size its settings give it ([`Self::configured`]): what its keep
+    /// floor and the pre-warm's frame cap are sized from, never the
+    /// capacity elastic memory moved (#1475 review).
+    configured: AtomicU64,
 }
 
 impl TileCache {
@@ -77,16 +87,31 @@ impl TileCache {
     pub fn new(max_bytes: u64) -> Self {
         TileCache {
             // Filled ahead of reads by the COG pre-warm (#1318): its
-            // eviction and ghost numbers undervalue it.
+            // eviction and ghost numbers undervalue it. A ghost ring, as
+            // every cache the memory plan sizes keeps (#1314).
             inner: ByteBoundedCache::new_with_hot_allocation(
                 max_bytes,
                 APPROX_TILE_BYTES,
                 weigh_tile,
                 HOT_ALLOCATION,
             )
+            .with_ghosts()
             .prewarmed(),
             namespace: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
+            configured: AtomicU64::new(max_bytes),
         }
+    }
+
+    /// The size its settings give it, as built or as a reload last set it
+    /// ([`Self::set_configured`]): not the capacity the memory plan or
+    /// elastic memory gave it.
+    pub(crate) fn configured(&self) -> u64 {
+        self.configured.load(Ordering::Relaxed)
+    }
+
+    /// A reload gave it another size ([`crate::GeoTiffEngine::apply_cache_sizes`]).
+    pub(crate) fn set_configured(&self, bytes: u64) {
+        self.configured.store(bytes, Ordering::Relaxed);
     }
 
     /// Process-unique id of this cache. Keys here are an object path and a
@@ -114,6 +139,18 @@ impl TileCache {
             ifd_index,
         };
         self.inner.get(&key)
+    }
+
+    /// Time the fetch of a missed tile, from the miss to its insert: the
+    /// cache's miss cost (#1314). Dropped unfinished, it counts nothing.
+    pub(crate) fn fill_timer(&self) -> ds_cache::FillTimer {
+        self.inner.fill_timer()
+    }
+
+    /// Count `tiles` fills one coalesced read of `elapsed` filled (#1314):
+    /// the tiles of the read it inserted.
+    pub(crate) fn record_fills(&self, tiles: u64, elapsed: std::time::Duration) {
+        self.inner.record_fills(tiles, elapsed);
     }
 
     /// Speculative planning lookup: counters belong to the later worker read.
@@ -156,6 +193,14 @@ impl TileCache {
     /// `None`, and return about how many bytes that freed. Visits every
     /// entry: for the poll's pre-warm of an unread collection (#1318), never
     /// per request.
+    /// The weight of the tiles of `file_path` the cache holds, as it
+    /// weighs them (#1314).
+    #[cfg(test)]
+    pub(crate) fn frame_weight(&self, file_path: &Path) -> u64 {
+        let path = file_path.to_string_lossy();
+        self.inner.weight_where(|key, _| *key.file_path == *path)
+    }
+
     pub(crate) fn keep_only(&self, file_path: Option<&Path>) -> u64 {
         let keep = file_path.map(|path| path.to_string_lossy().into_owned());
         let before = self.weight();

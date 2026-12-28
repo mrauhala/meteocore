@@ -23,8 +23,12 @@ pub struct CsvDataStore {
 
 impl CsvDataStore {
     pub fn load(path: &str) -> Result<Self, DataServerError> {
-        let mut reader = csv::Reader::from_path(path)
-            .map_err(|e| DataServerError::Engine(format!("Failed to open {path}: {e}")))?;
+        let mut reader = csv::Reader::from_path(path).map_err(|e| {
+            DataServerError::Engine(format!(
+                "Failed to open {}: {e}",
+                ds_core::redact::url(path)
+            ))
+        })?;
 
         let headers: Vec<String> = reader
             .headers()
@@ -109,8 +113,9 @@ impl CsvDataStore {
 
         if let Some(mix) = offsets.mixed() {
             tracing::warn!(
-                "CSV {path}: `time` column mixes {} UTC offsets (rows per offset: {mix}); \
+                "CSV {}: `time` column mixes {} UTC offsets (rows per offset: {mix}); \
                  every row was converted to UTC",
+                ds_core::redact::url(path),
                 offsets.distinct()
             );
         }

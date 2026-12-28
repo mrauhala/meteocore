@@ -184,7 +184,10 @@ impl PointIndex {
     /// one per field, so one lock costs nothing.
     pub(crate) fn new(size_mb: u64) -> Option<Self> {
         (size_mb > 0).then(|| Self {
-            cache: ByteBoundedCache::new_single_shard(size_mb.saturating_mul(MIB), 4096, weight),
+            // A ghost ring, as every cache the memory plan sizes keeps
+            // (#1314).
+            cache: ByteBoundedCache::new_single_shard(size_mb.saturating_mul(MIB), 4096, weight)
+                .with_ghosts(),
             readable: RwLock::new(HashMap::new()),
             siblings: RwLock::new(HashMap::new()),
             stores: Mutex::new(()),
@@ -221,15 +224,24 @@ impl PointIndex {
     pub(crate) fn may_read(&self, key: &ParameterKey) -> bool {
         self.readable
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .copied()
             .unwrap_or(true)
     }
 
     fn remember(&self, key: ParameterKey, readable: bool) {
-        if self.readable.read().unwrap().get(&key) != Some(&readable) {
-            self.readable.write().unwrap().insert(key, readable);
+        if self
+            .readable
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            != Some(&readable)
+        {
+            self.readable
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, readable);
         }
     }
 
@@ -237,18 +249,24 @@ impl PointIndex {
     /// new runs or steps: each parameter's next message is tried again.
     /// Siblings whose indexes the cache has dropped go too.
     pub(crate) fn forget_layouts(&self) {
-        self.readable.write().unwrap().clear();
-        self.siblings.write().unwrap().retain(|_, runs| {
-            runs.retain(|(_, index)| index.alive());
-            !runs.is_empty()
-        });
+        self.readable
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.siblings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, runs| {
+                runs.retain(|(_, index)| index.alive());
+                !runs.is_empty()
+            });
     }
 
     /// Keep `built` unless the cache already holds an index of the message
     /// reaching further; the one kept is returned. Replacing an entry
     /// weighs it again, so the cache counts the index it holds.
     fn store_ccsds(&self, key: &MessageKey, built: CcsdsIndex) -> Arc<CcsdsIndex> {
-        let _store = self.stores.lock().unwrap();
+        let _store = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match self.cache.get_untracked(key) {
             Some(Index::Ccsds(cached)) if cached.indexed_rsis() >= built.indexed_rsis() => cached,
             _ => {
@@ -261,7 +279,7 @@ impl PointIndex {
 
     /// [`Self::store_ccsds`] for a 5.3 index (#1302).
     fn store_complex(&self, key: &MessageKey, built: Arc<ComplexIndex>) -> Arc<ComplexIndex> {
-        let _store = self.stores.lock().unwrap();
+        let _store = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         match self.cache.get_untracked(key) {
             Some(Index::Complex(cached)) if cached.indexed_rows() >= built.indexed_rows() => cached,
             _ => {
@@ -274,7 +292,7 @@ impl PointIndex {
 
     /// Record `index` as `key`'s sibling in `run`.
     fn note_sibling(&self, key: ParameterKey, run: DateTime<Utc>, index: &Index) {
-        let mut siblings = self.siblings.write().unwrap();
+        let mut siblings = self.siblings.write().unwrap_or_else(|e| e.into_inner());
         let runs = siblings.entry(key).or_default();
         match runs.iter_mut().find(|(at, _)| *at == run) {
             Some((_, kept)) => {
@@ -293,7 +311,7 @@ impl PointIndex {
     /// `run`, else `key`'s in another run, else any parameter's, for its
     /// grid. `None` before any index exists.
     fn sibling(&self, key: &ParameterKey, run: DateTime<Utc>) -> Option<(Index, Kin)> {
-        let siblings = self.siblings.read().unwrap();
+        let siblings = self.siblings.read().unwrap_or_else(|e| e.into_inner());
         let alive = |runs: &Vec<RunIndex>| runs.iter().find_map(|(_, index)| index.upgrade());
         if let Some(runs) = siblings.get(key) {
             let same = runs
@@ -460,13 +478,16 @@ impl GribEngine {
         bytes: &[u8],
     ) -> Result<(), DataServerError> {
         let entry = field.entry;
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
         match self.point_index_for(entry, field.plan.fill) {
-            Some(index) => {
-                let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
-                self.points_from(index, &key, field, bytes, Reach::Full)
-                    .map(drop)
-            }
-            None => reader::decode_message(bytes, &entry.param).map(drop),
+            Some(index) => self
+                .points_from(index, &key, field, bytes, Reach::Full)
+                .map(drop),
+            None => self
+                .source
+                .undecodable
+                .decode(&key, bytes, &entry.param)
+                .map(drop),
         }
     }
 
@@ -557,7 +578,9 @@ impl GribEngine {
                 None => {
                     let read = sample(&bytes, Reach::Points);
                     if let Some(cache) = &self.source.message_cache {
-                        cache.decoded(&key, &read);
+                        if cache.decoded(&key, &read) {
+                            self.source.undecodable.forget(&key);
+                        }
                     }
                     read?
                 }
@@ -607,7 +630,9 @@ impl GribEngine {
         if let Some(cache) = &self.source.message_cache {
             if let Some(bytes) = cache.get_resident(key) {
                 let read = self.points_from(index, key, field, &bytes, Reach::Points);
-                cache.decoded(key, &read);
+                if cache.decoded(key, &read) {
+                    self.source.undecodable.forget(key);
+                }
                 return read.map(Some);
             }
         }
@@ -674,7 +699,7 @@ impl GribEngine {
                 }
                 match Header::parse_prefix(&bytes, len) {
                     Ok(Some(header)) => {
-                        index.cache.record_miss();
+                        index.cache.record_miss_for(key);
                         (header, None, bytes, 0)
                     }
                     Ok(None) => return Ok(None),
@@ -905,6 +930,10 @@ impl GribEngine {
                 GridFill::Bypass => cache.record_bypass(),
             }
         }
-        reader::decode_message(bytes, &entry.param).map(|grid| FieldRead::Grid(Arc::new(grid)))
+        let key = MessageKey::new(Path::from(field.url).as_ref(), entry);
+        self.source
+            .undecodable
+            .decode(&key, bytes, &entry.param)
+            .map(|grid| FieldRead::Grid(Arc::new(grid)))
     }
 }

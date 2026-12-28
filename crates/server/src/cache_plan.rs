@@ -41,7 +41,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ds_cache::plan::{
     self, grant::pinned, Activity, Bounds, Demand, Entry, Kind, Row, Scope, SizeSource, Usage,
@@ -385,6 +386,9 @@ pub(crate) struct Totals {
     pub count: usize,
     pub capacity_bytes: u64,
     pub used_bytes: u64,
+    /// The heap the caches' ghost rings hold, outside their capacities
+    /// (#1314); 0 for budgets.
+    pub ghost_ring_bytes: u64,
 }
 
 impl Totals {
@@ -395,24 +399,29 @@ impl Totals {
                 count: t.count + 1,
                 capacity_bytes: t.capacity_bytes.saturating_add(row.usage.capacity_bytes),
                 used_bytes: t.used_bytes.saturating_add(row.usage.used_bytes),
+                ghost_ring_bytes: t.ghost_ring_bytes.saturating_add(ghost_ring_bytes(row)),
             })
     }
+}
+
+/// The heap `row`'s ghost ring holds (#1314): 0 without a ring.
+pub(crate) fn ghost_ring_bytes(row: &Row) -> u64 {
+    row.usage.churn.map_or(0, |churn| churn.ghost_ring_bytes)
 }
 
 /// `GET /admin/cache-plan`, behind the `ADMIN_TOKEN` guard of
 /// `/admin/collections/reload`: [`to_json`]'s document, and the memory
 /// governor's last tick and pressure valve as `governor` (#1315,
 /// `crate::governor::json`).
-pub async fn handler(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    crate::admin::require_admin_token(&state, &headers)?;
+pub async fn handler(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = crate::admin::require_admin_token(&state, &headers) {
+        return refusal.into_response();
+    }
     let memory = crate::admin::refresh_metrics(&state);
     let report = memory_plan::last();
     let mut document = to_json(&snapshot(&state), &memory, report.as_deref());
-    document["governor"] = crate::governor::json();
-    Ok(Json(document))
+    document["governor"] = crate::governor::json(&state);
+    Json(document).into_response()
 }
 
 /// The endpoint's document: `caches` and `budgets`, one object each, their
@@ -431,7 +440,12 @@ pub async fn handler(
 /// `configured_bytes`, the size its settings give it; `source` is
 /// `plan:auto` while its capacity is the plan's. One sized by a `{ min,
 /// max }` key (#1313) has its `floor_bytes` and `ceiling_bytes`, which no
-/// planned size falls outside; null otherwise.
+/// planned size falls outside; null otherwise. A cache has its `keep_bytes`
+/// (#1314, `governor::keep_of`): the least elastic memory leaves it, the
+/// fixed one, its demand's, or the one its engines publish, then in `keep`
+/// with its floor after a quiet day, `rule` and each collection's part
+/// ([`keep_json`]); and `quiet_secs`, how long it has gone without a
+/// lookup.
 pub(crate) fn to_json(rows: &[Row], memory: &MemoryReading, report: Option<&Report>) -> Value {
     let entries = |kind: Kind| -> Vec<Value> {
         rows.iter()
@@ -454,12 +468,16 @@ pub(crate) fn to_json(rows: &[Row], memory: &MemoryReading, report: Option<&Repo
                     "hits": usage.hits,
                     "misses": usage.misses,
                     "churn": usage.churn.as_ref().map(churn_json),
+                    "ghost_ring_bytes": (kind == Kind::Cache).then(|| ghost_ring_bytes(row)),
                     "last_hour": row.window.as_ref().map(last_hour_json),
                     "demand_bytes": demand.map(|d| d.bytes),
                     "demand_rule": demand.map(|d| d.rule),
                     "demand_kind": demand.map(Demand::kind),
                     "suggested_bytes": demand.map(Demand::suggested_bytes),
                     "demand_inputs": demand.map(demand_inputs_json),
+                    "keep_bytes": (kind == Kind::Cache).then(|| crate::governor::keep_of(row)),
+                    "keep": row.keep.as_ref().map(keep_json),
+                    "quiet_secs": row.quiet_for.map(|quiet| quiet.as_secs()),
                     "planned_bytes": grant.map(|g| g.bytes),
                     "planned_reason": grant.map(|g| g.reason.to_string()),
                     "expected_bytes": grant.map(|g| g.expected_bytes),
@@ -473,6 +491,7 @@ pub(crate) fn to_json(rows: &[Row], memory: &MemoryReading, report: Option<&Repo
             "count": t.count,
             "capacity_bytes": t.capacity_bytes,
             "used_bytes": t.used_bytes,
+            "ghost_ring_bytes": t.ghost_ring_bytes,
         })
     };
     let memory: serde_json::Map<String, Value> = memory
@@ -509,6 +528,35 @@ fn demand_inputs_json(demand: &Demand) -> Value {
         .collect()
 }
 
+/// The keep floor a cache's engines publish (#1314): its bytes, its floor
+/// after a day without a lookup, its rule and each collection's part with
+/// the facts its engine computed it from.
+fn keep_json(keep: &ds_cache::plan::Keep) -> Value {
+    let parts: Vec<Value> = keep
+        .parts
+        .iter()
+        .map(|(collection, part)| {
+            let inputs: serde_json::Map<String, Value> = part
+                .inputs
+                .iter()
+                .map(|(name, value)| (name.to_string(), json!(value)))
+                .collect();
+            json!({
+                "collection": collection,
+                "bytes": part.bytes,
+                "quiet_bytes": part.quiet_bytes,
+                "inputs": inputs,
+            })
+        })
+        .collect();
+    json!({
+        "bytes": keep.bytes,
+        "quiet_bytes": keep.quiet_bytes,
+        "rule": keep.rule,
+        "parts": parts,
+    })
+}
+
 /// What a cache admitted, refused and evicted since it was built.
 fn churn_json(churn: &Churn) -> Value {
     json!({
@@ -519,6 +567,8 @@ fn churn_json(churn: &Churn) -> Value {
         "bypasses": churn.bypasses,
         "ghost_hits": churn.ghost_hits.map(by_depth),
         "prewarmed": churn.prewarmed,
+        "fills": churn.fills,
+        "fill_seconds": rounded(churn.fill_nanos as f64 / 1e9),
     })
 }
 
@@ -529,7 +579,11 @@ const PREWARMED: &str = "pre-warmed: entries are inserted long before they are r
 /// What a cache did over its window, up to the last hour: lookups, hit
 /// ratio, turnover (capacities admitted per hour), the ghost hits at each
 /// depth as a share of misses, the hit ratio a cache 1.5, 2 or 3 times as
-/// large would have had, and its label (#1308).
+/// large would have had, and its label (#1308); its fills, their mean time
+/// (`miss_cost_ms`) and, at each depth, the fill time a MiB of that much
+/// more memory would have saved an hour on average (`value_ms_per_mib_hour`):
+/// the ghost hits within the depth, cumulative, × miss cost ÷ the depth's
+/// bytes (#1314).
 pub(crate) fn last_hour_json(window: &Activity) -> Value {
     let evictions = window.churn.evictions();
     json!({
@@ -550,7 +604,18 @@ pub(crate) fn last_hour_json(window: &Activity) -> Value {
         }),
         "label": window.label().map(plan::Label::as_str),
         "caveat": window.churn.prewarmed.then_some(PREWARMED),
+        "fills": window.churn.fills,
+        "miss_cost_ms": window.miss_cost_seconds().map(|s| rounded(s * 1e3)),
+        "value_ms_per_mib_hour": window
+            .value_per_byte()
+            .map(|value| by_depth(value.map(|v| rounded(ms_per_mib(v))))),
     })
+}
+
+/// A value per byte in seconds an hour ([`Activity::value_per_byte`]) as
+/// milliseconds an hour per MiB.
+pub(crate) fn ms_per_mib(seconds_per_byte: f64) -> f64 {
+    seconds_per_byte * 1e3 * MIB as f64
 }
 
 /// Values at each of [`ds_cache::GHOST_DEPTHS`], keyed by depth.
@@ -726,6 +791,26 @@ pub(crate) fn render(
         if let Some(grant) = memory_plan::grant(report, row) {
             out.push_str(&memory_plan::line_suffix(grant));
         }
+        if let Some(window) = &row.window {
+            out.push_str(&value_suffix(window));
+        }
+    }
+    out
+}
+
+/// What a line says of a cache's miss cost and average value per byte over
+/// its window (#1314): nothing without a fill timed.
+pub(crate) fn value_suffix(window: &Activity) -> String {
+    let Some(cost) = window.miss_cost_seconds() else {
+        return String::new();
+    };
+    let mut out = format!(", miss {:.3} ms", cost * 1e3);
+    if let Some(value) = window.value_per_byte() {
+        let [a, b, c] = value.map(ms_per_mib);
+        let _ = write!(
+            out,
+            ", saves {a:.3} / {b:.3} / {c:.3} ms an hour per MiB on average at 1.5 / 2 / 3 ×"
+        );
     }
     out
 }

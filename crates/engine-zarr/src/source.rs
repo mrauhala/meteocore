@@ -36,6 +36,28 @@ impl Source {
         })
     }
 
+    /// The plan's id of the cache that holds the store's chunks as stored:
+    /// a plain store's object cache, an Icechunk repository's payload
+    /// cache.
+    pub(crate) fn chunk_cache_id(&self) -> &'static str {
+        match self {
+            Self::Plain(_) => "zarr_object_cache",
+            #[cfg(feature = "icechunk")]
+            Self::Icechunk(_) => "zarr_icechunk_payload_cache",
+        }
+    }
+
+    /// The weight of the objects a plain store's cache holds whose path
+    /// `select` picks; 0 for Icechunk.
+    #[cfg(test)]
+    pub(crate) fn cached_weight(&self, select: impl Fn(&str) -> bool) -> u64 {
+        match self {
+            Self::Plain(source) => source.store.cached_weight(select),
+            #[cfg(feature = "icechunk")]
+            Self::Icechunk(_) => 0,
+        }
+    }
+
     /// The plain store's object cache (`[zarr] cache_mb`); `None` for
     /// Icechunk, whose payload cache is the library's own.
     pub(crate) fn object_cache_metrics(&self) -> Option<ds_cache::CacheMetrics> {
@@ -171,7 +193,11 @@ impl Source {
         match self {
             Self::Plain(source) => {
                 if let Some(generation) = &store.generation {
-                    let previous = source.published.lock().unwrap().replace(generation.clone());
+                    let previous = source
+                        .published
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(generation.clone());
                     if let Some(previous) = previous {
                         if !Arc::ptr_eq(&previous, generation) {
                             previous.retire();

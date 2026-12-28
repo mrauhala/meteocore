@@ -74,6 +74,11 @@ cargo build --release -p server
 
 The release binary is self-contained — deploy it alongside `config.toml` and your data files.
 
+Building needs Rust 1.91 or newer, or 1.95 or newer with `--features
+icechunk`, which the Docker image and the release binaries are built with:
+zarrs 0.23 and icechunk 2.3 set those minimums. GRIB's CCSDS decoder builds
+the bundled libaec, which needs CMake, and libclang for its bindings.
+
 ### Release binaries
 
 Each GitHub release carries the server, named `dataserver`, for:
@@ -92,11 +97,34 @@ Each GitHub release carries the server, named `dataserver`, for:
   is quarantined and Gatekeeper refuses to start it; clear that with
   `xattr -d com.apple.quarantine dataserver`. `curl` and `gh release download`
   downloads are not quarantined. macOS allows only 256 open files per shell
-  by default; raise it with `ulimit -n 10240` before serving many collections.
+  by default; the server raises its own limit at boot, up to
+  `kern.maxfilesperproc`, and logs the result as `Open-file limit`.
 - **Windows:** needs the Microsoft Visual C++ 2015–2022 Redistributable (x64),
-  which most machines already have. Only Ctrl+C shuts the server down
-  gracefully, flushing engine state; closing the console window stops it
-  without the final `state_dir` save.
+  which most machines already have. The release build checks that the exe
+  imports no DLL but that runtime's, the Universal CRT's and Windows' own.
+  The binary is not signed. A zip downloaded with a browser carries the Mark
+  of the Web, which Explorer passes on to the files it extracts, and
+  SmartScreen then warns before `dataserver.exe` starts: unblock the zip
+  before extracting it, with `Unblock-File .\meteocore-<tag>-x86_64-pc-windows-msvc.zip`
+  in PowerShell, or `Unblock-File .\dataserver.exe` after. `curl` and
+  `gh release download` downloads carry no mark. Only Ctrl+C shuts the
+  server down gracefully, flushing engine state; closing the console window
+  stops it without the final `state_dir` save.
+- **Files on Windows** behave differently in three ways:
+  - A QueryData file stays memory-mapped while its run is loaded. On
+    Windows Server 2025, as on Linux and macOS, renaming another file over
+    it and deleting it both succeed, and the loaded run keeps its values
+    until the poll drops it: the Windows CI job records this on every run.
+    Older Windows versions, or other tools holding the file, may still
+    answer "Access is denied"; have a cleanup job retry a refused delete.
+  - Files have no inode number, so a local GeoTIFF or QueryData file
+    replaced by another of the same size and modification time goes
+    unnoticed, and the old file's data is served until its size or
+    modification time changes. Linux and macOS see the replacement's new
+    inode.
+  - No directory sync follows the rename that saves a `state_dir`
+    snapshot, so after a power cut or a crash of Windows itself the
+    snapshot before the last one can come back.
 - **Memory:** jemalloc, and with it the `jemalloc_*` metrics, is in every
   build but the Windows one. The server turns on jemalloc's background
   threads at startup, so freed pages go back to the OS over jemalloc's 10 s
@@ -131,6 +159,37 @@ read-only root filesystem, and passes the `restricted` Pod Security Standard.
 ConfigMaps, and secrets such as `ADMIN_TOKEN` from existing Secrets. Keep one
 replica unless request load needs more: every replica polls every source
 itself. The [chart README](charts/meteocore/README.md) describes every value.
+
+### Connections
+
+The server speaks HTTP/1.1 and HTTP/2 without TLS (h2c, by prior
+knowledge) on one port, and bounds how long a connection may stay open
+without doing anything:
+
+- A client has 130 s to send a request head, and an HTTP/1.1 keep-alive
+  connection is closed after 130 s idle between requests. That is longer
+  than common reverse proxies keep an idle upstream connection (60 s for
+  nginx and cloud load balancers, 90 s for Traefik, 2 min for Caddy), so a
+  proxy closes its own idle connections first.
+- An HTTP/2 connection nothing has been read from for 30 s is pinged, and
+  closed when the ping is not answered within 30 s.
+- A connection is closed when the client takes no byte of a response for
+  60 s while the server has more to send, as nginx's default `send_timeout`
+  does. A client that keeps reading, however slowly, gets the whole
+  response.
+- A client has 60 s from a request's head to send its body. Only `/mcp`
+  reads request bodies.
+- An HTTP/2 connection may have 100 requests open at once, the least
+  RFC 9113 recommends; a client or proxy that needs more opens another
+  connection.
+- The server keeps at most 4096 connections open. At that many it accepts
+  no more until one closes, logging a warning at most once a minute; new
+  connections wait in the kernel's accept queue meanwhile.
+
+None limits how long a request takes, or how long a response that the
+client keeps reading takes to download. They are fixed; a reverse proxy in
+front keeps its own header, idle and response timeouts, which apply first
+to its clients.
 
 ### Command-Line Options
 
@@ -223,7 +282,7 @@ not re-scan the auto roots.
 | `CONFIG_PATH` | `./config.toml` | Path to the server configuration file (the `--config` flag takes priority) |
 | `LOG_FORMAT` | human-readable | Set to `json` for newline-delimited JSON logs (production / Loki ingestion) |
 | `RUST_LOG` | `info` | Log level filter, e.g. `server=debug,engine_geotiff=warn` |
-| `ADMIN_TOKEN` | _(none — admin endpoints off)_ | Bearer token required for the admin endpoints, `POST /admin/collections/reload` and `GET /admin/cache-plan`. When unset, they answer 403. |
+| `ADMIN_TOKEN` | _(none — admin endpoints off)_ | Bearer token required for the admin endpoints, `POST /admin/collections/reload` and `GET /admin/cache-plan`. When unset, they answer 403. Surrounding whitespace is trimmed; an empty or whitespace-only value, here or in `[server] admin_token`, counts as unset and logs a WARN naming it. Set it here rather than in the config file: `[server] admin_token` works but logs a WARN. After 60 requests with a missing or wrong token in a minute, further ones answer 429 with `Retry-After`; the right token is still accepted. |
 | `MC_RENDER_TIMEOUT_MS` | `3000` | Absolute queue + raster render deadline for WMS/Maps/Tiles (and MVT encoding), in milliseconds; 0 rejects uncached work, maximum one day. Timeout returns 503 + Retry-After. In-flight CPU work keeps its permits until completion; remote GeoTIFF reads stop at the same deadline. Restart to change. |
 | `MC_FEATURE_INFO_TIMEOUT_MS` | `10000` | Absolute deadline of a WMS GetFeatureInfo, in milliseconds, counted from admission: it covers the wait for a slot in the shared render queue and the engine's reads (a position query, or a pick of the features a layer draws), which run on the query runtime EDR queries also use. Its own, apart from `MC_RENDER_TIMEOUT_MS`, because a cold position query can take longer than a render, and apart from EDR's fixed 30 s query deadline. 0 turns every GetFeatureInfo that reads a value into a 503, maximum one day. Timeout returns 503 + Retry-After. Restart to change. |
 | `MC_RENDER_QUEUE_CAPACITY` | `3 × render slots` | Process-wide cap on requests waiting for raster memory or a shared render slot. A full queue returns immediate 503 + Retry-After; 0 allows only immediately available slots. Cached responses bypass admission. Restart to change. |
@@ -232,7 +291,7 @@ not re-scan the auto roots.
 | `MC_NETCDF_EDR_QUERY_READS` | `200` | Most field reads one NetCDF EDR query may make, counted from the same plan before any read, whatever the access: a field of one level is one read, and through OPeNDAP one request is one, holding the window of every level a query asks of one variable at one step, and the windows of a step's variables up to 16 planes (variables × levels). Through OPeNDAP a six-variable surface meteogram over a 67-lead MEPS run is 67 reads, one variable at every pressure level over the run 67, a derived wind speed 134; at up to 0.55 s per request, four at a time, 200 reads take about 27 s, inside the 30 s EDR deadline. Three variables at every level over a whole run (201 reads, a 13-level variable filling a request alone) are just over it. Read whole (a local file, by range), `MC_NETCDF_EDR_QUERY_MB` binds first, at 140 MEPS fields. Over it the query is a 400 naming the reads and the limit. |
 | `MC_STATION_GRID_WORKERS` | half the CPUs, 1–4 | Station-grid analyses computed at once, on their own pool, never on the request runtime. Restart to change. |
 | `MC_COG_TILE_CONCURRENCY` | `16` | Max concurrent remote-COG tile (byte-range) fetches in the shared fetch pool, across all renders. A projected WMS view (EPSG:3857/3067/3035) renders one meta-tile at a time with only a few fetches in flight, so raising this does not shorten its first view; a whole-viewport render (WMS EPSG:4326, a Maps image) fetches all its missing tiles at once and does wait on the pool. Raise it (e.g. 32–64) when cold renders queue on a high-latency object store. Value must be ≥ 1. |
-| `MC_COG_PREWARM_MB` | `32` | Per-frame cap, in MiB of encoded tiles, on the poll-time pre-warm of newly discovered remote COG frames, which reads them into the collection's tile cache so their first view needs no storage round trips. Also at most 1/8 of the collection's `tile_cache_mb`. Levels are taken coarsest first while they fit, so a larger file still gets its overviews. A collection no request has read for two poll intervals, and at least 30 minutes, warms only its newest frame and keeps only that frame in its tile cache; the poll after a read warms every new frame again. Start-up counts as a read, so the polls after a restart warm every new frame. `0` turns the pre-warm off. Restart to change. |
+| `MC_COG_PREWARM_MB` | `32` | Per-frame cap, in MiB of encoded tiles, on the poll-time pre-warm of newly discovered remote COG frames, which reads them into the collection's tile cache so their first view needs no storage round trips. Also at most 1/8 of the collection's tile cache, raised to its keep floor up to 1/4 of the cache, so a cache elastic memory has shrunk still warms the newest frame whole, and a cache shrunk under pressure does not give one frame half of what it holds. Levels are taken coarsest first while they fit, so a larger file still gets its overviews. A collection no request has read for two poll intervals, and at least 30 minutes, warms only its newest frame and keeps only that frame in its tile cache; the poll after a read warms every new frame again. Start-up counts as a read, so the polls after a restart warm every new frame. `0` turns the pre-warm off. Restart to change. |
 | `MC_ALLOW_INLINE_DB_URL` | _(unset)_ | Set to `1` to allow a literal `postgres://` URL in TOML instead of `dsn_env` (development only). |
 | `_RJEM_MALLOC_CONF` | _(unset)_ | jemalloc options, e.g. `background_thread:false` to turn off the background purging the server enables at startup. Plain `MALLOC_CONF` is not read: jemalloc's symbols are prefixed. Not on Windows. |
 
@@ -318,7 +377,7 @@ Tiles (raster) reuses `MapEngine` — z/x/y coordinates are converted to a bbox 
 
 ### State Architecture
 
-Each state struct is wrapped in `Arc<ArcSwap<…>>` for lock-free reads and atomic swaps on reload. `ServerState` (in `server/src/admin.rs`) owns all six `ArcSwap` pointers plus the health registry and GeoTIFF engine list (kept separately for the poll runtime). Engine loading lives in `admin::load_collections()`, called by both startup and `POST /admin/collections/reload`.
+Each state struct is wrapped in `Arc<ArcSwap<…>>` for lock-free reads and atomic swaps on reload. `ServerState` (in `server/src/admin.rs`) owns all six `ArcSwap` pointers plus the health registry and GeoTIFF engine list (kept separately for the poll runtime). Engine loading lives in `admin::load_collections()`, called by `POST /admin/collections/reload` for the whole config and by startup for each collection on its own: the server serves from boot and publishes each collection to the registries once it is built (#317).
 
 The render semaphore (`[server] render_concurrency`, default 2× CPU cores, minimum 8) and rendered-image cache are shared across `MapsState`, `TilesState`, and `WmsState`. `TilesState3d` instead holds its own 3D Tiles content pool (`api_3dtiles::CONTENT_SLOTS`, ¼ CPU cores, minimum 2), shared by `.pnts`, the `.glb` isosurface/echo-top meshes and voxels, so slow cold 3D computes serialize among themselves and never occupy raster render slots; it also has its own content cache (`api-3dtiles/src/cache.rs`). The semaphore uses `acquire().await` so excess requests queue rather than fail. The 2× factor reflects loose CPU ownership — libpng decode bursts and bilinear-sample passes interleave, leaving the slot idle a non-trivial fraction of its wall time.
 
@@ -338,7 +397,7 @@ The shared OGC API root (Maps + Tiles + Features building blocks; Tiles Table 8 
 /collections/{id}/map                          Map (default style)
 /collections/{id}/styles                       Styles
 /collections/{id}/styles/{styleId}/map         Styled map
-/collections/{id}/styles/{styleId}/legend      Style legend (JSON or PNG)
+/collections/{id}/styles/{styleId}/legend      Style legend (JSON or PNG), Tiles-only collections too
 /collections/{id}/map/tiles                    Map tilesets
 /collections/{id}/map/tiles/{tms}              Map tileset metadata
 /collections/{id}/map/tiles/{tms}/{z}/{row}/{col}                  Map tile (PNG/JPEG/WebP)
@@ -513,12 +572,14 @@ Edit `config.toml` to configure the server and data collections:
 host = "0.0.0.0"
 port = 8000
 # base_url = "https://api.example.com"  # optional, for absolute links behind a proxy
-# trust_proxy_headers = true            # optional, per-request link base from the proxy's forwarding headers
+# trust_proxy_headers = "x-forwarded"   # optional, per-request link base from the headers the proxy sets
 # collections_dir = "collections.d"     # optional, load per-collection .toml files from directory
 # metatile_cache_mb = 1024              # optional, global WMS meta-tile cache (MB); 0 disables meta-tiling
 # rendered_cache_mb = 256               # optional, global rendered-image cache (MB) shared by WMS/Maps/Tiles; 0 disables it
 # render_concurrency = 24              # optional, render CPU slots (default 2× CPUs, min 8); restart to change
-# state_dir = "/var/lib/meteocore"      # optional, writable dir for engine state snapshots (WIS2 CAP alert sets, WIS2 BUFR report stores)
+# startup_concurrency = 4              # optional, collections the startup load builds at once (1–64)
+# startup_readiness_grace_secs = 300   # optional, how long /health?loaded waits for the startup load (0: for every collection)
+# state_dir = "/var/lib/meteocore"      # optional, writable dir for engine state snapshots (WIS2 CAP alert sets, WIS2 BUFR report stores, GRIB catalogs)
 
 # [discovery]                                   # optional, top-level config.toml only
 # catalogue = "https://wis2-gdc.weather.gc.ca"  # WIS2 Global Discovery Catalogue of WCMP2 records (default)
@@ -526,6 +587,8 @@ port = 8000
 # [memory]                                      # optional, top-level config.toml only
 # total_mb = 28672                              # the memory this server may use (MiB); detected when unset
 # mode = "report"                               # "report" (default) shows the plan; "auto" applies it
+# elastic = "report"                           # with mode = "auto": "off", "report" (default) proposes moves of
+                                                # memory between caches, "apply" makes them (#1314)
 # [memory.caches]                               # optional, top-level only: one key per process-wide cache/budget
 # metatile = 8192                               # MiB, pinned (wins over [server] metatile_cache_mb)
 # pvol_pixel = { min = 2048, max = 8192 }       # left to the plan within a floor and a ceiling
@@ -584,14 +647,16 @@ wis2_topic = "weather/surface-based-observations/weather-radar"
 | `host` | yes | — | Bind address |
 | `port` | yes | — | Bind port |
 | `base_url` | no | `http://{host}:{port}` | External base URL for absolute links (set when behind a reverse proxy) |
-| `trust_proxy_headers` | no | `false` | Build each request's absolute links from the reverse proxy's forwarding headers instead of `base_url`. The origin comes from RFC 7239 `Forwarded` (the last element across all its lines), else `X-Forwarded-Proto` + `X-Forwarded-Host` (+ `X-Forwarded-Port`; the first value, as the proxy is trusted to overwrite them), else `base_url`. `X-Forwarded-Prefix` adds the path prefix a gateway stripped before proxying: with `X-Forwarded-Prefix: /open`, `/open/edr/collections` at the gateway links back under `https://<host>/open/`. The prefix replaces `base_url`'s own path rather than nesting below it. It is used only when the request has exactly one such header line with one value (a list or a second line, which a proxy that adds rather than overwrites leaves behind a client's, is ignored), at most 128 bytes, starting with `/`, each segment unreserved characters (`A-Z a-z 0-9 - . _ ~`) and none empty, `.` or `..`; a trailing `/` is dropped, and anything else is ignored. When the base has a path, the OpenAPI documents name it as their `servers`. Enable only behind a proxy that sets these headers, or removes a client's own, on every route, and that clients cannot bypass: otherwise a client chooses the links in its response, and a shared cache in front of the server could pass them on. **Upgrading with this already on:** the server now also honours `X-Forwarded-Prefix`, which many proxies pass through from clients by default (nginx `proxy_pass`, ingress-nginx, Caddy, Traefik before 2.11.14 / 3.2.1); have the proxy set or remove it. |
+| `trust_proxy_headers` | no | `false` | Build each request's absolute links from the reverse proxy's forwarding headers instead of `base_url`. Name the header family your proxy sets; the other is ignored. `"x-forwarded"`: `X-Forwarded-Proto` + `X-Forwarded-Host` (+ `X-Forwarded-Port`; the first value, as the proxy is trusted to overwrite them) and `X-Forwarded-Prefix`. `"forwarded"`: RFC 7239 `Forwarded` alone (the last element across all its lines), which cannot carry a prefix. Without a usable header, `base_url`. `true` is deprecated and logs a WARN: it honours both families, `Forwarded` first. `X-Forwarded-Prefix` adds the path prefix a gateway stripped before proxying: with `X-Forwarded-Prefix: /open`, `/open/edr/collections` at the gateway links back under `https://<host>/open/`. The prefix replaces `base_url`'s own path rather than nesting below it. It is used only when the request has exactly one such header line with one value (a list or a second line, which a proxy that adds rather than overwrites leaves behind a client's, is ignored), at most 128 bytes, starting with `/`, each segment unreserved characters (`A-Z a-z 0-9 - . _ ~`) and none empty, `.` or `..`; a trailing `/` is dropped, and anything else is ignored. When the base has a path, the OpenAPI documents name it as their `servers`. Enable only behind a proxy that sets these headers, or removes a client's own, on every route, and that clients cannot bypass: otherwise a client chooses the links in its response, and a shared cache in front of the server could pass them on. Many proxies, Traefik and ingress-nginx among them, overwrite `X-Forwarded-*` but pass a client's `Forwarded` through: behind them use `"x-forwarded"`; with `true` that client would choose the links. **Upgrading with `true` already set:** the server also honours `X-Forwarded-Prefix`, which many proxies pass through from clients by default (nginx `proxy_pass`, ingress-nginx, Caddy, Traefik before 2.11.14 / 3.2.1); have the proxy set or remove it. |
 | `collections_dir` | no | — | Directory of per-collection `.toml` config files (see [Per-File Collection Configs](#per-file-collection-configs)) |
 | `colormaps_dir` | no | — | Directory of palette files loaded as named colormaps (one per file, name = file stem). Formats: `.toml` (colormap fields), GMT `.cpt`, GRLevelX/RadarScope `.pal` (Color/Color4/SolidColor[4] with per-bin gradients, values below the lowest entry render transparent per the GR display-threshold behavior, `Scale:`/`Offset:` inverted to data units, RadarScope mask tokens collapsed to one ramp, `ND:` → nodata color, `RF:` ignored), GDAL color-relief `.txt`/`.clr`, SLD `.sld` (ColorMap). Resolved relative to the config file's directory; re-read on reload. Missing directory is a hard error; other extensions are skipped (`.disabled` works). |
 | `watch_collections_dir` | no | `false` | Auto-reload when files in `collections_dir` are added, changed, or removed. Debounced; runs on the background runtime. See trust-model note in [Per-File Collection Configs](#per-file-collection-configs). |
 | `watch_debounce_ms` | no | `500` | Coalesce-window in milliseconds for the filesystem watcher (only used when `watch_collections_dir = true`). |
 | `metatile_cache_mb` | no | `1024` | Alias of [`[memory.caches] metatile`](#cache-and-budget-sizes-memorycaches), which wins when both are set (with a warning). Size (MB) of the global EPSG:3857/3067/3035 meta-tile cache. Server-wide, not per-collection. `0` disables meta-tiling (projected GetMap reverts to a direct render; reload-reversible). A reload resizes the warm cache in place, keeping the tiles that fit; a size at which a new cache would have fewer shards, or over four times as many, starts an empty one. Consumed by WMS today; Maps/Tiles will share it when meta-tiling extends to them. |
 | `rendered_cache_mb` | no | `256` | Alias of [`[memory.caches] rendered`](#cache-and-budget-sizes-memorycaches), which wins over it and the `[wms]` keys when set (with a warning). Size (MB) of the rendered-image cache: encoded images WMS, Maps and Tiles serve again on a repeated request. Server-wide, not per-collection. `0` disables it. Unset, the deprecated per-collection `[wms] rendered_cache_mb` still sizes it: the largest value among the WMS, Maps and Tiles collections, with a warning. When both are set, this key wins and the collection keys are ignored with a warning. A reload re-reads it and resizes the warm cache in place, keeping the images that fit; a size at which a new cache would have fewer shards, or over four times as many, starts an empty one. |
-| `state_dir` | no | — | Writable directory for engine state snapshots. A WIS2-fed CAP collection keeps its alert set (alerts, zone polygons, withdrawals) in `<state_dir>/<collection id>.cap.state`: written atomically at most every five minutes when it changed, at least hourly when it did not, and on graceful shutdown; restored when the collection is built (alerts that expired meanwhile are dropped). Without it, every restart starts the alert set empty and the collection reports `degraded` ("warming up after cold start: N alerts received") for `[cap.wis2] warmup` (default `PT24H`). A snapshot older than `warmup` (the server was down that long) keeps its alerts but restarts the warm-up ("warming up after a long outage"). A WIS2-fed BUFR collection likewise keeps its report store in `<state_dir>/<collection id>.bufr.state` (gzip-compressed JSON, about 8 MB for a global SYNOP store of 270k reports), on the same schedule; restore drops reports older than `retention`. The shutdown flush encodes the whole store, about 0.25 s per 270k reports: a 7-day `retention` over the default `max_stations` of 50 000 hourly stations is about 8.4M reports, roughly 8 s and 235 MB. Docker kills a container 10 s after asking it to stop, and the server drains its open requests before it flushes, so give a large store a longer stop timeout (`stop_grace_period` in Compose, `docker stop -t <seconds>`). The collections flush side by side, so the largest store sets the time; each flush logs its duration and size at INFO (`state snapshot flushed in …`). A flush cut short keeps the previous snapshot, losing at most the last five minutes of reports. Without `state_dir`, a restart empties the store and the collection reports "warming up after cold start: N reports received" for `[bufr.wis2] warmup`, which defaults to the shorter of the collection's `retention` and `PT24H` (with a longer retention, the older part of the window is still filling when the warm-up ends; set `warmup` to the retention to wait for a full window). A reload that rebuilds either kind of collection does not go through the snapshot: the new engine takes over the replaced one's set in memory. A `data_path` BUFR source re-reads its files and needs no snapshot. Resolved relative to the config file's directory; created at boot. The Docker image provides `/var/lib/meteocore` owned by its non-root user, so a named volume mounted there is writable. A failed write is a rate-limited warning, never a load error; a corrupt snapshot is a cold start. Fixed at boot: restart to change. |
+| `state_dir` | no | — | Writable directory for engine state snapshots. A WIS2-fed CAP collection keeps its alert set (alerts, zone polygons, withdrawals) in `<state_dir>/<collection id>.cap.state`: written atomically at most every five minutes when it changed, at least hourly when it did not, and on graceful shutdown; restored when the collection is built (alerts that expired meanwhile are dropped). Without it, every restart starts the alert set empty and the collection reports `degraded` ("warming up after cold start: N alerts received") for `[cap.wis2] warmup` (default `PT24H`). A snapshot older than `warmup` (the server was down that long) keeps its alerts but restarts the warm-up ("warming up after a long outage"). A WIS2-fed BUFR collection likewise keeps its report store in `<state_dir>/<collection id>.bufr.state` (gzip-compressed JSON, about 8 MB for a global SYNOP store of 270k reports), on the same schedule; restore drops reports older than `retention`. The shutdown flush encodes the whole store, about 0.25 s per 270k reports: a 7-day `retention` over the default `max_stations` of 50 000 hourly stations is about 8.4M reports, roughly 8 s and 235 MB. Docker kills a container 10 s after asking it to stop, and the server drains its open requests before it flushes, so give a large store a longer stop timeout (`stop_grace_period` in Compose, `docker stop -t <seconds>`). The collections flush side by side, so the largest store sets the time; each flush logs its duration and size at INFO (`state snapshot flushed in …`). A flush cut short keeps the previous snapshot, losing at most the last five minutes of reports. Without `state_dir`, a restart empties the store and the collection reports "warming up after cold start: N reports received" for `[bufr.wis2] warmup`, which defaults to the shorter of the collection's `retention` and `PT24H` (with a longer retention, the older part of the window is still filling when the warm-up ends; set `warmup` to the retention to wait for a full window). A reload that rebuilds either kind of collection does not go through the snapshot: the new engine takes over the replaced one's set in memory. A `data_path` BUFR source re-reads its files and needs no snapshot. A GRIB collection keeps its catalog in `<state_dir>/<collection id>.grib.state` (gzip-compressed JSON, about 1.2 MB for three runs of 290 ECMWF IFS index files): each index file's listed size and last-modified time and its parsed entries, written at most every five minutes when the catalog changed and at least hourly when it did not, by the poll, and on graceful shutdown with the other snapshots, in about 40 ms for three IFS runs. After a restart, or a reload that rebuilds the collection, its first scan lists the run prefixes as before and fetches only the index files it lists new or with another size or last-modified time, so a store refusing GETs at boot no longer leaves the collection without runs; a snapshot that is missing, corrupt, of another format version or written under another store, index format or `parameters` list is logged at INFO and the scan fetches every index file. Resolved relative to the config file's directory; created at boot. The Docker image provides `/var/lib/meteocore` owned by its non-root user, so a named volume mounted there is writable. A failed write is a rate-limited warning, never a load error; a corrupt snapshot is a cold start. Fixed at boot: restart to change. |
+| `startup_concurrency` | no | 4 | How many collections the startup load builds at once. The server serves from boot and publishes each collection once it is built, a derived collection after its sources; a source stuck for minutes holds one of these slots. More at once load a large config sooner but multiply the boot's requests to one object store and its memory peak. Must be 1–64. Read at boot. |
+| `startup_readiness_grace_secs` | no | 300 | How long `GET /health?loaded`, the readiness check, waits for the startup load: 503 while collections load, then 200 once every one is built or this long after the load started with some collection ready or degraded, so one slow source cannot keep the server out of service, and a server that has built nothing is never ready. 0 waits for every collection. Read at boot. |
 | `render_concurrency` | no | 2× CPUs, min 8 | Render CPU slots shared by WMS, Maps, Tiles and 3D Tiles; `MC_RENDER_QUEUE_CAPACITY` defaults to 3× this. Lower it for CPU-bound deployments, raise it when renders mostly wait on remote reads. Must be 1–512. Fixed at boot: a reload cannot resize the slots and logs a warning instead; restart to change. The effective value is logged at startup and exported as `render_semaphore_total`. |
 
 ### Memory (`[memory]`)
@@ -606,6 +671,7 @@ applies it ([below](#auto-mode)).
 |-------|----------|---------|-------------|
 | `total_mb` | no | detected | The memory this server may use, in MiB. At least 256. Top-level `config.toml` only; a reload re-reads it. |
 | `mode` | no | `report` | `report` shows the plan; `auto` also resizes every cache and budget no setting pins to its planned size, at boot and after every accepted reload. Any other value is a load error. A reload re-reads it. |
+| `elastic` | no | `report` | In `auto` mode only, what [elastic memory](#auto-mode) does with memory between caches at each re-plan tick: `off` weighs nothing; `report` proposes moves and resizes nothing; `apply` makes them, kept in memory only, so a restart starts every cache at its plan. Outside `auto` nothing moves. Any other value is a load error. A reload re-reads it; leaving `apply` ends every move. |
 | `[memory.caches]` | no | — | The sizes of the process-wide caches and budgets, one key each: a number of MiB pins one, `{ min, max }` bounds the plan's size. See [below](#cache-and-budget-sizes-memorycaches). A reload re-reads it and resizes in place. |
 
 Each cache's and budget's size comes from the first of:
@@ -819,7 +885,9 @@ reload does: a step a reload holds the reload lock through is skipped.
 - **Pressure valve**, with `[memory] total_mb` or a cgroup limit only, not
   on a total taken from a shared host's memory. It reads jemalloc's
   resident bytes every 15 seconds (`jemalloc_resident_bytes`):
-  - above the total for a minute, every flexible cache is lowered to 90 %
+  - above the total for a minute, with `[memory] elastic = "apply"`, the
+    caches give back what elastic memory lent them first (below); unless
+    that covers the excess, every other flexible cache is lowered to 90 %
     of what it holds, never below the plan's floor for it (a range's
     `min` included) nor what it takes in place, and keeps the size it
     reached as a ceiling; every arena's dirty pages are purged, and a WARN
@@ -865,6 +933,174 @@ reload does: a step a reload holds the reload lock through is skipped.
   `total_bytes`, `state` over, under or normal, how long), its ceilings
   and its last relief and restore. The dashboard's Memory governor panel
   shows both counters, and a Memory pressure annotation marks each relief.
+- **Elastic memory** (#1314), set by `[memory] elastic`: each re-plan tick
+  also weighs each cache the plan sizes from its last hour, after the tick
+  has set its sizes, and moves memory from the caches where it serves
+  least to those where more would save the most fill time. Only in
+  `mode = "auto"`; in any other mode nothing moves:
+  - `off`: it weighs nothing and proposes nothing;
+  - `report`, the default: it proposes the moves and **applies nothing**:
+    they are logged at INFO (again only when they change), shown and
+    listed;
+  - `apply`: it makes them, each logged at INFO with its reason, and books
+    each in a ledger of loans.
+
+  Its rules:
+  - a borrower's value is what a MiB more saves, on average, at the best
+    of the ring's depths (1.5, 2 or 3 × its size: the ghost hits within it
+    times its miss cost, over its MiB), so a cache past an LRU cliff, whose
+    misses come back only at 2 ×, counts. It borrows with at least 10
+    ghost hits in its window at that depth, fills timed in the window (one
+    with ghost hits and no fill is failing its refills, or not timing
+    them), and room under its ceiling, the most its plan rule gives it: 8 ×
+    its size today for a traffic-driven cache, `WORKING_SET_MAX` (2 GiB) or
+    its size today if larger for a working set, its demand + 15 % for a
+    demand cache, never past a range's `max`;
+  - a lender's value is the higher of that and what a MiB of it serves:
+    its hits times its miss cost over its capacity, from its mean fill
+    since it was built when the window timed none. A cache nobody reads
+    serves nothing and lends first; one that holds its working set serves
+    plenty, and keeps it. It lends down to its floor: the plan's floor for
+    it, its range's `min`, what it shrinks to in place and its keep floor
+    (below);
+  - **a cache its engines fill ahead of its reads neither lends nor
+    decays**: a demand cache (satellite scans, station grids), one with a
+    floor or a demand filled ahead (the PVOL pixels), and one marked
+    filled ahead of reads (`prewarmed` in `/admin/cache-plan`): the COG
+    tiles, a GRIB message cache with the pre-warm or a map's read-ahead
+    (`read_ahead`, on by default), and the NetCDF chunk cache once a
+    collection sets `prewarm_variables`. Its keep floor covers a first
+    view, not what its engines fill (a GRIB source's pre-warm is a share
+    of its message cache's capacity, so a decay would cut the next run's):
+    only a tier-2 reclaim takes from it, above that floor;
+  - a cache filled ahead of reads that tier 2 took from (below), read
+    again, first takes that back from its borrower, 5 % of its grant a
+    tick, the restore's pace, with no ghost hits needed (a pre-warmed
+    cache rarely misses), the borrower shedding as much;
+  - a cache read again (no longer idle) then takes back what it lent the
+    pool, its decays and its share of a valve take-back, at the same pace
+    and never more than it is owed in all, while the process holds under
+    90 % of its total; both stop while a valve take-back holds borrowing
+    off;
+  - then a cache below its grant, its fair share, that passes the
+    borrowing gate takes back what it lent, never more: a cache below its
+    grant with nothing lent waits for the tick to grow it. It takes it
+    from what a borrower holds, the lowest-valued
+    borrower first, at an even ratio: while its value is at least what the
+    borrower's bytes serve, up to its grant. With no borrower left to take
+    from, it takes the pool's free headroom while caches may borrow, and
+    only then, at the same ratio, from an idle cache its engines fill ahead
+    of reads (pre-warmed COG tiles, GRIB messages, PVOL pixels, satellite
+    scans), what that cache holds above its floor: tier 2. Each cache makes
+    one move a tick, a return or recall included;
+  - then borrowers borrow, the most valuable first: from the pool's free
+    headroom (the pool less the plan's expected use), which is worth
+    nothing where it is, and otherwise from a cache, only where the
+    borrower's value is at least twice the lender's, so values between
+    half and twice each other move nothing either way. No borrowing while
+    the process holds 90 % of its total or more;
+  - under `apply`, an idle cache (under 60 lookups an hour) that moved
+    nothing gives the pool what it does not hold: down to what it holds
+    plus 10 %, or its floor if higher, by at most half a step and 5 % of
+    its capacity a tick, slower than a busy cache grows. What it borrowed
+    goes first, its lenders' share becoming their loans to the pool, which
+    they take back once read again;
+  - no cache lends, decays or is taken from below its **keep floor**, the
+    least a first view of a quiet collection needs, the largest of:
+    - 64 MiB for the meta-tile, rendered-image and vector-tile caches;
+    - its demand for a demand cache (satellite scans, station grids), and
+      a floor its engines publish as its demand (the PVOL pixels: two
+      pre-warms);
+    - what its engines publish, where their facts change, weighed as the
+      cache weighs its entries: a remote GeoTIFF collection, the tiles
+      its pre-warm holds of the newest frame, sized from the tile cache's
+      configured size, at most 32 MiB; a GRIB source, the message of its
+      default parameter at the default time of the newest run (its
+      point-index cache keeps its size, so it needs no floor); a
+      remote NetCDF collection, its first variable's field at the default
+      time of the newest run, as stored uncompressed, at least its
+      compressed chunks or an OPeNDAP reply of it; a Zarr store, its first
+      variable's chunks at that time, at their decoded size, in its object
+      or Icechunk payload cache. The NetCDF and Zarr floors are an upper
+      bound on purpose: compressed sizes are not known before a read. No
+      decoded grids; the QueryData caches and the stores keep none;
+    - after a day without a lookup, the smaller floor the engines publish
+      for it: one coarse overview of imagery (the newest frame's coarsest
+      level), none for a forecast's field;
+  - a move is max(64 MiB, 1 % of the pool), at most a tenth of either
+    cache, at most four reclaims and borrows a tick, each cache in one,
+    and never lifts the plan's expected use past its pool: lending
+    capacity a working-set cache does not use to one that fills all it
+    gets would put the process over its total, and the pressure valve
+    would take it back. The headroom counts each cache at the larger of
+    its capacity and its grant plus its offset, so a cache the tick left
+    above its target is counted where it is;
+  - a cache without a ghost ring, or that never timed a fill, neither
+    borrows nor lends; nor a pinned one, nor one no collection reaches;
+  - nothing while the pressure valve holds: over the total, or a ceiling
+    of its still in force.
+
+  The ledger holds each move as a loan from its lender, a cache or the
+  pool, to its borrower. A cache's offset, what it borrowed less what it
+  lent, is what the re-plan tick and a reload's plan add to its grant,
+  within its floor and ceiling, so the tick holds a moved cache where it
+  moved instead of pulling it back. A reload that pins, re-bounds or
+  resizes a cache ends its loans, and so does one that rebuilds or removes
+  its collection: its counterparts shed exactly those bytes, so what
+  caches borrowed always equals what caches and the pool lent. Each tick,
+  and each reload's plan before it applies its grants, holds every offset
+  within its cache's floor, its keep floor included as far as its grant
+  reaches, and its ceiling, and the loans' expected use within the pool,
+  the lowest-valued counterparts giving way first: a cache whose keep
+  floor grows past what it has left gets back what it lent. A cache with
+  loans is held to its grant plus its offset exactly, past the tick's
+  10 % and 64 MiB dead band, so what a shed takes off reaches it. A move
+  whose lender cannot grow back what the borrower did not take books that
+  part as the lender's loan to the pool. The ledger is in memory only: a
+  restart starts every cache at its plan.
+
+  Under pressure, the valve first takes back what caches borrowed, only
+  as much as the excess: each borrower, the lowest-valued first, shrinks
+  by the part of the excess still uncovered, in whole MiB, plus whatever
+  capacity it holds nothing in, at most what it borrowed and never below
+  its keep floor, and gives that
+  back, the part it borrowed from the pool first, its lenders' share
+  becoming their loans to the pool, so they stay where they are. A
+  borrower whose shrink in place is refused gives back nothing, keeps its
+  loans and is named. Only when the take-back does not cover the excess
+  does the valve lower the other caches to 90 % of what they hold, ending
+  their loans: that relief keeps the plan's own floors, not the keep
+  floors, the one deliberate exception to them, since the process's safety
+  comes first. After a take-back no cache borrows until the process has
+  been under 90 % of its total for the restore's 10 minutes; the restore
+  climbs to each lowered cache's planned size, and elastic memory borrows
+  above it again only by its steps, once every ceiling is lifted.
+
+  Leaving `apply` on a reload ends every loan, and the reload's plan gives
+  each cache its grant; a later `apply` starts from an empty ledger.
+
+  `cache_elastic_proposed_bytes{cache,role}` shows what the last tick's
+  moves took or would take from (`lend`, `repay`, `prewarmed` for tier 2,
+  `decay`) or give to (`borrow`, `reclaim`, `return`) each cache;
+  `cache_elastic_offset_bytes{cache,role}` what each cache's loans add up
+  to, `borrowed` and `lent`; `cache_keep_bytes{cache,collection}` each
+  cache's keep floor; and
+  `cache_elastic_moves_total{cache,role,mode}` counts the moves: in `mode`
+  `report` a move that recurs tick after tick once, `applied` each time,
+  and the valve's `give_back`. Per-collection caches share their `cache`
+  label: `/admin/cache-plan` has the setting as `governor.elastic_mode`
+  and the last tick as `governor.elastic`, with each collection's: its
+  `moves` (kind, `reclaim_prewarmed` for tier 2, `recall` for a tier-2
+  lender taking it back, borrower, lender, bytes,
+  the borrower's value and its depth, the lender's value), every cache it
+  weighed (capacity, grant, offset, floor, keep floor, ceiling, used,
+  idle, filled ahead, ghost hits, depth, both values, whether it borrows
+  and lends, what it lent the pool), the headroom of the pool, whether it
+  may borrow and return, and the `ledger`'s `loans` and `offsets`. Every
+  cache there also has its `keep_bytes`, the keep its engines publish
+  (`keep`: `bytes`, `quiet_bytes`, `rule` and each collection's part with
+  its inputs), and `quiet_secs`, how long it has gone without a lookup.
+  The dashboard's Elastic memory panels show them.
 
 A key set to exactly its default (`metatile = 1024`, `[grib]
 grid_cache_mb = 256`) pins it like any other value. An `MC_…` variable
@@ -972,7 +1208,7 @@ render_budget = 4096
 | `edr_response` | `512` | `MC_EDR_RESPONSE_MEMORY_MB` | Process-wide admission budget for EDR response bodies: CoverageJSON, GeoJSON, CSV, HTML and `/locations`. Each buffer is reserved before it is allocated and stays charged until the client has read the body or disconnected. A body that does not fit is 503 + Retry-After at once. Size it for the largest bodies in flight: an area answer fills the 1 M-value budget at native resolution even at one timestep, about 9 MB of CoverageJSON and two to three times that as HTML, so the default holds about 57 such bodies still being delivered, to slow clients say, against about 860 when areas were capped at 256 × 256 cells; while they last every other EDR body is a 503. Raise it where clients fetch whole-domain areas. Replaces `MC_EDR_LOCATIONS_MEMORY_MB`, which is ignored with a warning. |
 | `geotiff_decode` | `1024` | `MC_GEOTIFF_DECODE_MEMORY_MB` | Admission budget for transient GeoTIFF tile decoding, shared by every GeoTIFF collection: charged per source tile fetched or decoded. Past it a request is a 503 in every API. |
 | `netcdf_read` | `1024` | `MC_NETCDF_READ_MEMORY_MB` | Process-wide admission budget for NetCDF field reads in progress: a cold field read reserves three times its decoded chunk plus three times its compressed chunk (~24 MB for MEPS); cache hits and readers waiting for another's read reserve nothing. A read that does not fit fails at once with 503. |
-| `pvol_read` | `1024` | `MC_PVOL_READ_MEMORY_MB` | Process-wide admission budget for the polar-volume reads of EDR queries and WMS GetFeatureInfo. Before a volume's file is read, the query reserves the bytes it fetches (its moments' byte ranges, else the whole file) until they are decoded, and the moments it decodes, at four bytes a sample, until it moves on to the next volume; moments already in the pixel cache cost nothing. A query reading volumes ahead reserves each one's file and moments when its download starts, holds at most four, and reads no further ahead than the budget has room for. A profile of every quantity of a 41 MB FMI volume reserves about 196 MB. A volume that does not fit is a 503 at once. Map, 3D Tiles and storm-cell reads are not counted. |
+| `pvol_read` | `1024` | `MC_PVOL_READ_MEMORY_MB` | Process-wide admission budget for the polar-volume reads of EDR queries and WMS GetFeatureInfo. Before a volume's file is read, the query reserves the bytes it fetches (its moments' byte ranges, else the whole file) until they are decoded, and the moments it decodes, at four bytes a sample, until it moves on to the next volume; moments already in the pixel cache cost nothing. A query reading volumes ahead reserves each one's file and moments when its download starts, holds at most four, and reads no further ahead than the budget has room for. A profile of every quantity of a 41 MB FMI volume reserves about 196 MB. A volume that does not fit is a 503 at once. It also counts the ODIM composite reads an EDR query runs beside its first: each reserves its file and about 1.25 × its decoded grid until the composite is cached, in the half of the budget a PVOL walk does not need, and one that finds no room waits for the query's first read to end instead of failing. Map, 3D Tiles and storm-cell reads are not counted. |
 | `render_budget` | `1024` | `MC_RENDER_MEMORY_MB` | Process-wide transient raster render admission budget, shared by WMS/Maps/Tiles and retained across reloads. Estimate: 32 bytes/output pixel. Temporary exhaustion waits in the bounded render queue within the same deadline; requests larger than the budget, full queues, and expired waits return 503 + Retry-After; 0 rejects uncached renders. Source decoding and resident caches are separate budgets. See [Sizing render memory](#sizing-render-memory-on-larger-hosts). |
 | `station_grid_compute` | `512` | `MC_STATION_GRID_MEMORY_MB` | Admission budget for station-grid analyses being computed: each reserves its grid plus 4 MiB before it is queued. A request that does not fit is a 503 at once; the background pre-compute takes only what leaves half the budget to requests. A collection whose one analysis needs more than half fails at load. |
 | `zarr_read` | `1024` | `MC_ZARR_READ_MEMORY_MB` | Process-wide Zarr/Icechunk source-read admission budget, additional to output and cache budgets. Reserves source windows and conversion buffers before reads; Icechunk batches additionally reserve cold workspace with encoded/codec headroom, or pinned decoded-cache buffers. Source reservations last through sampling, chunk reservations through copying. Encoded allowances last through retrieval. Oversized or competing reads fail immediately with 503; `0` rejects on-grid data reads. |
@@ -1261,7 +1497,7 @@ The engine polls for new files at a configurable interval (`poll_interval_secs`,
 - **Remote files:** Uses COG byte-range reads to fetch only the first 512 KB, which hold a COG's IFD header, for metadata. Falls back to a full download only when those bytes do not parse as a COG. When the range read itself fails, for example on a storage timeout, the file is skipped for that poll cycle and its header is read again on the next one.
 - **Remote files that change after the scan:** a tile range the store refuses for good is not retried. A 404, a 416, or a response showing the object is now shorter than the range means the object is gone: that request draws the tile as nodata (nulls in EDR), and the timestep leaves the catalog at once, so later requests resolve to a timestep that exists. While the listing still names the same object, by key or STAC asset URL and size, it stays out; a new object at that timestep is catalogued again. A 401 or 403 is about the server's credentials, not the data: it answers 503 without retries, so no cache keeps a gap. The timestep stays, and a WARN is logged at most once a minute per collection. Other failed tile reads are retried twice, then answer 503.
 - **Metadata caching:** Files with unchanged size reuse their cached metadata across poll cycles.
-- **Failure handling:** If a poll cycle fails, the old catalog is preserved. Zero-file results when the old catalog had files are treated as transient failures.
+- **Failure handling:** If a poll cycle fails, or finds no file where the old catalog had some, the old catalog is preserved. A poll whose LIST or header reads failed backs the next one off, doubling the wait each time up to 16× `poll_interval_secs`. A listing that finds no file is no failure: the next poll comes at the interval, so files a late source publishes are picked up at once.
 - **Duplicate timestamps:** Lexicographically last filename wins.
 
 #### STAC Catalog Integration
@@ -1271,14 +1507,15 @@ The engine can discover GeoTIFF files via a STAC API instead of directory listin
 **How it works:**
 1. On startup, fetches collection extent from the STAC collection endpoint (bbox + temporal interval)
 2. Right after, in the background, the first poll lists the last hour of items and loads the newest ones' headers; nothing waits on it
-3. When a query arrives for a window the catalog does not hold, fetches STAC items for that datetime range on-demand
+3. When a query arrives for a window the catalog does not hold, fetches STAC items for that datetime range on-demand. A listing longer than the request's deadline is continued by the next query over the same window, and a window older than everything a full `max_files` catalog keeps is not listed
 4. Creates lightweight stubs from STAC metadata (datetime, bbox, asset URL)
 5. GeoTIFF headers the poll did not load are loaded lazily via COG byte-range reads when pixel data is first needed
 6. Loaded metadata is cached — subsequent queries skip all HTTP
 7. Later polls only fetch newly published items (incremental)
 
 **Security:**
-- `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix.
+- `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix, and each prefix's path must end in `/`, so that `https://host/data` cannot also admit `https://host/data-staging/`; an entry without the `/` is a load error.
+- A plain `http://` `stac_url` or allowlist entry loads with a WARN naming it.
 - HTTP redirects disabled (prevents redirect-based SSRF).
 - Pagination `next` links must be same-origin as the items URL.
 - Only `http://` and `https://` asset URLs are accepted.
@@ -1343,7 +1580,7 @@ The engine caches **compressed** tile bytes of remote sources (not decoded pixel
 | `scan_days` | no | auto | Number of days to scan for date-based prefixes |
 | `stac_url` | no | — | STAC API items endpoint URL |
 | `stac_asset_key` | no | `"data"` | Which STAC asset key to use |
-| `stac_asset_allowlist` | no | — | Required SSRF protection when `stac_url` is set |
+| `stac_asset_allowlist` | no | — | Required SSRF protection when `stac_url` is set; each entry's path ends in `/` |
 
 \* Either `filename_template` **or** both `filename_pattern` + `timestamp_format` must be set (not required in STAC mode).
 
@@ -1370,7 +1607,7 @@ GRIB2 files from NWP models. The engine discovers data via index sidecar files, 
 - **Data source:** S3/HTTP remote (default) or a local directory (`data_path`).
 
 **Data access pattern:**
-1. Poll S3 prefix (or local directory) for index files (lightweight, ~35 KB each); download new sidecars in batches of up to eight concurrent reads
+1. Poll S3 prefix (or local directory) for index files (lightweight, ~35 KB each); download new sidecars in batches of up to eight concurrent reads, the newest run's first and each run's in step order, within the bucket's request limit, which starts at 16 and is cut by its `503 SlowDown`s. Once a read of a batch fails while the bucket backs off, the poll reads no more indexes: the collection keeps what it has and the next poll reads the rest (#1530)
 2. Parse index → build catalog: `(reference_time, step) → (file_url, message_offsets)`
 3. On query: byte-range read for the specific GRIB message (~500 KB per surface field)
 4. Decode message → regular lat/lon grid → serve via EdrEngine/MapEngine
@@ -1522,7 +1759,12 @@ fetches only parts of them). A source nobody queried makes no such request. Area
 radius, cube and trajectory queries and map tiles do not count as reads;
 WMS GetFeatureInfo, answered by a position query, does.
 What was read lives in memory: after a restart nothing is pre-warmed until
-clients read again. `grib_prewarm_gets_total` and `grib_prewarm_bytes_total`
+clients read again. While the source backs off, an S3 bucket after a
+`503 SlowDown` or an HTTP host after a 429, a poll fetches nothing and one
+under way stops before its next GET; what is left is fetched by the first
+poll after the back-off has cleared, while the run is the newest (#1530).
+The map read-ahead below makes no GET then either.
+`grib_prewarm_gets_total` and `grib_prewarm_bytes_total`
 count its storage reads per source, `grib_prewarm_hits_total` the pre-warmed
 messages a request then read. `prewarm = false` turns it off.
 
@@ -1583,14 +1825,16 @@ Adding a new provider only requires new center-overlay entries if it uses local 
 
 #### GRIB Config Fields
 
-Either `data_path` **or** `endpoint`+`bucket` must be set (mutually exclusive).
+Exactly one of `data_path`, `endpoint`+`bucket` and `[grib.azure]` must be set.
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `data_path` | * | — | Local directory of `.grib2` + index files, or an `s3://`/`http(s)://` fixed-prefix URL. Mutually exclusive with `endpoint`+`bucket`. |
+| `data_path` | * | — | Local directory of `.grib2` + index files, or an `s3://`/`http(s)://` fixed-prefix URL. |
 | `endpoint` | * | — | S3-compatible endpoint URL. |
 | `bucket` | * | — | S3 bucket name. |
-| `prefix_pattern` | * | — | Object prefix with optional strftime date templates (e.g. `"%Y%m%d/{run}z/ifs/0p25/oper/"`); the run hour goes in `{run}`, not `%H`, and each of `run_hours` is substituted there as two digits. Today's and yesterday's runs are listed, newest first. Unknown specifiers, and `{` or `}` other than `{run}`, are rejected at load. Required for S3; optional literal sub-prefix for `data_path`. |
+| `[grib.azure]` | * | — | Azure Blob container read with a SAS token its `token_url` issues: `account`, `container`, `token_url` and optionally `endpoint`. See the [engine-grib README](crates/engine-grib/README.md#configuration). |
+| `[grib.fallback]` | no | — | Second remote source of the same files, `endpoint`+`bucket` or `[grib.fallback.azure]`, read while the first throttles or cannot be reached. |
+| `prefix_pattern` | * | — | Object prefix with optional strftime date templates (e.g. `"%Y%m%d/{run}z/ifs/0p25/oper/"`); the run hour goes in `{run}`, not `%H`, and each of `run_hours` is substituted there as two digits. Today's and yesterday's runs are listed, newest first. Unknown specifiers, and `{` or `}` other than `{run}`, are rejected at load. Required for S3 and Azure; optional literal sub-prefix for `data_path`. |
 | `index_format` | no | `"ecmwf-json"` | Index format: `"ecmwf-json"` (JSON-lines, ECMWF open data) or `"wgrib2"` (colon-separated text, NOAA GFS). |
 | `index_suffix` | no | `".index"` | Suffix for index sidecar files |
 | `data_suffix` | no | `".grib2"` | Suffix for GRIB data files |
@@ -1677,7 +1921,7 @@ A single `odim-volume` source scans a directory / S3 prefix of `.h5` **polar vol
 - **Per-quantity WMS colormaps** via `[[wms.parameters]]` (with the bare quantity as `name`) on the source config — every per-site collection inherits them, so reflectivity, velocity, and dual-pol moments each get a fitting palette instead of one stretched over all of them.
 - **Vertical dimension = elevation angle.** EDR `z` (and WMS `ELEVATION`) selects the sweep.
 - **EDR** supports `position`, `locations` (the radar site), `area`, and **`trajectory`** — vertical cross-sections (RHI-like `Section` coverages, with `z` = height above the antenna via the 4/3-Earth beam model). `MapEngine` renders each quantity to WMS / Maps / Tiles.
-- New radar sites that appear in the source surface as new collections on the next `POST /admin/collections/reload`.
+- A radar site that appears in the source after the load, local or remote, becomes a new collection within about 30 s of the poll that finds it, with no reload, also when the source held no sites at load. A site whose volumes leave the source keeps its collection until the next `POST /admin/collections/reload`, and `/health` lists it `degraded` ("site no longer present in the latest scan"), as a reload lists a site it drops. Until its volumes return it has no data: WMS lists it as one layer with the default style and no quantity layers or time dimension, and its maps are empty. WMS GetMap of the site or of any of its quantity layers, Maps maps and Tiles map tiles answer with the empty image of a view without data (`x-cache: EMPTY`; transparent in Maps and Tiles, and in WMS with `TRANSPARENT=TRUE`), at a time or without one, with `Cache-Control: public, max-age=60, must-revalidate`, never `immutable`. Nothing caches that image under a time, so a volume that comes back at a time asked for meanwhile, as a backfill does, is drawn. EDR answers 404 for its data. It is `ready` again, with its quantity layers, as soon as a poll finds its volumes.
 
 ```toml
 [[collections]]
@@ -1812,7 +2056,7 @@ Plain-Zarr generations isolate cache entries; they are not transactional snapsho
 | `data_path` | * | — | Local store root directory, or an `s3://` / `http(s)://` URL. Mutually exclusive with `endpoint`+`bucket`. |
 | `endpoint` | * | — | S3-compatible endpoint URL. Required with `bucket`. |
 | `bucket` | * | — | S3 bucket name. Required when `endpoint` is set. |
-| `path` | no | — | Store path within the bucket (S3); optional sub-path for a local `data_path`. |
+| `path` | no | — | Store path within the bucket (S3); optional sub-path for a local `data_path`. Relative on every platform: no leading `/` or `\`, no drive such as `C:`, no `..`. |
 | `zarr_version` | no | auto | Metadata version `2` or `3` (advisory — `zarrs` auto-detects). |
 | `parameters` | no | all | Only expose these variables as parameters. |
 | `poll_interval_secs` | no | `300` | Store re-read cadence in seconds. |
@@ -2572,7 +2816,7 @@ missing_values = [-32766]           # optional, ≤ 16 sentinels stored instead 
 | `bbox` | `west,south,east,north` or 6-value 3D | Bounding box filter. Supports antimeridian-crossing. |
 | `limit` | integer | Page size. Default 100, max 1000. |
 | `offset` | integer | Pagination offset. Default 0. |
-| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`). |
+| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`, or `/end`, `start/`). |
 
 ### Response Details
 
@@ -2717,6 +2961,14 @@ colour. That is usually a unit mismatch, such as the °C `temperature`
 palette given a kelvin range. Legends show the rescaled values; the
 palette's title keeps its original unit. The same rule applies to inline
 `color_stops`.
+
+**Reversed palettes** (#872): `min` above `max` draws the palette reversed
+over the range, as a composite channel's `min > max` inverts it. Viridis with
+`min = 100`, `max = 0` puts yellow at 0 and purple at 100, and `temperature`
+with `min = 40`, `max = 0` gives 0 °C the colour of 40 °C. The range is fitted
+by the rule above as if given low to high, then reversed. A `.pal` display
+threshold moves with its colour to the top of the range: values above it
+vanish. Legends list the range low to high with the reversed colours.
 
 **Per-parameter default styles** (#320) — parameters of multi-parameter
 collections (GRIB, QueryData, Zarr, NetCDF, radar volumes) with no explicit style,
@@ -3008,7 +3260,7 @@ map CRS. The collection page shows the resolution, for example "2.5 km ×
 | `bbox-crs` | no | CRS84 | Any CRS the collection lists in `crs`, as a URI, its `https` form, a safe CURIE (`[EPSG:3857]`) or a short code (`CRS:84`, `EPSG:4326`, `EPSG:3857`, `EPSG:3067`, `EPSG:3035`). Ignored without `bbox`. |
 | `subset` | no | — | Repeatable or comma-separated `axis(low:high)` / `axis(value)`. Spatial: `Lon`/`Lat` (also `Long`, `Longitude`, `Latitude`) in a geographic `subset-crs`, `E`/`N` (also `X`, `Easting`, `Y`, `Northing`) in a projected one, each an interval; an axis left out, or `*`, keeps the extent's edge; a `Lon` low above its high crosses the antimeridian; an interval entirely outside its axis is a 404. Time: `time` (also `t`) with double-quoted RFC 3339 values, partial dates or `*`, selecting as `datetime` does; an instant outside the time axis is a 404. Any other axis is a 400. |
 | `subset-crs` | no | CRS84 | The CRS of a spatial `subset`, in the forms `bbox-crs` takes. Ignored without one. |
-| `center` | no | — | Two coordinates in the `center-crs` axis order. `width` and `height` then set the size, and the extent follows at the collection's native resolution or `scale-denominator`. Not with `bbox` or a spatial `subset` (400). |
+| `center` | no | — | Two coordinates in the `center-crs` axis order. `width` and `height` then set the size, and the extent follows at the collection's native resolution (outside the storage CRS, the native cell's size at the centre) or `scale-denominator`. Not with `bbox` or a spatial `subset` (400). |
 | `center-crs` | no | CRS84 | The CRS of `center`, in the forms `bbox-crs` takes. Ignored without `center`. |
 | `width` | no | see description | Image width: a positive integer up to 8000. Over an area (`bbox`, a spatial `subset` or the default extent), an omitted side keeps square pixels and with both omitted the longer side is 1024. With `center`, or `scale-denominator` and no area, it sizes the map around the point: omitted, it is `height`'s value, else 1024. |
 | `height` | no | see description | Image height, as `width`. |
@@ -3195,11 +3447,11 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/admin/cach
 - `source` says where the size came from: `default`, `env:MC_…`, `config:[memory.caches] …` or `config:[server] …`, `collection:[grib] grid_cache_mb` and the like, `bounds:<key>` for a key's `{ min, max }`, with the range in `floor_bytes` and `ceiling_bytes` (null otherwise), `derived:[grib] message_cache_mb`, computed from that key, `constant`, fixed in code, or `plan:auto`, the size the [memory plan](#memory-memory) gave it in `[memory] mode = "auto"`. `configured_bytes` is the size its settings give it: its default, unless a key or variable sets it; `capacity_bytes` differs from it only while the plan's size is applied, or where a shrink stopped short. The MVT cache (128 MiB) and the solid-image memo (32 MiB) are constants, and so is the empty tile cache of a local GeoTIFF collection, which reads its files through the page cache. A GRIB point-index cache with no `point_index_cache_mb` takes 25 % of `message_cache_mb` and reads as `derived:` when that is a size set and the share is above its 16 MiB default; with a range there, it is left to the plan like the message cache, and reads as `default`. A key set reads as its key, even at its default value.
 - `totals` counts the caches and the budgets, with their capacity and use. Capacity is not memory: a cache allocates as it fills, and a budget is reserved only while work runs.
 - `memory` repeats the process and allocator gauges of `/metrics` (`process_resident_memory_bytes`, `jemalloc_*_bytes`), `null` where they cannot be read: RSS and swap off Linux.
-- A cache's `churn` counts, since it was built, the bytes it admitted for keys not resident (`inserted_bytes`), the inserts it refused because the entry outweighs its shard's hot target (`refused`), the entries it evicted from the cold and hot rings (`evictions`) and their bytes (`evicted_bytes`), the reads that went around it (`bypasses`: a GRIB window larger than the grid cache), and, for a cache that keeps a ghost ring, `ghost_hits`: misses whose key it evicted within 0.5, 1 or 2 times its capacity of evictions, cumulative. `prewarmed` marks a cache filled ahead of its reads (PVOL pixels, GeoTIFF tiles, a GRIB message cache with `prewarm` on).
+- A cache's `churn` counts, since it was built, the bytes it admitted for keys not resident (`inserted_bytes`), the inserts it refused because the entry outweighs its shard's hot target (`refused`), the entries it evicted from the cold and hot rings (`evictions`) and their bytes (`evicted_bytes`), the reads that went around it (`bypasses`: a GRIB window larger than the grid cache), and, for a cache that keeps a ghost ring, `ghost_hits`: misses whose key it evicted within 0.5, 1 or 2 times its capacity of evictions, cumulative. `prewarmed` marks a cache filled ahead of its reads (PVOL pixels, GeoTIFF tiles, a GRIB message cache with `prewarm` on). `fills` and `fill_seconds` count the fills that produced a value and the time they took (#1314): a missed entry computed, read or fetched until inserted. A fill that fails counts nothing, nor does a request that waited for another's fill; the mean is the cache's miss cost.
 - A cache whose engines know what it must hold for their data has its demand: `demand_bytes`, `demand_rule` (how it is computed), `demand_kind` (`floor` for the PVOL pixel cache, whose pre-warm is only part of what it holds, else `demand`), `suggested_bytes` (the demand plus 15 %, or the floor, in whole MiB) and `demand_inputs`, each collection's part with the facts it comes from. The engines compute it from what their polls load, never per request: the satellite scans in each time window, the PVOL pre-warm set (twice it), the station grids computed ahead, 16 fields of a GRIB source's grid and 16 of its messages, 16 fields of a NetCDF grid, 16 inner chunks of an Icechunk store, and every frame of a remote GeoTIFF collection at its mean encoded size. A local GeoTIFF collection and a plain Zarr store demand nothing: their tile and decoded caches stay empty. Caches that hold what requests ask for (meta-tiles, rendered images, decoded chunks) have none: `last_hour` says whether they need more. The fields are `null` where there is no demand. Nothing applies a suggestion.
 - `planned_bytes` is the size the [memory plan](#memory-memory) gives the cache or budget, `planned_reason` why (`pinned`, `unreachable: …`, `demand + 15 %`, `working set`, `share by weight 45`, `size today`, `off: …`, `the floor of its range`, `held: …`, `scaled to the total`, `cut: …`, `fixed`, `floor: …`), and `expected_bytes` what the plan counts it at. The plan is computed at boot and after every accepted reload: an entry entered since has `null`. `plan` holds its `total_bytes` and `total_source`, `cgroup_low_bytes`, the `reserves` (`outside_bytes`, `heap_bytes`, `baseline` `measured` or `estimated`, `render_budget_bytes`, `read_budget_bytes` and the `read_budget` reserved, `slack_bytes`), `pool_bytes`, `expected_bytes`, `demand_bytes`, `floor_bytes`, `pinned_bytes`, `shortfall_bytes` and `cut`, its `mode`, and `changes`, what applying it resized or meant to when it was fitted, each with `id`, `kind`, `collection`, `from_bytes`, `to_bytes`, `target_bytes` and `reason`, `cleared` for a cache no collection can reach whose entries it dropped, and `held` when `to_bytes` is above the target (`warm`, a warm cache giving up a quarter of what it holds at most; `in place`, a shrink that stops in place; `refused`, a resize that stopped short; `gone`, an owner gone first), and `unapplied_bytes`, the capacity above the plan without holds; `null` when no total is known. In `auto` mode `planned_bytes` is the size applied, never below what the cache can take now. In `report` mode it resizes nothing.
 - When a cache is configured below its demand, the server logs one WARN naming the cache, its size and where it came from, the rule, each collection's inputs, what the shortfall costs and the size to set. It warns again only when the size changes or the demand grows 15 % past the one it reported, so a demand that grows a little each poll, or hovers around the size, warns once; after the demand has dropped under 90 % of the size, a new shortfall warns afresh. A disabled cache (`0`) is never short.
-- A cache's `last_hour` says whether it needs memory, from the counters `/metrics` scrapes sample every five minutes (without a scraper, since the previous plan read; `null` until a cache has five minutes of samples): `lookups` and `lookups_per_hour`, `hit_ratio`, `turnover_per_hour` (capacities admitted per hour), `cold_eviction_share` (evicted before a second use), `ghost_hit_share` by depth, `estimated_hit_ratio` of a cache 1.5, 2 or 3 times as large, a `caveat` for a pre-warmed cache, and its `label`:
+- A cache's `last_hour` says whether it needs memory, from the counters `/metrics` scrapes sample every five minutes (without a scraper, since the previous plan read; `null` until a cache has five minutes of samples): `lookups` and `lookups_per_hour`, `hit_ratio`, `turnover_per_hour` (capacities admitted per hour), `cold_eviction_share` (evicted before a second use), `ghost_hit_share` by depth, `estimated_hit_ratio` of a cache 1.5, 2 or 3 times as large, a `caveat` for a pre-warmed cache, its `label`, and what more memory is worth (#1314): `fills`, `miss_cost_ms`, the mean time of those fills, and `value_ms_per_mib_hour` by depth, the fill time a MiB of 0.5, 1 or 2 × the capacity more would have saved an hour on average over that depth (the ghost hits within it, cumulative, × `miss_cost_ms` ÷ the MiB it adds). It is the average from the capacity up to each depth; the value of a step from one depth to the next is the ghost hits between them over the MiB between them. It is what moving memory between caches will rank on: a GRIB message, a remote GET of ~300 ms, is worth far more per MiB than a decoded grid, which rebuilds from it in milliseconds. Like the rest of `last_hour`, it is over the last hour of samples. The log block's line for a cache with fills timed in that window ends with the same figures:
 
   | Label | Meaning |
   |---|---|
@@ -3209,7 +3461,9 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8000/admin/cach
   | `churning` | Turnover above 1 an hour in a cache without a ghost ring, which cannot tell thrashing from a scan. To tell, give that cache a ring: `ByteBoundedCache::with_ghosts` where it is built |
   | `healthy` | Everything else: it can lend memory |
 
-  The ghost ring costs a hash and a lock on every miss, so it is kept only by the meta-tile, rendered-image, GeoTIFF decoded-chunk, PVOL pixel and GRIB grid and message caches. The thresholds are starting points.
+  Every cache the plan sizes keeps a ghost ring (#1314), all but the 32 MiB solid-image memo. A ring costs a hash and a stripe's lock on each miss and eviction, 10–20 ns, against misses that cost milliseconds. It remembers evictions back over twice the capacity, at most 2²⁰ of them per cache, in about 35 to 70 bytes of heap each: 50 MiB at the cap, measured. Only a cache of very small entries reaches it (the NetCDF chunk cache, whose OPeNDAP windows are under 1 KB). That heap is outside the caches' capacities: each cache's `ghost_ring_bytes` and the caches' total are in `/admin/cache-plan`, `cache_ghost_ring_bytes` on `/metrics` sums them, and the plan counts them with the stores in its measured heap. The thresholds are starting points.
+
+  Which fills are timed: every `get_or_insert_with*` fill and every claim (`CacheFillGuard`) by `ds-cache` itself; at the call site, the meta-tile, rendered-image, vector-tile and 3D Tiles content caches, GeoTIFF tile fetches (a coalesced read counts each tile its share), PVOL pixel loads (one read and decode counts each moment it loads its share) and Icechunk payload reads. The rendered-image and 3D Tiles fills run from admission to the insert, so they leave out the queue. Every fill counts at its full cost, a pre-warm's included: the GRIB message cache's pre-warm and map read-ahead count their GET, and the PVOL cell-set warm-up of a window its volume's download, though they claim only after it. A cell set the poll builds from the newest volume it has just read for its own scan counts the decode and segmentation only, as a request miss on resident moments does. A well pre-warmed cache rarely misses, so its miss cost is mostly its pre-warm's. The exceptions, whose fills ahead of reads are not timed: the GeoTIFF COG pre-warm, the PVOL pixel pre-warm and its sibling decodes, and Icechunk ranges fetched ahead. The GRIB point-index cache times only the index build, not the read before it. A fetch that waits for the per-host or per-bucket request limit, or backs off after a 429 or an S3 bucket's 503 SlowDown, counts that wait in its fill.
 
 The server logs the same list at INFO at boot and after every accepted reload: one line per cache and budget, grouped by scope, with its size in MiB and its source (and its configured size while the plan's applies), a cache's demand and suggested size, its planned size and why, the totals and the memory plan's total and reserves, and after a reload the old size of each one that changed. In `auto` mode a second INFO block names each size the plan changed, old → new, and why. A plan that cuts caches, or falls short, adds one WARN block. On `/metrics`, `cache_size_source{cache,collection,source}` is 1 for each entry, `memory_capacity_total_bytes{kind}` sums the capacities of the caches and of the budgets, `cache_demand_bytes{cache,collection}` is each cache's demand and `cache_demand_ratio{cache,collection}` that over its size, `cache_planned_bytes{cache,collection}` each entry's planned size, and `memory_plan_total_bytes`, `memory_plan_pool_bytes`, `memory_plan_shortfall_bytes` and `memory_plan_unapplied_bytes` the plan's total, pool, shortfall and what `auto` could not apply yet. The Grafana dashboard's Memory & admission tab shows them in its Cache plan row: the table's Planned and Demand columns, the Demand by cache panel, Memory plan, Plan against memory, Plan not yet applied, the planned and configured sums against the total and RSS. Its Rendering & caches tab shows each cache's churn and label in the Cache churn row.
 
@@ -3227,11 +3481,12 @@ The Memory & admission tab stacks RSS less the caches into the stores, the heap 
 
 | Status | Meaning |
 |--------|---------|
+| `loading` | Configured, not built yet: the server serves from boot and each collection once it is built, a few at a time, a derived collection after its sources. Every API answers for it as for an unknown collection until then |
 | `ready` | Engine loaded and has data |
-| `degraded` | Engine loaded but no data yet |
+| `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source. Also a collection whose background polling panicked: it serves the data it had, and is `ready` again once polling has run on for two poll intervals and ten minutes |
 | `failed` | Engine failed to load (error message included) |
 
-Returns HTTP 503 only when all collections have failed.
+The overall `status` is `loading` while any collection is, else `healthy`, `degraded` or `unhealthy`. Returns HTTP 200 while collections load, so a container health check passes during a long boot, and 503 only once none is loading and every collection has failed; a server whose every collection failed then exits, unless each is a remote radar source it retries. `GET /health?loaded` is the readiness check: also 503 while collections load, until `[server] startup_readiness_grace_secs` (default 300) after the load started with some collection ready or degraded, and its `loaded` member says why it answers as it does (`settled`, `N still loading`, `N loading, none ready`, `grace elapsed, N still loading`). A load that never ends needs a restart: reloads keep answering 409 meanwhile, and `CollectionsLoading` fires. A reload requested while collections load answers 409; a `collections_dir` change the watcher sees then is applied once they have. Catalog and metadata documents (collection lists, landing pages, WMS GetCapabilities) carry `Cache-Control: no-cache` while collections load, so no cache keeps a partial list.
 
 Entries can also carry the collection's temporal extent and two ages in seconds:
 
@@ -3248,10 +3503,11 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `http_requests_total` | counter | method, path, status, api | Total HTTP requests |
+| `http_requests_total` | counter | method, path, status, api | Total HTTP requests. `method` is a standard method's name, else `OTHER`; `path` is `unmatched` for a request no route serves |
+| `admin_auth_failures_total` | counter | outcome | Admin requests refused for a missing or wrong token. `outcome`: `unauthorized` (401), or `rate_limited` (429, past 60 failures in a minute). Both series exist from boot |
 | `http_request_duration_seconds` | histogram | method, path, api | Request latency histogram |
 | `http_response_bytes_total` | counter | method, path, api | Response body bytes sent |
-| `wms_error_tiles_total` | counter | collection, reason | WMS GetMaps answered with the red error tile and HTTP 200, which no status code counts. `collection` is the bottom layer's; `reason`: `not_found` (the data the request named was gone), `invalid_request` (the engine refused the request, such as a source read over its pixel cap), `storage` (a source read failed), `internal` (any other) |
+| `wms_error_tiles_total` | counter | collection, reason | WMS GetMaps answered with the red error tile and HTTP 200, which no status code counts. `collection` is the bottom layer's; `reason`: `not_found` (the data the request named was gone), `invalid_request` (the engine refused the request, such as a source read over its pixel cap), `storage` (a source read failed), `internal` (any other); the `WmsErrorTiles` alert counts `storage` and `internal` only, `WmsRefusedTiles` the other two |
 
 **Collections & health:**
 
@@ -3261,6 +3517,8 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `collections_healthy` | gauge | — | Collections in ready state |
 | `collections_degraded` | gauge | — | Collections in degraded state |
 | `collections_failed` | gauge | — | Collections in failed state |
+| `collections_loading` | gauge | — | Configured collections the startup load has not built yet; 0 once it settles |
+| `poll_loop_panics_total` | counter | collection | Panics of the collection's background poll loop, 0 from its first poll loop on. Each is logged at ERROR and the loop started again, after 5 seconds, doubling with each panic in a row up to 5 minutes |
 | `collection_data_age_seconds` | gauge | collection, alerting | Seconds since the newest data a collection serves, its `/health` `data_age_secs`; only collections that hold data. A radar site's series, and its two below, carry `alerting="false"`, which the freshness alerts leave out (see [Alerting](#alerting)); no other series has the label |
 | `collection_has_data` | gauge | collection, alerting | 1 while a collection whose engine reports a data age (GeoTIFF, QueryData, BUFR, satellite, NetCDF, nowcast, polar-volume site) holds data, 0 when it holds none: it never loaded any, or all of it aged out of a satellite `time_window`, a BUFR `retention` or a polar-volume source's window. Alert on it next to the data age, which has no series then |
 | `collection_expected_interval_seconds` | gauge | collection, alerting | How often the collection's data arrives, measured on the timeline its data age is: the median spacing of the newest six timesteps (GeoTIFF), runs (QueryData, NetCDF with runs), valid times (NetCDF without runs), distinct report times (BUFR), scans (satellite), generations (nowcast) or volumes (polar-volume site). The collection's `expected_interval` wins. No series below two timesteps without one |
@@ -3344,7 +3602,9 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `*_cache_evicted_bytes_total` | counter | — | Bytes of the entries evicted |
 | `*_cache_inserted_bytes_total` | counter | — | Bytes admitted for keys not resident. Turnover per hour is `3600 × rate / capacity_bytes` |
 | `*_cache_refused_total` | counter | — | Inserts refused: the entry outweighs its shard's hot target |
-| `*_cache_ghost_hits_total` | counter | depth | Misses of a key evicted within `depth` (0.5, 1, 2) × the capacity, cumulative over depths: the hits a cache 1.5, 2 or 3 times as large would have had. Only the meta-tile, rendered, GeoTIFF decoded-chunk, PVOL pixel and GRIB grid and message caches keep the ring |
+| `*_cache_ghost_hits_total` | counter | depth | Misses of a key evicted within `depth` (0.5, 1, 2) × the capacity, cumulative over depths: the hits a cache 1.5, 2 or 3 times as large would have had. Every cache the plan sizes keeps the ring, all but the solid-image memo |
+| `*_cache_fills_total` | counter | — | Fills that produced a value: a missed entry computed, read or fetched until inserted (#1314). Failed fills and requests waiting for another's fill are not counted |
+| `*_cache_fill_seconds_total` | counter | — | The time those fills took. `rate(…_fill_seconds_total) / rate(…_fills_total)` is the cache's miss cost |
 
 **Memory outside caches** (estimates computed when the store changes, except where exact):
 
@@ -3375,7 +3635,10 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `memory_plan_pool_bytes` | gauge | — | What the caches share of the total after the reserves |
 | `memory_plan_shortfall_bytes` | gauge | — | How much more memory the plan needs with its pins kept and every other cache and budget at its floor; 0 when it fits |
 | `cache_plan_changes_total` | counter | cache | Size changes of each cache and admission budget: the memory plan's at boot and on reload in `auto` mode, its re-plan tick's, the pressure valve's, a `[memory.caches]` key's, report mode giving a size back. Each is logged with its reason |
-| `memory_pressure_actions_total` | counter | action | The memory pressure valve's actions: `relieve` (resident above the total for a minute lowered the flexible caches), `purge` (every arena's dirty pages purged), `restore` (a tick raised the lowered caches toward the plan). With `total_mb` or a cgroup limit only |
+| `cache_elastic_moves_total` | counter | cache, role, mode | [Elastic memory](#memory-memory)'s moves (#1314): `role` `borrow`, `lend`, `reclaim`, `repay`, `prewarmed`, `return`, `decay` or the valve's `give_back`; `mode` `report` (proposed, a recurring move once) or `applied` (each). Only in `[memory] mode = "auto"` |
+| `cache_elastic_proposed_bytes` | gauge | cache, role | The bytes the last re-plan tick's elastic moves took or would take from (`lend`, `repay`, `prewarmed`, `decay`) or give to (`borrow`, `reclaim`, `return`) each cache; none with `[memory] elastic = "off"` |
+| `cache_elastic_offset_bytes` | gauge | cache, role | What each cache's loans in elastic memory's ledger add up to, summed over its collections: `borrowed` above its grant, `lent` below it; its offset is the one less the other. None outside `[memory] elastic = "apply"` |
+| `memory_pressure_actions_total` | counter | action | The memory pressure valve's actions: `relieve` (resident above the total for a minute took back what elastic memory lent and, unless that covered it, lowered the flexible caches), `purge` (every arena's dirty pages purged), `restore` (a tick raised the lowered caches toward the plan). With `total_mb` or a cgroup limit only |
 | `memory_plan_unapplied_bytes` | gauge | — | In `[memory] mode = "auto"`, the capacity above the plan that applying it could not take away yet: warm caches giving up a quarter of what they hold per reload, shrinks that stop in place. The plan counts it, its shortfall what does not fit; 0 in `report` mode |
 
 **Render & storage:**
@@ -3420,7 +3683,7 @@ Replace `tile_` with `rendered_` or `grid_` for the other two caches. Drop the o
 
 ### Structured Logging
 
-The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`.
+The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`, and on an error response `error`. `query_type` comes from the matched route, and is `unmatched` for a path no route serves, `mcp` for the MCP endpoint. In the human-readable format, free-text fields such as `request_id`, `error`, `query` and `user_agent` are quoted with their control characters escaped.
 
 `user_agent` and `referer` identify where traffic comes from. Both are client-controlled, so each is cut to 256 bytes on a character boundary, and the referer is logged without its query string and fragment, which can carry tokens of the referring page. A request without the header logs an empty string, as `query` does. The client IP is not logged.
 
@@ -3495,9 +3758,9 @@ The file is a `dashboard.grafana.app/v2` resource, the dynamic-dashboard schema 
 CI keeps the dashboard and the server in step with `python3 scripts/check_grafana_dashboard.py`, which needs only the standard library. It reads every metric family the server registers from the Rust sources and fails when a family is not queried by any panel, or when a panel queries a metric that is not a family. It also fails on structural mistakes: a file that is not a v2 resource with tabs at the top, a panel placed twice or not at all, a reference to a panel that does not exist, overlapping or off-grid panels, collapsed rows, hard-coded datasources or hosts, undefined variables, panels without a title, description or unit, links to panels or tabs that do not exist, a rate or arithmetic over a selector of several metric names, which Prometheus rejects once two of them share their labels. It validates the spec against Grafana's own schema, `scripts/grafana/dashboard_v2_spec.cue`, vendored unchanged from the Grafana 13.1.8 release: required fields, enum values and layout kinds, and fields the schema does not have. Grafana's provisioning does not validate the file and drops unknown fields silently, so without this check such a mistake would only show up as a broken panel in the browser. Each problem is one line naming the dashboard and panel, or the Rust source line of the family, and what is wrong. A family added to the server therefore needs its panel in the same PR. Cache families are the exception: a new `<name>_cache_*` set is picked up by the cache table and cards without one. The script's tests are in `scripts/tests/`, run with `python3 -m unittest discover -s scripts/tests`.
 
 Privileged GitHub workflows pin actions to commit SHAs, updated by Dependabot.
-Claude comment triggers require an owner, member or collaborator; automatic
-reviews additionally require a branch in this repository. Fork PRs still run
-normal CI without the review credential.
+Claude comment triggers require an owner, member or collaborator, and on a
+pull request also a branch in this repository, as automatic reviews do. Fork
+PRs still run normal CI without the review credential.
 
 > Production note: the compose stack is intended for local dev. It uses anonymous admin Grafana, filesystem-backed Loki, no retention beyond 7 days, and runs Alloy as root so it can tail the Docker socket. Do not deploy it as-is.
 
@@ -3511,22 +3774,25 @@ normal CI without the review credential.
 | `CollectionStale` | `collection_data_age_seconds` is at least the lower quartile of `collection_expected_delay_seconds` over the past day, merged across instances, + 3 × `collection_expected_interval_seconds`, and at least that delay + the interval + 15 min; not for radar sites | 10m | warning |
 | `CollectionEmpty` | `collection_has_data == 0`: the collection never loaded data, or all of it aged out; not for radar sites | 15m | warning |
 | `CollectionsFailed` | `collections_failed > 0` | 5m | warning |
+| `CollectionsLoading` | `collections_loading > 0`: a collection is still loading after start; its source is slow or unreachable (a boot that never ends no longer stops the server answering, so `MeteoCoreDown` stays quiet) | 15m | warning |
+| `PollLoopPanicking` | `poll_loop_panics_total` rose within the hour: a collection's background polling panicked, usually on an input file; it is started again, but falls behind if the file stays | — | warning |
 | `HighServerErrorRate` | 5xx responses above 5 % of an API's requests, per API (routes without an API, such as `/health`, are left out) | 10m | warning |
-| `WmsErrorTiles` | error tiles above 5 % of a collection's GetMap responses (`wms_error_tiles_total` over itself plus `render_duration_seconds_count{api="wms"}`) | 10m | warning |
+| `WmsErrorTiles` | server-class error tiles above 5 % of a collection's GetMap responses: `wms_error_tiles_total` with `reason` `storage` or `internal`, over every error tile plus `render_duration_seconds_count{api="wms"}`. Tiles with `not_found` or `invalid_request`, mostly a client's request, count only as GetMaps served; `WmsRefusedTiles` counts them | 10m | warning |
+| `WmsRefusedTiles` | client-reason error tiles, `reason` `not_found` or `invalid_request`, above 50 % of a collection's GetMap responses, counted as `WmsErrorTiles` counts them but over 30 minutes, and at least one such tile a minute. A client's own bad request draws these tiles, but so does a data fault an engine reports with a client class, such as a COG that lost its overviews, whose zoomed-out views are over the GeoTIFF source pixel cap (#1506). The share, the minimum and the hour keep one client's bad requests from firing it | 1h | warning |
 | `RequestsShed` | admission rejections and deadline expiries (`render_queue_rejected_total`, `render_budget_rejected_total{reason="oversize"}`, `render_deadline_exceeded_total` and each read budget's `*_rejected_total`) above 1 % of requests | 10m | warning |
-| `UpstreamThrottled` | `storage_host_throttled_total` rising: a remote host answers 429 | 15m | info |
+| `UpstreamThrottled` | `storage_host_throttled_total` rising: a remote host answers 429, or an S3 bucket 503 SlowDown | 15m | info |
 | `MemoryHigh` | `process_resident_memory_bytes` above the memory plan's total, `memory_plan_total_bytes` (#1312); no series, and so quiet, on a server without that gauge | 15m | warning |
 
 The freshness alert needs no per-feed threshold: each collection's expected interval and delivery delay are measured on the timeline its data age is, so a 5-minute radar composite is stale at 20 minutes and a model with four runs a day only after 18 hours, while a 6-hourly model 5 hours after its last run is not. The data age includes the delay with which a feed is published: a geostationary full-disk scan every 10 minutes delivered about half an hour late is half an hour old when it lands, so the threshold starts from that delay, and the scan is stale from about an hour old. The delay is the median of the newest arrivals the server observed; an outage adds none, so a stopped feed still goes stale. The rule counts the lower quartile of that median over the past day, not its current value, from the series merged across instances: the highest of the instances' medians every 5 minutes, since every pod or replica measures the same feed. The median follows the newest arrivals: each late arrival moves it up one rank, and once half the window is late it reads the late delay, so a feed that falls two hours behind and keeps delivering would teach the alert its new delay and go quiet while behind, and a slow creep would never alert. The day's lower quartile keeps such a feed alerting for about 18 hours, until three quarters of the day have seen the new delay, and keeps a backlog trickling in after an outage from loosening the threshold for the next stop. The day's minimum would do that too, but a few hours of unusually prompt deliveries would then make the whole next day stricter; the lower quartile ignores a spell shorter than about 6 hours. It also carries the delay across a restart: the gauge has no series until the first arrival after the server starts, but the day's history is still there, whether the restarted server keeps its `instance` label, as under the compose stack, or comes back under a new one, as a Kubernetes pod does. Because the history is merged, a pod that restarts while its feed is behind does not learn the late delay from its own short history either. With no delay series in the day the rule counts no delay, as it does for data that arrives ahead of its timestamp, such as a forecast's valid times. A collection given `expected_interval` only to quiet the alert for a late feed should drop it: the delay now covers that, and the override misstates the feed's cadence on the dashboard. The 15 minutes keep a feed every minute from being stale after three. A collection with a single timestep or run has no measured interval and never goes stale; give it `expected_interval` in its config, as an irregular feed would need too. A collection serving a fixed archive is stale by this rule: silence the alert for it in Alertmanager. Radar sites of a polar-volume source report a data age, but both freshness alerts leave them out: their series carry `alerting="false"`, which each age, interval and has-data selector excludes, and they have no delivery delay. Those radars are run by another service and go down for maintenance, which this server cannot fix; the dashboards still show their age.
 
-The thresholds are starting points. Change them in `docker/prometheus/rules/meteocore.yml`: the number after the comparison, the `for` duration, the `[5m]` rate window. `MemoryHigh` compares with the server's own planned memory total, `memory_plan_total_bytes` (#1312), so it needs no number here and stays quiet until the server exports that gauge; for a fixed threshold, replace `memory_plan_total_bytes{job="meteocore"}` with a number of bytes. Every selector names `job="meteocore"`, the compose stack's scrape job; under another job name, replace it throughout (the chart does this itself). Run the rules' unit tests after a change; each alert has one that fires and one that stays quiet, and CI runs both commands:
+The thresholds are starting points. Change them in `docker/prometheus/rules/meteocore.yml`: the number after the comparison, the `for` duration, the `[5m]` rate window. `WmsRefusedTiles` has two numbers: the share after `>` and, after `>=`, the least number of refused tiles a second, `1 / 60`. `MemoryHigh` compares with the server's own planned memory total, `memory_plan_total_bytes` (#1312), so it needs no number here and stays quiet until the server exports that gauge; for a fixed threshold, replace `memory_plan_total_bytes{job="meteocore"}` with a number of bytes. Every selector names `job="meteocore"`, the compose stack's scrape job; under another job name, replace it throughout (the chart does this itself). Run the rules' unit tests after a change; each alert has one that fires and one that stays quiet, and CI runs both commands:
 
 ```bash
 promtool check rules docker/prometheus/rules/meteocore.yml
 promtool test rules docker/prometheus/rules/meteocore.test.yml
 ```
 
-The dashboard shows the expected interval and delay next to the data age (Storage & sources → Freshness: Data age vs expected interval, Data age over stale threshold, Delivery delay by collection) and the error tiles (Requests & latency → Traffic & errors).
+The dashboard shows the expected interval and delay next to the data age (Storage & sources → Freshness: Data age vs expected interval, Data age over stale threshold, Delivery delay by collection) and the error tiles with the two alerts' shares (Requests & latency → Traffic & errors: WMS error tiles, WMS server error-tile ratio by collection, WMS refused-tile ratio by collection).
 
 ## Testing
 
@@ -3557,6 +3823,9 @@ runs from the Actions tab. Results appear in
 [Security → Code scanning](https://github.com/mrauhala/meteocore/security/code-scanning)
 and on pull requests.
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md): reports go
+through GitHub's private vulnerability reporting, never a public issue.
+
 Rust uses CodeQL's `none` build mode; the extractor handles build scripts and
 procedural macros and enables all Cargo features by default, including
 `engine-zarr/icechunk`. Review extraction warnings as well as alerts, since
@@ -3575,7 +3844,7 @@ baseline before adding CodeQL to required merge checks. The existing RustSec
 - Raster sampling is engine-specific: GRIB, QueryData and Zarr use bilinear sampling; GeoTIFF, nowcast and station grids use nearest-neighbor. WMS meta-tile assembly uses nearest-neighbor to preserve discrete palettes; there is no request-level resampling selector.
 - STAC metadata discovery retries transport failures and server errors up to three times with backoff; it does not use conditional HTTP caching (ETag/Last-Modified).
 - Tiles: WebMercatorQuad and WorldCRS84Quad only; fixed 256x256 raster tiles; MVT is supported via `?f=mvt` for `FeatureEngine`-backed collections
-- GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 hour-window accumulation/average fields use duration-qualified keys (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
+- GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 accumulation/average fields over windows of whole hours or days use keys qualified by the duration in hours (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`, `APCP_acc_384h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
 - QueryData: uncompressed `.sqd` files only; EDR supports position, area and radius, but only level index 0 is exposed (no selectable vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
 - Zarr: geographic (WGS84 lat/lon) grids only; EDR supports position, area and radius. Forecast stores expose runs as EDR instances and WMS `DIM_REFERENCE_TIME`, defaulting to the latest run. Native 0–360° longitude axes are not normalized; STAC per-item-CRS and kerchunk modes are not implemented.
 - Zarr/Icechunk: requires the `icechunk` build feature, anonymous (public) S3 only; branch snapshots refresh on poll, explicit snapshot IDs remain pinned

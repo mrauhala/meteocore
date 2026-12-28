@@ -26,6 +26,8 @@ impl GribEngine {
             polygon.bbox.north,
         ];
         let catalog = self.catalog();
+        let requested = requested_parameters(&catalog, parameters)?;
+        let parameters = requested.as_deref();
         let names = named(parameters);
         let run = resolve_run(&catalog, reference_time, datetime, &names)?;
         // An interval reads every step valid inside it, an instant only the
@@ -158,11 +160,28 @@ impl GribEngine {
             .collect();
         // The native spacing sizes a lone edge node's cell (a bbox clamped
         // at a regional grid's edge).
-        let mask = polygon.mask_native_cells(
-            &x_wrapped,
-            y_coords,
-            Some((grid.lon_inc.abs(), grid.lat_inc.abs())),
-        );
+        let native = Some((grid.lon_inc.abs(), grid.lat_inc.abs()));
+        let runs: Vec<_> = subset.x_runs().collect();
+        let mask = if runs.len() > 1 && polygon.is_rectangle() {
+            // A rectangle keeps cells by their footprints, halfway to each
+            // neighbour, and across the gap between two runs there is no
+            // neighbour: mask each run alone.
+            let masks: Vec<_> = runs
+                .iter()
+                .map(|run| polygon.mask_native_cells(&x_wrapped[run.clone()], y_coords, native))
+                .collect();
+            (0..y_coords.len())
+                .flat_map(|row| {
+                    masks
+                        .iter()
+                        .zip(&runs)
+                        .flat_map(move |(mask, run)| &mask[row * run.len()..(row + 1) * run.len()])
+                })
+                .copied()
+                .collect()
+        } else {
+            polygon.mask_native_cells(&x_wrapped, y_coords, native)
+        };
         if !mask.iter().any(|&m| m) {
             return Err(DataServerError::LocationNotFound(
                 "The polygon contains no grid cell".into(),

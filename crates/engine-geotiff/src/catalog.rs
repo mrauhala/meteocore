@@ -330,6 +330,16 @@ impl Catalog {
             .collect()
     }
 
+    /// Whether [`trim_to_latest`](Self::trim_to_latest) with `max` drops every
+    /// entry at or before `end` that a listing could add: `max` live entries
+    /// are newer. A gone entry holds no slot, since it is screened out before
+    /// the trim.
+    pub(crate) fn trims_all_until(&self, end: DateTime<Utc>, max: usize) -> bool {
+        max.checked_sub(1)
+            .and_then(|last| self.live().rev().nth(last))
+            .is_some_and(|(oldest_kept, _)| *oldest_kept > end)
+    }
+
     /// Trim to keep only the most recent `max` entries by timestamp.
     pub fn trim_to_latest(&mut self, max: usize) {
         if self.entries.len() <= max {
@@ -432,9 +442,9 @@ pub fn scan_directory(
             // else: initial scan (existing empty) — accept immediately
         }
 
-        // Reuse the prior entry's `DataSource` (and its warm mmap cache from
+        // Reuse the prior entry's `DataSource` (and its open handle from
         // #204) when the file is unchanged — otherwise the OnceLock would be
-        // replaced every poll cycle and the mmap re-issued on the next render.
+        // replaced every poll cycle and the file opened again on the next render.
         //
         // The unchanged-test compares `file_size` + `mtime` + `inode`. Size
         // alone misses a same-byte-count atomic replacement (#253 round-2);
@@ -444,7 +454,7 @@ pub fn scan_directory(
         // that gap on Unix: every atomic rename produces a new inode number.
         // If any side's mtime or inode is `None` (unusual filesystem,
         // non-Unix), we conservatively rebuild the source — costs one extra
-        // mmap, never serves stale data.
+        // open, never serves stale data.
         let cached_unchanged = existing_entry
             .filter(|e| {
                 e.file_size == file_size
@@ -530,6 +540,21 @@ const SCAN_READ_BATCH: usize = 32;
 /// A prefix whose LIST failed during [`scan_remote`], with the error.
 pub type FailedPrefix = (ObjectPath, DataServerError);
 
+/// What [`scan_remote`] found.
+#[derive(Debug)]
+pub struct RemoteCatalogScan {
+    /// The files it catalogued.
+    pub catalog: Catalog,
+    /// The prefixes whose LIST failed. Whether that fails the scan is the
+    /// caller's call.
+    pub failed: Vec<FailedPrefix>,
+    /// Files the listing kept that `catalog` leaves out: their metadata read
+    /// failed, did not finish within the read budget, or did not parse. A
+    /// poll that catalogued nothing because of them failed, rather than
+    /// found the source empty (#1584).
+    pub unread: usize,
+}
+
 /// Scan a remote object store's prefixes for GeoTIFF files matching a
 /// filename pattern.
 ///
@@ -553,14 +578,14 @@ pub type FailedPrefix = (ObjectPath, DataServerError);
 /// or, without one, the same `Last-Modified`, where the store lists them.
 /// Any other version is a new object and is read again (#1055).
 ///
-/// Returns the catalog and the prefixes whose LIST failed; whether a
-/// failure fails the scan is the caller's call.
+/// Returns the catalog, the prefixes whose LIST failed and how many listed
+/// files it could not catalogue ([`RemoteCatalogScan`]).
 pub fn scan_remote(
     store: &ds_storage::DataStore,
     prefixes: &[ObjectPath],
     spec: &ScanSpec<'_>,
     existing: &HashMap<&Path, &FileEntry>,
-) -> Result<(Catalog, Vec<FailedPrefix>), DataServerError> {
+) -> Result<RemoteCatalogScan, DataServerError> {
     scan_remote_within(
         store,
         prefixes,
@@ -583,7 +608,7 @@ pub(crate) fn scan_remote_within(
     spec: &ScanSpec<'_>,
     existing: &HashMap<&Path, &FileEntry>,
     read_budget: std::time::Duration,
-) -> Result<(Catalog, Vec<FailedPrefix>), DataServerError> {
+) -> Result<RemoteCatalogScan, DataServerError> {
     let collection_id = spec.label;
     let spec = ScanSpec {
         max_size: Some(MAX_REMOTE_FILE_SIZE),
@@ -622,10 +647,13 @@ pub(crate) fn scan_remote_within(
         }
     }
 
-    Ok((
-        load_remote(store, files, existing, collection_id, read_budget),
+    let kept = files.len();
+    let catalog = load_remote(store, files, existing, collection_id, read_budget);
+    Ok(RemoteCatalogScan {
+        unread: kept.saturating_sub(catalog.entries.len()),
+        catalog,
         failed,
-    ))
+    })
 }
 
 /// Build the catalog of the files a remote scan kept, reading each new
@@ -712,8 +740,8 @@ fn read_new_files(
     }
     // Only the poll scan (and engine construction) reads headers before
     // cataloguing, so a stalled attempt may retry under the background
-    // budget (#1011).
-    let headers = match store.get_range_many(
+    // budget (#1011), as background work no request waits on (#1530).
+    let headers = match store.clone().for_background().get_range_many(
         &reads,
         SCAN_READ_CONCURRENCY,
         ds_storage::FetchBudget::Background,
@@ -824,10 +852,12 @@ fn download_whole(
             return files.len() - started * SCAN_READ_CONCURRENCY;
         }
         let paths: Vec<ObjectPath> = group.iter().map(|f| f.object.location.clone()).collect();
-        let downloads = match store.get_many_with_budget(
+        // Background work, as the header reads are (#1530). The listing
+        // kept files under the size limit; the cap holds it on the GET too.
+        let downloads = match store.clone().for_background().get_many_with_budget(
             &paths,
             SCAN_READ_CONCURRENCY,
-            None,
+            Some(MAX_REMOTE_FILE_SIZE),
             ds_storage::FetchBudget::Background,
         ) {
             Ok(downloads) => downloads,
@@ -936,7 +966,9 @@ pub fn merge_range_listing(
             items.len()
         ))),
         StacListing::Refused => Err(crate::stac::listing_refused()),
-        StacListing::Stopped => unreachable!("a listing that never has enough is not stopped"),
+        StacListing::Stopped | StacListing::Paused(..) => {
+            unreachable!("a listing with no end of its own is not stopped")
+        }
     }
 }
 
@@ -1213,7 +1245,7 @@ mod tests {
 
     /// Regression test for the #253 reviewer catch (#204 follow-up): a poll
     /// cycle that re-scans the same directory must reuse the prior
-    /// `DataSource` for unchanged files, so the `mmap_cache` from #204
+    /// `DataSource` for unchanged files, so the open handle from #204
     /// survives across scans instead of being thrown away on every cycle.
     #[test]
     fn scan_directory_reuses_data_source_across_polls() {
@@ -1234,25 +1266,25 @@ mod tests {
         .unwrap();
         let mut pending = BTreeMap::new();
 
-        // First scan — `existing` is empty, all files freshly mmapped.
+        // First scan — `existing` is empty, all files freshly opened.
         let first =
             scan_directory(&dir, &pattern, &[], &mut pending, &HashMap::new()).expect("first scan");
         assert!(!first.entries.is_empty(), "fixture should contain TIFFs");
 
-        // Force the lazy mmap_cache to populate on one entry so we can prove
+        // Force the lazy handle to populate on one entry so we can prove
         // its Arc identity survives the second scan. `from_source` opens a
-        // decoder internally → triggers `load_mmap` → populates the OnceLock.
+        // decoder internally → triggers `open_local` → populates the OnceLock.
         let (sample_ts, sample_entry) = first.entries.iter().next().unwrap();
         let sample_source = sample_entry.source().expect("loaded entry has source");
         let _ = TiffMetadata::from_source(sample_source)
-            .expect("from_source should succeed and populate the mmap cache");
+            .expect("from_source should succeed and open the handle");
 
-        // Snapshot the Arc<Mmap> pointer that lives inside the LocalFile.
-        let cached_mmap_ptr = match &**sample_source {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                let cached = mmap_cache.get().expect("mmap_cache populated");
-                let (mmap, _) = cached.as_ref().expect("mmap succeeded");
-                Arc::as_ptr(mmap)
+        // Snapshot the Arc<File> pointer that lives inside the LocalFile.
+        let cached_file_ptr = match &**sample_source {
+            DataSource::LocalFile { handle, .. } => {
+                let cached = handle.get().expect("handle populated");
+                let (file, _) = cached.as_ref().expect("open succeeded");
+                Arc::as_ptr(file)
             }
             _ => panic!("expected LocalFile"),
         };
@@ -1267,14 +1299,14 @@ mod tests {
             scan_directory(&dir, &pattern, &[], &mut pending, &path_index).expect("second scan");
 
         // The entry for the same timestamp must reuse the prior source (same
-        // mmap_cache OnceLock, populated with the same Arc<Mmap>).
+        // handle OnceLock, populated with the same Arc<File>).
         let reused_entry = second
             .entries
             .get(sample_ts)
             .expect("second scan keeps the same entry");
         let reused_source = reused_entry.source().expect("loaded after reuse");
-        let reused_mmap_ptr = match &**reused_source {
-            DataSource::LocalFile { mmap_cache, .. } => {
+        let reused_file_ptr = match &**reused_source {
+            DataSource::LocalFile { handle, .. } => {
                 // If get() returns None here, EITHER scan_directory rebuilt
                 // the DataSource (the bug this test guards against) OR the
                 // committed fixture's mtime/inode changed between the two
@@ -1282,41 +1314,41 @@ mod tests {
                 // touched testdata/radar between the two scan calls).
                 // Surface both possibilities so a failing CI run isn't
                 // misleading.
-                let cached = match mmap_cache.get() {
+                let cached = match handle.get() {
                     Some(c) => c,
                     None => panic!(
-                        "second-scan mmap_cache is empty — either scan_directory \
+                        "second-scan handle is empty — either scan_directory \
                          rebuilt the DataSource instead of reusing it (the regression \
                          this test guards against), OR the fixture's mtime/inode was \
                          touched between the two scans. Verify the fixture wasn't \
                          modified by checking `stat testdata/radar/*.tif`."
                     ),
                 };
-                let (mmap, _) = cached
+                let (file, _) = cached
                     .as_ref()
-                    .expect("mmap was successful on the first scan");
-                Arc::as_ptr(mmap)
+                    .expect("open was successful on the first scan");
+                Arc::as_ptr(file)
             }
             _ => panic!("expected LocalFile after reuse"),
         };
 
-        // The strongest assertion is that the inner `Arc<Mmap>` is literally
+        // The strongest assertion is that the inner `Arc<File>` is literally
         // the same allocation across scans: if `scan_directory` had rebuilt
         // the `DataSource` from scratch (the bug), the new OnceLock would be
         // empty and we couldn't even reach the assertion above — `.get()`
         // would return None. As a belt-and-braces check, also assert the
         // OnceLock allocation itself is the same.
         assert_eq!(
-            cached_mmap_ptr, reused_mmap_ptr,
-            "scan_directory must reuse the prior DataSource's mmap, not re-issue Mmap::map"
+            cached_file_ptr, reused_file_ptr,
+            "scan_directory must reuse the prior DataSource's handle, not open the file again"
         );
 
         let cached_lock_ptr = match &**sample_source {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => unreachable!(),
         };
         let reused_lock_ptr = match &**reused_source {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => unreachable!(),
         };
         assert_eq!(
@@ -1396,7 +1428,7 @@ mod tests {
 
     /// Regression test for the #253 round-2 reviewer catch: when a local file
     /// is atomically replaced with a new file of the SAME byte count, the
-    /// cached mmap must NOT be reused — otherwise renders would keep serving
+    /// open handle must NOT be reused — otherwise renders would keep serving
     /// the prior inode's pixels until the next size-changing publish.
     ///
     /// Reproduces by copying a real fixture into a tempdir, scanning it,
@@ -1464,7 +1496,7 @@ mod tests {
 
         let first_entry = first.entries.values().next().unwrap();
         let first_lock_ptr = match &**first_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
         let original_size = first_entry.file_size;
@@ -1496,7 +1528,7 @@ mod tests {
 
         let second_entry = second.entries.values().next().unwrap();
         let second_lock_ptr = match &**second_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
 
@@ -1577,7 +1609,7 @@ mod tests {
         let first_inode = first_entry.inode.expect("Unix scan captures inode");
         let first_mtime = first_entry.mtime.expect("Unix scan captures mtime");
         let first_lock_ptr = match &**first_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
 
@@ -1626,7 +1658,7 @@ mod tests {
 
         let second_entry = second.entries.values().next().unwrap();
         let second_lock_ptr = match &**second_entry.source().unwrap() {
-            DataSource::LocalFile { mmap_cache, .. } => Arc::as_ptr(mmap_cache),
+            DataSource::LocalFile { handle, .. } => Arc::as_ptr(handle),
             _ => panic!(),
         };
         let second_inode = second_entry.inode.expect("Unix scan captures inode");

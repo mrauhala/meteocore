@@ -111,7 +111,8 @@ SSE-framed (`data: {...}`). Every request needs
   harmless.
 - Authenticated requests and failed attempts have separate budgets of
   `rate_limit_per_min` each, so guessing cannot exhaust the real client's
-  allowance.
+  allowance. With `rate_limit_per_min = 0` authenticated requests are
+  unlimited and failed attempts keep a budget of 60 a minute.
 - The `Host` allowlist protects against DNS rebinding. It holds `localhost`,
   `127.0.0.1`, `::1`, the host of the server's base URL (`BASE_URL` env var,
   else `[server] base_url`, else `host:port`) with and without its port, and
@@ -126,7 +127,7 @@ SSE-framed (`data: {...}`). Every request needs
 [mcp]
 enabled = true              # default false
 token_env = "MCP_TOKEN"     # default "MCP_TOKEN"; env var holding the token
-rate_limit_per_min = 60     # default 60, per budget; 0 disables both
+rate_limit_per_min = 60     # default 60, per budget; 0 lifts only the authenticated one
 # allowed_hosts = ["alt.example.com"]  # default []; added to the derived list
 ```
 

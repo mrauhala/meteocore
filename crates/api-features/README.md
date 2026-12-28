@@ -107,7 +107,7 @@ any `bbox` or `datetime`. The search rules are in
 |---|---|
 | `bbox` | 4 values, or 6 with the heights ignored, in `bbox-crs` axis order. In CRS84 and EPSG:4326 a west edge east of the east edge crosses the antimeridian. Malformed values, a south edge above the north edge, and latitudes or longitudes out of range are a 400 |
 | `bbox-crs` | CRS of `bbox`, one of the collection's `crs` values; default CRS84. The engine always gets a CRS84 box. Checked even without `bbox` |
-| `datetime` | RFC 3339 instant, `start/end`, `../end`, `start/..` or `../..`. A reversed interval is a 400. On a collection without a time dimension it is a 400 |
+| `datetime` | RFC 3339 instant, `start/end`, `../end`, `start/..` (the dots optional: `/end`, `start/`) or `../..`; blank is absent. A reversed interval is a 400. On a collection without a time dimension it is a 400 |
 | `limit` | default 100; a value outside 1–1000 is clamped. A value that is not a non-negative integer is a 400 |
 | `offset` | default 0; a value that is not a non-negative integer is a 400. On a collection paged by cursor, a value other than 0 is a 400 |
 | `cursor` | only on a collection paged by cursor (PostGIS `events`): where the page starts, the value of the previous page's `next` link, opaque. Elsewhere a 400. A cursor the engine did not write is a 400 |
@@ -135,6 +135,11 @@ Property filters:
   non-finite values never match.
 - All predicates, repeated names included, are ANDed with each other and
   with `bbox` and `datetime`, before counting, sorting and paging.
+- A request takes at most 16 property filters, repeated names included
+  (`params::MAX_PROPERTY_FILTERS`), and a value of at most 4096 bytes once
+  decoded (`MAX_PROPERTY_FILTER_BYTES`). Beyond either is a 400 naming the
+  filter and the limit. Engines read each filter's numeric alternatives
+  once per request (`ds_core::feature::PropertyFilters`), not per feature.
 
 Example: `/features/collections/cap-alerts/items?severity=Severe&limit=10`.
 
@@ -203,8 +208,11 @@ renders with. A collection's `crs` list is exactly what `/items` accepts.
   segment. Build URLs the same way, or follow the links.
 - Content negotiation: `f` first, then `Accept`. `text/html` or `text/*`
   selects HTML; `*/*` stays JSON. Negotiated responses send `Vary: Accept`.
-- Every 200 has a strong ETag, and `If-None-Match` gets a 304. The `/items`
-  ETag ignores `timeStamp`. Cache-Control is `public, max-age=60` by default.
+- Every 200 has a weak ETag, `W/"…"`, one tag for the plain and the
+  gzipped body, and `If-None-Match` gets a 304, compared weakly: `W/"x"` and
+  `"x"` match each other, on any line of the field. A 304 repeats the
+  200's `Vary`, `accept-encoding` included, and states no
+  `Content-Length`. The `/items` ETag ignores `timeStamp`. Cache-Control is `public, max-age=60` by default.
   An `/items` request whose closed `datetime` interval ended at least an hour
   ago gets `public, max-age=86400`.
 - Errors are `{"code", "description"}`, and a 500 never shows internal
@@ -218,7 +226,8 @@ renders with. A collection's `crs` list is exactly what `/items` accepts.
   (`ResourceExhausted`, `DeadlineExceeded`: a station grid whose residuals
   are still being computed, a PostGIS collection no refresh has checked
   yet, a PostGIS statement the database canceled for its
-  `statement_timeout`) is a 503 with `Retry-After: 1`; an object
+  `statement_timeout` or still running at the 30 s deadline, which the
+  engine then cancels) is a 503 with `Retry-After: 1`; an object
   store that kept refusing the read (`Unavailable`) is a 503
   `SourceUnavailable` with `Retry-After: 10`; a missing feature, or any
   other resource the engine reports absent, is a 404; anything else is a
@@ -300,7 +309,9 @@ api-tiles vector-tile cache key.
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and
   `likely_clutter`, plus lightning, impact and radar fields when those
   sources are wired. It keeps the last 48 generations (4 hours at a 5-minute
-  cadence). `/items/{featureId}` returns the cell as it is in the latest
+  cadence). A generation tracks at most 1024 cells: a frame holding more
+  keeps the largest by exceedance volume, and the weaker ones are not
+  served. `/items/{featureId}` returns the cell as it is in the latest
   generation.
 - PostGIS events (#503): a feature's properties are `time` (RFC 3339), each
   configured parameter, filtered by `valid_range` and `missing_values` as in
@@ -330,8 +341,9 @@ api-tiles vector-tile cache key.
   mask removes none. They are computed with each
   grid on the station-grid pool and cached with it. `/items` never waits
   for a computation: an analysis not computed yet is a 503 with
-  `Retry-After: 1` while it is computed, and the retry is served from the
-  cache. The latest `precompute` analysis times are kept ready. A
+  `Retry-After: 1`. A request queues at most 4 of its missing analyses;
+  each retry is served what is cached and queues the next ones. The latest
+  `precompute` analysis times are kept ready. A
   `parameter` or `time` filter narrows the analyses read and counted
   against the cap; `datetime` picks the analysis times. Ids are
   `<parameter>@<time>@<lon>,<lat>`. The collection's EDR `items` query is
@@ -376,7 +388,7 @@ collection's `apis`. The engine types that accept it are `csv`, `geojson`,
 ```toml
 [server]
 # base_url = "https://api.example.com"  # absolute links behind a proxy
-# trust_proxy_headers = true            # links from X-Forwarded-* / Forwarded
+# trust_proxy_headers = "x-forwarded"   # links from X-Forwarded-*, or "forwarded"
 
 [[collections]]
 id = "weather"

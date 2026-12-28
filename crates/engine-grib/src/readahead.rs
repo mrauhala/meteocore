@@ -40,7 +40,10 @@
 //! - [`CONCURRENCY`] GETs in flight, shared with the pre-warm
 //!   ([`crate::prewarm::BackgroundGets`]): the bucket that answers 503
 //!   SlowDown to a third counts both;
-//! - at most [`MAX_QUEUED`] messages waiting.
+//! - at most [`MAX_QUEUED`] messages waiting;
+//! - nothing while the source backs off (#1530): no frame plans and a
+//!   queued fetch is dropped, so a bucket answering `503 SlowDown` gets no
+//!   speculative GETs; the maps read what they draw themselves.
 //!
 //! The fetches run on [`CONCURRENCY`] workers per source on the GRIB I/O
 //! runtime ([`runtime::spawn_background`]), each GET through that runtime's
@@ -186,7 +189,7 @@ impl ReadAhead {
     /// within [`ANIMATION_WINDOW`].
     fn animating(&self, view: u64, step: u32, previous: Option<u32>) -> bool {
         let now = Instant::now();
-        let mut drawn = self.drawn.lock().unwrap();
+        let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
         remember(&mut drawn, (view, step), now, ANIMATION_WINDOW);
         previous
             .and_then(|previous| drawn.get(&(view, previous)))
@@ -196,7 +199,7 @@ impl ReadAhead {
     /// Whether frame `id` plans now: not planned within [`PLANNED_FOR`].
     fn plan_once(&self, id: u64) -> bool {
         let now = Instant::now();
-        let mut planned = self.planned.lock().unwrap();
+        let mut planned = self.planned.lock().unwrap_or_else(|e| e.into_inner());
         if planned
             .get(&id)
             .is_some_and(|at| now.saturating_duration_since(*at) < PLANNED_FOR)
@@ -210,7 +213,10 @@ impl ReadAhead {
     /// A catalog was published: frames already planned may have new steps
     /// after them.
     pub(crate) fn forget_plans(&self) {
-        self.planned.lock().unwrap().clear();
+        self.planned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// The weight the read-ahead may have queued, in flight and fetched
@@ -223,7 +229,7 @@ impl ReadAhead {
     /// The weight queued, in flight and fetched but unread in `cache`.
     #[cfg(test)]
     fn outstanding(&self, cache: &MessageCache) -> u64 {
-        let queued = self.state.lock().unwrap().queued;
+        let queued = self.state.lock().unwrap_or_else(|e| e.into_inner()).queued;
         queued.saturating_add(cache.read_ahead_unread(unread_since()))
     }
 
@@ -233,7 +239,7 @@ impl ReadAhead {
     /// fit, and skipping those already queued or in flight. Returns how
     /// many workers to start.
     fn enqueue(&self, fetches: Vec<Fetch>, room: u64, unread: u64) -> usize {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
         let mut outstanding = state.queued.saturating_add(unread);
         for fetch in fetches {
@@ -258,7 +264,7 @@ impl ReadAhead {
     /// The next message to fetch; `None` once the queue is empty, which
     /// stops the calling worker.
     fn next(&self, worker: &mut Worker<'_>) -> Option<Job<'_>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let next = state.queue.pop_front();
         if next.is_none() {
             worker.stop(&mut state);
@@ -269,7 +275,7 @@ impl ReadAhead {
     /// `fetch` is done: no longer pending, and its weight is no longer
     /// queued; once admitted, the message cache counts it until read.
     fn finish(&self, fetch: &Fetch) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
         state.pending.remove(&fetch.key);
         state.queued = state.queued.saturating_sub(fetch.weight);
@@ -278,11 +284,11 @@ impl ReadAhead {
     /// Wait until every worker has stopped, at most `timeout`.
     #[cfg(test)]
     pub(crate) fn wait_idle(&self, timeout: Duration) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (state, result) = self
             .idle
             .wait_timeout_while(state, timeout, |state| state.workers > 0)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         assert!(
             !result.timed_out(),
             "read-ahead still running: {} queued",
@@ -301,8 +307,14 @@ impl ReadAhead {
             }
             None => false,
         };
-        self.drawn.lock().unwrap().retain(|_, at| older(at));
-        self.planned.lock().unwrap().retain(|_, at| older(at));
+        self.drawn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, at| older(at));
+        self.planned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, at| older(at));
     }
 }
 
@@ -341,7 +353,7 @@ impl Drop for Worker<'_> {
     fn drop(&mut self) {
         if self.running {
             let ahead = self.ahead;
-            let mut state = ahead.state.lock().unwrap();
+            let mut state = ahead.state.lock().unwrap_or_else(|e| e.into_inner());
             self.stop(&mut state);
         }
     }
@@ -412,7 +424,10 @@ impl GribEngine {
             catalog.carried_steps(run, parameters)
         };
         let view = self.view_id(run.reference_time, parameters, field);
+        // While the source backs off (#1530) no frame plans: the next one
+        // drawn after it has cleared does, the animation still seen.
         if !ahead.animating(view, step, carried.before(step))
+            || self.source_backing_off()
             || !ahead.plan_once(self.frame_id(run.reference_time, step, parameters, field.z))
         {
             return;
@@ -491,13 +506,14 @@ impl GribEngine {
 
     /// One message, fetched whole into the message cache once one of the
     /// source's background GETs is free; a short read is not admitted.
-    /// `None` without a fetch: resident, or another reader fills it.
+    /// `None` without a fetch: resident, another reader fills it, or the
+    /// source backs off (#1530), when a map reads it itself.
     fn read_ahead_message(&self, fetch: &Fetch) -> Result<Option<usize>, DataServerError> {
         let (Some(ahead), Some(cache)) = (&self.source.read_ahead, &self.source.message_cache)
         else {
             return Ok(None);
         };
-        if cache.is_resident(&fetch.key) {
+        if cache.is_resident(&fetch.key) || self.source_backing_off() {
             return Ok(None);
         }
         let Some(range) = message_range(&fetch.entry) else {
@@ -514,7 +530,12 @@ impl GribEngine {
         })?;
         let path = Path::from(fetch.url.as_str());
         let get = move || {
-            let bytes = self.background_fetch(&path, range, (&ahead.gets, &ahead.bytes));
+            let bytes = self.background_fetch(
+                &path,
+                range,
+                (&ahead.gets, &ahead.bytes),
+                crate::prewarm::Reader::ReadAhead,
+            );
             drop(permit);
             bytes
         };

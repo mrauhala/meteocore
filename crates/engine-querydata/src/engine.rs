@@ -14,7 +14,7 @@ use ds_core::instances::{self, RunInfo};
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_core::moisture::MoistureRole;
 use ds_core::temp_files;
@@ -48,14 +48,51 @@ impl RunEntry {
 /// The retained model runs, keyed by origin (analysis / forecast reference)
 /// time, ascending — so `values().next_back()` is the latest run. Swapped
 /// atomically on poll. See [`ds_core::instances`].
-#[derive(Default)]
 struct RunSet {
     runs: BTreeMap<DateTime<Utc>, RunEntry>,
     /// The latest run's wind components (#897), built with the set.
     wind: Option<Arc<WindFacts>>,
+    /// The map metadata of these runs (#1485), built with the set and
+    /// swapped with it, so `raster_info_shared` is an `Arc` clone and a
+    /// reader never sees new runs with old metadata.
+    raster_info: Arc<RasterInfo>,
+    /// The latest run's EDR descriptions, built with the set for the same
+    /// reason: collection metadata reads them per request (#1500).
+    descriptions: Arc<ParameterDescriptions>,
+}
+
+impl Default for RunSet {
+    fn default() -> Self {
+        Self::new(BTreeMap::new(), None)
+    }
 }
 
 impl RunSet {
+    /// The set of `runs`, with what it states built once: the latest run's
+    /// wind facts and the map metadata, its default parameter the one
+    /// `wms_parameter` names.
+    fn new(runs: BTreeMap<DateTime<Utc>, RunEntry>, wms_parameter: Option<&str>) -> Self {
+        let latest = runs.values().next_back().map(|latest| &latest.data);
+        let wind = latest.map(|data| Arc::new(wind_facts(data)));
+        let descriptions = Arc::new(
+            latest
+                .map(|data| {
+                    data.params
+                        .iter()
+                        .map(|p| (p.name.clone(), description(p)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+        let raster_info = Arc::new(raster_info_of(&runs, wms_parameter));
+        Self {
+            runs,
+            wind,
+            raster_info,
+            descriptions,
+        }
+    }
+
     /// The latest (most recent reference time) run, if any.
     fn latest(&self) -> Option<&RunEntry> {
         self.runs.values().next_back()
@@ -104,7 +141,13 @@ impl QueryDataEngine {
     ) -> Result<Self, DataServerError> {
         let max_runs = max_runs.max(1);
         let files = list_sqd_files(data_dir);
-        let runset = build_runset(&files, max_runs, &RunSet::default(), collection_id);
+        let runset = build_runset(
+            &files,
+            max_runs,
+            &RunSet::default(),
+            wms_parameter,
+            collection_id,
+        );
         if runset.runs.is_empty() {
             return Err(DataServerError::Engine(format!(
                 "[{collection_id}] No loadable .sqd files found in {}",
@@ -146,7 +189,13 @@ impl QueryDataEngine {
         }
 
         let prev = self.runs.load();
-        let new_set = build_runset(&files, self.max_runs, &prev, &self.collection_id);
+        let new_set = build_runset(
+            &files,
+            self.max_runs,
+            &prev,
+            self.wms_parameter.as_deref(),
+            &self.collection_id,
+        );
         if new_set.runs.is_empty() {
             return; // nothing loadable (e.g. all files corrupt) — keep old data
                     // and do NOT stamp the poll; poll_age keeps growing.
@@ -156,10 +205,15 @@ impl QueryDataEngine {
         // merely a readable directory).
         *self.polled_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Utc::now());
 
-        // Swap only when the retained file set actually changed (add/remove).
-        let prev_paths: BTreeSet<&Path> = prev.runs.values().map(|e| e.path.as_path()).collect();
-        let new_paths: BTreeSet<&Path> = new_set.runs.values().map(|e| e.path.as_path()).collect();
-        if prev_paths != new_paths {
+        // Swap only when the retained runs changed: a file added or removed,
+        // or one reloaded because it changed under its name.
+        let runs_of = |set: &RunSet| -> BTreeSet<(PathBuf, *const QueryData)> {
+            set.runs
+                .values()
+                .map(|e| (e.path.clone(), Arc::as_ptr(&e.data)))
+                .collect()
+        };
+        if runs_of(&prev) != runs_of(&new_set) {
             self.runs.store(Arc::new(new_set));
         }
     }
@@ -167,19 +221,46 @@ impl QueryDataEngine {
     /// The data for a requested model run: `None` ⇒ the latest run; `Some(rt)` ⇒
     /// the run with exactly that reference time (absent ⇒ error → 404). Shares
     /// the selection rule with every forecast engine via [`instances::select_run`].
+    /// No run at all is [`DataServerError::no_data_yet`] (404, #1499).
     fn select_data(
         &self,
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<Arc<QueryData>, DataServerError> {
         let set = self.runs.load();
+        if set.runs.is_empty() {
+            return Err(DataServerError::no_data_yet());
+        }
         instances::select_run(&set.runs, reference_time)
             .map(|(_, e)| e.data.clone())
             .ok_or_else(|| match reference_time {
                 Some(rt) => DataServerError::ReferenceTimeNotFound(format!(
                     "no model run for reference time {rt}"
                 )),
-                None => DataServerError::Engine("No data available".into()),
+                None => DataServerError::no_data_yet(),
             })
+    }
+
+    /// The run a request reads values from: [`Self::select_data`], once its
+    /// file is still as long as its mapping ([`QueryData::check_length`]).
+    /// A run whose file was shortened in place since it was loaded answers
+    /// 503 until the poll reloads it, and warns once.
+    fn select_readable(
+        &self,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<Arc<QueryData>, DataServerError> {
+        let data = self.select_data(reference_time)?;
+        if let Err(e) = data.check_length() {
+            if data.first_shortened() {
+                tracing::warn!(
+                    "[{}] run {}: {e}; its values are not read until the poll reloads it \
+                     (replace .sqd files by rename, not in place)",
+                    self.collection_id,
+                    data.origin_time
+                );
+            }
+            return Err(DataServerError::ResourceExhausted);
+        }
+        Ok(data)
     }
 
     /// A snapshot of the latest run's data (for run-agnostic metadata). The
@@ -190,11 +271,7 @@ impl QueryDataEngine {
 
     /// Resolve the map parameter index for the current data snapshot.
     fn resolve_map_param_idx(&self, data: &QueryData) -> usize {
-        if let Some(ref name) = self.wms_parameter {
-            data.param_index_by_name(name).unwrap_or(0)
-        } else {
-            0
-        }
+        map_param_idx(data, self.wms_parameter.as_deref())
     }
 
     /// Check if this engine has data loaded.
@@ -246,6 +323,24 @@ impl QueryDataEngine {
     }
 }
 
+impl ds_poll::PollLoop for QueryDataEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 impl EdrEngine for QueryDataEngine {
     /// Area and radius answers are fitted to the value budget (#1436).
     fn coarsens_areas(&self) -> bool {
@@ -269,6 +364,10 @@ impl EdrEngine for QueryDataEngine {
 
     fn instance_reference_times(&self) -> Vec<DateTime<Utc>> {
         self.runs.load().runs.keys().copied().collect()
+    }
+
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.runs.load().runs.keys().next_back().copied()
     }
 
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
@@ -299,14 +398,9 @@ impl EdrEngine for QueryDataEngine {
         data.params.iter().map(|p| p.name.clone()).collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        let Some(data) = self.latest_data() else {
-            return HashMap::new();
-        };
-        data.params
-            .iter()
-            .map(|p| (p.name.clone(), description(p)))
-            .collect()
+    /// The latest run's, from the run set (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.runs.load().descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -345,7 +439,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let path = TrajectoryPath::parse(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
         // A 2-D path takes the position query's steps; an M path snaps to
         // any step of the run.
         let time_indices = find_time_range(&data, datetime.filter(|_| !path.has_m));
@@ -422,7 +516,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let polygon = parse_area_coords(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
 
         let time_indices = find_time_range(&data, datetime);
         if time_indices.is_empty() {
@@ -555,7 +649,7 @@ impl EdrEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<CoverageResponse, DataServerError> {
         let (lat, lon) = parse_coords(coords)?;
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
 
         let time_indices = find_time_range(&data, datetime);
         if time_indices.is_empty() {
@@ -633,7 +727,7 @@ impl MapEngine for QueryDataEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
         let _ = z; // QueryData collections expose no vertical dimension yet (#185)
-        let data = self.select_data(reference_time)?;
+        let data = self.select_readable(reference_time)?;
         let param_idx = if let Some(param_name) = parameter {
             data.param_index_by_name(param_name)
                 .unwrap_or_else(|| self.resolve_map_param_idx(&data))
@@ -641,9 +735,8 @@ impl MapEngine for QueryDataEngine {
             self.resolve_map_param_idx(&data)
         };
 
-        let time_idx = find_time_idx(&data, time).ok_or_else(|| {
-            DataServerError::Engine("No data available for the requested time".into())
-        })?;
+        // `None` only for a run without a timestep: nothing to draw yet.
+        let time_idx = find_time_idx(&data, time).ok_or_else(DataServerError::no_data_yet)?;
 
         let mut values = Vec::with_capacity((width * height) as usize);
 
@@ -787,83 +880,13 @@ impl MapEngine for QueryDataEngine {
     }
 
     fn raster_info(&self) -> RasterInfo {
-        let set = self.runs.load();
-        // Every retained run is a selectable reference time (WMS dimension /
-        // EDR instance); ascending, latest last.
-        let reference_times: Vec<DateTime<Utc>> = set.runs.keys().copied().collect();
-        let data = match set.latest() {
-            Some(e) => e.data.clone(),
-            None => {
-                // No runs retained (shouldn't happen post-construction).
-                return RasterInfo {
-                    native_crs: "CRS:84".to_string(),
-                    spatial_extent: None,
-                    times: Vec::new(),
-                    parameter: String::new(),
-                    unit: String::new(),
-                    parameters: Vec::new(),
-                    vertical: None,
-                    grid_size: None,
-                    layer_subtitle: None,
-                    reference_times,
-                    native_grid: None,
-                };
-            }
-        };
-        drop(set);
-        let param_idx = self.resolve_map_param_idx(&data);
+        (*self.raster_info_shared()).clone()
+    }
 
-        // The default is named as its map layer, the short name (#1215), so
-        // the root layer draws `{collection}/{parameter}`'s style (#1161).
-        let (param_name, param_unit) = data
-            .params
-            .get(param_idx)
-            .map(|p| (map_name(&p.name).to_string(), units::unit(p.id).to_string()))
-            .unwrap_or_default();
-
-        let gt = data.grid.geo_transform();
-        let bbox = data.grid.bbox();
-
-        let native_crs = match data.grid.area.crs {
-            // Internal grids are lon-first, so CRS:84 (not EPSG:4326, which is
-            // lat-first) — this is the value surfaced as OGC `storageCrs`.
-            // Generic labels match engine-geotiff/engine-odim so
-            // ds_core::geo::native_crs_uri treats every engine consistently.
-            ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
-            ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
-            ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
-            _ => "projected".to_string(),
-        };
-
-        // Each unit is its FMI parameter number's (`units`), never one
-        // inferred from a name: the style defaults key on it (#1211).
-        let parameters: Vec<ds_core::map_engine::ParameterInfo> = data
-            .params
-            .iter()
-            .map(|p| {
-                // Extract short name from parentheses, e.g., "2 Metre Temperature (2t)" → "2t"
-                let short = map_name(&p.name).to_string();
-                ds_core::map_engine::ParameterInfo {
-                    name: short,
-                    title: p.name.clone(),
-                    unit: units::unit(p.id).to_string(),
-                }
-            })
-            .collect();
-
-        RasterInfo {
-            native_crs,
-            spatial_extent: Some(bbox),
-            times: data.times.clone(),
-            parameter: param_name,
-            unit: param_unit,
-            parameters,
-            vertical: None,
-            grid_size: Some([gt.width, gt.height]),
-            layer_subtitle: None,
-            reference_times,
-            native_grid: data.grid.native_grid().cloned(),
-        }
+    /// The metadata built with the run set (#1485): an `Arc` clone from
+    /// the lock-free snapshot, never a build per request.
+    fn raster_info_shared(&self) -> Arc<RasterInfo> {
+        self.runs.load().raster_info.clone()
     }
 }
 
@@ -901,10 +924,105 @@ fn list_sqd_files(dir: &Path) -> Vec<PathBuf> {
     entries
 }
 
+/// The map parameter index `wms_parameter` names in `data`, else the first.
+fn map_param_idx(data: &QueryData, wms_parameter: Option<&str>) -> usize {
+    wms_parameter
+        .and_then(|name| data.param_index_by_name(name))
+        .unwrap_or(0)
+}
+
+/// The map metadata of `runs` (#1485): every run a reference time, the
+/// latest run's grid, times and parameters, its default the one
+/// `wms_parameter` names. Built with the [`RunSet`] it describes; nothing in
+/// it depends on the clock.
+fn raster_info_of(
+    runs: &BTreeMap<DateTime<Utc>, RunEntry>,
+    wms_parameter: Option<&str>,
+) -> RasterInfo {
+    // Every retained run is a selectable reference time (WMS dimension /
+    // EDR instance); ascending, latest last.
+    let reference_times: Vec<DateTime<Utc>> = runs.keys().copied().collect();
+    let data = match runs.values().next_back() {
+        Some(e) => &e.data,
+        None => {
+            // No runs retained (only an empty set: the engine refuses to
+            // start without one, and a poll keeps its last set).
+            return RasterInfo {
+                native_crs: "CRS:84".to_string(),
+                spatial_extent: None,
+                times: Vec::new(),
+                parameter: String::new(),
+                unit: String::new(),
+                parameters: Vec::new(),
+                vertical: None,
+                grid_size: None,
+                layer_subtitle: None,
+                reference_times,
+                native_grid: None,
+            };
+        }
+    };
+    let param_idx = map_param_idx(data, wms_parameter);
+
+    // The default is named as its map layer, the short name (#1215), so
+    // the root layer draws `{collection}/{parameter}`'s style (#1161).
+    let (param_name, param_unit) = data
+        .params
+        .get(param_idx)
+        .map(|p| (map_name(&p.name).to_string(), units::unit(p.id).to_string()))
+        .unwrap_or_default();
+
+    let gt = data.grid.geo_transform();
+    let bbox = data.grid.bbox();
+
+    let native_crs = match data.grid.area.crs {
+        // Internal grids are lon-first, so CRS:84 (not EPSG:4326, which is
+        // lat-first) — this is the value surfaced as OGC `storageCrs`.
+        // Generic labels match engine-geotiff/engine-odim so
+        // ds_core::geo::native_crs_uri treats every engine consistently.
+        ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
+        ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
+        ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
+        _ => "projected".to_string(),
+    };
+
+    // Each unit is its FMI parameter number's (`units`), never one
+    // inferred from a name: the style defaults key on it (#1211).
+    let parameters: Vec<ds_core::map_engine::ParameterInfo> = data
+        .params
+        .iter()
+        .map(|p| {
+            // Extract short name from parentheses, e.g., "2 Metre Temperature (2t)" → "2t"
+            let short = map_name(&p.name).to_string();
+            ds_core::map_engine::ParameterInfo {
+                name: short,
+                title: p.name.clone(),
+                unit: units::unit(p.id).to_string(),
+            }
+        })
+        .collect();
+
+    RasterInfo {
+        native_crs,
+        spatial_extent: Some(bbox),
+        times: data.times.clone(),
+        parameter: param_name,
+        unit: param_unit,
+        parameters,
+        vertical: None,
+        grid_size: Some([gt.width, gt.height]),
+        layer_subtitle: None,
+        reference_times,
+        native_grid: data.grid.native_grid().cloned(),
+    }
+}
+
 /// Build a [`RunSet`] from the directory: load the most recent `max_runs` files
 /// as model runs (keyed by origin time), reusing already-parsed entries from
-/// `prev` whose path is unchanged (so poll never re-parses a stable run).
-/// Unloadable files are logged and skipped.
+/// `prev` whose file is unchanged (so poll never re-parses a stable run).
+/// A file whose size, mtime or inode changed is loaded again: a run is
+/// mapped, and a file rewritten in place shows other bytes, or none, under
+/// it ([`QueryData::check_length`]). Unloadable files are logged and skipped.
 ///
 /// `files` is the directory listing (ascending; see [`list_sqd_files`]) — the
 /// caller lists once and passes it in so poll never reads the directory twice.
@@ -917,7 +1035,13 @@ fn list_sqd_files(dir: &Path) -> Vec<PathBuf> {
 /// order could thus be windowed wrong; that's an accepted limitation of the
 /// naming-convention assumption (the BTreeMap still keys by origin time, and a
 /// same-origin collision is logged below).
-fn build_runset(files: &[PathBuf], max_runs: usize, prev: &RunSet, collection_id: &str) -> RunSet {
+fn build_runset(
+    files: &[PathBuf],
+    max_runs: usize,
+    prev: &RunSet,
+    wms_parameter: Option<&str>,
+    collection_id: &str,
+) -> RunSet {
     // Keep only the most recent `max_runs` files (the listing is ascending).
     let window = &files[files.len().saturating_sub(max_runs)..];
 
@@ -926,7 +1050,10 @@ fn build_runset(files: &[PathBuf], max_runs: usize, prev: &RunSet, collection_id
 
     let mut runs: BTreeMap<DateTime<Utc>, RunEntry> = BTreeMap::new();
     for path in window {
-        let entry = if let Some(existing) = by_path.get(path.as_path()) {
+        let reused = by_path
+            .get(path.as_path())
+            .filter(|existing| unchanged(existing, path));
+        let entry = if let Some(existing) = reused {
             RunEntry {
                 data: existing.data.clone(),
                 path: path.clone(),
@@ -957,11 +1084,14 @@ fn build_runset(files: &[PathBuf], max_runs: usize, prev: &RunSet, collection_id
             );
         }
     }
-    let wind = runs
-        .values()
-        .next_back()
-        .map(|latest| Arc::new(wind_facts(&latest.data)));
-    RunSet { runs, wind }
+    RunSet::new(runs, wms_parameter)
+}
+
+/// Whether `path` still names the file `existing` was mapped from: the same
+/// size, mtime and inode. A path that cannot be read now keeps its run,
+/// whose mapping a deleted file leaves whole; the next listing drops it.
+fn unchanged(existing: &RunEntry, path: &Path) -> bool {
+    std::fs::metadata(path).map_or(true, |meta| existing.data.is_version(&meta))
 }
 
 /// What a run states about its wind components (#897) and humidity
@@ -2163,6 +2293,184 @@ mod tests {
         assert!(err.to_string().contains("No loadable .sqd files"), "{err}");
     }
 
+    /// A run whose file now reads shorter than its mapping, as a file cut
+    /// in place would, is not read: every map and EDR query of it answers
+    /// 503 before touching the mapping, while its time axis still
+    /// resolves. The length here is read from a second, shorter file: no
+    /// test changes a mapped file.
+    #[test]
+    fn a_run_whose_file_is_now_shorter_is_not_read() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let engine = QueryDataEngine::new(&test_dir(), "test", None, 30, 4).unwrap();
+        let position = |engine: &QueryDataEngine| {
+            engine.query_position("POINT(37 -1)", None, None, None, None)
+        };
+        assert!(position(&engine).is_ok(), "the whole file reads");
+
+        let short = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(short.path(), b"cut short").unwrap();
+        let path = test_dir().join(FIXTURE);
+        let data = QueryData::open(&path)
+            .unwrap()
+            .reading_length_from(std::fs::File::open(short.path()).unwrap());
+        let origin = data.origin_time;
+        engine.runs.store(Arc::new(RunSet::new(
+            BTreeMap::from([(origin, RunEntry::new(Arc::new(data), path))]),
+            None,
+        )));
+
+        let busy = |answer: Result<(), DataServerError>| {
+            matches!(answer, Err(DataServerError::ResourceExhausted))
+        };
+        assert!(busy(position(&engine).map(drop)));
+        assert!(busy(
+            engine
+                .query_area("36,-2,38,0", None, None, None, None)
+                .map(drop)
+        ));
+        assert!(busy(
+            engine
+                .query_trajectory("LINESTRING(36 -1, 38 -2)", None, None, None, None)
+                .map(drop)
+        ));
+        assert!(busy(
+            engine
+                .get_raster_tile(
+                    [34.0, -5.0, 41.0, 4.0],
+                    64,
+                    64,
+                    None,
+                    &OutputCrs::Wgs84,
+                    None,
+                    None,
+                    None
+                )
+                .map(drop)
+        ));
+        assert!(engine.resolve_time(None, None).is_some());
+        assert_eq!(engine.instance_reference_times(), [origin]);
+    }
+
+    /// The poll reuses a run while its file is the one it mapped, and loads
+    /// it again once its path names other bytes: replaced under its name
+    /// (a new inode) or rewritten in place (a new mtime). Reusing a mapping
+    /// of a file rewritten in place would read the new bytes through the
+    /// old header, or past the file's end.
+    #[test]
+    fn the_poll_reloads_a_run_whose_file_changed() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FIXTURE);
+        std::fs::copy(test_dir().join(FIXTURE), &path).unwrap();
+        let engine = QueryDataEngine::new(dir.path(), "test", None, 30, 4).unwrap();
+        let mapped = |engine: &QueryDataEngine| Arc::as_ptr(&engine.latest_data().unwrap());
+
+        let first = mapped(&engine);
+        engine.poll_once();
+        assert_eq!(mapped(&engine), first, "an unchanged file keeps its run");
+
+        // Replaced by rename: the mapping stays whole, the path names a new
+        // file.
+        let staged = dir.path().join(format!(".{FIXTURE}"));
+        std::fs::copy(test_dir().join(FIXTURE), &staged).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        engine.poll_once();
+        let renamed = mapped(&engine);
+        assert_ne!(renamed, first, "a file replaced by rename is loaded again");
+        assert!(engine
+            .query_position("POINT(37 -1)", None, None, None, None)
+            .is_ok());
+
+        // A new mtime, as a rewrite in place leaves; the length is kept so
+        // the mapping stays whole in this test.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        engine.poll_once();
+        assert_ne!(
+            mapped(&engine),
+            renamed,
+            "a file with a new mtime is loaded again"
+        );
+        assert_eq!(engine.instance_reference_times().len(), 1);
+    }
+
+    /// #1049: on Windows a loaded run's file has a mapped view, and Windows
+    /// is expected to refuse deleting such a file, or renaming another over
+    /// it, where Unix unlinks the name and keeps the mapping whole. Nobody
+    /// has watched it happen, so the runner's answer to each is printed for
+    /// the CI log (`--nocapture`), not asserted. Either way the run keeps
+    /// reading the values it was loaded with and answers queries; the path
+    /// keeps its file when an attempt is refused and changes when it is
+    /// not; and once the engine has dropped the run, both succeed.
+    /// `std::fs::rename` and `remove_file` retry a refusal with POSIX
+    /// semantics, so a refusal here is one any publisher meets.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_mapped_run_keeps_its_values_through_a_rename_over_and_a_delete() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let fixture = test_dir().join(FIXTURE);
+        let bytes = std::fs::read(&fixture).unwrap();
+        let values = |data: &QueryData| -> Vec<Option<f64>> {
+            (0..data.params.len())
+                .flat_map(|p| (0..data.times.len()).map(move |t| (p, t)))
+                .flat_map(|(p, t)| data.grid_values(p, 0, t))
+                .collect()
+        };
+        let expected = values(&QueryData::open(&fixture).unwrap());
+
+        // One collection per attempt, each mapping its own copy.
+        let load = |dir: &Path| {
+            std::fs::write(dir.join(FIXTURE), &bytes).unwrap();
+            QueryDataEngine::new(dir, "test", None, 30, 4).unwrap()
+        };
+        let rename_dir = tempfile::tempdir().unwrap();
+        let delete_dir = tempfile::tempdir().unwrap();
+        let rename_engine = load(rename_dir.path());
+        let delete_engine = load(delete_dir.path());
+        let renamed = rename_dir.path().join(FIXTURE);
+        let deleted = delete_dir.path().join(FIXTURE);
+
+        let staged = rename_dir.path().join(format!(".{FIXTURE}"));
+        let next_run = b"the next run".as_slice();
+        std::fs::write(&staged, next_run).unwrap();
+        let rename = std::fs::rename(&staged, &renamed);
+        let delete = std::fs::remove_file(&deleted);
+        eprintln!("Rename over a mapped QueryData file: {rename:?}");
+        eprintln!("Delete of a mapped QueryData file: {delete:?}");
+
+        if rename.is_ok() {
+            assert_eq!(std::fs::read(&renamed).unwrap(), next_run);
+            assert!(!staged.exists());
+        } else {
+            assert_eq!(std::fs::read(&renamed).unwrap(), bytes);
+            assert!(staged.exists());
+        }
+        if delete.is_ok() {
+            assert!(!deleted.exists());
+        } else {
+            assert_eq!(std::fs::read(&deleted).unwrap(), bytes);
+        }
+        for engine in [&rename_engine, &delete_engine] {
+            assert_eq!(values(&engine.latest_data().unwrap()), expected);
+            assert!(engine
+                .query_position("POINT(37 -1)", None, None, None, None)
+                .is_ok());
+        }
+
+        // Unmapped, each is a file like any other.
+        drop(rename_engine);
+        drop(delete_engine);
+        if rename.is_err() {
+            std::fs::rename(&staged, &renamed).unwrap();
+        }
+        if delete.is_err() {
+            std::fs::remove_file(&deleted).unwrap();
+        }
+        assert_eq!(std::fs::read(&renamed).unwrap(), next_run);
+        assert!(!deleted.exists());
+    }
+
     /// #1007: `data_age` is now minus the newest run's origin time, not the
     /// time since the last poll. A stalled feeder leaves its files in place,
     /// so every poll still finds them: that resets `poll_age` but not
@@ -2223,7 +2531,7 @@ mod tests {
             })
             .into_iter()
             .collect();
-        engine.runs.store(Arc::new(RunSet { runs, wind: None }));
+        engine.runs.store(Arc::new(RunSet::new(runs, None)));
         assert_eq!(engine.expected_interval(), Some(chrono::Duration::hours(6)));
         // Each run's own valid times for a map naming it (#337); a run not
         // retained has none.
@@ -2251,6 +2559,8 @@ mod tests {
         assert_eq!(engine.raster_info().reference_times.len(), instances.len());
         let runs: Vec<_> = instances.iter().map(|r| r.reference_time).collect();
         assert_eq!(engine.instance_reference_times(), runs);
+        // The newest run, O(1) from the same set (#1500).
+        assert_eq!(engine.latest_reference_time(), runs.last().copied());
         // An un-pinned position query (reference_time = None) serves the latest
         // run; pinning the latest run's reference time returns the same series.
         let latest_rt = instances.last().unwrap().reference_time;
@@ -2272,9 +2582,116 @@ mod tests {
         assert!(engine
             .query_position("POINT(36.8 -1.3)", None, None, None, Some(bogus))
             .is_err());
+        // A trajectory too (an EDR instance trajectory, #924): the latest run
+        // pinned answers as the default, an absent run is a 404, never the
+        // latest run's samples.
+        let path = "LINESTRING(35 -2, 37 0, 39 1)";
+        // Each coverage's domain and its ranges by name, in a stable order.
+        let samples = |run| -> Vec<String> {
+            let coverages = match engine
+                .query_trajectory(path, None, None, None, run)
+                .unwrap()
+            {
+                CoverageResponse::Collection(coverages) => coverages,
+                CoverageResponse::Single(coverage) => vec![coverage],
+            };
+            coverages
+                .into_iter()
+                .map(|c| {
+                    let ranges: BTreeMap<String, Vec<Option<f64>>> =
+                        c.ranges.into_iter().map(|(k, v)| (k, v.values)).collect();
+                    format!("{:?} {ranges:?}", c.domain)
+                })
+                .collect()
+        };
+        let default = samples(None);
+        assert!(!default.is_empty());
+        assert_eq!(default, samples(Some(latest_rt)));
+        let err = engine
+            .query_trajectory(path, None, None, None, Some(bogus))
+            .unwrap_err();
+        assert!(
+            matches!(err, DataServerError::ReferenceTimeNotFound(_)),
+            "{err}"
+        );
+    }
+
+    /// #1485: `raster_info_shared` is the run set's snapshot, built with
+    /// it: one `Arc` until a poll swaps the set, then a new one built from
+    /// the new set, as `raster_info` built it per call before.
+    #[test]
+    fn raster_info_is_the_run_sets_snapshot() {
+        assert!(test_file_exists(), "ecmwf-kenya fixture missing");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(test_dir().join(FIXTURE), dir.path().join(FIXTURE)).unwrap();
+        let engine = QueryDataEngine::new(dir.path(), "qd-snapshot", Some("msl"), 30, 4).unwrap();
+
+        let first = engine.raster_info_shared();
+        assert!(Arc::ptr_eq(&first, &engine.raster_info_shared()));
+        {
+            let set = engine.runs.load();
+            let (&origin, run) = set.runs.iter().next_back().unwrap();
+            let data = &run.data;
+            let gt = data.grid.geo_transform();
+            assert_eq!(first.reference_times, [origin]);
+            assert_eq!(first.times, data.times);
+            assert_eq!(first.parameter, "msl", "the configured default");
+            assert_eq!(first.unit, "hPa");
+            assert_eq!(first.spatial_extent, Some(data.grid.bbox()));
+            assert_eq!(first.grid_size, Some([gt.width, gt.height]));
+            assert_eq!(first.native_crs, "CRS:84");
+            assert_eq!(first.native_grid.as_ref(), data.grid.native_grid());
+            let names: Vec<&str> = first.parameters.iter().map(|p| p.name.as_str()).collect();
+            let want: Vec<&str> = data.params.iter().map(|p| map_name(&p.name)).collect();
+            assert_eq!(names, want);
+        }
+        assert_eq!(engine.raster_info().times, first.times, "a clone of it");
+
+        engine.poll_once();
+        assert!(
+            Arc::ptr_eq(&first, &engine.raster_info_shared()),
+            "a poll that finds the same file keeps the set"
+        );
+
+        // The same run under a later name: the set is swapped.
+        std::fs::copy(
+            test_dir().join(FIXTURE),
+            dir.path().join(format!("z{FIXTURE}")),
+        )
+        .unwrap();
+        engine.poll_once();
+        let next = engine.raster_info_shared();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(Arc::ptr_eq(&next, &engine.raster_info_shared()));
+        assert_eq!(format!("{first:?}"), format!("{next:?}"), "the same run");
+
+        // Four runs: each a reference time of the new snapshot.
+        let run = engine
+            .runs
+            .load()
+            .runs
+            .values()
+            .next_back()
+            .unwrap()
+            .data
+            .clone();
+        let runs = [0, 6, 12, 18]
+            .map(|hours| {
+                let origin = run.origin_time + chrono::Duration::hours(hours);
+                (origin, RunEntry::new(run.clone(), PathBuf::new()))
+            })
+            .into_iter()
+            .collect();
+        engine.runs.store(Arc::new(RunSet::new(runs, Some("msl"))));
+        let four = engine.raster_info_shared();
+        assert_eq!(four.reference_times.len(), 4);
+        assert_eq!(four.parameter, "msl");
+        assert_eq!(next.reference_times.len(), 1, "a snapshot never changes");
     }
 }
 
+#[cfg(test)]
+mod empty_tests;
 #[cfg(test)]
 mod footprint_tests;
 #[cfg(test)]

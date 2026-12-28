@@ -103,6 +103,14 @@ pool: they do not use the Icechunk runtime bridge.
   skipped at build with a WARN. Bounded-codec setup failures likewise warn and
   skip only the affected variable; never expose it with unbounded decoders as
   a fallback. A catalog with no usable geographic variables still fails.
+  Coordinate variables (`read_coordinate`) are bounded by caps, never the
+  read budget: a fail-fast refusal there would fail a load or a poll. Sizes
+  are checked from metadata against `MAX_COORDINATE_VALUES` (4 Mi values,
+  the array and each stored chunk); each stored chunk against
+  `MAX_COORDINATE_CHUNK_BYTES` (36 MiB) as its store states it before the
+  read (`encoded::cap_objects`: the plain GET's advertised size, the
+  Icechunk manifest length); chunks decode through the same
+  `configure_codecs` (a coordinate whose setup fails fails the build).
 - **Rendering (Phase 3):** `get_raster_tile` reads a 2-D spatial window
   covering the bbox (`Catalog::read_window`, +1 cell margin), then samples
   per output pixel — per-pixel only for cheap `Wgs84`/`WebMercator`
@@ -157,7 +165,10 @@ pool: they do not use the Icechunk runtime bridge.
   Do not trust frame headers to increase codec output limits. Preserve typed
   allocation/admission failures and deadline errors through `chunk_read_error`.
   Blosc validates the encoded frame and block size before both full decoding
-  and getitem partial decoding. Keep getitem for partial reads: replacing it
+  and getitem partial decoding, including that a block of more than one
+  element is a whole number of typesize elements: c-blosc's encoder never
+  writes another, and its split decoder would leave the remainder unwritten
+  while counting it as decoded. Keep getitem for partial reads: replacing it
   with full decompression amplifies small reads.
   Admit the serial/getitem scratch allowance from the same budget
   (2/3 times block size plus 4 times typesize in the pinned c-blosc). Keep its
@@ -172,7 +183,8 @@ pool: they do not use the Icechunk runtime bridge.
   reaching a final partial element (frame length not a multiple of typesize)
   slice one full decode. Do not
   claim this covers compressor-private contexts or every native allocation.
-  Other codecs and coordinate discovery are not wrapped.
+  Other codecs are not wrapped; coordinate reads use the bounded codecs
+  with no scope, as above.
   Each chunk worker installs a fresh scope with the caller's budget. Never
   attach these permits to resident cache entries or HTTP waiters. Transport and
   Icechunk internal buffers beyond requested ranges remain outside the estimate.
@@ -201,6 +213,21 @@ pool: they do not use the Icechunk runtime bridge.
   Encoded/intermediate copies remain additive. This relies on the per-call
   scratch guards and both serial options; every concurrent chunk still owns
   its own allowance. Keep actual-size growth checks and the unknown fallback.
+  Two facts tighten that estimate for a large chunk (#777). Blosc scratch
+  assumes the metadata's `blocksize`, or 1 MiB, the most c-blosc chooses by
+  itself since 1.11. That is a guess at the writer, never a limit: the
+  frame's header sets what `blosc::validate_and_admit` reserves before the
+  native call, taking any excess from the budget or refusing. The encoded copies take the
+  chunk's stored length where its shard's index is resident
+  (`DecodedArray::stored_length`), else the encoder's bound. A tightened
+  estimate adds `DECODER_CONTEXT` for the decoder's own state, which the
+  bounds' slack used to hide: it is reserved but never part of the credit,
+  or a frame larger than its metadata states would spend it, and the serial
+  fallback for a chunk whose whole estimate does not fit reserves it too. The native four
+  copies stay: a cold inner chunk of a shard holds all four at once.
+  `decoded/estimate_tests.rs` compares every layout's reservation with the
+  heap its decode takes (`alloc_meter`, the test binary's allocator); extend
+  it before lowering any part of an estimate.
   Unknown layouts (including nested shards), or one estimate that cannot fit,
   use a serial cold batch with actual-size admission. Preserve this fallback:
   encoder bounds are conservative hints, not new frame/output validity limits.
@@ -217,6 +244,21 @@ pool: they do not use the Icechunk runtime bridge.
   pathological for point queries; use effective inner shapes for sharded
   arrays. Startup also logs outer/inner shapes, native bytes, and time steps
   per chunk to expose temporal decode amplification in map reads.
+
+## Keep floor (#1314)
+
+- `publish_demand` also publishes a keep floor on the cache of the
+  store's stored chunks (`Source::chunk_cache_id`: the plain object
+  cache, or the Icechunk payload cache): `Catalog::chunk_keep`, the first
+  variable's chunks over the grid at the time a map without one draws
+  (`nearest_time_idx(.., None)`) of the newest run, each at its decoded
+  size and its chunk key, weighed as the object cache weighs an object
+  (`store::object_weight`); for Icechunk the chunk key stands in for the
+  payload's path. An upper bound, deliberately: the stored chunk sizes
+  are not known before a read, and the decoded size is at least the
+  compressed one. None after a quiet day; the decoded cache keeps none.
+  Pinned by `keep_tests::a_plain_store_keeps_its_default_chunks` and the
+  Icechunk demand test.
 
 ## Wind components (#897)
 
@@ -253,6 +295,10 @@ The `engine_type → supported_apis` allowlist in `server/src/admin.rs` lists
 `"zarr" => &["edr", "wms", "maps", "tiles"]`. WMS/Maps/Tiles need a `[wms]`
 colormap (or a `style_bundle`) like the other raster engines; each variable
 becomes its own layer via `register_parameter_layer_styles`.
+A store whose time axis is still empty (a fresh store waiting for its first
+append) answers every EDR query and map render
+`DataServerError::no_data_yet()`, a 404 a `datetime` list skips, never an
+`Engine` 500 (#1499; `src/empty_tests.rs`).
 
 ## Config
 
@@ -331,8 +377,10 @@ errors clearly if the table is set without the feature.
   decode's serial read, as before. Dropping a planned range's
   `metered::Ahead` counts it exactly once (used, unused, skipped, serial,
   failed, expired) and gives back the room it did not stage into: keep
-  that in `Drop`, so a panic out of the fetches cannot leak room. A MULTIPOINT past `ds_core::feature::MAX_POSITION_VALUES`
-  plans nothing. Reads inside `metered::PREFETCH` go to
+  that in `Drop`, so a panic out of the fetches cannot leak room. A position query past `ds_core::feature::MAX_POSITION_VALUES`
+  is refused before it plans or reads anything
+  (`ds_core::feature::check_position_budget`, which counts a derived
+  parameter as the one range the `Derived` wrapper answers, #1500). Reads inside `metered::PREFETCH` go to
   `metered::staging`, never the payload cache: the decode's read misses
   the cache, takes the staged range, and inserts it exactly as a storage
   read would, so payload hits, admissions and churn match serial reads
@@ -342,9 +390,23 @@ errors clearly if the table is set without the feature.
   staging call and at each scrape (`Meter::staged_bytes`, the
   `zarr_icechunk_staged_bytes` gauge). A single cold range is left to its
   read. Never decode in the prefetch or wait on a decoded fill guard.
+- **Bounds in `MeteredStorage`.** A chunk payload range longer than
+  `MAX_CHUNK_RANGE_BYTES` (4 GiB) is refused before its buffer or request:
+  Icechunk takes the length from the manifest and preallocates it. Every
+  other object is metadata, read whole by `get_metadata` (and the repository
+  info by `get_object_conditional`) at most `MAX_METADATA_BYTES` (256 MiB),
+  and refused when its zstd frame may decode past
+  `MAX_METADATA_DECODED_BYTES` (1 GiB): the declared size, else the block
+  count bound (`Decompressor::upper_bound`), or no bound at all. Icechunk
+  decodes metadata itself, so this is checked before it has the bytes.
+  Real repositories' metadata is under 1 MB.
 - **Preload bound.** The engine runs `Catalog::preload` after
   `catalog::build` and before publishing, under a 30 s deadline
-  (`catalog::PRELOAD_BOUND`) that its storage requests observe. At the bound
+  (`catalog::PRELOAD_BOUND`) that its storage requests observe. Each load
+  runs in an encoded scope over the catalog's read budget, so a shard index
+  read reserves its length first, as a request's would; a refusal is a
+  preload failure, logged and skipped, and the index loads on its first
+  read. At the bound
   the catalog publishes with what has loaded and the engine counts
   `zarr_icechunk_preloads_stopped_total`; the previous catalog serves until
   then.

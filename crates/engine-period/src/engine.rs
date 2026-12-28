@@ -48,7 +48,7 @@ use ds_core::map_engine::{
 };
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_core::native_grid::NativeGrid;
 use ds_poll::{FirstTick, Shutdown};
@@ -137,7 +137,9 @@ pub struct PeriodEngine {
     max_reads: usize,
     read_strip_cells: usize,
     params: Vec<Param>,
-    descriptions: HashMap<String, ParameterDescription>,
+    /// The windows' descriptions, built once: `get_parameter_descriptions`
+    /// shares this `Arc` (#1500).
+    descriptions: Arc<ParameterDescriptions>,
     /// Each window's live grids, read by requests under the read lock.
     slots: Vec<RwLock<Option<Grids>>>,
     /// Each window's served version, which keys the map caches: moved to a
@@ -360,20 +362,22 @@ impl PeriodEngine {
             summed_unit.as_deref(),
             config.threshold,
         );
-        let descriptions = params
-            .iter()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    ParameterDescription {
-                        label: p.title.clone(),
-                        unit: p.unit.clone(),
-                        observed_property: p.name.clone(),
-                        standard_name: None,
-                    },
-                )
-            })
-            .collect();
+        let descriptions = Arc::new(
+            params
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        ParameterDescription {
+                            label: p.title.clone(),
+                            unit: p.unit.clone(),
+                            observed_property: p.name.clone(),
+                            standard_name: None,
+                        },
+                    )
+                })
+                .collect(),
+        );
         let geom = info
             .spatial_extent
             .zip(info.grid_size)
@@ -572,8 +576,9 @@ impl PeriodEngine {
             self.unusable(&mut poll, "the source reports no grid");
             return;
         };
-        if Some(geom) != poll.geom {
-            if poll.geom.is_some() {
+        // No roller on an unchanged grid: a poll panicked while it had it.
+        if Some(geom) != poll.geom || poll.roller.is_none() {
+            if poll.geom.is_some_and(|g| g != geom) {
                 warn!(
                     "[{}] source '{}' changed its grid; rebuilding every window",
                     self.collection_id, self.source_id
@@ -606,7 +611,10 @@ impl PeriodEngine {
             Some(times) => times.to_vec(),
             None => info.times.clone(),
         };
-        let roller = poll.roller.as_mut().expect("a grid has a roller");
+        // Out of the state while it works: a panic part way through a frame
+        // leaves sums and ledgers that disagree, which no later poll may
+        // build on, so the next one starts every window again.
+        let mut roller = poll.roller.take().expect("a grid has a roller");
         if revised {
             info!(
                 "[{}] source '{}' revised its frames; re-summing every window",
@@ -618,6 +626,7 @@ impl PeriodEngine {
             self.read(&geom, t, rows)
         });
         let rebuild_bytes = roller.rebuild_bytes();
+        poll.roller = Some(roller);
         drop(poll);
         self.publish(Some(geom), &statuses);
 
@@ -976,6 +985,24 @@ impl PeriodEngine {
     }
 }
 
+impl ds_poll::PollLoop for PeriodEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// A value's `f32` as the `f64` with its shortest decimal spelling, the
 /// number the map draws without digits `f32` never had; `None` for nodata.
 fn shortest(v: f32) -> Option<f64> {
@@ -1233,8 +1260,8 @@ impl EdrEngine for PeriodEngine {
         self.params.iter().map(|p| p.name.clone()).collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        self.descriptions.clone()
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {

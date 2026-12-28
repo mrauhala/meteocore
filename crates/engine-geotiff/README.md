@@ -21,7 +21,10 @@ tiles a request touches, so a remote COG is not downloaded whole.
   steady over two more polls. A STAC source takes each item's `datetime`:
   the first poll runs at startup without holding it up and lists the last
   hour, later polls list newer items, and a request lists older windows on
-  demand.
+  demand. A poll that finds no file keeps the files it had. If a LIST or a
+  header read failed, each such poll doubles the wait for the next, up to
+  16 intervals; if the listing simply found nothing, the next poll comes at
+  the interval, so files a source publishes late are found at once.
 - **Metadata.** Each new file's header is read once: tiling, overviews,
   georeferencing, nodata (`GDAL_NODATA`) and scale/offset (GDAL metadata).
   A remote object is read again when the listing names another version of
@@ -36,7 +39,8 @@ tiles a request touches, so a remote COG is not downloaded whole.
   backlog never holds back the latest frame.
 - **Reading.** A request reads only the tiles that cover its window; a map
   reads the overview level that fits its output resolution. Remote tiles
-  are fetched in parallel by byte range; local files are memory-mapped.
+  are fetched in parallel by byte range; local files are read by position
+  through a handle the scan opens, never memory-mapped.
 - **Rendering.** Output pixels map to source pixels through a coarse
   projection grid, sampled nearest-neighbour. Pixels outside the source
   footprint are nodata.
@@ -93,6 +97,11 @@ tiles a request touches, so a remote COG is not downloaded whole.
 - The spatial extent reaches a pole the grid holds, at every longitude,
   and is `west > east` across the antimeridian; the map footprint guard
   takes the same extent (#1194).
+- Longitudes are read in the raster's own frame, in maps and EDR alike: a
+  raster stored from 0° to 360°, or past 180°, draws and answers its
+  western hemisphere; a map or area across its seam reads its last columns
+  and its first; a Lambert grid near ±180° answers from its own side; and a
+  map a turn past ±180° draws the world copy (#1442, #1540).
 - The native grid (#1237) is the first loaded file's: its cells in its own
   CRS, with the EPSG code its `ProjectedCSTypeGeoKey` states. When that code
   is the advertised `storageCrs`, the collection description adds
@@ -111,18 +120,28 @@ skipped with a warning in the log.
   Convert with `gdal_translate -of COG -co COMPRESS=DEFLATE in.tif
   out.tif`; overviews keep zoomed-out maps cheap.
 - **Georeferencing:** ModelTiepoint + ModelPixelScale, or an axis-aligned
-  ModelTransformation. Rotated or skewed rasters are rejected.
+  ModelTransformation. Rotated or skewed rasters are rejected. The
+  tiepoint or matrix gives the corner of a pixel, or its centre when the
+  file's `GTRasterTypeGeoKey` is RasterPixelIsPoint (`AREA_OR_POINT=Point`
+  in `gdalinfo`), as in GDAL. Releases up to 0.16.0 ignored that key and
+  drew and queried a point-registered file half a pixel too far east and
+  south.
 - **CRS:** geographic (read as WGS84 lon/lat, as is a file without
   GeoKeys), Transverse Mercator, Lambert Conformal Conic 2SP and Lambert
   Azimuthal Equal Area, each on the earth figure the GeoKeys state: the
   semi-major axis with the semi-minor axis or inverse flattening, else an
   EPSG ellipsoid code (#1243). With none stated, WGS84. An unknown
   ellipsoid code, an invalid figure, and a conic on an ellipsoid other
-  than WGS84 or GRS 1980 are load errors. EPSG:3067 and EPSG:3035 are also
+  than WGS84 or GRS 1980 are load errors. So is a GeoKey that names values
+  past the end of the double parameters. EPSG:3067 and EPSG:3035 are also
   recognised by code alone.
 - **Samples:** UInt8, UInt16, Int16, Float32, Float64; other types fail
   when read. A multi-band file serves one band (`band`). Value = raw ×
-  scale + offset; nodata is null.
+  scale + offset; nodata is null. Float32 samples are compared with the
+  nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
+- **Internal masks are not applied.** A file with a transparency mask is
+  read from its image and image overviews, and a masked pixel draws the
+  value stored under it. Set nodata where the mask matters.
 - **Remote compression:** range reads decode uncompressed, LZW and Deflate
   tiles. Any other compression, sample type or predictor falls back to a
   whole-file download.
@@ -164,7 +183,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `parameter`, `unit` | required | the collection's one parameter |
 | `band` | `1` | 1-based band to read |
 | `nodata`, `scale`, `offset` | from the file | override `GDAL_NODATA` and GDAL `SCALE`/`OFFSET` |
-| `poll_interval_secs` | `30` | must be > 0; failing polls back off up to 16× |
+| `poll_interval_secs` | `30` | must be > 0; failing polls back off up to 16×, polls that find nothing do not |
 | `exclude_patterns` | `["*.tmp", "*.part"]` | basenames to skip: `*.ext` or an exact name |
 | `max_files` | none | keep the newest N timesteps |
 | `tile_cache_mb` | `256` | compressed tile cache for remote sources, none for a local one; `0` disables it; `{ min, max }` leaves it to the memory plan within those bounds |
@@ -174,7 +193,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `scan_days` | `2` | days of date prefixes to list when there is no `time_window` |
 | `stac_url` | – | STAC items endpoint |
 | `stac_asset_key` | `"data"` | asset to read from each item |
-| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match |
+| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match, each path ending in `/` |
 
 Process-wide settings: `[memory.caches]` keys in `config.toml` (#1313; their `MC_…_MB` variables are deprecated) and environment variables:
 
@@ -203,7 +222,10 @@ All are in [`collections.d/`](../../collections.d/).
   horizontal predictor (2) byte by byte, which is exact only for
   single-band 8-bit data. Local files have neither restriction.
 - A full-resolution map read over 64 M source pixels is refused (400 in
-  Maps and Tiles, an error tile in WMS); overviews avoid it.
+  Maps and Tiles, an error tile in WMS); overviews avoid it. A COG that
+  loses its overviews is refused in every zoomed-out view, which the
+  `WmsRefusedTiles` alert reports once it is most of the collection's
+  GetMaps for an hour.
 - EDR area: at most 1 M values across all timesteps, and at most 20 M
   cell × polygon-vertex tests for a non-rectangular polygon; more is a 400.
   On a projected source the regular grid covers the part of the bbox the
@@ -214,13 +236,21 @@ All are in [`collections.d/`](../../collections.d/).
   more cells than the raster has pixels, and both budgets count its
   cells. The pixel window read for it is held to 1 M pixels per timestep
   as well.
+- STAC: an asset the reader cannot read by range is downloaded whole, and
+  at most 50 MiB of it is read whatever its `file:size` or HEAD states; a
+  collection document or `/items` page is read up to 16 MiB.
 - STAC: an EDR query whose window holds more than 400 items without loaded
   metadata is a 400, and so is one whose on-demand listing does not finish
   within 1000 pages or 10 minutes. Until an item's header loads, the native
   CRS is reported as `CRS:84`. After three failed on-demand STAC listings in
   a row, the collection's map and EDR requests fail at once for 5 minutes.
-- Local files are memory-mapped. Replace them by atomic rename, never by
-  writing in place: truncating a mapped file can crash the server.
+- Local files: replace them by atomic rename, never by writing in place.
+  Each catalogued file stays open, one descriptor each, and is read by
+  position: a read past the end of a file shortened in place answers 503,
+  and a file rewritten in place may give torn pixels, until the next poll
+  reads it again. The server raises its soft open-file limit to the hard
+  limit at boot and warns when that is below 8192; bound a large directory
+  with `max_files` or `time_window`.
 - `--auto-collections` skips GeoTIFF directories; configure them explicitly.
 
 ## Testing
@@ -233,8 +263,12 @@ Fixtures: `testdata/radar/` (WGS84 radar COGs), `testdata/radar-tm35fin/`
 (an EPSG:3067 COG), `tests/fixtures/lcc_sphere.tif` (a spherical LCC
 grid), `tests/fixtures/laea-polar/` (a polar LAEA grid around the North
 Pole on the EASE-Grid sphere), `tests/fixtures/tm_airy.tif` (a TM grid on
-Airy 1830 by its axes) and `tests/fixtures/laea_bessel_code.tif` (a LAEA
-grid on Bessel 1841 by its EPSG ellipsoid code alone). Remote and STAC paths run against in-memory object stores and
+Airy 1830 by its axes), `tests/fixtures/laea_bessel_code.tif` (a LAEA
+grid on Bessel 1841 by its EPSG ellipsoid code alone) and
+`tests/fixtures/mask-cog/` (a COG with an internal mask and overviews).
+`tests/fixtures/pixel_is_point.tif` and `pixel_is_point_matrix.tif` hold one
+point-registered grid by its tiepoint and by its matrix.
+Remote and STAC paths run against in-memory object stores and
 in-process HTTP servers. The ignored tests (`-- --ignored`) call the public
 MET Norway STAC API or measure a COG named by an environment variable.
 Benchmarks run with `cargo bench -p engine-geotiff`; the

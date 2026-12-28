@@ -39,6 +39,9 @@ curl http://localhost:8000/health
   filesystem, no capabilities and the `RuntimeDefault` seccomp profile. The
   pod passes the `restricted` Pod Security Standard.
 - No ServiceAccount token: the server never calls the Kubernetes API.
+- No open-file limit of its own. At boot the server raises its soft limit to
+  the container runtime's hard limit and warns below 8192, because it keeps
+  each catalogued local GeoTIFF and NetCDF file open.
 
 ## Configuration files
 
@@ -202,14 +205,21 @@ that.
 
 ## Health and probes
 
-`/health` answers 200 while any collection is ready or degraded, and 503 only
-when every collection has failed.
+`/health` answers 200 while collections load and while any is ready or
+degraded, and 503 only once every collection has failed. The server serves
+from boot, each collection once it is built; a large remote catalog can take
+minutes, and `/health` lists it `loading` meanwhile.
 
-- `startupProbe`: `/health`, up to 10 minutes. The server binds its port
-  before it loads the collections but answers only after, and a large remote
-  catalog can take minutes.
-- `readinessProbe`: `/health`. A pod whose every source is down leaves the
-  Service.
+- `startupProbe`: `/health`, up to 10 minutes. It passes within seconds of
+  the bind, so a load longer than that never restarts the pod.
+- `readinessProbe`: `/health?loaded`, which also answers 503 while
+  collections load, until `[server] startup_readiness_grace_secs` (default
+  300 s) after the load started and some collection is served. A rolling
+  update keeps the old pod serving while the new one loads; a slow source
+  holds a pod out of the Service for at most the grace, after which it
+  takes traffic for what it has built (`0` waits for every collection). A
+  pod that has built nothing yet, or whose every source is down, stays out
+  of the Service.
 - `livenessProbe`: a TCP check. Restarting the pod would not bring upstream
   sources back, so `/health` is not a liveness signal.
 
@@ -220,9 +230,39 @@ it.
 
 `ingress` creates an Ingress, and `httpRoute` a Gateway API HTTPRoute with
 `parentRefs` to your Gateway. Behind either, set `[server] base_url`, or
-`trust_proxy_headers = true` when the proxy sends `Forwarded` or
-`X-Forwarded-Proto` and `X-Forwarded-Host`,
-so that links in responses point at the public address. A route that strips a
+`trust_proxy_headers = "x-forwarded"` when the proxy sends
+`X-Forwarded-Proto` and `X-Forwarded-Host`, or `"forwarded"` when it sends
+`Forwarded`, so that links in responses point at the public address.
+
+The server ignores the headers of the family you did not name. Many proxies,
+Traefik and ingress-nginx among them, overwrite `X-Forwarded-*` but pass a
+client's own `Forwarded` through: use `"x-forwarded"` behind them.
+
+The older `trust_proxy_headers = true`, deprecated, takes `Forwarded` before
+the `X-Forwarded-*` headers, so a client could choose the links in its
+responses. Server releases that know only `true` need `Forwarded` removed on
+every route, unless the proxy itself sets it: on an HTTPRoute, a
+`RequestHeaderModifier` filter in each of `httpRoute.rules`:
+
+```yaml
+httpRoute:
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: ["Forwarded"]
+```
+
+In Traefik, a `headers` middleware with `customRequestHeaders` setting
+`Forwarded` to an empty value removes it. Check the result by sending a request
+with `Forwarded: host=example.invalid`: the links in the response must not
+change.
+
+A route that strips a
 path prefix must also send it as `X-Forwarded-Prefix`. Neither a Gateway API
 `URLRewrite` filter nor ingress-nginx's `rewrite-target` does that on its own:
 add it with a `RequestHeaderModifier` filter (`set`, name
@@ -232,7 +272,8 @@ route must set or remove the header, as for the others, since a client's own
 value otherwise passes through.
 
 Every path is routed, `/metrics` and `/admin/*` included. The admin endpoints
-answer 403 without `ADMIN_TOKEN` and need its bearer token with it.
+answer 403 without `ADMIN_TOKEN` and need its bearer token with it. After 60
+failed attempts in a minute they answer 429, though never to the right token.
 `/metrics` has no authentication: block it at the proxy if it should not be
 public.
 

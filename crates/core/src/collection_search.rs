@@ -26,6 +26,13 @@ pub const DEFAULT_LIMIT: usize = 1000;
 /// Maximum honoured `limit`. A larger requested value is clamped to this (per
 /// the draft, an over-large `limit` is not an error).
 pub const MAX_LIMIT: usize = 1000;
+/// The most comma-separated terms a `q` value may list, and the most
+/// phrases (required and excluded) a `query` value may hold over all its
+/// alternatives; more is a 400. Every term or phrase is matched against
+/// every searched field of every collection, so the count bounds the work
+/// of one search to a multiple of the catalog's text. A person's search
+/// names a few words, and the HTML catalog's "any of" offer stays within it.
+pub const MAX_SEARCH_TERMS: usize = 32;
 
 /// `bbox-crs` values accepted as CRS84 (URI, CURIE, and short forms).
 const ACCEPTED_BBOX_CRS: &[&str] = &[
@@ -335,14 +342,21 @@ pub fn parse_search_params(
         None => None,
     };
 
-    let q = match q.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s
-            .split(',')
-            .map(normalize_text)
-            .filter(|t| !t.is_empty())
-            .collect(),
-        None => Vec::new(),
-    };
+    let mut terms = Vec::new();
+    for term in q.into_iter().flat_map(|s| s.split(',')) {
+        let term = normalize_text(term);
+        if term.is_empty() {
+            continue;
+        }
+        if terms.len() == MAX_SEARCH_TERMS {
+            return Err(SearchError::at(
+                CollectionParameter::Q.name(),
+                format!("q takes at most {MAX_SEARCH_TERMS} comma-separated terms"),
+            ));
+        }
+        terms.push(term);
+    }
+    let q = terms;
 
     let limit = match limit.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
@@ -574,7 +588,9 @@ fn text_match(text: &str, term: &str) -> bool {
 /// Draft 25-046 §7.7: commas have lower precedence than required/excluded
 /// terms. An operator starts a new phrase only at a whitespace/item boundary;
 /// internal +/- remain literal. A negative-only alternative is a complement.
+/// At most [`MAX_SEARCH_TERMS`] phrases over all alternatives.
 fn parse_query(query: &str) -> Result<Vec<TextAlternative>, SearchError> {
+    let mut phrases = 0;
     query
         .split(',')
         .map(|item| {
@@ -584,19 +600,28 @@ fn parse_query(query: &str) -> Result<Vec<TextAlternative>, SearchError> {
             };
             let mut phrase = String::new();
             let mut excluded = false;
-            let finish = |phrase: &mut String, excluded, alternative: &mut TextAlternative| {
-                if !phrase.is_empty() {
-                    let target = if excluded {
-                        &mut alternative.excluded
-                    } else {
-                        &mut alternative.required
-                    };
-                    target.push(std::mem::take(phrase));
+            let mut finish = |phrase: &mut String, excluded, alternative: &mut TextAlternative| {
+                if phrase.is_empty() {
+                    return Ok(());
                 }
+                if phrases == MAX_SEARCH_TERMS {
+                    return Err(SearchError::new(format!(
+                        "query takes at most {MAX_SEARCH_TERMS} terms and phrases over all its \
+                         alternatives"
+                    )));
+                }
+                phrases += 1;
+                let target = if excluded {
+                    &mut alternative.excluded
+                } else {
+                    &mut alternative.required
+                };
+                target.push(std::mem::take(phrase));
+                Ok(())
             };
             for word in item.split_whitespace() {
                 let word = if word.starts_with(['+', '-']) {
-                    finish(&mut phrase, excluded, &mut alternative);
+                    finish(&mut phrase, excluded, &mut alternative)?;
                     excluded = word.starts_with('-');
                     let term = &word[1..];
                     if term.is_empty() {
@@ -613,7 +638,7 @@ fn parse_query(query: &str) -> Result<Vec<TextAlternative>, SearchError> {
                 }
                 phrase.push_str(&word.to_lowercase());
             }
-            finish(&mut phrase, excluded, &mut alternative);
+            finish(&mut phrase, excluded, &mut alternative)?;
             if alternative.required.is_empty() && alternative.excluded.is_empty() {
                 return Err(SearchError::new(
                     "query must contain non-empty comma-separated alternatives",
@@ -1077,6 +1102,67 @@ mod tests {
             search(&items, &text_params(Some("radar"), Some("wind"))).number_matched,
             0
         );
+    }
+
+    /// `q` lists up to [`MAX_SEARCH_TERMS`] terms (empty ones do not
+    /// count); one more is a 400 naming `q` and the limit.
+    #[test]
+    fn q_terms_are_capped() {
+        let terms = |n: usize| (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>();
+        let most = terms(MAX_SEARCH_TERMS).join(", ,");
+        let parsed = parse_search_params(None, None, None, Some(&most), None, None).unwrap();
+        assert_eq!(parsed.q, terms(MAX_SEARCH_TERMS));
+        let error = SearchQueryParams::from_pairs(vec![(
+            "q".into(),
+            terms(MAX_SEARCH_TERMS + 1).join(","),
+        )])
+        .unwrap()
+        .parse()
+        .unwrap_err();
+        assert_eq!(error.parameter(), Some("q"));
+        assert_eq!(
+            error.to_string(),
+            format!("q takes at most {MAX_SEARCH_TERMS} comma-separated terms")
+        );
+    }
+
+    /// `query` holds up to [`MAX_SEARCH_TERMS`] phrases, required and
+    /// excluded, over all its alternatives; one more is a 400 naming `query`.
+    #[test]
+    fn query_phrases_are_capped_over_all_alternatives() {
+        let half = MAX_SEARCH_TERMS / 2;
+        let alternative = |i: usize| format!("+w{i} radar -x{i}");
+        let most = (0..half).map(alternative).collect::<Vec<_>>().join(",");
+        let parsed = text_params(None, Some(&most));
+        assert_eq!(parsed.query.len(), half);
+        assert!(parsed
+            .query
+            .iter()
+            .all(|a| a.required.len() == 1 && a.excluded.len() == 1));
+        for query in [
+            format!("{most},+one"),
+            format!("{most} -one"),
+            (0..=MAX_SEARCH_TERMS)
+                .map(|i| format!("w{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            (0..=MAX_SEARCH_TERMS)
+                .map(|i| format!("+w{i}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ] {
+            let error = SearchQueryParams::from_pairs(vec![("query".into(), query.clone())])
+                .unwrap()
+                .parse()
+                .unwrap_err();
+            assert_eq!(error.parameter(), Some("query"), "{query}");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("query takes at most {MAX_SEARCH_TERMS} ")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

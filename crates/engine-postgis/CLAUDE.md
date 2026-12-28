@@ -69,19 +69,84 @@ Derivation rules (hard-won from production timeouts):
   lacks `sslmode=require`. Reach the DB over private network/VPN/loopback.
 - Every identifier: `ds_core::config::is_valid_sql_identifier` at load +
   `security::quote_ident` at emit. Every value: `$N` bind.
-  `stations.where_clause` is config-time only, validated against a
-  blocklist (DML/DDL verbs, `UNION`/`EXECUTE`/`CALL`/`PERFORM`, `;`,
-  comments) — for richer filtering, create a SQL VIEW.
+- **An area polygon is parsed before any SQL (#1494).** Every mode reads
+  `coords` with `ds_core::feature::parse_area_coords`, so a polygon it
+  refuses is its 400, with its length and vertex caps; the events and
+  stations-only statements bind `polygon_wkt` of the parsed polygon, never
+  the client's text. PostGIS would refuse what the parser takes (an open
+  ring, three pairs, `-0` against `0`) with an error the API hides as a
+  500, so `ring_wkt` closes each ring bytewise and pads it to four points.
+  The bbox form across the antimeridian is written as its two halves, a
+  `MULTIPOLYGON`, as `footprint_wkt` writes a pick across it. Never map
+  PostGIS's `XX000` to a 400: it also covers real server faults.
+- **`stations.where` (`where_clause`) is config-time only and accepted by a
+  grammar, not a blocklist (#1617):** `ds_core::config`'s `where_clause.rs`
+  parses `column OP literal`, `IN (literal, …)`, `IS [NOT] NULL`, `AND`/`OR`
+  and parentheses, and config load refuses the rest, naming the place and
+  pointing to a SQL VIEW. No function call (`current_user` included),
+  subquery, cast or comment can be written in it. Widen it only with a
+  production of its own and cases in `refuses_everything_else`.
 - **Session limits come from the role, not the engine:**
   `statement_timeout`, `lock_timeout`, `default_transaction_read_only` are
   set via `ALTER ROLE meteocore_ro SET ...` (crate README). The engine uses
   `RecyclingMethod::Fast` and issues no `SET` on checkout, so **a superuser
   DSN or an unconfigured role bypasses those limits entirely** — the
-  role-setup SQL is operationally mandatory, not optional.
+  role-setup SQL is operationally mandatory, not optional. The request
+  deadline (below) ends request statements earlier; the role's timeout is
+  the backstop for a cancel that cannot reach the server and for the reads
+  no deadline ends.
+- **Request statements end at the request deadline (#1500).** Every
+  `engine.rs` statement path (EDR, Features event pages, GetFeatureInfo
+  picks, all on the query runtime) runs through
+  `statement_deadline::Checkouts`: `Checkouts::current()` reads
+  `ds_core::deadline::current()` on the calling thread, `get` checks a
+  connection out, `block_on` races the call against the deadline. Past it
+  the call is `DeadlineExceeded`, logged once at WARN with the stopped
+  statements' SQL templates (never binds), the server is sent a cancel
+  for each connection the call still holds (spawned on the calling
+  runtime, `CANCEL_TIMEOUT` 2 s each), and those connections are
+  discarded (`Object::take`), never recycled. Two races decide that shape:
+  a token is kept from checkout until the connection is given back and only
+  tokens still out are used (a pooled connection may be running another
+  request's statement), and a canceled connection never returns to the
+  pool (a late cancel would hit its next statement). Run a statement
+  through `Conn::rows`/`row_opt`, or `Conn::run` for a stream or a
+  prepared statement, so the log names it. No deadline: nothing tracked,
+  no token taken, the call runs to its end as before. Never add a
+  request-path statement outside `Checkouts`.
+- **Map-layer cache fills end with their render.** The strike-window and
+  station-frame reads (`maps::read_window`, `station_map::read_frame`) run
+  through `Checkouts::for_fill` on the render's blocking thread, under its
+  request deadline. Each takes one of the pool key's `fanout_limiter`
+  permits (`Checkouts::permit`), then a connection, waiting for each only
+  until the request deadline, so no fill starts a statement past it. A
+  statement already running gets `MAP_FILL_GRACE` (3 s, one default render
+  deadline) more, so a frame read just past the deadline lands in the
+  cache for the 503's retry; then it is stopped, canceled and discarded as
+  a request's is. The render answers at its deadline; the fill holds its
+  render slot, permit and connection at most the grace longer. A frame
+  slower than the deadline plus the grace is never drawn: each retry reads
+  it again and is stopped again. Other renders wait for a fill until their
+  own deadline (`get_or_insert_with_until`, `DeadlineExceeded`). The grace
+  needs a call whose statements run one at a time on one connection (a
+  wait it ends early drops no running statement): never give it to a
+  fan-out. Both reads stream (`query_raw`): `maps::collect_strikes` converts
+  each row to a `Strike` as it arrives and ends at the first row past
+  `MAX_WINDOW_STRIKES`, so a fill holds at most 200 000 strikes of 32 B
+  (#1617). Never collect a window's `Row`s. A station grid's analysis reads
+  run on its compute pool, without a deadline.
 - **Per-URL pool** shared across collections on the same
   `(host, port, db, user, sslmode)` tuple; first-caller-wins on size;
-  `HARD_POOL_CAP = 32`. Across incremental reloads (#574) a reused engine
-  keeps its pool, and `PoolRegistry::seed` pre-registers those pools into
+  `HARD_POOL_CAP = 32`. A checkout waits at most `pool::POOL_WAIT_TIMEOUT`
+  (30 s, the longest request deadline) for a free connection; past it the
+  checkout is `ResourceExhausted` (`pool::checkout_error`), so a call
+  without a deadline (the metadata refresh) never waits without bound.
+  Opening a connection is bounded too (#1617): the TCP connect by the DSN's
+  `connect_timeout` or `pool::CONNECT_TIMEOUT` (5 s), and the whole of it,
+  login included, by deadpool's `create_timeout` (a connect timeout per DSN
+  host plus 5 s); past either the checkout is the opaque 500 of an
+  unreachable database.
+  Across incremental reloads (#574) a reused engine keeps its pool, and `PoolRegistry::seed` pre-registers those pools into
   each load so rebuilt collections on the same DSN join them — DSN sharing
   is a standing invariant, not load-time-only.
 
@@ -252,23 +317,46 @@ in step when changing this lifecycle.
   `DataServerError::QueryTooLarge` → HTTP 400, never `Engine` (the API
   layer hides that behind an opaque 500 — that misread a too-large polygon
   as a server fault in production).
-- Supporting caps: stations-in-polygon `MAX_STATIONS_IN_POLYGON` =
-  200 001, one past a 200 000-station ceiling (#1062 raised it from 10 001,
-  which made "every station at 06 UTC" a 400 on a 20 000-station network).
-  It is a memory guard, well above any network: the value budget does not
-  bound per-station memory, because one value a station is still a
-  coverage a station. A request holds about 300 bytes a station before any
-  row (≈ 60 MB at the ceiling) and then a coverage per station with data,
-  of the order of a kilobyte each before serialisation. Fan-out
+- **A station area is bounded by coverages, not only values (#1501).**
+  An area answers a `PointSeries` coverage per station, and an instant
+  leaves each one value, so the value budget does not bound it:
+  stations-in-polygon `MAX_STATIONS_IN_POLYGON` is
+  `ds_core::feature::MAX_AREA_POINT_COVERAGES + 1` (100 001), the rows both
+  prefilters fetch (the SQL `LIMIT` of `build_stations_in_polygon`, an
+  integer literal from the constant, never a bind; the in-memory `.take`
+  of `stations_in_polygon`), and `check_station_count` refuses a full batch
+  through `ds_core::feature::check_area_station_count`, a `QueryTooLarge`
+  naming the cap, before any observation statement runs. It counts matched stations, data or not:
+  that refuses some answers that would have fit, as the events statement
+  does, but reads nothing first. Still well above any network (#1062
+  raised it from 10 001, which made "every station at 06 UTC" a 400 on a
+  20 000-station network, to a 200 000 memory guard). A request holds
+  about 300 bytes a station before any row (≈ 30 MB at the cap) and then a
+  coverage per station with data, of the order of a kilobyte each before
+  serialisation. `/locations` is not bounded by it: `max_locations`
+  (above) is its own cap.
+- Supporting caps: fan-out
   `MAX_AREA_QUERIES` 20k statements (stations × params for `per_parameter`),
   **fan-out path only**; locations `LIMIT max_locations + 1` (above);
   nearest-station `LIMIT 1`.
+- **An events area is bounded by events, not values.** Each event is a
+  `Point` coverage of its own, so the value budget does not bound it:
+  `events_area_allowed(values_per_row, cap)` is the cap, for every request
+  `ds_core::feature::MAX_AREA_POINT_COVERAGES` (100 000), or the value
+  budget's quotient where an event carries enough parameters to bind
+  first. `build_events_area`'s `LIMIT $4` is that plus one, so a window
+  holding more reads one row past it and is the 400
+  (`events_budget_exceeded`, naming the event budget), checked before any
+  row is decoded. The cap is a parameter only so the DB test can bound by
+  a small one: `events_area_within` and `events_area_statement_within`
+  are doc-hidden test hooks; `EdrEngine::query_area` and
+  `events_area_statement` always pass `MAX_AREA_POINT_COVERAGES`.
 - **Two area paths (#1062), one result** but for the two edge cases
   below. `query_area` picks with
   `area_path`: **set-based** for a `datetime` window of at most
   `SET_BASED_MAX_WINDOW` (12 h, the longest window the timing table
   measured; set-based won at every size there; an instant and each instant
-  of a `datetime` list, which the API queries one by one, are within it) and for a longer
+  of a `datetime` list, which the API queries each on its own, are within it) and for a longer
   window the fan-out could not run (over `MAX_AREA_QUERIES`, so the value
   budget decides); the **fan-out** otherwise and without `datetime`. The
   threshold is a window, not stations × steps: both paths pay per station,
@@ -320,10 +408,10 @@ in step when changing this lifecycle.
 - **Area fan-out is concurrent** (#115): `stream::iter().buffered(n)`,
   `n = clamp(pool max_size − 2, 1, 16)`, AND a **process-global
   per-pool-key semaphore** (`fanout_limiter`) holds that width across ALL
-  concurrent area requests — the pool is shared per-DSN across
-  collections, and per-request widths alone let two simultaneous fan-outs
-  jointly drain it. Permit acquired before the pooled connection, always
-  in that order (no circular wait). One pooled connection per in-flight
+  concurrent area requests and map-layer fills — the pool is shared
+  per-DSN across collections, and per-request widths alone let two
+  simultaneous fan-outs jointly drain it. Permit acquired before the
+  pooled connection, always in that order (no circular wait). One pooled connection per in-flight
   station, station order preserved, first error cancels the rest. Never
   make it unbounded and never re-serialize it — 8k stations × ~2.4 ms
   sequential was ~20 s. A 200 can never exceed the value budget; transient
@@ -351,7 +439,9 @@ in step when changing this lifecycle.
   request-path statement goes through it. A request before a refresh
   validated the tables (`require_validated`, pending) is
   `ResourceExhausted`, a 503, logged at WARN; a confirmed schema mismatch
-  stays the 500. A pool checkout that fails is still the 500.
+  stays the 500. A pool checkout that fails is still the 500; one still
+  waiting at the request deadline is `DeadlineExceeded` (above), and one
+  the pool's wait timeout ends `ResourceExhausted`, a 503.
 - No data in window → `LocationNotFound` → 404 (an empty PointSeries fails
   CoverageJSON validation).
 - Supported `pg_type`s for `property_cols`: `bool`, `int2/4/8`, `float4/8`,
@@ -404,6 +494,17 @@ in step when changing this lifecycle.
   Features ones plus `feature_id` last, its `<id>@<time>` key
   (`EventRecord::into_picked`, #1446), so a client can read it back at
   `/items/{featureId}`. Never change the pick's id itself.
+- **An events frame's version is `maps::frame_version` (#1421, #1432)**,
+  the one value `content_version_for` reports and the strike-window cache
+  keys on (`maps::window_key`): `0` once the frame ends an hour or more
+  before the snapshot's newest strike (settled; the only `immutable` frame,
+  its key kept over every later refresh), else the newest strike's time in
+  microseconds (never `0`), so each refresh that brings a newer strike
+  reads an unsettled frame again, and `1` before any strike. From the
+  snapshot, never a query. Settling always changes the key, so a window
+  read before a frame settled is never the one it draws `immutable`. Never
+  key the window or report the version any other way: they would drift.
+  `maps::frame_window` is the window both the frame and the pick read.
 
 ## Features on the events shape (#503)
 
@@ -483,6 +584,12 @@ in step when changing this lifecycle.
   station layer through `MapEngine::get_raster_tile` on a blocking thread:
   latest value within `max_age`, no marker without one, a late row moving
   `content_version` and then drawn, `draw_missing` nodata markers.
+- `events_frames_follow_late_strikes_until_settled` (#1432,
+  `mc1432_events`) renders the lightning layer the same way: a strike
+  written late into an unsettled frame is drawn from the refresh that
+  brings a newer strike (a refresh without one keeps the version and the
+  read), a settling frame is read again under version `0`, and later
+  refreshes keep it.
 - `value_filters_{long,wide,per_parameter}_shape` (#1210, `mc1210_*`
   schemas): a sentinel inside the range, an out-of-range value and NaN are
   null in the location query's and both area paths' series with their times
@@ -491,6 +598,28 @@ in step when changing this lifecycle.
   the station without one; without filters the same rows read back as
   stored. `value_filters_events_shape`: a `real` peak current, out of range
   or the sentinel, is null on its event.
+- `events_area_answers_are_bounded_by_events` (`mc_events_bound`), bounded
+  by a cap of 100 (`EVENTS_CAP`) so it holds few rows: a window holding
+  more events is the 400 naming the event budget, the statement the
+  engine runs for it (`events_area_statement_within`) returns one row past
+  the cap, and a window holding exactly the cap is answered whole, newest
+  first. A request's statement reads one row past
+  `MAX_AREA_POINT_COVERAGES`, and the same window is answered whole.
+- `station_areas_are_bounded_by_coverages` (#1501, `mc1501_station_cap`):
+  `MAX_AREA_POINT_COVERAGES + 10` stations from one `INSERT … SELECT
+  generate_series`, a `long` table reporting them all an hour before `t0`
+  and every 10 000th at `t0`. In stations-only mode and both
+  observation-derived modes, `EdrEngine::query_area` and `query_radius`
+  over every station at `t0` are the 400 naming the cap, though ten
+  stations report; a polygon of exactly the cap answers those ten; the
+  stations-only prefilter statement returns `MAX_STATIONS_IN_POLYGON` rows.
+- `events_area_polygons_are_parsed_first` (#1494, `mc1494_events`): the
+  keyword in any case, standard spacing, an open ring, the bbox form and a
+  radius answer as the canonical polygon; a three-pair ring is an answer;
+  what the parser refuses (`POLYGON Z`, `EMPTY`, a bad number, out of
+  range, too long) is its own 400; the 170,10,-170,20 seam box finds the
+  events on both sides of ±180 only. `check_shape` checks the same
+  spellings and refusals for every station shape.
 - `events_features_shape` (#503, `mc503_events`): Features on a naive-UTC
   table keyed `(time, id)`. Paging two at a time visits every event once
   with a boundary inside a three-way tie whose ids order differently as
@@ -513,6 +642,20 @@ in step when changing this lifecycle.
   `statement_timeout` and a view whose geometry sleeps, empty while the
   refresh validates it, make the area and Features reads
   `DeadlineExceeded`.
+- `tests/support/request_deadline.rs` (#1500, `mc1500_*`): a view whose
+  function sleeps 20 s on a marked row. The events area (one connection)
+  and the station area fan-out (three, all running) under a 1.5 s
+  deadline answer `DeadlineExceeded` at it; the backends seen running in
+  `pg_stat_activity` are gone within seconds (canceled, and discarded: a
+  recycled connection would stay connected idle); the next query under a
+  deadline answers. The fan-out collection sets its own `pool_label` so its
+  fan-out limiter's width is its own.
+  `a_station_frame_fill_ends_with_the_grace_after_its_render`
+  (`mc_fill_frame`) and `an_events_window_fill_holds_a_fanout_permit`
+  (`mc_fill_events`), each on a pool of three (one permit): a map fill's
+  running statement is stopped at the deadline plus `MAP_FILL_GRACE` and
+  its backend gone; a second events window waits for the permit only until
+  its own deadline and starts no statement; the next frame draws.
 - The timing test prints both paths by stations × steps on a TimescaleDB
   hypertable, each path's time to the value-budget 400 for a week over
   20 000 stations, and that set-based statement's `EXPLAIN ANALYZE`. It

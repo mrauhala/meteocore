@@ -10,7 +10,9 @@
 //!   session resumption and per-message parsing into [`Notification`].
 //! - [`Dedup`] — the mandatory duplicate filter: every notification is
 //!   republished once per Global Cache (six copies in practice), keyed by
-//!   `data_id` with latest `pubtime` winning.
+//!   the topic's centre-id and `data_id` with latest `pubtime` winning; a
+//!   `pubtime` more than [`notification::MAX_PUBTIME_SKEW`] past receipt is
+//!   dropped.
 //! - [`Fetcher`] / [`DownloadPolicy`] — payload retrieval (inline content or
 //!   an HTTPS download under an SSRF policy) with checksum verification.
 //! - [`spawn_pipeline`] — the three stages wired together, yielding

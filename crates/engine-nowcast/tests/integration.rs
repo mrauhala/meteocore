@@ -853,8 +853,13 @@ fn new_source_frame_rolls_a_new_generation() {
     assert_eq!(engine.raster_info().reference_times, vec![anchor1]);
 
     // Re-polling without new source data must not add generations.
+    let shared = engine.raster_info_shared();
     engine.poll_once();
     assert_eq!(engine.raster_info().reference_times.len(), 1);
+    assert!(
+        Arc::ptr_eq(&shared, &engine.raster_info_shared()),
+        "requests share one metadata snapshot between generations"
+    );
 
     // A new source frame lands → new generation, ascending reference_times,
     // and the run axis resolves to the new one (#521).
@@ -863,6 +868,11 @@ fn new_source_frame_rolls_a_new_generation() {
     engine.poll_once();
     let info = engine.raster_info();
     assert_eq!(info.reference_times, vec![anchor1, anchor2]);
+    assert_eq!(
+        engine.raster_info_shared().reference_times,
+        info.reference_times
+    );
+    assert!(!Arc::ptr_eq(&shared, &engine.raster_info_shared()));
     assert_eq!(engine.resolve_reference_time(None, None), Some(anchor2));
     // Pinning the previous generation still serves it.
     assert_eq!(
@@ -1855,6 +1865,114 @@ fn cells_are_ranked_by_significance_with_reasons() {
     }
 }
 
+/// A frame holding more cells than the tracking cap tracks the largest by
+/// exceedance volume and drops the rest before association, so association
+/// never sees more cells than the cap. A cap of 3 stands in for
+/// `MAX_TRACKED_CELLS`.
+#[test]
+fn a_frame_over_the_cell_cap_tracks_only_its_largest_cells() {
+    use ds_core::feature::{FeatureQuery, PropertyValue};
+    use ds_core::feature_engine::FeatureEngine;
+
+    /// Four discs of one intensity in separate corners, radii 12, 9, 6 and 3
+    /// px: the r = 3 disc has the smallest volume.
+    struct FourCellSource {
+        times: RwLock<Vec<DateTime<Utc>>>,
+    }
+
+    impl MapEngine for FourCellSource {
+        fn get_raster_tile(
+            &self,
+            _bbox: [f64; 4],
+            width: u32,
+            height: u32,
+            _time: Option<DateTime<Utc>>,
+            _output_crs: &OutputCrs,
+            _parameter: Option<&str>,
+            _z: Option<f64>,
+            _reference_time: Option<DateTime<Utc>>,
+        ) -> Result<RasterTile, DataServerError> {
+            let discs = [
+                (40.0, 40.0, 12.0),
+                (140.0, 40.0, 9.0),
+                (40.0, 140.0, 6.0),
+                (140.0, 140.0, 3.0),
+            ];
+            let mut data = vec![0u8; (width * height) as usize];
+            for (i, cell) in data.iter_mut().enumerate() {
+                let x = (i % width as usize) as f64 + 0.5;
+                let y = (i / width as usize) as f64 + 0.5;
+                if discs
+                    .iter()
+                    .any(|&(cx, cy, r)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r)
+                {
+                    *cell = ECHO_RAW;
+                }
+            }
+            Ok(RasterTile {
+                width,
+                height,
+                values: RasterValues::U8 {
+                    data,
+                    nodata: Some(NODATA),
+                    gain: 0.4,
+                    offset: -30.0,
+                },
+            })
+        }
+
+        fn raster_info(&self) -> RasterInfo {
+            RasterInfo {
+                native_crs: "CRS:84".into(),
+                spatial_extent: Some(EXTENT),
+                times: self.times.read().unwrap().clone(),
+                parameter: "reflectivity".into(),
+                unit: "dBZ".into(),
+                parameters: vec![],
+                vertical: None,
+                grid_size: Some([W, H]),
+                layer_subtitle: None,
+                reference_times: Vec::new(),
+                native_grid: None,
+            }
+        }
+    }
+
+    let source = Arc::new(FourCellSource {
+        times: RwLock::new(vec![t0(), t0() + Duration::minutes(5)]),
+    });
+    let engine = NowcastEngine::new("capped", "mock", source.clone(), &base_config())
+        .expect("engine builds")
+        .with_max_tracked_cells(3);
+    // Startup replay at t0, then generations at +5 and +10 minutes.
+    engine.poll_once();
+    source
+        .times
+        .write()
+        .unwrap()
+        .push(t0() + Duration::minutes(10));
+    engine.poll_once();
+
+    let page = engine.get_features(&FeatureQuery::default()).unwrap();
+    assert_eq!(page.number_matched, Some(3), "{:?}", page.features);
+    // The r = 3 disc covers about 600 km² of this grid, the r = 6 one
+    // about 2100 km².
+    for feature in &page.features {
+        match feature.properties.get("area_km2") {
+            Some(PropertyValue::Float(area)) => {
+                assert!(*area > 1000.0, "the smallest disc is tracked: {area} km²")
+            }
+            other => panic!("missing area_km2, got {other:?}"),
+        }
+        assert_eq!(
+            feature.properties.get("track_age"),
+            Some(&PropertyValue::Integer(3)),
+            "a kept cell keeps its track: {:?}",
+            feature.properties
+        );
+    }
+}
+
 /// A typo in a `[nowcast.significance]` weight name must fail the collection
 /// at load, not silently rank by defaults the operator never chose.
 /// Zeroing every graded term the tracker always emits leaves nothing for
@@ -2672,6 +2790,8 @@ fn edr_area_serves_the_motion_field_in_m_per_s() {
     assert!(engine.has_instances());
     // The run axis without valid times names the same generations (#1006).
     assert_eq!(engine.instance_reference_times(), vec![anchor]);
+    // The newest generation, O(1) from the same state (#1500).
+    assert_eq!(engine.latest_reference_time(), Some(anchor));
     assert_eq!(
         engine.find_instance(anchor).map(|r| r.valid_times),
         Some(vec![anchor])
@@ -2754,7 +2874,8 @@ fn edr_area_serves_the_motion_field_in_m_per_s() {
     ));
 
     // Pinned instance: exact, and to the minute; a datetime excluding the
-    // anchor is a 400, one containing it is fine.
+    // anchor has no data (404, which a datetime list skips, #1500), one
+    // containing it is fine; an unretained pin is no run.
     assert!(engine
         .query_area(&coords, None, None, None, Some(anchor))
         .is_ok());
@@ -2782,7 +2903,7 @@ fn edr_area_serves_the_motion_field_in_m_per_s() {
             None,
             Some(anchor)
         ),
-        Err(DataServerError::InvalidDatetime(_))
+        Err(DataServerError::LocationNotFound(_))
     ));
     assert!(engine
         .query_area(
@@ -2794,7 +2915,8 @@ fn edr_area_serves_the_motion_field_in_m_per_s() {
         )
         .is_ok());
 
-    // Unpinned datetime honours BOTH bounds (the #548 rule).
+    // Unpinned datetime honours BOTH bounds (the #548 rule); none anchored
+    // inside is no data, a 404 a datetime list skips (#1500).
     assert!(engine
         .query_area(
             &coords,
@@ -2812,7 +2934,35 @@ fn edr_area_serves_the_motion_field_in_m_per_s() {
             None,
             None
         ),
-        Err(DataServerError::ReferenceTimeNotFound(_))
+        Err(DataServerError::LocationNotFound(_))
+    ));
+    // A datetime list's instants one by one, as api-edr's `datetime_list`
+    // runs them: the anchor answers, the minute after it is skipped. Both
+    // routes, latest and the pinned instance.
+    for pin in [None, Some(anchor)] {
+        let instant = |t: DateTime<Utc>| engine.query_area(&coords, Some((t, t)), None, None, pin);
+        assert!(instant(anchor).is_ok(), "{pin:?}");
+        assert!(
+            matches!(
+                instant(anchor + Duration::minutes(1)),
+                Err(DataServerError::LocationNotFound(_))
+            ),
+            "{pin:?}"
+        );
+    }
+
+    // A polygon off the motion grid has no data there: a 404, as on the
+    // other gridded engines, never a 400 failing a list.
+    let off_grid = format!(
+        "POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))",
+        w = EXTENT[2] + 5.0,
+        s = EXTENT[1],
+        e = EXTENT[2] + 6.0,
+        n = EXTENT[3]
+    );
+    assert!(matches!(
+        engine.query_area(&off_grid, None, None, None, None),
+        Err(DataServerError::LocationNotFound(_))
     ));
 
     // Sub-block bbox inside the grid still gets a block.

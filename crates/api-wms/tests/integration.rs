@@ -13,6 +13,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -163,7 +164,7 @@ fn build_empty_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -374,7 +375,7 @@ fn build_failing_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -637,7 +638,7 @@ fn build_populated_state_with_wms(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 
@@ -1041,7 +1042,7 @@ fn build_counting_router_versioned(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: tile_cache.clone(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), tile_cache, calls, content_version)
 }
@@ -1323,7 +1324,7 @@ fn build_snapping_router_with(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), catalog, calls)
 }
@@ -1898,8 +1899,9 @@ fn site_collection_config(id: &str) -> CollectionConfig {
     }
 }
 
-/// Mock engine advertising a fixed spatial extent, for the capabilities bbox.
-struct ExtentMockMapEngine([f64; 4]);
+/// Mock engine advertising a fixed spatial extent, for the capabilities bbox,
+/// or none: an engine before its first scan finds data.
+struct ExtentMockMapEngine(Option<[f64; 4]>);
 
 impl MapEngine for ExtentMockMapEngine {
     fn get_raster_tile(
@@ -1923,7 +1925,7 @@ impl MapEngine for ExtentMockMapEngine {
     fn raster_info(&self) -> RasterInfo {
         RasterInfo {
             native_crs: "CRS:84".into(),
-            spatial_extent: Some(self.0),
+            spatial_extent: self.0,
             times: Vec::new(),
             parameter: "t2m".into(),
             unit: "K".into(),
@@ -1941,12 +1943,16 @@ impl MapEngine for ExtentMockMapEngine {
 /// global 0.25° grid's cell edges reach past both and become the whole globe;
 /// an extent that is still the empty-accumulator sentinel emits no box at all
 /// rather than ±1.8e308. An antimeridian crossing keeps west > east in the
-/// ISO box only.
+/// ISO box only. Each check reads the `grid` layer alone: the root layer
+/// states the whole globe too (#1480).
 #[test]
 fn capabilities_bbox_stays_in_the_crs84_domain() {
     let capabilities = |extent: [f64; 4]| {
         let mut engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::new();
-        engines.insert("grid".to_string(), Arc::new(ExtentMockMapEngine(extent)));
+        engines.insert(
+            "grid".to_string(),
+            Arc::new(ExtentMockMapEngine(Some(extent))),
+        );
         let collections = HashMap::from([("grid".to_string(), site_collection_config("grid"))]);
         let styles: HashMap<String, HashMap<String, StyleInfo>> = HashMap::new();
         let xml = api_wms::capabilities::get_capabilities_xml(
@@ -1956,7 +1962,8 @@ fn capabilities_bbox_stays_in_the_crs84_domain() {
             &HashMap::new(),
             "",
         );
-        String::from_utf8(xml).expect("capabilities XML is UTF-8")
+        let xml = String::from_utf8(xml).expect("capabilities XML is UTF-8");
+        child_layer_section(&xml, "grid").to_string()
     };
 
     let xml = capabilities([-180.125, -90.125, 179.875, 90.125]);
@@ -1994,8 +2001,85 @@ fn capabilities_bbox_stays_in_the_crs84_domain() {
     let xml = capabilities([f64::MAX, f64::MAX, f64::MIN, f64::MIN]);
     assert!(
         !xml.contains("EX_GeographicBoundingBox") && !xml.contains("<BoundingBox"),
-        "a sentinel extent must emit no bounding box; got:\n{xml}"
+        "a sentinel extent must emit no bounding box on its layer; got:\n{xml}"
     );
+}
+
+/// Every named layer has an `EX_GeographicBoundingBox` and a `BoundingBox`,
+/// stated or inherited from a parent (WMS 1.3.0 §7.2.4.6.6, §7.2.4.6.8;
+/// #1480). A collection whose engine knows no extent yet, before its first
+/// scan finds data or while its source is empty, states none, so the root
+/// layer states the whole globe, after its `CRS` elements as the schema's
+/// sequence has it. A layer with an extent states its own, which replaces
+/// the root's.
+#[test]
+fn root_layer_states_the_globe_for_layers_without_an_extent() {
+    let mut engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::new();
+    engines.insert("empty".to_string(), Arc::new(ExtentMockMapEngine(None)));
+    engines.insert(
+        "grid".to_string(),
+        Arc::new(ExtentMockMapEngine(Some([20.0, 58.0, 28.0, 62.0]))),
+    );
+    let collections = HashMap::from([
+        ("empty".to_string(), site_collection_config("empty")),
+        ("grid".to_string(), site_collection_config("grid")),
+    ]);
+    let xml = api_wms::capabilities::get_capabilities_xml(
+        &engines,
+        &collections,
+        &HashMap::new(),
+        &HashMap::new(),
+        "",
+    );
+    let xml = String::from_utf8(xml).expect("capabilities XML is UTF-8");
+
+    let mut root: Vec<String> = element_children(&xml, "Layer")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    root.dedup();
+    assert_eq!(
+        root,
+        [
+            "Title",
+            "CRS",
+            "EX_GeographicBoundingBox",
+            "BoundingBox",
+            "Layer"
+        ],
+        "the root layer's children, in schema order; got:\n{xml}"
+    );
+    let root_start = xml.find("<Layer>").expect("a root layer");
+    let root_head = &xml[root_start..root_start + xml[root_start..].find("<Layer ").unwrap()];
+    assert!(
+        root_head.contains(
+            "<EX_GeographicBoundingBox>\
+             <westBoundLongitude>-180.000000</westBoundLongitude>\
+             <eastBoundLongitude>180.000000</eastBoundLongitude>\
+             <southBoundLatitude>-90.000000</southBoundLatitude>\
+             <northBoundLatitude>90.000000</northBoundLatitude>\
+             </EX_GeographicBoundingBox>\
+             <BoundingBox CRS=\"CRS:84\" minx=\"-180.000000\" miny=\"-90.000000\" \
+             maxx=\"180.000000\" maxy=\"90.000000\"/>"
+        ),
+        "the root layer states the globe; got:\n{root_head}"
+    );
+
+    let empty = child_layer_section(&xml, "empty");
+    assert!(
+        !empty.contains("EX_GeographicBoundingBox") && !empty.contains("<BoundingBox"),
+        "a layer without an extent inherits the root's boxes; got:\n{empty}"
+    );
+    let grid = child_layer_section(&xml, "grid");
+    for element in [
+        "<westBoundLongitude>20.000000</westBoundLongitude>",
+        "<eastBoundLongitude>28.000000</eastBoundLongitude>",
+        "<southBoundLatitude>58.000000</southBoundLatitude>",
+        "<northBoundLatitude>62.000000</northBoundLatitude>",
+        r#"<BoundingBox CRS="CRS:84" minx="20.000000" miny="58.000000" maxx="28.000000" maxy="62.000000"/>"#,
+    ] {
+        assert!(grid.contains(element), "missing {element}; got:\n{grid}");
+    }
 }
 
 /// A multi-parameter (PVOL site) collection emits, per WMS spec, a
@@ -2058,7 +2142,7 @@ fn capabilities_list_layers_in_collection_id_order() {
         let engine: Arc<dyn MapEngine> = if id == "grid-07" {
             Arc::new(SiteMockMapEngine)
         } else {
-            Arc::new(ExtentMockMapEngine([20.0, 58.0, 28.0, 62.0]))
+            Arc::new(ExtentMockMapEngine(Some([20.0, 58.0, 28.0, 62.0])))
         };
         engines.insert(id.clone(), engine);
         collections.insert(id.clone(), site_collection_config(id));
@@ -2127,12 +2211,16 @@ fn capabilities_emit_keywords_and_attribution() {
     // WMS 1.3.0 order: Abstract → KeywordList → (CRS/bbox), and
     // Dimension → Attribution. Anchor on the *layer's own* Abstract content
     // (not a bare `<Abstract>`, which also matches the service-level Abstract
-    // earlier in the document), and on EX_GeographicBoundingBox as the lower
-    // boundary (a root <CRS> appears earlier).
+    // earlier in the document), and on the layer's EX_GeographicBoundingBox
+    // as the lower boundary (the root layer's <CRS> and box appear earlier).
     let layer_abstract = xml.find("<Abstract>PVOL radar site</Abstract>").unwrap();
     let kw = xml.find("<KeywordList>").unwrap();
+    let layer_box = layer_abstract
+        + xml[layer_abstract..]
+            .find("<EX_GeographicBoundingBox>")
+            .unwrap();
     assert!(
-        layer_abstract < kw && kw < xml.find("<EX_GeographicBoundingBox>").unwrap(),
+        layer_abstract < kw && kw < layer_box,
         "KeywordList must sit between the layer Abstract and the bounding box; got:\n{xml}"
     );
     assert!(
@@ -2222,8 +2310,13 @@ fn capabilities_single_param_layer_emits_keywords_and_attribution() {
         .find("<Abstract>Single-param fixture</Abstract>")
         .unwrap();
     let kw = xml.find("<KeywordList>").unwrap();
+    // The layer's own box, after the root layer's (#1480).
+    let layer_box = layer_abstract
+        + xml[layer_abstract..]
+            .find("<EX_GeographicBoundingBox>")
+            .unwrap();
     assert!(
-        layer_abstract < kw && kw < xml.find("<EX_GeographicBoundingBox>").unwrap(),
+        layer_abstract < kw && kw < layer_box,
         "KeywordList must sit between the layer Abstract and the bounding box; got:\n{xml}"
     );
     assert!(
@@ -2592,7 +2685,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -3101,7 +3194,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), runs, calls)
 }
@@ -3299,7 +3392,7 @@ fn build_advancing_router() -> AdvancingFixture {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), times, calls)
 }
@@ -3620,7 +3713,7 @@ async fn legend_graphic_json_format_is_case_insensitive_and_images_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// Explicit pin of the current latest run keeps fallback-tolerant resolution
+// A named run, the latest included, is drawn exactly (#1451)
 // ---------------------------------------------------------------------------
 
 /// Mock forecast engine simulating GRIB's cross-run fallback: an UNPINNED
@@ -3682,70 +3775,261 @@ impl MapEngine for FallbackForecastMockMapEngine {
     }
 }
 
-/// Regression (#526 review round 5): a client echoing the GetCapabilities
-/// `default=` (the current latest run) must keep the fallback-tolerant run
-/// resolution an omitted dimension gets — the explicit-latest pin is
-/// normalised to `None` BEFORE `resolve_reference_time`, so the engine may
-/// still fall back to an older covering run instead of refusing. A pin of an
-/// older run stays exact.
+/// #1451: a client naming the current latest run gets that run, exactly as
+/// an older run is drawn, never the engine's fallback to an older covering
+/// run, so the URL keeps meaning that run's frame once a newer run lands. It
+/// used to be normalised to no run, which drew the older run here. A pin of
+/// the older run is that run's own entry.
 #[tokio::test]
-async fn getmap_explicit_latest_pin_keeps_fallback_resolution() {
+async fn getmap_explicit_latest_pin_is_drawn_exactly() {
     let calls: RunRecorder = Arc::new(std::sync::Mutex::new(Vec::new()));
     let engine: Arc<dyn MapEngine> = Arc::new(FallbackForecastMockMapEngine {
         calls: calls.clone(),
     });
     let app = build_forecast_router_with_engine(engine);
+    for (run, expected) in [
+        ("2026-06-07T12:00:00Z", vec![Some(forecast_runs()[1])]),
+        (
+            "2026-06-07T00:00:00Z",
+            vec![Some(forecast_runs()[1]), Some(forecast_runs()[0])],
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{FC_GETMAP_URI}&DIM_REFERENCE_TIME={run}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{run}");
+        assert_eq!(calls.lock().unwrap().clone(), expected, "{run}");
+    }
+}
 
-    // Echoing the latest run (forecast_runs()[1]) must resolve like an
-    // omitted dimension: the mock's fallback picks the OLDER run.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "{FC_GETMAP_URI}&DIM_REFERENCE_TIME=2026-06-07T12:00:00Z"
-                ))
-                .body(Body::empty())
-                .unwrap(),
+/// Runs 00Z, valid 00, 03, 06 and 09Z, and 06Z, valid 06, 09 and 12Z, as a
+/// GRIB collection advertises them: the union. Without a run a time before
+/// 06Z falls back to the 00Z run; a pinned run snaps a time within its own
+/// steps to the nearest, and echoes one outside them, which it then fails
+/// to render, as GRIB does. Records each render's time and run.
+struct RunStepsMock {
+    calls: FrameRecorder,
+}
+
+/// Each render's `(time, reference_time)`.
+type FrameRecorder = Arc<std::sync::Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>>;
+
+fn run_steps_hour(h: i64) -> DateTime<Utc> {
+    forecast_runs()[0] + chrono::Duration::hours(h)
+}
+
+/// The 00Z and 06Z runs, of `forecast_runs()`'s day.
+fn run_steps_runs() -> [DateTime<Utc>; 2] {
+    [run_steps_hour(0), run_steps_hour(6)]
+}
+
+fn run_steps_of(run: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    let first = (run - run_steps_hour(0)).num_hours();
+    let hours: &[i64] = if first == 0 {
+        &[0, 3, 6, 9]
+    } else {
+        &[0, 3, 6]
+    };
+    hours.iter().map(|h| run_steps_hour(first + h)).collect()
+}
+
+impl MapEngine for RunStepsMock {
+    fn get_raster_tile(
+        &self,
+        _bbox: [f64; 4],
+        width: u32,
+        height: u32,
+        time: Option<DateTime<Utc>>,
+        _output_crs: &OutputCrs,
+        _parameter: Option<&str>,
+        _z: Option<f64>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<RasterTile, DataServerError> {
+        let (Some(time), Some(run)) = (time, reference_time) else {
+            return Err(DataServerError::InvalidParameter("no frame".into()));
+        };
+        self.calls.lock().unwrap().push((time, run));
+        if !run_steps_of(run).contains(&time) {
+            return Err(DataServerError::InvalidParameter(format!(
+                "No forecast step for time {time}"
+            )));
+        }
+        let pixels = (width * height) as usize;
+        let values: Vec<Option<f64>> = (0..pixels)
+            .map(|i| Some(i as f64 / pixels as f64))
+            .collect();
+        Ok(RasterTile {
+            width,
+            height,
+            values: values.into(),
+        })
+    }
+
+    fn raster_info(&self) -> RasterInfo {
+        RasterInfo {
+            times: (0..=12).step_by(3).map(run_steps_hour).collect(),
+            reference_times: run_steps_runs().to_vec(),
+            ..FallbackForecastMockMapEngine {
+                calls: Arc::default(),
+            }
+            .raster_info()
+        }
+    }
+
+    fn run_times(
+        &self,
+        _parameter: Option<&str>,
+        run: DateTime<Utc>,
+    ) -> Option<Arc<[DateTime<Utc>]>> {
+        run_steps_runs()
+            .contains(&run)
+            .then(|| run_steps_of(run).into())
+    }
+
+    fn resolve_reference_time(
+        &self,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let [older, newer] = run_steps_runs();
+        reference_time.or(Some(if time.is_some_and(|t| t < newer) {
+            older
+        } else {
+            newer
+        }))
+    }
+
+    fn resolve_time(
+        &self,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let steps = run_steps_of(reference_time?);
+        let (first, last) = (steps[0], *steps.last().unwrap());
+        match time {
+            None => Some(last),
+            Some(t) if t < first || t > last => Some(t),
+            Some(t) => steps.into_iter().min_by_key(|s| (*s - t).abs()),
+        }
+    }
+}
+
+/// #1451: WMS draws a named run as Maps and map tiles do, through one rule.
+/// Without `TIME` an older run draws its own latest step, 09Z, not the
+/// layer's default, 12Z, which only the newer run has: that was the error
+/// tile. A `TIME` outside the named run, the latest included, is
+/// `InvalidDimensionValue` (WMS 1.3.0 C.3.4), never the error tile and
+/// never another run's step; naming no run, the engine still falls back.
+/// The caches key the time and run drawn, so a named run and none share
+/// the frame they both draw, and only the named one is `immutable`.
+#[tokio::test]
+async fn a_named_run_draws_its_own_steps() {
+    const IMMUTABLE: &str = "public, max-age=86400, immutable";
+    const SHORT: &str = "public, max-age=60, must-revalidate";
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = build_forecast_router_with_engine(Arc::new(RunStepsMock {
+        calls: calls.clone(),
+    }));
+    let fetch = |extra: String| {
+        let app = app.clone();
+        async move {
+            let uri = format!("{FC_GETMAP_URI}{extra}");
+            let resp = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_default()
+            };
+            let (status, x_cache, cache_control) =
+                (resp.status(), header("x-cache"), header("cache-control"));
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                x_cache,
+                cache_control,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+    };
+    let at = |h: i64| run_steps_hour(h).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let [older, newer] = run_steps_runs();
+    let named = |run: DateTime<Utc>| {
+        format!(
+            "&DIM_REFERENCE_TIME={}",
+            run.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    };
+    let last_call = || *calls.lock().unwrap().last().unwrap();
+
+    // The older run without TIME: its own latest step.
+    let (status, x_cache, cache_control, _) = fetch(named(older)).await;
+    assert_eq!((status, x_cache.as_str()), (StatusCode::OK, "MISS"));
+    assert_eq!(cache_control, SHORT, "no TIME follows new data");
+    assert_eq!(last_call(), (run_steps_hour(9), older));
+    let (_, x_cache, cache_control, _) = fetch(format!("&TIME={}{}", at(9), named(older))).await;
     assert_eq!(
-        calls.lock().unwrap().clone(),
-        vec![Some(forecast_runs()[0])],
-        "explicit-latest pin must keep the fallback resolution (older covering run)"
+        (x_cache.as_str(), cache_control.as_str()),
+        ("HIT", IMMUTABLE)
     );
 
-    // An explicit pin of the OLDER run resolves to the same concrete run the
-    // fallback picked — so it must be a pure cache hit on the entry the
-    // first request created (both key `Some(older)`), not a re-render.
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "{FC_GETMAP_URI}&DIM_REFERENCE_TIME=2026-06-07T00:00:00Z"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // A TIME outside the named run, the latest included: the exception,
+    // before any render.
+    let renders = calls.lock().unwrap().len();
+    for extra in [
+        format!("&TIME={}{}", at(3), named(newer)),
+        format!("&TIME={}{}", at(12), named(older)),
+    ] {
+        let (status, _, _, body) = fetch(extra.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        assert!(
+            body.contains("code=\"InvalidDimensionValue\""),
+            "{extra}: {body}"
+        );
+        assert!(body.contains("model run"), "{extra}: {body}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), renders);
+
+    // Naming no run, 03Z falls back to the older run; an older-run TIME
+    // between its steps snaps to the same frame, unpinned.
+    let (status, x_cache, _, _) = fetch(format!("&TIME={}", at(3))).await;
+    assert_eq!((status, x_cache.as_str()), (StatusCode::OK, "MISS"));
+    assert_eq!(last_call(), (run_steps_hour(3), older));
+    let (_, x_cache, cache_control, _) = fetch(format!("&TIME={}{}", at(4), named(older))).await;
+    assert_eq!((x_cache.as_str(), cache_control.as_str()), ("HIT", SHORT));
+
+    // The latest run named and none draw one frame at 09Z, and without a
+    // TIME its latest step; only the named one pins.
+    let (_, x_cache, cache_control, _) = fetch(format!("&TIME={}{}", at(9), named(newer))).await;
     assert_eq!(
-        calls.lock().unwrap().len(),
-        1,
-        "older-run pin must share the cache entry keyed on the fallback-resolved run"
+        (x_cache.as_str(), cache_control.as_str()),
+        ("MISS", IMMUTABLE)
     );
+    assert_eq!(last_call(), (run_steps_hour(9), newer));
+    let (_, x_cache, cache_control, _) = fetch(format!("&TIME={}", at(9))).await;
+    assert_eq!((x_cache.as_str(), cache_control.as_str()), ("HIT", SHORT));
+    let (_, x_cache, _, _) = fetch(named(newer)).await;
+    assert_eq!(x_cache, "MISS");
+    assert_eq!(last_call(), (run_steps_hour(12), newer));
+    let (_, x_cache, _, _) = fetch(String::new()).await;
+    assert_eq!(x_cache, "HIT");
 }
 
 /// #1421: on an engine that retains runs, an exact `TIME` is `immutable`
 /// only under a `DIM_REFERENCE_TIME` the engine draws. Without one the
 /// layer draws the latest run now, and a newer run re-covers the valid time
-/// later. The current latest run, named, is fixed when drawn (it is
-/// normalised before resolution), but not when the engine falls back to an
-/// older run for it: the URL then draws the named run once it covers the
-/// valid time.
+/// later. The current latest run, named, is fixed: it is drawn exactly, on
+/// an engine that falls back without one too (#1451).
 #[tokio::test]
 async fn only_a_named_run_drawn_is_immutable() {
     const IMMUTABLE: &str = "public, max-age=86400, immutable";
@@ -3771,7 +4055,7 @@ async fn only_a_named_run_drawn_is_immutable() {
     let fallback = build_forecast_router_with_engine(Arc::new(FallbackForecastMockMapEngine {
         calls: Arc::new(std::sync::Mutex::new(Vec::new())),
     }));
-    for (run, expected) in [("", SHORT), (OLDER, IMMUTABLE), (LATEST, SHORT)] {
+    for (run, expected) in [("", SHORT), (OLDER, IMMUTABLE), (LATEST, IMMUTABLE)] {
         assert_eq!(
             cache_control(&fallback, run).await,
             expected,
@@ -3857,7 +4141,7 @@ fn build_param_layer_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -4033,6 +4317,122 @@ fn capabilities_legend_url_carries_the_full_layer_name() {
     );
 }
 
+/// Each `<Style>`'s name and its LegendURL's href, both unescaped, in
+/// document order.
+fn style_legend_hrefs(xml: &str) -> Vec<(String, String)> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(xml);
+    // The open elements' names, outermost first.
+    let mut path: Vec<String> = Vec::new();
+    let mut style = String::new();
+    let mut urls = Vec::new();
+    loop {
+        match reader.read_event().expect("capabilities XML parses") {
+            Event::Start(e)
+                if e.name().as_ref() == "Name" && path.last().is_some_and(|p| p == "Style") =>
+            {
+                // The raw text, unescaped whole: a Text event stops at the
+                // first entity reference, such as `a&amp;b`'s.
+                let raw = reader.read_text(e.name()).expect("a style name");
+                style = quick_xml::escape::unescape(&raw)
+                    .expect("text unescapes")
+                    .into_owned();
+            }
+            Event::Start(e) => path.push(e.name().as_ref().to_owned()),
+            Event::End(_) => {
+                path.pop();
+            }
+            Event::Empty(e) if path.last().is_some_and(|p| p == "LegendURL") => {
+                let href = e
+                    .try_get_attribute("xlink:href")
+                    .expect("attributes parse")
+                    .expect("a LegendURL OnlineResource has an href")
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .expect("href unescapes")
+                    .into_owned();
+                urls.push((style.clone(), href));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    urls
+}
+
+/// Every LegendURL GetCapabilities advertises answers with its legend
+/// (#1481), whatever the style is called: the href percent-encodes the
+/// layer and style names, so a `+` (read back as a space), an `&` (which
+/// splits the parameter) or a space (no URL at all) reaches
+/// GetLegendGraphic as the name capabilities wrote. The styles come from
+/// `[[wms.styles]]`, as the server builds them.
+#[tokio::test]
+async fn every_advertised_legend_url_answers_with_its_legend() {
+    const BASE: &str = "https://example.test";
+    const NAMES: [&str; 3] = ["fmi+dbz", "a&b", "a b"];
+    let config: CollectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "radar",
+        "title": "Radar",
+        "description": "Style names with reserved characters",
+        "apis": ["wms"],
+        "engine_type": "geotiff",
+        "wms": {
+            "colormap": "radar_dbz",
+            "styles": NAMES.map(|name| serde_json::json!({"name": name, "colormap": "radar_fmi"})),
+        },
+    }))
+    .unwrap();
+    let styles = ds_render::StyleContext::with_builtins()
+        .collection_styles(&config, None)
+        .unwrap();
+    let engine: Arc<dyn MapEngine> = Arc::new(PopulatedMockMapEngine);
+    let state = Arc::new(ArcSwap::from_pointee(WmsState {
+        engines: HashMap::from([("radar".to_string(), engine)]),
+        collections: HashMap::from([("radar".to_string(), config)]),
+        styles: HashMap::from([("radar".to_string(), styles)]),
+        point_engines: HashMap::new(),
+        render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        rendered_cache: Arc::new(RenderedCache::new(16)),
+        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        base_url: BASE.to_string(),
+        trust_proxy_headers: Default::default(),
+    }));
+    let app = axum::Router::new().nest(api_common::mounts::WMS, api_wms::router(state));
+
+    let reply = fetch(&app, "/wms?SERVICE=WMS&REQUEST=GetCapabilities").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let urls = style_legend_hrefs(&reply.text());
+    let mut advertised: Vec<&str> = urls.iter().map(|(style, _)| style.as_str()).collect();
+    advertised.sort_unstable();
+    let mut expected = vec!["default"];
+    expected.extend(NAMES);
+    expected.sort_unstable();
+    assert_eq!(advertised, expected, "one LegendURL per style: {urls:?}");
+
+    let mut broken = Vec::new();
+    for (style, href) in &urls {
+        let path = href
+            .strip_prefix(BASE)
+            .unwrap_or_else(|| panic!("{style:?}: {href} is not under {BASE}"));
+        if let Err(e) = path.parse::<axum::http::Uri>() {
+            broken.push(format!("{style:?}: {href} is no URI: {e}"));
+            continue;
+        }
+        let reply = fetch(&app, path).await;
+        let is_png =
+            reply.content_type == "image/png" && reply.body.starts_with(&[0x89, b'P', b'N', b'G']);
+        if reply.status != StatusCode::OK || !is_png {
+            broken.push(format!(
+                "{style:?}: {href} answers {} {}: {}",
+                reply.status,
+                reply.content_type,
+                reply.text()
+            ));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
 /// #1133: the root layer of a multi-parameter collection draws the engine's
 /// default parameter, so it must draw it with that parameter's own style,
 /// exactly as `collection/<default>` does, never with the collection-level
@@ -4162,7 +4562,7 @@ mod default_parameter_styles {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: tile_cache.clone(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         Fixture {
             app: api_wms::router(state),
@@ -4596,6 +4996,110 @@ async fn transient_render_errors_are_their_503_and_others_the_error_tile() {
     }
 }
 
+/// A `MapEngine` whose render panics.
+struct PanickingEngine;
+impl MapEngine for PanickingEngine {
+    fn get_raster_tile(
+        &self,
+        _: [f64; 4],
+        _: u32,
+        _: u32,
+        _: Option<chrono::DateTime<chrono::Utc>>,
+        _: &OutputCrs,
+        _: Option<&str>,
+        _: Option<f64>,
+        _: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<RasterTile, DataServerError> {
+        panic!("render panicked at {}", engine_errors::SECRET)
+    }
+    fn raster_info(&self) -> RasterInfo {
+        PopulatedMockMapEngine.raster_info()
+    }
+}
+
+/// A log sink a `fmt` subscriber writes its lines to.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// #1484: a render job that panics is a 500 whose detail, the panic's
+/// message with the layer, is logged exactly once, at WARN, and reaches
+/// neither the body nor the request log's reason. It used to be logged
+/// nowhere, the default panic hook's stderr line aside.
+///
+/// The test runs alone in a child process with a global subscriber: a
+/// thread-local one races the binary's other tests, which reach the same
+/// callsites without one and can leave them disabled in tracing's interest
+/// cache.
+#[test]
+fn a_panicking_render_logs_its_detail_once() {
+    const TEST: &str = "a_panicking_render_logs_its_detail_once";
+    const CHILD: &str = "MC_TEST_WMS_PANIC_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{TEST} failed in its child process");
+        return;
+    }
+    let lines = Lines::default();
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(a_panicking_render_logs_its_detail_once_in_child(lines));
+}
+
+/// [`a_panicking_render_logs_its_detail_once`] in its child process, the
+/// global subscriber writing to `lines`.
+async fn a_panicking_render_logs_its_detail_once_in_child(lines: Lines) {
+    let app = build_populated_router_with_engine(Arc::new(PanickingEngine));
+    let uri = "/?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=radar&CRS=CRS:84\
+               &BBOX=20,60,25,65&WIDTH=32&HEIGHT=32&FORMAT=image/png";
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let reason = response
+        .extensions()
+        .get::<ds_core::error::ErrorReason>()
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(reason, "Internal: Internal server error");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let xml = String::from_utf8(body.to_vec()).unwrap();
+    assert!(!xml.contains(engine_errors::SECRET), "{xml}");
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let detail: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(engine_errors::SECRET))
+        .collect();
+    assert_eq!(detail.len(), 1, "{log}");
+    assert!(detail[0].contains(" WARN "), "{log}");
+    assert!(
+        detail[0].contains("WMS internal error: Render task failed"),
+        "{log}"
+    );
+    assert!(detail[0].contains("panicked"), "{log}");
+}
+
 struct DeadlineMockEngine {
     stalled: std::sync::atomic::AtomicBool,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -4859,7 +5363,7 @@ mod per_parameter_times {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_wms::router(state)
     }
@@ -5812,7 +6316,7 @@ mod composites {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: tile_cache.clone(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         (api_wms::router(state), tile_cache)
     }
@@ -7377,7 +7881,7 @@ async fn capabilities_via_gateway(prefix: &str) -> String {
     let state = build_populated_state(Arc::new(PopulatedMockMapEngine));
     let mut trusted = WmsState::clone(&state.load());
     trusted.base_url = "http://127.0.0.1:8000".into();
-    trusted.trust_proxy_headers = true;
+    trusted.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
     state.store(Arc::new(trusted));
     let request = Request::builder()
         .uri("/?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0")

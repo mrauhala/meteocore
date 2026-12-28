@@ -84,7 +84,11 @@ available.
   query reading ahead reserves what each volume's read fetches, its byte
   ranges or the file, and its moments when the read starts, and reads no
   further ahead than the budget allows. A volume that does not fit is a
-  503. Map, 3D Tiles and storm-cell reads are not counted.
+  503. The budget also counts the composite reads an EDR query runs beside
+  its first, each its file and decode until the composite is cached, in
+  the half a PVOL walk does not need; one that finds no room waits for the
+  query's first read instead of failing. Map, 3D Tiles and storm-cell
+  reads are not counted.
 - **Read errors.** A missing or undecodable polar volume reads as no data
   and is remembered as bad. A passed deadline or a storage failure fails
   the request, so no cache keeps an empty frame: a storage failure is a
@@ -94,8 +98,13 @@ available.
   `/metrics` counts the reads that read as no data in
   `pvol_pixel_read_failures_total` and those that failed their request in
   `pvol_pixel_read_aborts_total{reason="deadline"|"storage"}`. A
-  composite that fails to load is a gap in an EDR series and an error for
-  a map.
+  composite whose bytes do not decode, or that is gone since the scan, is
+  a null timestep in EDR and an error for a map. A composite read that
+  fails fails the request in both, and nothing is cached for it: a store
+  that kept answering 429, 502, 503 or 504 through its retries is a 503
+  with `Retry-After: 10`, any other failure, a 401/403 or a local file the
+  server may not read included, a 503 with `Retry-After: 1`, and the
+  deadline as for volumes.
 - **Maps** find each output pixel's source cell through a coarse
   projection grid, never a projection per pixel.
 
@@ -253,12 +262,23 @@ discovery), `radar-fi-volume-s3-h5` (polar volumes on public S3). The
   next.
 - `max_files` counts files per radar, so a radar that splits a volume over
   several files keeps fewer volumes than `max_files`.
+- A sweep's `rstart` is read in kilometres from files up to ODIM_H5 V2.3 and
+  in metres from V2.4 on, as each version defines it. A file without a
+  recognisable `Conventions` attribute is read as kilometres.
 - The polar map render and EDR point samples treat range as ground range,
   with no slant-range correction. Rays are assumed evenly spaced from
   north, so sector scans are not supported.
 - Each radar is its own collection; there is no multi-radar mosaic. A
-  radar that appears after load becomes a collection on the next reload.
-  A remote source that found no radar at load is retried in the background.
+  radar that appears after load, in a local or a remote source, becomes a
+  collection within about 30 s of the poll that finds it, with no reload,
+  also when the source held no radar at load. A radar whose volumes leave
+  the source keeps its collection until a reload, `degraded` in `/health`.
+  Until its volumes return it has no data: WMS lists one layer with the
+  default style, no quantity layers and no time dimension, and EDR answers
+  404. Its maps are empty: WMS, Maps and Tiles answer with the empty image
+  of a view without data, at a time or without one, never `immutable`.
+  Nothing caches it under a time, so a volume that comes back at a time
+  asked for meanwhile is drawn.
 
 ## Testing
 
@@ -267,7 +287,9 @@ cargo test -p engine-odim
 ```
 
 - Unit tests use synthetic volumes, `testdata/pvol-cold-batch.h5` (a small
-  two-sweep volume from `testdata/make_pvol_cold_batch.py`) and
+  two-sweep volume from `testdata/make_pvol_cold_batch.py`),
+  `testdata/pvol-rstart.h5` (a V2.3 volume with a nonzero `rstart`, from
+  `testdata/make_pvol_rstart.py`) and
   `testdata/odim-dmi-fixture.h5` (a DMI composite, whose chunked dataset
   the byte-range tests read). The byte-range tests also decode every
   moment of the uncommitted FMI, SMHI and DMI volumes from its ranges when

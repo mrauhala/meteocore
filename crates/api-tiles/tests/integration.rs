@@ -245,7 +245,7 @@ fn build_state_with_wms(wms: Option<ds_core::config::WmsConfig>) -> api_tiles::A
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }
@@ -327,7 +327,7 @@ fn build_state_with_engine(engine: Arc<dyn MapEngine>) -> api_tiles::AppState {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }
@@ -1331,7 +1331,7 @@ fn build_empty_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -1476,7 +1476,7 @@ fn build_multi_param_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -2019,8 +2019,45 @@ mod mvt {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }))
+    }
+
+    /// A vector collection has no legend at the shared root (#792): the
+    /// root's legend route answers a collection Tiles draws as a raster, so
+    /// a vector one's style, were one registered, links only its tilesets,
+    /// and the shared definition describes no legend for it.
+    #[tokio::test]
+    async fn a_vector_collection_links_no_legend_at_the_shared_root() {
+        use api_common::shared::BuildingBlock;
+        let state = build_mvt_state();
+        let mut styled = (**state.load()).clone();
+        styled.styles.insert(
+            "places".into(),
+            HashMap::from([(
+                "default".to_string(),
+                super::palette_style("default", "viridis", None),
+            )]),
+        );
+        let block = api_tiles::TilesBlock::new(Arc::new(ArcSwap::from_pointee(styled)));
+        let places = block.collection("places", "https://x").unwrap();
+        let styles = places.fields["styles"].as_array().unwrap();
+        assert_eq!(styles.len(), 1);
+        for style in styles {
+            assert!(
+                style["links"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|l| l["rel"] != api_common::rel::LEGEND),
+                "{style}"
+            );
+        }
+        assert!(!block
+            .openapi("")
+            .paths
+            .keys()
+            .any(|path| path.ends_with("/legend")));
     }
 
     /// Mock engine that always returns at least one more feature than the
@@ -2125,7 +2162,7 @@ mod mvt {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_tiles::router(state)
     }
@@ -2231,7 +2268,9 @@ mod mvt {
             .expect("ETag must be set")
             .to_str()
             .unwrap();
-        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        // Weak (#1500): the server's compression layer gzips the tile after
+        // the handler tagged it, so the tag names both forms.
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
         assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=300");
         assert_eq!(
             headers.get("x-content-type-options").unwrap(),
@@ -2249,10 +2288,25 @@ mod mvt {
         let app = build_mvt_router();
         let req = Request::builder()
             .uri("/collections/places/tiles/WebMercatorQuad/0/0/0?f=mvt")
-            .header("if-none-match", etag)
+            .header("if-none-match", &etag)
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        // The `Vary` the server's compression layer gives the tile's 200,
+        // which it never adds to the empty 304 (RFC 9110 §15.4.5).
+        assert_eq!(resp.headers()["vary"], "accept-encoding");
+
+        // `If-None-Match` compares weakly (RFC 9110 §13.1.2, #1500): the
+        // strong form of the same tag, which a client held before the tag
+        // turned weak, revalidates too.
+        let strong = etag.to_str().unwrap().trim_start_matches("W/").to_owned();
+        let req = Request::builder()
+            .uri("/collections/places/tiles/WebMercatorQuad/0/0/0?f=mvt")
+            .header("if-none-match", strong)
+            .body(Body::empty())
+            .unwrap();
+        let resp = build_mvt_router().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     }
 
@@ -2574,7 +2628,7 @@ mod temporal_grid_jitter {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         }));
         let app = api_tiles::router(state);
@@ -2758,7 +2812,7 @@ mod metadata_extras {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         }));
         api_tiles::router(state)
@@ -3241,7 +3295,7 @@ fn build_param_layer_router_with(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -4436,7 +4490,7 @@ mod composites {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_tiles::router(state)
     }
@@ -5509,7 +5563,7 @@ mod vector_tile_time {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }))
     }
 

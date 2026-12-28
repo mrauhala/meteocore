@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -7,7 +6,9 @@ use crate::cube::CubeResolution;
 use crate::error::DataServerError;
 use crate::feature::{Bbox, DatetimeInterval, Feature};
 use crate::instances::RunInfo;
-use crate::model::{CoverageResponse, Location, LocationSnapshot, ParameterDescription};
+use crate::model::{
+    CoverageResponse, Location, LocationSnapshot, ParameterDescription, ParameterDescriptions,
+};
 use crate::vertical::VerticalDimension;
 
 /// A predicate over [`EdrEngine::get_locations`] entries: `true` keeps the
@@ -117,6 +118,24 @@ pub trait EdrEngine: Send + Sync {
             .collect()
     }
 
+    /// The newest run's reference time, the last of
+    /// [`Self::instance_reference_times`]; `None` without runs. **O(1)**
+    /// from a snapshot: every EDR data query reads it for its
+    /// `Cache-Control` (#1500). A run is published before all its steps
+    /// are in, and a later run covers valid times from its reference time
+    /// on, so the newest run's answers, and a latest-run window ending at
+    /// or after its reference time, can still change.
+    ///
+    /// The default derives it from [`Self::instance_reference_times`],
+    /// which costs nothing on the non-forecast engines that take it. An
+    /// engine that overrides that method overrides this one with the last
+    /// key of its run map, and a wrapper forwards it.
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        // NOTE: forecast engines MUST override this, as `has_instances`:
+        // the default copies every run's reference time per call.
+        self.instance_reference_times().last().copied()
+    }
+
     /// Execute a query for a named location.
     ///
     /// `z` selects vertical levels: `None` returns every level (a profile),
@@ -143,21 +162,38 @@ pub trait EdrEngine: Send + Sync {
 
     fn get_parameters(&self) -> Vec<String>;
 
-    /// Returns parameter descriptions including units for collection-level metadata.
-    /// Default implementation builds descriptions from `get_parameters()` with empty units.
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        self.get_parameters()
-            .into_iter()
-            .map(|name| {
-                let desc = ParameterDescription {
-                    label: name.replace('_', " "),
-                    unit: String::new(),
-                    observed_property: name.clone(),
-                    standard_name: None,
-                };
-                (name, desc)
-            })
-            .collect()
+    /// Each parameter's label, unit and observed property, by name: the
+    /// collection's `parameter_names`, the HTML query forms and the preview's
+    /// parameter lists.
+    ///
+    /// **O(1)** (Critical Rule 10, #1500): return a clone of the `Arc` the
+    /// engine built when its parameters last changed (at load, or by the poll
+    /// or catalog swap that changed them), never a map built per call. Every
+    /// `/collections` and `/collections/{id}` request reads it, once per
+    /// collection. A wrapper that adds parameters (`ds_core::derive::Derived`)
+    /// builds its own map again only when the wrapped engine's `Arc` or its
+    /// own plan changes.
+    ///
+    /// The default builds the map from [`Self::get_parameters`] on every
+    /// call, with empty units: for test engines. Every serving engine MUST
+    /// override it.
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        // NOTE: serving engines MUST override this, as `has_instances`: the
+        // default allocates a map per call.
+        Arc::new(
+            self.get_parameters()
+                .into_iter()
+                .map(|name| {
+                    let desc = ParameterDescription {
+                        label: name.replace('_', " "),
+                        unit: String::new(),
+                        observed_property: name.clone(),
+                        standard_name: None,
+                    };
+                    (name, desc)
+                })
+                .collect(),
+        )
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)>;
@@ -427,10 +463,13 @@ pub enum TrajectoryShape {
 /// Resolve an EDR `parameter-name` selection against the parameters a
 /// collection serves, the one rule every engine applies (#666). `None`
 /// selects every available name, in their order. Otherwise each requested
-/// name must be available (matched case-insensitively), repeats collapse,
-/// and the canonical spellings come back in request order. An unknown name,
-/// or an empty list, is an `InvalidParameter` (400) listing the valid
-/// names — never silently narrowed to the names that do exist.
+/// name must be available, repeats collapse, and the canonical spellings
+/// come back in request order. A name matches its exact spelling first,
+/// else the first available name equal to it ignoring ASCII case: where a
+/// collection serves `T` and `t` (PostGIS only rejects exact duplicates),
+/// each names its own. An unknown name, or an empty list, is an
+/// `InvalidParameter` (400) listing the valid names — never silently
+/// narrowed to the names that do exist.
 pub fn select_parameters<'a>(
     requested: Option<&[String]>,
     available: &[&'a str],
@@ -447,7 +486,9 @@ pub fn select_parameters<'a>(
     }
     let mut selected: Vec<&'a str> = Vec::with_capacity(requested.len());
     for name in requested {
-        let Some(&found) = available.iter().find(|a| a.eq_ignore_ascii_case(name)) else {
+        let exact = || available.iter().find(|a| **a == name.as_str());
+        let folded = || available.iter().find(|a| a.eq_ignore_ascii_case(name));
+        let Some(&found) = exact().or_else(folded) else {
             return Err(DataServerError::InvalidParameter(format!(
                 "Unknown parameter '{name}'; available: {}",
                 valid()
@@ -460,9 +501,75 @@ pub fn select_parameters<'a>(
     Ok(selected)
 }
 
+/// A refusal [`select_parameters`] made, listing `more` names after those
+/// it lists, each once: a wrapper serving more parameters than the engine
+/// it wraps (the derived ones, `ds_core::derive::Derived`) lists them too.
+/// The engine's own list is kept as the message gives it, whatever run or
+/// catalog it was made over, so it need not be the engine's current
+/// `get_parameters`. `None` for any other message, which the wrapper
+/// passes on as it is.
+pub fn relist_parameters(message: &str, more: &[&str]) -> Option<String> {
+    const LISTED: &str = "; available: ";
+    let at = message.rfind(LISTED)?;
+    let (head, listed) = (&message[..at], &message[at + LISTED.len()..]);
+    if !(head.starts_with("Unknown parameter '") || head == "No parameter requested") {
+        return None;
+    }
+    let names: Vec<&str> = listed.split(", ").filter(|n| !n.is_empty()).collect();
+    let mut all = names.clone();
+    for &name in more {
+        if !all.contains(&name) {
+            all.push(name);
+        }
+    }
+    Some(format!("{head}{LISTED}{}", all.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::select_parameters;
+    use super::{relist_parameters, select_parameters};
+
+    /// The shared rule's refusals list the more names after their own, as
+    /// a refusal over every name would; a list over other names than the
+    /// engine's current ones keeps them; any other message is not
+    /// rewritten.
+    #[test]
+    fn a_refusal_is_relisted_with_more_names() {
+        let stored = ["u", "v"];
+        let all = ["u", "v", "ws", "wdir"];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for requested in [
+            names(&["nope"]),
+            names(&["u", "x; available: u"]),
+            names(&[]),
+        ] {
+            let refusal =
+                |available: &[&str]| match select_parameters(Some(requested.as_slice()), available)
+                {
+                    Err(crate::error::DataServerError::InvalidParameter(message)) => message,
+                    other => panic!("{other:?}"),
+                };
+            assert_eq!(
+                relist_parameters(&refusal(&stored), &["ws", "wdir"]),
+                Some(refusal(&all)),
+                "{requested:?}"
+            );
+        }
+        // An older run's names, other than the engine lists now.
+        assert_eq!(
+            relist_parameters("Unknown parameter 'x'; available: u, v, t", &["ws", "v"]).as_deref(),
+            Some("Unknown parameter 'x'; available: u, v, t, ws")
+        );
+        assert_eq!(
+            relist_parameters("No parameter requested; available: ", &["ws"]).as_deref(),
+            Some("No parameter requested; available: ws")
+        );
+        assert_eq!(relist_parameters("No parameters available", &["ws"]), None);
+        assert_eq!(
+            relist_parameters("'x' is a wind direction; available: u, v", &["ws"]),
+            None
+        );
+    }
 
     #[test]
     fn select_parameters_is_all_or_exactly_the_known_names() {
@@ -483,5 +590,25 @@ mod tests {
             "{err}"
         );
         assert!(select_parameters(Some(&[]), &available).is_err());
+    }
+
+    /// Names that differ only in case each select their own parameter: an
+    /// exact spelling wins over an earlier case-insensitive match (#1493).
+    /// Only a name with no exact match folds case, to the first such name.
+    #[test]
+    fn an_exact_spelling_wins_over_a_case_insensitive_match() {
+        let available = ["T", "t", "Td"];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let select = |v: &[&str]| select_parameters(Some(&names(v)), &available).unwrap();
+        assert_eq!(select(&["t"]), ["t"]);
+        assert_eq!(select(&["T"]), ["T"]);
+        assert_eq!(select(&["t", "T", "t"]), ["t", "T"]);
+        assert_eq!(select(&["TD"]), ["Td"]);
+        // No exact match: the first case-insensitive one.
+        let available = ["Rh", "RH"];
+        assert_eq!(
+            select_parameters(Some(&names(&["rh"])), &available).unwrap(),
+            ["Rh"]
+        );
     }
 }

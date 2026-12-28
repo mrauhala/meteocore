@@ -17,7 +17,8 @@ pub enum StorageError {
 
     /// The store kept refusing the request through all of object_store's
     /// retries, its last answer a 429, 502, 503 or 504 ([`unavailable`]):
-    /// an upstream that throttles or is down for now (#1355).
+    /// an upstream that throttles or is down for now (#1355). Or an Azure
+    /// container whose SAS token could not be had or was refused (#1560).
     #[error("Storage unavailable: {0}")]
     Unavailable(String),
 
@@ -81,13 +82,54 @@ fn http_status(err: &(dyn std::error::Error + 'static)) -> Option<u16> {
     None
 }
 
-/// Whether a failed request's last answer says the store is unavailable
-/// for now rather than refusing it for good (#1355): 429 Too Many Requests
-/// (a throttle), 502 Bad Gateway, 503 Service Unavailable (an S3 bucket's
-/// `SlowDown`) or 504 Gateway Timeout. object_store retries each of them
-/// with back-off, so one that reaches an error outlasted every retry.
-fn unavailable(err: &object_store::Error) -> bool {
-    matches!(http_status(err), Some(429 | 502 | 503 | 504))
+/// Whether an HTTP status says the store is unavailable for now rather
+/// than refusing the request for good (#1355): 429 Too Many Requests (a
+/// throttle), 502 Bad Gateway, 503 Service Unavailable (an S3 bucket's
+/// `SlowDown`) or 504 Gateway Timeout. The one rule for every read: an
+/// engine that reads a host outside a [`crate::DataStore`] (GeoTIFF's STAC
+/// assets, through reqwest) types its answers by it too (#1523).
+pub fn is_unavailable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// Whether a failed request's last answer was an
+/// [`is_unavailable_status`]. object_store retries each of them with
+/// back-off, so one that reaches an error outlasted every retry.
+pub(crate) fn unavailable(err: &object_store::Error) -> bool {
+    http_status(err).is_some_and(is_unavailable_status)
+        || lacks_sas_token(err)
+        || std::error::Error::source(err).is_some_and(|err| err.is::<crate::fallback::BothDown>())
+}
+
+/// Why a failed read is worth asking of another source (#1560), if it is:
+/// this one throttled it, or gave it no usable answer through every retry,
+/// a transport failure, a 5xx or no SAS token. `None` for an answer that
+/// stands: a 404 or any other 4xx, a redirect.
+pub(crate) fn trouble(err: &object_store::Error) -> Option<crate::throttle::Trouble> {
+    use crate::throttle::Trouble;
+    match http_status(err) {
+        Some(429 | 503) => Some(Trouble::Throttled),
+        Some(500..) => Some(Trouble::Unreachable),
+        Some(_) => None,
+        None => (lacks_sas_token(err) || lost_in_transport(err)).then_some(Trouble::Unreachable),
+    }
+}
+
+/// Whether a request had no answer: refused, reset, timed out, no DNS. A
+/// body that does not decode is an answer.
+fn lost_in_transport(err: &(dyn std::error::Error + 'static)) -> bool {
+    use object_store::client::{HttpError, HttpErrorKind};
+    std::iter::successors(Some(err), |err| err.source())
+        .filter_map(|err| err.downcast_ref::<HttpError>())
+        .any(|err| err.kind() != HttpErrorKind::Decode)
+}
+
+/// Whether a request failed for want of a SAS token its Azure container
+/// takes ([`crate::azure::SasError`], #1560): the endpoint issues another,
+/// so the source is unavailable for now, like one that throttles.
+pub(crate) fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |err| err.source())
+        .any(|err| err.is::<crate::azure::SasError>())
 }
 
 impl From<object_store::Error> for StorageError {
@@ -122,7 +164,8 @@ mod tests {
     use crate::test_store::{RangeServer, QUICK_S3_RETRY};
 
     /// An S3 bucket holding `object`, on a server answering every request
-    /// for it with `status` when one is given.
+    /// for it with `status` when one is given. Its `SlowDown`s back it off
+    /// on a hundredth of the real times (#1530).
     fn bucket(status: Option<&'static str>) -> (RangeServer, crate::DataStore) {
         let server = RangeServer::new(b"0123456789", "2026-10-29T08:00:00Z".parse().unwrap());
         {
@@ -131,6 +174,11 @@ mod tests {
             object.status = status;
         }
         let store = crate::s3_store_from_parts(&server.url, "bucket", QUICK_S3_RETRY).unwrap();
+        // The store holds the bucket, and so its timing.
+        drop(crate::test_util::quick_bucket_backoff(
+            &server.url,
+            "bucket",
+        ));
         (server, store)
     }
 
@@ -158,6 +206,8 @@ mod tests {
                 store.get(&path).map(drop),
                 store.get_range(&path, 2..5).map(drop),
                 store.head(&path).map(drop),
+                store.head_or_refusal(&path).map(drop),
+                store.get_or_refusal(&path, None).map(drop),
                 store.get_range_or_refusal(&path, 2..5).map(drop),
             ];
             for read in reads {
@@ -171,6 +221,57 @@ mod tests {
         }
         let (_server, store) = bucket(Some("500 Internal Server Error"));
         assert!(matches!(store.get(&path), Err(DataServerError::Storage(_))));
+    }
+
+    /// `test_util::FailingReads` fails a read as a bucket that keeps
+    /// answering the same status does (#1523): the error is typed alike,
+    /// `Unavailable` exactly where [`is_unavailable_status`] says so, with
+    /// the status in its detail. HEADs still answer, and a store whose
+    /// status is cleared serves its reads again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failing_reads_fail_as_a_bucket_answering_that_status() {
+        let path = Path::from("object");
+        let failing = crate::test_util::FailingReads::default();
+        failing.put("object", &b"0123456789"[..]);
+        let failing = std::sync::Arc::new(failing);
+        let store = crate::DataStore::new(failing.clone());
+        for (code, status) in [
+            (429, "429 Too Many Requests"),
+            (502, "502 Bad Gateway"),
+            (503, "503 Slow Down"),
+            (504, "504 Gateway Timeout"),
+            (500, "500 Internal Server Error"),
+        ] {
+            let (_server, bucket) = bucket(Some(status));
+            let real = bucket.get_range(&path, 2..5).unwrap_err();
+            failing.fail_with(Some(code));
+            let reads = failing.reads();
+            let errors = [
+                store.get(&path).map(drop).unwrap_err(),
+                store.get_range(&path, 2..5).map(drop).unwrap_err(),
+                store
+                    .get_range_or_refusal(&path, 2..5)
+                    .map(drop)
+                    .unwrap_err(),
+            ];
+            assert_eq!(failing.reads() - reads, 3, "{status}");
+            for error in errors {
+                assert_eq!(
+                    std::mem::discriminant(&error),
+                    std::mem::discriminant(&real),
+                    "{status}: {error:?} against {real:?}"
+                );
+                assert_eq!(
+                    matches!(error, DataServerError::Unavailable(_)),
+                    is_unavailable_status(code),
+                    "{status}"
+                );
+                assert!(error.to_string().contains(&status[..3]), "{error}");
+            }
+            assert!(store.head(&path).is_ok(), "{status}: HEADs answer");
+        }
+        failing.fail_with(None);
+        assert_eq!(store.get_range(&path, 2..5).unwrap(), &b"234"[..]);
     }
 
     /// A bucket that throttles twice and then answers serves the read:
