@@ -14548,6 +14548,26 @@ prewarm_sweeps = 0
         }
     }
 
+    /// Installs a global subscriber that enables nothing, once.
+    ///
+    /// tracing decides whether an event is wanted once per callsite, when a
+    /// thread first reaches it. While the process has one subscriber it asks
+    /// only that thread's default, so a test with none reaching a callsite first
+    /// during a capture on another thread turns the callsite off for the
+    /// capture. With two it asks them all. This subscriber is that second one
+    /// for good (as `ds-storage`'s `JsonLog`, #1414).
+    fn install_second_subscriber() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                    .finish(),
+            )
+            .expect("nothing else sets a global subscriber in these tests");
+        });
+    }
+
     /// The status `app` answers `request` with, and what a `fmt` subscriber
     /// writes meanwhile: JSON as production's `LOG_FORMAT=json` emits it, or
     /// the default text format without colours. The subscriber is the
@@ -14559,6 +14579,7 @@ prewarm_sweeps = 0
         json: bool,
     ) -> (axum::http::StatusCode, String) {
         use tower::ServiceExt;
+        install_second_subscriber();
         let logs = CapturedLog::default();
         let builder = tracing_subscriber::fmt().with_writer(logs.clone());
         let _guard = if json {
@@ -14904,6 +14925,7 @@ prewarm_sweeps = 0
 
     /// A WARN-level-and-up text log of what `f` writes, and its result.
     fn logged_while<T>(f: impl FnOnce() -> T) -> (T, String) {
+        install_second_subscriber();
         let logs = CapturedLog::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -14913,6 +14935,33 @@ prewarm_sweeps = 0
         let value = tracing::subscriber::with_default(subscriber, f);
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         (value, text)
+    }
+
+    /// A callsite another thread, with no subscriber, reaches first during a
+    /// capture is still captured, by both helpers.
+    #[tokio::test]
+    async fn a_callsite_another_thread_reaches_first_is_captured() {
+        fn sync() {
+            tracing::warn!("reached");
+        }
+        let ((), log) = logged_while(|| {
+            std::thread::spawn(sync).join().unwrap();
+            sync();
+        });
+        assert_eq!(log.matches("reached").count(), 1, "{log}");
+
+        fn served() {
+            tracing::info!("reached");
+        }
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                std::thread::spawn(served).join().unwrap();
+                served();
+            }),
+        );
+        let (_, log) = served_log(app, get("/"), false).await;
+        assert_eq!(log.matches("reached").count(), 1, "{log}");
     }
 
     /// An empty or whitespace-only admin token setting counts as unset,
