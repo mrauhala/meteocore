@@ -625,7 +625,7 @@
                                   "height": 8,
                                   "element": {
                                     "kind": "ElementReference",
-                                    "name": "panel-233"
+                                    "name": "panel-234"
                                   }
                                 }
                               }
@@ -26188,10 +26188,10 @@
           }
         }
       },
-      "panel-233": {
+      "panel-234": {
         "kind": "Panel",
         "spec": {
-          "id": 233,
+          "id": 234,
           "title": "Refused admin requests",
           "description": "Requests to the /admin endpoints refused for a missing or wrong token, by outcome: unauthorized was answered 401; rate_limited was answered 429, past 60 failures in a minute. A steady rate means a script with an old token, or someone guessing.",
           "links": [],
