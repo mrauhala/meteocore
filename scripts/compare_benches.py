@@ -29,7 +29,8 @@ from pathlib import Path
 # A benchmark slower than the base by more than this fails the check, when
 # both the median of the rounds and their fastest say so (see compare).
 # Three hosted-runner runs of identical code gave ratios of 0.987 to 1.040,
-# single rounds 0.934 to 1.191.
+# single rounds 0.934 to 1.191. With the shorter runs of CRITERION_ARGS below,
+# eight unchanged benches gave 0.973 to 1.000, single rounds 0.863 to 1.030.
 MAX_SLOWDOWN = 0.15
 
 # Crates of the render path. Every bench target they have is run; one without
