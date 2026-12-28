@@ -1,7 +1,7 @@
 //! Instrumented store shared by discovery and query tests.
 
 use ds_storage::object_store::{self, memory::InMemory, path::Path, ObjectStore};
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -38,6 +38,8 @@ pub struct TestStore {
     /// The bucket a throttled read reports its `SlowDown` to, as the last
     /// attempt's answer would through a store's transport (#1530).
     pub bucket: Option<ds_storage::test_util::ThrottledBucket>,
+    /// The size LIST and HEAD state for a path, whatever its object holds.
+    pub stated_sizes: BTreeMap<String, u64>,
     /// Every LIST fails, as during an outage of the store.
     pub fail_lists: bool,
 }
@@ -55,6 +57,7 @@ impl Default for TestStore {
             delays: BTreeMap::new(),
             suffix: ".idx",
             bucket: None,
+            stated_sizes: BTreeMap::new(),
             fail_lists: false,
         }
     }
@@ -86,7 +89,11 @@ impl ObjectStore for TestStore {
                 "scanning must not HEAD each index or data file"
             );
             self.heads.fetch_add(1, Ordering::SeqCst);
-            return self.inner.get_opts(path, options).await;
+            let mut result = self.inner.get_opts(path, options).await?;
+            if let Some(&size) = self.stated_sizes.get(path.as_ref()) {
+                result.meta.size = size;
+            }
+            return Ok(result);
         }
         if !path.as_ref().ends_with(self.suffix) {
             return self.inner.get_opts(path, options).await;
@@ -183,7 +190,13 @@ impl ObjectStore for TestStore {
                 })
             }));
         }
-        self.inner.list(prefix)
+        let sizes = self.stated_sizes.clone();
+        Box::pin(self.inner.list(prefix).map_ok(move |mut meta| {
+            if let Some(&size) = sizes.get(meta.location.as_ref()) {
+                meta.size = size;
+            }
+            meta
+        }))
     }
 
     async fn list_with_delimiter(

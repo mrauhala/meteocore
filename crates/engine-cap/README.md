@@ -198,6 +198,8 @@ MeteoAlarm warnings topic.
   (XML-DSig) check. WMS GetFeatureInfo answers the alerts active at the
   frame's instant whose areas hold the pixel's centre, most severe first.
 - HTTP redirects are refused; configure the final feed and document URLs.
+  A plain `http://` `feed_url` or `feed_allowlist` entry loads with a WARN:
+  alerts read over it could be altered on the way.
   Each poll refetches the feed and every linked document.
 - No WIS2 Global Cache backfill: an empty start fills only as producers
   republish their warnings.
@@ -207,7 +209,8 @@ MeteoAlarm warnings topic.
   string), 10 000 alerts per document, 50 000 vertices per polygon (a
   larger one is dropped), 256 MiB lookup file. Directory and feed documents
   are fetched eight at a time, each eight parsed before the next are
-  fetched. One render draws at most 50 000 areas, keeping the most severe.
+  fetched. A poll stops starting on links with a query string after 120 s;
+  those left keep their last good copy until the next poll. One render draws at most 50 000 areas, keeping the most severe.
 - Per-document budget: a document is rejected whole, as one that does not
   parse is, past 10 000 areas, 10 000 polygons and circles, 1 000 000
   vertices (a circle counts as 65), an identifier or sender over 1 KiB, or

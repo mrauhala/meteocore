@@ -330,6 +330,11 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 - The engine never builds indexes: a data file without a sidecar is not
   seen. Forecast steps are whole hours. An index is read once per path, so
   a file rewritten in place under the same name is not picked up.
+- An index file over 16 MiB is not read until it is listed with another
+  size or time; a WARN names the first such file and counts the others. The
+  largest public one seen, a step of ECMWF's 0.25° ensemble, is 2.1 MB. A
+  message longer than 1 GiB is never fetched: an ECMWF index entry naming
+  one is left out with a WARN, a wgrib2 index is skipped.
 - An index file is catalogued at one forecast step. In an ECMWF index a
   range such as `"0-24"` is its end. A file whose lines give different steps
   or one that cannot be read is skipped with a WARN naming it, at every scan

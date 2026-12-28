@@ -1218,13 +1218,28 @@ impl DataStore {
                 query: None,
             })
             .collect();
-        let documents = self.documents(None, &requests, concurrency, max_bytes, budget)?;
+        self.get_query_documents(&requests, concurrency, max_bytes, budget)
+    }
+
+    /// [`Self::get_documents`] of `requests`, each with its own query
+    /// string (#1613): one batch of the documents a feed links to by URLs
+    /// that differ in their query. A missing document (404) is an error, as
+    /// there; see [`Self::get_documents_on`] for the stores that send one.
+    #[allow(clippy::type_complexity)]
+    pub fn get_query_documents(
+        &self,
+        requests: &[DocumentRequest],
+        concurrency: usize,
+        max_bytes: u64,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<Bytes, DataServerError>>, DataServerError> {
+        let documents = self.documents(None, requests, concurrency, max_bytes, budget)?;
         Ok(documents
             .into_iter()
-            .zip(paths)
-            .map(|(document, path)| match document {
+            .zip(requests)
+            .map(|(document, request)| match document {
                 Ok(Some(document)) => Ok(document.bytes),
-                Ok(None) => Err(StorageError::NotFound(path.to_string()).into()),
+                Ok(None) => Err(StorageError::NotFound(request.path.to_string()).into()),
                 Err(e) => Err(e),
             })
             .collect())

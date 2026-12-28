@@ -153,7 +153,10 @@ pub(super) fn message_demand(catalog: &Catalog) -> Option<CacheDemand> {
     for file in catalog.latest_run()?.steps.values() {
         for entry in &file.messages {
             if let Some(length) = entry.length {
-                bytes += crate::message_cache::message_weight(file.message_url(entry), length);
+                bytes = bytes.saturating_add(crate::message_cache::message_weight(
+                    file.message_url(entry),
+                    length,
+                ));
                 messages += 1;
             }
         }
@@ -525,6 +528,15 @@ mod tests {
         let mean = messages.inputs[2].1;
         let length = message(0, 280.0, [0; 4], 103, 2).len() as u64;
         assert!((length + 1..length + 1024).contains(&mean), "{mean}");
+
+        // Lengths no index may name sum to the largest number, not past it.
+        let mut catalog = (*engine.catalog()).clone();
+        for run in catalog.runs.values_mut() {
+            for message in run.steps.values_mut().flat_map(|file| &mut file.messages) {
+                message.length = Some(u64::MAX);
+            }
+        }
+        assert_eq!(message_demand(&catalog).unwrap().bytes, u64::MAX);
         assert_eq!(messages.bytes, 16 * mean);
     }
 
