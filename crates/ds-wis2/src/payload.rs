@@ -1,6 +1,7 @@
 //! Inline content decoding and integrity verification (pure, no I/O).
 
 use bytes::Bytes;
+use ds_core::redact::SourceUrl;
 use sha2::Digest;
 use std::io::Read;
 
@@ -16,7 +17,7 @@ pub enum PayloadSource {
     /// Decoded from `properties.content`.
     Inline,
     /// Downloaded from this URL (`rel=canonical` or `rel=update`).
-    Downloaded(String),
+    Downloaded(SourceUrl),
 }
 
 /// A data object ready for an engine's decoder.

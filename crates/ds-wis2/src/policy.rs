@@ -25,19 +25,20 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 
+use ds_core::redact::{self, SourceUrl};
 use url::{Host, Url};
 
 use crate::Wis2Error;
 
 #[derive(Debug, Clone)]
 pub struct DownloadPolicy {
-    allowlist: Vec<String>,
+    allowlist: Vec<SourceUrl>,
 }
 
 impl DownloadPolicy {
     /// `allowlist` entries are URL prefixes (`https://host/path/`), already
     /// validated by `ds_core::config::validate_wis2`.
-    pub fn new(allowlist: Vec<String>) -> Self {
+    pub fn new(allowlist: Vec<SourceUrl>) -> Self {
         DownloadPolicy { allowlist }
     }
 
@@ -49,15 +50,17 @@ impl DownloadPolicy {
     /// Parse and vet `href` without touching the network (scheme, host
     /// shape, allowlist). Returns the parsed URL on success.
     pub fn check_static(&self, href: &str) -> Result<Url, Wis2Error> {
-        let url = Url::parse(href).map_err(|e| Wis2Error::Policy(format!("'{href}': {e}")))?;
+        // Messages leave out what may be a secret in the link (#1609).
+        let shown = redact::url(href);
+        let url = Url::parse(href).map_err(|e| Wis2Error::Policy(format!("'{shown}': {e}")))?;
         if url.scheme() != "https" {
             return Err(Wis2Error::Policy(format!(
-                "'{href}': only https downloads are allowed"
+                "'{shown}': only https downloads are allowed"
             )));
         }
         if !url.username().is_empty() || url.password().is_some() {
             return Err(Wis2Error::Policy(format!(
-                "'{href}': credentials in the URL are not allowed"
+                "'{shown}': credentials in the URL are not allowed"
             )));
         }
         match url.host() {
@@ -71,22 +74,22 @@ impl DownloadPolicy {
                     || !d.contains('.')
                 {
                     return Err(Wis2Error::Policy(format!(
-                        "'{href}': host '{d}' is not a public DNS name"
+                        "'{shown}': host '{d}' is not a public DNS name"
                     )));
                 }
             }
             Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => {
                 return Err(Wis2Error::Policy(format!(
-                    "'{href}': IP-literal hosts are not allowed"
+                    "'{shown}': IP-literal hosts are not allowed"
                 )));
             }
             None => {
-                return Err(Wis2Error::Policy(format!("'{href}': no host")));
+                return Err(Wis2Error::Policy(format!("'{shown}': no host")));
             }
         }
         if self.is_strict() && !self.allowlist.iter().any(|p| href.starts_with(p.as_str())) {
             return Err(Wis2Error::Policy(format!(
-                "'{href}': not under any download_allowlist prefix"
+                "'{shown}': not under any download_allowlist prefix"
             )));
         }
         Ok(url)
@@ -96,25 +99,26 @@ impl DownloadPolicy {
     /// (getaddrinfo) — call it through `spawn_blocking` or accept the stall
     /// on the background runtime.
     pub fn check_resolved(url: &Url) -> Result<(), Wis2Error> {
+        let shown = redact::url(url.as_str());
         let host = url
             .host_str()
-            .ok_or_else(|| Wis2Error::Policy(format!("'{url}': no host")))?;
+            .ok_or_else(|| Wis2Error::Policy(format!("'{shown}': no host")))?;
         let port = url.port_or_known_default().unwrap_or(443);
         let addrs = (host, port)
             .to_socket_addrs()
-            .map_err(|e| Wis2Error::Download(format!("'{url}': dns: {e}")))?;
+            .map_err(|e| Wis2Error::Download(format!("'{shown}': dns: {e}")))?;
         let mut any = false;
         for a in addrs {
             any = true;
             if !is_public(a.ip()) {
                 return Err(Wis2Error::Policy(format!(
-                    "'{url}': host resolves to non-public address {}",
+                    "'{shown}': host resolves to non-public address {}",
                     a.ip()
                 )));
             }
         }
         if !any {
-            return Err(Wis2Error::Download(format!("'{url}': dns: no addresses")));
+            return Err(Wis2Error::Download(format!("'{shown}': dns: no addresses")));
         }
         Ok(())
     }
@@ -164,6 +168,33 @@ fn is_link_local_v6(v6: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rejected link is named without its query or userinfo (#1609).
+    #[test]
+    fn a_rejection_does_not_repeat_the_links_secrets() {
+        let policy = DownloadPolicy::new(vec!["https://gc.example.org/data/?sig=s3cret".into()]);
+        for bad in [
+            "http://gc.example.org/x?sig=s3cret",
+            "https://u:s3cret@gc.example.org/x",
+            "https://intranet/x?sig=s3cret",
+            "https://127.0.0.1/x?sig=s3cret",
+            "https://other.example.org/x?sig=s3cret",
+            "https://gc.example.org:s3cret/x",
+        ] {
+            let error = policy.check_static(bad).unwrap_err().to_string();
+            assert!(!error.contains("s3cret"), "{bad}: {error}");
+        }
+        let unresolved = Url::parse("https://no-such-host.invalid/x?sig=s3cret").unwrap();
+        let error = DownloadPolicy::check_resolved(&unresolved)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("https://no-such-host.invalid/x") && !error.contains("s3cret"),
+            "{error}"
+        );
+        let shown = format!("{policy:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
 
     #[test]
     fn static_checks() {

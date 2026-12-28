@@ -1254,7 +1254,7 @@ mod tests {
     #[test]
     fn features_datetime_requires_a_report_inside_the_interval() {
         let cfg = BufrConfig {
-            data_path: Some(fixtures_dir()),
+            data_path: Some(fixtures_dir().into()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),
@@ -1326,7 +1326,7 @@ mod tests {
     fn observation_instants_follow_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BufrConfig {
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),
@@ -1376,7 +1376,7 @@ mod tests {
     fn store_memory_is_kept_at_each_snapshot_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BufrConfig {
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),
@@ -1430,7 +1430,7 @@ mod tests {
     ) -> (BufrEngine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BufrConfig {
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),
@@ -1918,7 +1918,7 @@ mod tests {
     fn data_path_collections_ignore_the_state_store() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BufrConfig {
-            data_path: Some(fixtures_dir()),
+            data_path: Some(fixtures_dir().into()),
             wis2: None,
             retention: "P36500D".into(),
             ..wis2_config("PT24H", None)

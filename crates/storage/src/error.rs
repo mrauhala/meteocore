@@ -132,24 +132,33 @@ pub(crate) fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
         .any(|err| err.is::<crate::azure::SasError>())
 }
 
+/// An object_store error's message, with the URLs in it redacted: it names
+/// the URL of a failed request, credentials, signature and all, and repeats
+/// the body of the answer. Azure's leave the URL out.
+pub(crate) fn message(err: &object_store::Error) -> String {
+    ds_core::redact::text(&err.to_string())
+}
+
+/// The one way from object_store's errors to this crate's, so no message an
+/// engine logs or returns holds a URL's secrets ([`message`], #1609).
 impl From<object_store::Error> for StorageError {
     fn from(err: object_store::Error) -> Self {
         match &err {
             object_store::Error::NotFound { path, .. } => StorageError::NotFound(path.clone()),
-            _ if unavailable(&err) => StorageError::Unavailable(err.to_string()),
+            _ if unavailable(&err) => StorageError::Unavailable(message(&err)),
             object_store::Error::Generic { source, .. }
                 if source.to_string().contains("timed out") =>
             {
-                StorageError::Timeout(err.to_string())
+                StorageError::Timeout(message(&err))
             }
             object_store::Error::Generic { source, .. }
                 if source.to_string().contains("403")
                     || source.to_string().to_lowercase().contains("forbidden")
                     || source.to_string().to_lowercase().contains("access denied") =>
             {
-                StorageError::PermissionDenied(err.to_string())
+                StorageError::PermissionDenied(message(&err))
             }
-            _ => StorageError::Other(err.to_string()),
+            _ => StorageError::Other(message(&err)),
         }
     }
 }
@@ -288,5 +297,49 @@ mod tests {
         let read = store.get_range(&Path::from("object"), 2..5).unwrap();
         assert_eq!(read, &b"234"[..]);
         assert!(server.object.lock().unwrap().fail_next.is_empty());
+    }
+
+    /// object_store names the URL of a failed request, and an answer's body
+    /// can repeat it: neither puts the store URL's credentials or token in
+    /// an error (#1609).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_error_shows_no_secret_of_the_stores_url() {
+        let server = RangeServer::new(b"0123456789", "2026-10-29T08:00:00Z".parse().unwrap());
+        let address = server.url.strip_prefix("http://").unwrap();
+        let url = format!("http://user:s3cret@{address}/object?sig=s3cret");
+        let (store, path) = crate::build_http_store(&url).unwrap();
+        server.object.lock().unwrap().path = "/object".into();
+        server.object.lock().unwrap().status = Some("403 Forbidden");
+        let raw = store.inner().get(&path).await.unwrap_err();
+        assert!(raw.to_string().contains("s3cret"), "{raw}");
+        let requests = [crate::DocumentRequest {
+            path: path.clone(),
+            query: Some("token=s3cret".into()),
+        }];
+        let errors = [
+            store.get(&path).unwrap_err(),
+            store.get_range(&path, 2..5).unwrap_err(),
+            store.head(&path).unwrap_err(),
+            store
+                .get_query_documents(&requests, 1, 1024, crate::FetchBudget::Request)
+                .unwrap()
+                .remove(0)
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let shown = format!("{error} {error:?}");
+            assert!(
+                shown.contains("403") && !shown.contains("s3cret"),
+                "{shown}"
+            );
+        }
+        let shown = message(&object_store::Error::Generic {
+            store: "S3",
+            source: "refused https://b.example/k?X-Amz-Signature=s3cret: denied".into(),
+        });
+        assert_eq!(
+            shown,
+            "Generic S3 error: refused https://b.example/k: denied"
+        );
     }
 }

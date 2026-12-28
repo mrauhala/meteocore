@@ -8,6 +8,7 @@
 //! this crate knowing about them.
 
 use chrono::{DateTime, Duration, Utc};
+use ds_core::redact::SourceUrl;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -85,7 +86,7 @@ pub struct Content {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub rel: String,
-    pub href: String,
+    pub href: SourceUrl,
     pub media_type: Option<String>,
     pub length: Option<u64>,
 }
@@ -320,7 +321,7 @@ pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, W
             }
             Some(Link {
                 rel: l.rel.unwrap_or_default().trim().to_ascii_lowercase(),
-                href,
+                href: href.into(),
                 media_type: l.media_type.map(|t| t.trim().to_ascii_lowercase()),
                 length: l.length.and_then(|v| match v {
                     Value::Number(n) => n.as_u64(),

@@ -882,7 +882,8 @@ fn build_store(collection_id: &str, config: &ZarrConfig) -> Result<DsStore, Data
         let ds = ds_storage::build_s3_store_from_parts(endpoint, bucket).map_err(|e| {
             DataServerError::Config(format!(
                 "Collection '{collection_id}': failed to open S3 Zarr store \
-                 (endpoint={endpoint}, bucket={bucket}): {e}"
+                 (endpoint={}, bucket={bucket}): {e}",
+                ds_core::redact::url(endpoint)
             ))
         })?;
         return Ok(DsStore::new(
@@ -909,7 +910,8 @@ fn build_store(collection_id: &str, config: &ZarrConfig) -> Result<DsStore, Data
     };
     let (ds, prefix) = ds_storage::build_store(&location).map_err(|e| {
         DataServerError::Config(format!(
-            "Collection '{collection_id}': failed to open Zarr store '{location}': {e}"
+            "Collection '{collection_id}': failed to open Zarr store '{}': {e}",
+            ds_core::redact::url(&location)
         ))
     })?;
     Ok(DsStore::new(
@@ -1163,6 +1165,15 @@ fn parse_coords(coords: &str) -> Result<(f64, f64), DataServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that does not open is named without its URL's secrets (#1609).
+    #[test]
+    fn a_store_that_does_not_open_shows_no_url_secret() {
+        let config = ZarrConfig::auto_local("https://u:s3cret@h.example:port/a?sig=s3cret".into());
+        let error = build_store("signed", &config).err().unwrap().to_string();
+        assert!(error.contains("https://<redacted>"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+    }
 
     #[test]
     fn parse_point_and_csv() {

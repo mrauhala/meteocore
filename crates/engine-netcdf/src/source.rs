@@ -7,6 +7,7 @@
 use std::sync::{Arc, OnceLock};
 
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use netcdf_reader::{DynStorage, NcFile, NcFormat, NcSliceInfo, NcSliceInfoElem, NcVariable};
 
 use crate::ingest::{reads_unsigned, FieldRead, Packing, Span, Stored};
@@ -115,7 +116,9 @@ impl RestoredNc {
             crate::ingest::open_nc(self.remote.clone()).map_err(|e| {
                 match ReadFailure::find(&e) {
                     Some(failure) => failure.to_error(),
-                    None => DataServerError::Storage(format!("{}: {e}", self.remote.url())),
+                    None => {
+                        DataServerError::Storage(format!("{}: {e}", redact::url(self.remote.url())))
+                    }
                 }
             })?;
         Ok(self.nc.get_or_init(|| nc))

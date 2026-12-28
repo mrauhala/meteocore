@@ -225,6 +225,10 @@ Violating these has caused production incidents. Never break them.
     (#211).
 11. **Do not leak internal error details to clients.** Generic messages for
     500 errors.
+    Nor a secret to a log (#1609): a setting that takes a URL is a
+    `ds_core::redact::SourceUrl`, and a message shows a URL through
+    `redact::url`, an error naming one through `redact::text`
+    (`crates/server/CLAUDE.md`, "Secrets in logs").
 12. **After modifying CoverageJSON output (`api-edr/src/response.rs`), run
     `cargo test -p api-edr`** — all CoverageJSON must validate against the
     OGC schema (`schemas/coveragejson.json`).

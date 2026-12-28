@@ -32,7 +32,7 @@ fn fixture(name: &str) -> PathBuf {
 fn config(dir: Option<&Path>) -> SatelliteConfig {
     SatelliteConfig {
         provider: "isatss".into(),
-        data_path: dir.map(|d| d.to_string_lossy().into_owned()),
+        data_path: dir.map(|d| d.to_string_lossy().into_owned().into()),
         endpoint: dir
             .is_none()
             .then(|| "https://s3.us-east-1.amazonaws.com".into()),

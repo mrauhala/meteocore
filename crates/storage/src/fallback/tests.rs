@@ -234,7 +234,7 @@ async fn a_primary_refusing_connections_fails_over_within_the_deadline() {
     fallback.put("a/1", "fallback");
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut source = tokens.source();
-    source.endpoint = Some(format!("http://{}", closed.local_addr().unwrap()));
+    source.endpoint = Some(format!("http://{}", closed.local_addr().unwrap()).into());
     drop(closed);
     let primary = build_azure_store(&source).unwrap();
     let store = primary

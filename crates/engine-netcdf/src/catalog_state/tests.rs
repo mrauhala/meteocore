@@ -265,3 +265,21 @@ fn a_snapshot_that_does_not_fit_is_refused() {
     assert!(decode(&bytes[..bytes.len() / 2], "meps", &source()).is_err());
     assert!(decode(&bytes, "meps", &source()).is_ok());
 }
+
+/// The source a snapshot names prints no credentials of its URLs (#1609),
+/// while the snapshot keeps them as configured.
+#[test]
+fn a_snapshots_source_prints_no_url_secrets() {
+    let url = "https://u:s3cret@h.example/a?sig=s3cret";
+    let source = SourceRepr {
+        data_path: Some(url.into()),
+        catalog_url: Some(url.into()),
+        ..source()
+    };
+    let shown = format!("{source:?}");
+    assert!(shown.contains("https://h.example/a"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+    let written = serde_json::to_value(&source).unwrap();
+    assert_eq!(written["data_path"], url);
+    assert_eq!(written["catalog_url"], url);
+}

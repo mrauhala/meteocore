@@ -266,7 +266,7 @@ mod tests {
             }
         }
         let cfg = BufrConfig {
-            data_path: Some(dir.path().to_string_lossy().into_owned()),
+            data_path: Some(dir.path().to_string_lossy().into_owned().into()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),

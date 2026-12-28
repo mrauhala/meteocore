@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Duration as ChronoDuration;
 use ds_core::config::Wis2Config;
+use ds_core::redact;
 use ds_poll::Shutdown;
 use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Filter, Packet};
 use rumqttc::v5::mqttbytes::QoS;
@@ -46,7 +47,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 pub struct Subscriber;
 
 /// Resolved, validated connection parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SubscriberOptions {
     pub tls: bool,
     pub host: String,
@@ -60,14 +61,45 @@ pub struct SubscriberOptions {
     pub dedup_window: ChronoDuration,
 }
 
+/// Prints no password (#1609).
+impl std::fmt::Debug for SubscriberOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            tls,
+            host,
+            port,
+            username,
+            password: _,
+            client_id,
+            topics,
+            session_expiry_secs,
+            keep_alive,
+            dedup_window,
+        } = self;
+        f.debug_struct("SubscriberOptions")
+            .field("tls", tls)
+            .field("host", host)
+            .field("port", port)
+            .field("username", username)
+            .field("password", &"<redacted>")
+            .field("client_id", client_id)
+            .field("topics", topics)
+            .field("session_expiry_secs", session_expiry_secs)
+            .field("keep_alive", keep_alive)
+            .field("dedup_window", dedup_window)
+            .finish()
+    }
+}
+
 impl SubscriberOptions {
     /// Build from a validated [`Wis2Config`]. `label` (the collection id)
     /// becomes part of the client id. Reads `password_env` here so a missing
     /// variable is a construction error, not a silent auth failure.
     pub fn from_config(cfg: &Wis2Config, label: &str) -> Result<Self, Wis2Error> {
-        let (tls, host, port) = cfg
-            .broker_parts()
-            .ok_or_else(|| Wis2Error::Config(format!("invalid broker URL '{}'", cfg.broker)))?;
+        let (tls, host, port) = cfg.broker_parts().ok_or_else(|| {
+            Wis2Error::Config(format!("invalid broker URL '{}'", redact::url(&cfg.broker)))
+        })?;
         let password = match &cfg.password_env {
             Some(var) => std::env::var(var).map_err(|_| {
                 Wis2Error::Config(format!(
@@ -363,6 +395,18 @@ fn random_suffix_u32() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_has_no_password() {
+        let config = Wis2Config {
+            password: "s3cret".into(),
+            ..Wis2Config::default()
+        };
+        let options = SubscriberOptions::from_config(&config, "alerts").unwrap();
+        assert_eq!(options.password, "s3cret");
+        let shown = format!("{options:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
 
     fn cfg(topics: &[&str]) -> Wis2Config {
         Wis2Config {

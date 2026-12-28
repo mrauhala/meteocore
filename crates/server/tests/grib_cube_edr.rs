@@ -32,7 +32,8 @@ fn grib_config() -> GribConfig {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../testdata/grib-local")
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
         ),
         endpoint: None,
         bucket: None,

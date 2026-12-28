@@ -72,6 +72,7 @@ use ds_core::config::GeoTiffConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::model::*;
+use ds_core::redact::SourceUrl;
 
 use crate::catalog::{scan_directory, scan_remote, Catalog};
 
@@ -346,7 +347,7 @@ const STAC_REQUEST_MAX_COLD_ITEMS: usize = 400;
 /// One STAC stub to load: its timestamp, its single-flight path, its asset
 /// URL, its size from the STAC item (0 when unknown) and the stub's
 /// `ObjectHealth`, where a load that finds the asset gone records it (#1119).
-type StacLoadTarget = (DateTime<Utc>, PathBuf, String, u64, reader::ObjectHealth);
+type StacLoadTarget = (DateTime<Utc>, PathBuf, SourceUrl, u64, reader::ObjectHealth);
 
 /// The load target of a catalog entry that is still a STAC stub.
 fn stac_load_target(
@@ -680,7 +681,7 @@ impl GeoTiffEngine {
             tracing::warn!(
                 "[{}] Tile read of {}: {refusal}. Timestep {} leaves the catalog.",
                 self.collection_id,
-                entry.path.display(),
+                entry.shown_path(),
                 timestamp.to_rfc3339()
             );
             self.refresh_raster_info();
@@ -692,7 +693,7 @@ impl GeoTiffEngine {
                     "[{}] {count} tile range read(s) forbidden (401/403) since the last \
                      warning, answered 503; latest {}. Check the storage credentials.",
                     self.collection_id,
-                    entry.path.display()
+                    entry.shown_path()
                 );
             }
         }
@@ -1093,11 +1094,15 @@ impl GeoTiffEngine {
                 let directory = PathBuf::from(data_path);
                 if !directory.is_dir() {
                     return Err(DataServerError::Engine(format!(
-                        "{data_path} is not a directory"
+                        "{} is not a directory",
+                        ds_core::redact::url(data_path)
                     )));
                 }
                 let directory = directory.canonicalize().map_err(|e| {
-                    DataServerError::Engine(format!("Cannot resolve directory {data_path}: {e}"))
+                    DataServerError::Engine(format!(
+                        "Cannot resolve directory {}: {e}",
+                        ds_core::redact::url(data_path)
+                    ))
                 })?;
                 // Local files are read by position through a handle the
                 // scan opens once (#204), never memory-mapped
@@ -1495,6 +1500,8 @@ impl GeoTiffEngine {
         asset_url: &str,
         file_size: u64,
     ) -> Result<AssetRead, DataServerError> {
+        // A signed asset URL's query is a secret (#1609).
+        let shown = ds_core::redact::url(asset_url);
         // Get actual file size if not known from STAC
         let actual_size = if file_size == 0 {
             // `head_asset_async` logs the failure's detail.
@@ -1534,7 +1541,7 @@ impl GeoTiffEngine {
                     tracing::debug!(
                         "[{}] STAC COG range read '{}' (header only, {} tiles)",
                         self.collection_id,
-                        asset_url,
+                        shown,
                         tile_info.tile_offsets.len()
                     );
                     let source = reader::DataSource::http(asset_url.to_string(), http, tile_info);
@@ -1543,19 +1550,19 @@ impl GeoTiffEngine {
                 Ok(reader::HttpHeaderRead::NotCog) => tracing::debug!(
                     "[{}] STAC asset '{}' has no COG header this reader handles",
                     self.collection_id,
-                    asset_url
+                    shown
                 ),
                 Ok(reader::HttpHeaderRead::RangeIgnored) => tracing::debug!(
                     "[{}] STAC asset host of '{}' ignores range requests",
                     self.collection_id,
-                    asset_url
+                    shown
                 ),
                 Ok(reader::HttpHeaderRead::Refused(ds_storage::RangeRefusal::Forbidden)) => {
                     tracing::warn!(
                         "[{}] STAC header read of '{}' forbidden (401/403); check the storage \
                          credentials",
                         self.collection_id,
-                        asset_url
+                        shown
                     );
                     return Err(DataServerError::ResourceExhausted);
                 }
@@ -1564,7 +1571,7 @@ impl GeoTiffEngine {
                     tracing::warn!(
                         "[{}] STAC header read of '{}' failed, not downloading it whole: {e}",
                         self.collection_id,
-                        asset_url
+                        shown
                     );
                     return Err(failed_asset_read(e));
                 }
@@ -1577,7 +1584,7 @@ impl GeoTiffEngine {
         tracing::debug!(
             "[{}] STAC downloading '{}' ({})",
             self.collection_id,
-            asset_url,
+            shown,
             format_bytes(actual_size)
         );
 
@@ -1643,7 +1650,7 @@ impl GeoTiffEngine {
                     tracing::warn!(
                         "[{}] Metadata load of {}: {refusal}. Timestep {} leaves the catalog.",
                         self.collection_id,
-                        path.display(),
+                        catalog::shown_path(path),
                         timestamp.to_rfc3339()
                     );
                     self.refresh_raster_info();
@@ -1850,7 +1857,7 @@ impl GeoTiffEngine {
                 tracing::warn!(
                     "[{}] STAC preload of '{}' failed, left to the request path: {e}",
                     self.collection_id,
-                    asset_url
+                    ds_core::redact::url(&asset_url)
                 );
                 false
             }
@@ -2627,7 +2634,10 @@ impl GeoTiffEngine {
                     // query: a 503 or 504, never a null with 200.
                     Err(e) if e.class().is_transient() => Err(e),
                     Err(e) => {
-                        tracing::warn!("Failed to read pixel from {}: {e}", frame.path.display());
+                        tracing::warn!(
+                            "Failed to read pixel from {}: {e}",
+                            catalog::shown_path(&frame.path)
+                        );
                         Ok(None)
                     }
                 }
@@ -2786,7 +2796,10 @@ impl GeoTiffEngine {
                 match reads {
                     Ok(reads) => Ok(Some(plan.cells(reads))),
                     Err(e) if is_unreadable_file(&e) => {
-                        tracing::warn!("Failed to read bbox from {}: {e}", frame.path.display());
+                        tracing::warn!(
+                            "Failed to read bbox from {}: {e}",
+                            catalog::shown_path(&frame.path)
+                        );
                         Ok(None)
                     }
                     Err(e) => Err(e),
@@ -3890,7 +3903,7 @@ mod tests {
     #[test]
     fn s3_prefix_pattern_is_validated_at_load() {
         let s3 = |prefix: &str, time_window: Option<&str>| GeoTiffConfig {
-            endpoint: Some("https://s3.example.com".to_string()),
+            endpoint: Some("https://s3.example.com".into()),
             bucket: Some("radar".to_string()),
             prefix_pattern: Some(prefix.to_string()),
             time_window: time_window.map(str::to_string),
@@ -3978,7 +3991,7 @@ mod tests {
                 0,
                 crate::catalog::StacStub {
                     bbox: None,
-                    asset_url: "https://example.com/stub.tif".to_string(),
+                    asset_url: "https://example.com/stub.tif".into(),
                 },
             ),
         );
