@@ -1147,3 +1147,69 @@ fn a_list_renders_under_the_render_deadline_once_per_layer() {
         }
     });
 }
+
+/// Every path reports the same phases for the same work: colouring,
+/// composing and nothing else are `colorize`; copying meta-tiles and drawing
+/// layers over each other are `assemble`; only a PNG has a `palette`. The
+/// covering meta-tiles are counted by source, summed over the layers.
+#[tokio::test]
+async fn render_phases_mean_the_same_on_every_path() {
+    let fixture = Fixture::new();
+    let projected = "&CRS=EPSG:3857&BBOX=1113194,6446276,3339584,8399737";
+    let geographic = "&CRS=CRS:84&BBOX=10,50,30,60";
+    let direct = ["queue", "engine", "colorize", "palette", "encode"];
+    let cold = [
+        "queue", "engine", "colorize", "assemble", "palette", "encode",
+    ];
+    let warm = ["queue", "assemble", "palette", "encode"];
+    let warm_jpeg = ["queue", "assemble", "encode"];
+    // (layers, view, format, phases, tiles colourised and cached at all)
+    for (layers, view, format, expected, tiles) in [
+        ("base", geographic, "png", &direct[..], None),
+        ("sat/rgb", geographic, "png", &direct[..], None),
+        ("base,west", geographic, "png", &cold[..], None),
+        ("base", projected, "png", &cold[..], Some((true, false))),
+        ("base,west", projected, "png", &cold[..], Some((true, true))),
+        (
+            "base,west",
+            projected,
+            "png",
+            &warm[..],
+            Some((false, true)),
+        ),
+        ("west", projected, "png", &warm[..], Some((false, true))),
+        (
+            "base",
+            projected,
+            "jpeg",
+            &warm_jpeg[..],
+            Some((false, true)),
+        ),
+        ("sat/rgb", projected, "png", &cold[..], Some((true, false))),
+    ] {
+        let what = format!("{layers} {view} {format}");
+        let reply = fixture
+            .get(&format!(
+                "REQUEST=GetMap&LAYERS={layers}&STYLES={view}&WIDTH=600&HEIGHT=600\
+                 &FORMAT=image/{format}"
+            ))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{what}: {}", reply.text());
+        let phases = reply.timing.expect("a render timing").phases;
+        let ran: Vec<_> = phases.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(ran, expected, "{what}");
+        let image = phases.image.expect("an encoded image");
+        let encoded_as = if format == "png" { "png8" } else { "jpeg" };
+        assert_eq!(
+            (image.format, image.size_class()),
+            (encoded_as, "0.3-1"),
+            "{what}"
+        );
+        let counted = phases.view_tiles;
+        assert_eq!(
+            counted.map(|t| (t.colorized > 0, t.cached > 0)),
+            tiles,
+            "{what}: {counted:?}"
+        );
+    }
+}

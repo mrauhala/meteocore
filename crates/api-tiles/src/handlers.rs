@@ -19,7 +19,7 @@ use ds_core::error::DataServerError;
 use ds_core::feature::{Bbox, FeatureQuery};
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::{MapEngine, RasterInfo};
-use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming};
+use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming, RenderedImage};
 use ds_mvt::{
     encode_tile, properties_hash, CachedTile, PropertyAllowlist, TileEncodeOptions, TmsKind,
     VectorTileCache, VectorTileKey,
@@ -2829,8 +2829,8 @@ async fn render_tile(
     )
     .await
     .map_err(TilesError::from)?;
-    // Where the render's time goes (#147): admission here, the engine read
-    // and encode in the worker.
+    // Where the render's time goes (#147): admission here, the rest in the
+    // worker.
     let mut phases = RenderPhases::default();
     phases.add(RenderPhase::Queue, queue_start.elapsed());
 
@@ -2868,6 +2868,32 @@ async fn render_tile(
     let render_result = job
         .run(render_job(memory_permit, empty, move || {
             let mut phases = phases;
+            // Encode the drawn pixels, `None` when there are none.
+            let finish = |drawn: Option<Vec<u8>>, mut phases: RenderPhases| -> Rendered {
+                let Some(mut rgba) = drawn else {
+                    return Ok((None, phases));
+                };
+                // Only a background whose void fill differs maps the Earth:
+                // it settles pixels' colours, so it counts as colourising.
+                let earth_start = std::time::Instant::now();
+                let earth = background.earth_columns(&output_crs, bbox, width, height);
+                phases.add(RenderPhase::Colorize, earth_start.elapsed());
+                let image = ds_render::encode_image(
+                    &mut rgba,
+                    width,
+                    height,
+                    format,
+                    background,
+                    earth.as_deref(),
+                )?;
+                let rendered = RenderedImage {
+                    format: image.format.as_str(),
+                    width,
+                    height,
+                };
+                phases.add_image(rendered, image.palette, image.encode);
+                Ok((Some(image.bytes), phases))
+            };
 
             let colormap = match &paint {
                 Paint::Colormap(colormap) => colormap,
@@ -2892,22 +2918,11 @@ async fn render_tile(
                         return Ok((None, phases));
                     };
                     phases.add(RenderPhase::Engine, engine_start.elapsed());
-                    let encode_start = std::time::Instant::now();
-                    let Some(mut rgba) = contour.draw(&plan, &tile)? else {
-                        return Ok((None, phases));
-                    };
+                    let colorize_start = std::time::Instant::now();
+                    let drawn = contour.draw(&plan, &tile)?;
+                    phases.add(RenderPhase::Colorize, colorize_start.elapsed());
                     drop(tile);
-                    let earth = background.earth_columns(&output_crs, bbox, width, height);
-                    let bytes = ds_render::encode_map(
-                        &mut rgba,
-                        width,
-                        height,
-                        format,
-                        background,
-                        earth.as_deref(),
-                    )?;
-                    phases.add(RenderPhase::Encode, encode_start.elapsed());
-                    return Ok((Some(bytes), phases));
+                    return finish(drawn, phases);
                 }
                 Paint::Composite(spec) => {
                     // Bands that share no scan resolve no time: nothing to
@@ -2930,22 +2945,10 @@ async fn render_tile(
                         reference_time,
                     )?;
                     phases.add(RenderPhase::Engine, engine_start.elapsed());
-                    let encode_start = std::time::Instant::now();
-                    let Some(mut rgba) = ds_render::render_composite_tiles_rgba(&tiles, spec)?
-                    else {
-                        return Ok((None, phases));
-                    };
-                    let earth = background.earth_columns(&output_crs, bbox, width, height);
-                    let bytes = ds_render::encode_map(
-                        &mut rgba,
-                        width,
-                        height,
-                        format,
-                        background,
-                        earth.as_deref(),
-                    )?;
-                    phases.add(RenderPhase::Encode, encode_start.elapsed());
-                    return Ok((Some(bytes), phases));
+                    let colorize_start = std::time::Instant::now();
+                    let drawn = ds_render::render_composite_tiles_rgba(&tiles, spec)?;
+                    phases.add(RenderPhase::Colorize, colorize_start.elapsed());
+                    return finish(drawn, phases);
                 }
             };
 
@@ -2970,20 +2973,10 @@ async fn render_tile(
                 return Ok((None, phases));
             }
 
-            let encode_start = std::time::Instant::now();
-            let mut rgba = ds_render::render_tile_rgba(&tile, colormap.as_ref())?;
-            // Only a background whose void fill differs maps the Earth.
-            let earth = background.earth_columns(&output_crs, bbox, width, height);
-            let bytes = ds_render::encode_map(
-                &mut rgba,
-                width,
-                height,
-                format,
-                background,
-                earth.as_deref(),
-            )?;
-            phases.add(RenderPhase::Encode, encode_start.elapsed());
-            Ok((Some(bytes), phases))
+            let colorize_start = std::time::Instant::now();
+            let rgba = ds_render::render_tile_rgba(&tile, colormap.as_ref())?;
+            phases.add(RenderPhase::Colorize, colorize_start.elapsed());
+            finish(Some(rgba), phases)
         }))
         .await
         .map_err(TilesError::from)?;

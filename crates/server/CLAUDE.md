@@ -452,8 +452,10 @@ slot) or `render` (after admission), and an expired memory wait is also
 `ds_executor::RenderTiming` extension in `metrics_middleware`; `apply_load`
 drops the series of `(api, collection)` pairs a reload removes (#446). The
 same extension's phases feed `render_phase_seconds{api,phase}` (#147):
-queue, engine, assemble (WMS meta-tiles), encode, one sample per phase a
-served render ran. No `collection` label: queue wait belongs to the shared
+queue, engine, colorize, assemble (WMS), palette (PNG), encode, one sample
+per phase a served render ran. The last four also feed
+`render_image_seconds{phase,format,megapixels}`, at most 70 label sets, and a
+meta-tiled view's tiles `wms_view_tiles{source}`. No `collection` label: queue wait belongs to the shared
 slots, the per-collection tail is `render_duration_seconds`, and fixed labels
 need no reload pruning.
 

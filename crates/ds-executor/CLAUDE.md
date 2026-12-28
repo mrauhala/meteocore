@@ -109,9 +109,23 @@ waiting. Global slots and queue survive reload. Metrics snapshot is exported
 through server and its Grafana dashboard. `RenderTiming` is the response
 extension raster handlers attach (registry collection id + fixed
 `RenderOutcome`); server records it as `render_duration_seconds` (#466).
-Its `RenderPhases` (fixed `RenderPhase`: queue, engine, assemble, encode)
-become `render_phase_seconds` (#147); a phase a render skipped stays unset
-and records nothing, so a hit carries none. Expired deadlines count by stage
+Its `RenderPhases` (fixed `RenderPhase`: queue, engine, colorize, assemble,
+palette, encode) become `render_phase_seconds` (#147); a phase a render
+skipped stays unset and records nothing, so a hit carries none. A phase
+means the same on every path (direct, meta-tiled, layer lists, composites,
+contours; WMS, Maps and Tiles):
+- `colorize`: values to pixels, whatever paints them, recorded whenever it
+  ran, also when a composite or contour drew nothing;
+- `assemble`: only WMS, copying pixels out of meta-tiles, also when a PNG
+  copies them line by line between scans, and drawing layers over each other;
+- `palette`: PNG only, painting the background and the 256-colour scan;
+- `encode`: the encoder alone, plus the background for JPEG and WebP.
+
+Record the last two with `RenderPhases::add_image`, which also names the
+image (`RenderedImage`: a `ds_render::EncodedFormat` name and the size, whose
+class is one of `SIZE_CLASSES`) for `render_image_seconds{phase,format,
+megapixels}`. `view_tiles` counts a WMS view's meta-tiles by source for
+`wms_view_tiles`. Never a request value as a label. Expired deadlines count by stage
 (`timed_out_queue` waiting for memory or a slot, `timed_out_render` after
 admission) and memory rejections by reason (`rejected_oversize` is an
 immediate 503, `rejected_deadline` an expired memory wait): the counters

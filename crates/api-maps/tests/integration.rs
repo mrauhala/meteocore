@@ -1440,7 +1440,10 @@ mod get_map {
             let phases: Vec<_> = timing.phases.iter().map(|(p, _)| p.as_str()).collect();
             recorded.push(phases);
         }
-        assert_eq!(recorded[0], ["queue", "engine", "encode"]);
+        assert_eq!(
+            recorded[0],
+            ["queue", "engine", "colorize", "palette", "encode"]
+        );
         assert!(recorded[1].is_empty(), "a hit runs no phase");
     }
 
@@ -4379,6 +4382,25 @@ mod composites {
         format!(
             "/collections/radar/map?bbox=0,40,10,50&width=64&height=64&parameter-name=rgb{extra}"
         )
+    }
+
+    /// Composing the bands is `colorize`, as a colormap's colouring is.
+    #[tokio::test]
+    async fn a_composite_reports_the_phases_of_a_parameter() {
+        let app = router(Engine::new(&[T0], &[T0]));
+        let request = Request::builder()
+            .uri(map_uri(""))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let timing = response
+            .extensions()
+            .get::<ds_executor::RenderTiming>()
+            .unwrap();
+        let ran: Vec<_> = timing.phases.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(ran, ["queue", "engine", "colorize", "palette", "encode"]);
+        assert_eq!(timing.phases.image.unwrap().format, "png8");
+        assert_eq!(timing.phases.view_tiles, None);
     }
 
     /// `parameter-name=<composite>` renders the bands composed at the time
