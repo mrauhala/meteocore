@@ -317,6 +317,8 @@ pub struct ServerSettings {
     /// alert accumulator under the key `<collection id>.cap`, the file
     /// `<state_dir>/<collection id>.cap.state`, and restores it when the
     /// collection is built, so a restart does not empty the warning set.
+    /// WIS2 BUFR (`.bufr`), GRIB (`.grib`) and remote NetCDF (`.netcdf`)
+    /// collections keep theirs likewise.
     /// Resolved relative to the parent directory of the main config file,
     /// like `collections_dir`, and created at boot.
     /// Unset (default) = no persistence. Needs a writable mount: a failed

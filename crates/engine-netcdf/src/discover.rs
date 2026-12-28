@@ -19,6 +19,11 @@ use crate::catalog::Identity;
 pub(crate) struct Listed {
     pub path: PathBuf,
     pub identity: Identity,
+    /// The ingest id ([`crate::catalog::OpenFile::id`]) to keep when it is
+    /// opened: a file restored from the state snapshot, whose fields are
+    /// cached under it, is opened whole at the same version. `None` gives
+    /// the open an id of its own.
+    pub ingest: Option<u64>,
 }
 
 /// Which names in the directory are the collection's files.
@@ -52,6 +57,7 @@ pub(crate) fn list(dir: &Path, names: &Names, label: &str) -> std::io::Result<Ve
                 .map(|file| Listed {
                     identity: identity(&file.metadata),
                     path: file.path,
+                    ingest: None,
                 })
                 .collect())
         }
@@ -75,6 +81,7 @@ pub(crate) fn list(dir: &Path, names: &Names, label: &str) -> std::io::Result<Ve
                     found.push(Listed {
                         identity: identity(&metadata),
                         path,
+                        ingest: None,
                     });
                 }
             }

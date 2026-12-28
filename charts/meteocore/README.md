@@ -185,7 +185,8 @@ each with a deprecation warning, until they are ignored from 0.18.0.
 ## State and replicas
 
 `state_dir` holds what push-fed collections, WIS2 CAP alert sets and WIS2 BUFR
-report stores, have accumulated, so a restart does not start them empty.
+report stores, have accumulated, so a restart does not start them empty, and the file
+catalogs of GRIB and remote NetCDF collections.
 
 - By default it is an emptyDir: it survives a container restart but not a
   new pod.

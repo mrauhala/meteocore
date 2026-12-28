@@ -21,6 +21,8 @@ use ds_core::cf::{self, AxisRole, CfAttr, PressureUnit, RegularAxis};
 use ds_core::geo::{Crs, GeoTransform};
 use ds_core::resample::{CellWindow, CurvilinearNodes};
 
+use serde::{Deserialize, Serialize};
+
 use crate::decode_budget::BUDGET;
 use crate::source::Reader;
 use netcdf_reader::{
@@ -48,6 +50,11 @@ pub(crate) fn open(path: &Path) -> Result<Reader, String> {
 
 /// [`open`] over any storage.
 pub(crate) fn open_storage(storage: DynStorage) -> Result<NcFile, String> {
+    open_nc(storage).map_err(|e| format!("not a readable NetCDF file: {e}"))
+}
+
+/// [`open_storage`], with the reader's own error.
+pub(crate) fn open_nc(storage: DynStorage) -> Result<NcFile, netcdf_reader::Error> {
     NcFile::from_storage_with_options(
         storage,
         NcOpenOptions {
@@ -55,11 +62,10 @@ pub(crate) fn open_storage(storage: DynStorage) -> Result<NcFile, String> {
             ..NcOpenOptions::default()
         },
     )
-    .map_err(|e| format!("not a readable NetCDF file: {e}"))
 }
 
 /// The stored type of a field, read through the matching typed slice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Stored {
     Byte,
     UByte,
@@ -92,6 +98,20 @@ impl Stored {
             Self::Short | Self::UShort => 2,
             Self::Int | Self::UInt | Self::Float => 4,
             Self::Double => 8,
+        }
+    }
+
+    /// The NetCDF type [`Self::of`] reads it from.
+    pub(crate) fn dtype(self) -> NcType {
+        match self {
+            Self::Byte => NcType::Byte,
+            Self::UByte => NcType::UByte,
+            Self::Short => NcType::Short,
+            Self::UShort => NcType::UShort,
+            Self::Int => NcType::Int,
+            Self::UInt => NcType::UInt,
+            Self::Float => NcType::Float,
+            Self::Double => NcType::Double,
         }
     }
 
@@ -192,7 +212,7 @@ impl Packing {
 }
 
 /// What a field read selects along one of the variable's dimensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Dim {
     /// The time axis, at the step read.
     Time,
@@ -358,7 +378,7 @@ impl Span {
 /// A level a single-level field sits at, identified by its coordinate's
 /// value and units, never by its dimension's name: MEPS puts 10 m wind on
 /// `height6`, `height7` or `height2` depending on the file family.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Level {
     pub value: f64,
     pub units: String,

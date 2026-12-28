@@ -680,5 +680,12 @@ impl Storage for RemoteFile {
     }
 }
 
+/// Drop what was read from files under `origin`, as a restart does.
+#[cfg(test)]
+pub(crate) fn forget_origin(origin: &str) {
+    BLOCKS.retain(|key, _| !key.file.url.starts_with(origin));
+    CHUNKS.retain(|key, _| !key.file.url.starts_with(origin));
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

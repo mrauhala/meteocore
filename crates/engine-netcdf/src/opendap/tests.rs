@@ -24,6 +24,7 @@ use crate::NetcdfEngine;
 
 mod burst;
 mod catch_up;
+mod restart;
 mod windows;
 
 const CATALOGS: &str = "thredds/catalog/meps25epsarchive";
@@ -80,14 +81,20 @@ fn publish(
     catalogs(server, &listed);
 }
 
+/// When every file was modified, an hour before the tests started: one
+/// value, so a file listed again is the same version.
+static MODIFIED: std::sync::LazyLock<DateTime<Utc>> = std::sync::LazyLock::new(|| {
+    (Utc::now() - chrono::Duration::hours(1))
+        .duration_trunc(chrono::Duration::seconds(1))
+        .unwrap()
+});
+
 /// THREDDS catalogs from the archive root down to each of `files`'
-/// directories, `(directory, name, bytes)`, listing them as modified an
-/// hour ago, all chunked.
+/// directories, `(directory, name, bytes)`, listing them as modified at
+/// [`MODIFIED`], all chunked.
 fn catalogs(server: &TestServer, files: &[(String, String, usize)]) {
     server.chunk_whole_gets();
-    let modified = (Utc::now() - chrono::Duration::hours(1))
-        .duration_trunc(chrono::Duration::seconds(1))
-        .unwrap();
+    let modified = *MODIFIED;
     type Listing = (BTreeSet<String>, Vec<(String, String, String)>);
     let mut tree: BTreeMap<String, Listing> = BTreeMap::new();
     for (dir, name, bytes) in files {
