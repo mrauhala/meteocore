@@ -309,7 +309,7 @@ pub fn build_locations(cfg: &PostgisEngineConfig) -> Result<BuiltQuery, BuildErr
 /// Inlined as an integer literal, not a `$N` bind: it is a validated `usize`
 /// from config (at most `POSTGIS_MAX_LOCATIONS_CEILING`), so it cannot carry
 /// SQL, and Postgres plans a bound LIMIT in a generic plan as 10 % of the
-/// rows. These prepared statements run every refresh, so after five custom
+/// rows. A cached prepared statement runs every refresh, so after five custom
 /// plans that estimate would make the generic plan look ten times cheaper,
 /// and the windowed `DISTINCT ON` scan could switch to a plan chosen for a
 /// tenth of its rows: the kind of plan change that blows a read-only role's
@@ -338,11 +338,15 @@ pub fn location_fetch_rows(cfg: &PostgisEngineConfig) -> usize {
 /// `since` is `Some`, an `AND <time_col> >= <since>` filter restricts each scan
 /// to recent hypertable chunks (the default — keeps `DISTINCT ON` cheap on huge
 /// tables and advertises only currently-reporting stations); `None` scans full
-/// history (`observations.locations_window = "all"`). Each query fetches
-/// [`location_fetch_rows`] rows at most.
+/// history (`observations.locations_window = "all"`). Either way rows after
+/// `not_after`, the refresh's `now`, do not count: the advertised temporal
+/// extent ends there ([`build_temporal_extent`]), so a station known only by
+/// rows dated in the future would be listed without data in it (#1139). Each
+/// query fetches [`location_fetch_rows`] rows at most.
 pub fn build_locations_from_observations(
     cfg: &PostgisEngineConfig,
     since: Option<DateTime<Utc>>,
+    not_after: DateTime<Utc>,
 ) -> Result<Vec<BuiltQuery>, BuildError> {
     let fetch_rows = location_fetch_rows(cfg);
     match &cfg.observations {
@@ -353,6 +357,7 @@ pub fn build_locations_from_observations(
             &l.time_col,
             l.time_col_tz.as_deref(),
             since,
+            not_after,
             fetch_rows,
         )?]),
         ObservationSchema::Wide(w) => Ok(vec![obs_locations_query(
@@ -362,6 +367,7 @@ pub fn build_locations_from_observations(
             &w.time_col,
             w.time_col_tz.as_deref(),
             since,
+            not_after,
             fetch_rows,
         )?]),
         ObservationSchema::PerParameter(pp) => {
@@ -375,6 +381,7 @@ pub fn build_locations_from_observations(
                     &t.time_col,
                     t.time_col_tz.as_deref(),
                     since,
+                    not_after,
                     fetch_rows,
                 )?);
             }
@@ -386,8 +393,9 @@ pub fn build_locations_from_observations(
 }
 
 /// One standalone observations-derived `(id, lat, lon)` query for a single table,
-/// with an optional recent-window time filter, fetching at most `fetch_rows`
-/// rows ([`location_fetch_rows`]).
+/// ending at `not_after`, with an optional recent-window start, fetching at
+/// most `fetch_rows` rows ([`location_fetch_rows`]).
+#[allow(clippy::too_many_arguments)] // one table's columns and one window
 fn obs_locations_query(
     table: &QualifiedTable,
     station_fk_col: &str,
@@ -395,6 +403,7 @@ fn obs_locations_query(
     time_col: &str,
     time_col_tz: Option<&str>,
     since: Option<DateTime<Utc>>,
+    not_after: DateTime<Utc>,
     fetch_rows: usize,
 ) -> Result<BuiltQuery, BuildError> {
     let table_fq = fq_table(table)?;
@@ -402,7 +411,9 @@ fn obs_locations_query(
     let geom = quote_ident(geom_col)?;
     let coordinates = crate::validation::coordinates(&geom);
     let geometry_check = crate::validation::geometry_check(&geom);
-    let mut params: Vec<SqlParam> = Vec::new();
+    let time = quote_ident(time_col)?;
+    let end = time_filter_rhs("$1", time_col_tz);
+    let mut params = vec![SqlParam::Timestamp(not_after)];
     // The table's `fk`, not the `id` output column, in `DISTINCT ON` and
     // `ORDER BY` alike (#1446).
     let key = qualified(OBS_ALIAS, &fk);
@@ -413,16 +424,15 @@ fn obs_locations_query(
         "DISTINCT ON ({key}) {fk}::text AS id, \
          {coordinates}, {geometry_check} AS mc_geometry_valid \
          FROM {table_fq} AS {OBS_ALIAS} \
-         WHERE {geom} IS NOT NULL"
+         WHERE {geom} IS NOT NULL AND {time} <= {end}"
     ));
     // Recent-window filter: only stations seen since `since`. Restricts the scan
     // to recent hypertable chunks (chunk exclusion) so the DISTINCT ON stays
     // cheap. We wrap the *bind* (not the column) for naive-UTC columns — see
     // `time_filter_rhs` — so the column index/chunk-pruning stays usable.
     if let Some(ts) = since {
-        let time = quote_ident(time_col)?;
-        let rhs = time_filter_rhs("$1", time_col_tz);
-        sql.push_str(&format!(" AND {time} >= {rhs}"));
+        let start = time_filter_rhs("$2", time_col_tz);
+        sql.push_str(&format!(" AND {time} >= {start}"));
         params.push(SqlParam::Timestamp(ts));
     }
     sql.push_str(&format!(" ORDER BY {key} LIMIT {fetch_rows}"));
@@ -1839,7 +1849,9 @@ mod tests {
         );
         assert!(q.params.is_empty());
 
-        let qs = build_locations_from_observations(&cfg, Some(t(2026, 6, 15, 0))).unwrap();
+        let qs =
+            build_locations_from_observations(&cfg, Some(t(2026, 6, 15, 0)), t(2026, 6, 15, 12))
+                .unwrap();
         assert_eq!(qs.len(), 2);
         for q in &qs {
             assert!(
@@ -1860,12 +1872,12 @@ mod tests {
     #[test]
     fn obs_locations_per_parameter_one_query_per_table() {
         let cfg = nexus_per_parameter_cfg(); // both tables carry geom_col
-        let qs = build_locations_from_observations(&cfg, None).unwrap();
+        let qs = build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).unwrap();
         // One standalone query per table — NOT a single UNION (a UNION of N
         // multi-second per-table scans blows a read-only role's statement_timeout).
         assert_eq!(qs.len(), 2);
         for q in &qs {
-            assert!(q.params.is_empty());
+            assert_eq!(q.params, vec![SqlParam::Timestamp(t(2026, 6, 15, 12))]);
             assert!(q
                 .sql
                 .starts_with("SELECT DISTINCT ON (mc_obs.\"wigos_id\")"));
@@ -1886,28 +1898,38 @@ mod tests {
     fn obs_locations_recent_window_filter() {
         let cfg = nexus_per_parameter_cfg(); // tables are time_col_tz = "UTC"
         let since = t(2026, 6, 15, 0);
-        let qs = build_locations_from_observations(&cfg, Some(since)).unwrap();
+        let now = t(2026, 6, 15, 12);
+        let qs = build_locations_from_observations(&cfg, Some(since), now).unwrap();
         for q in &qs {
             // Recent-window filter present; the bind (not the column) is wrapped
             // for the naive-UTC column so the index/chunk-pruning stays usable.
-            assert!(q.sql.contains("AND \"time\" >= ($1 AT TIME ZONE 'UTC')"));
+            // Rows after now make no station a reporter (#1139).
+            assert!(q.sql.contains(
+                "AND \"time\" <= ($1 AT TIME ZONE 'UTC') AND \"time\" >= ($2 AT TIME ZONE 'UTC')"
+            ));
             assert!(q.sql.contains(&format!(
                 "ORDER BY mc_obs.\"wigos_id\" LIMIT {}",
                 cfg.max_locations + 1
             )));
-            assert_eq!(q.params, vec![SqlParam::Timestamp(since)]);
+            assert_eq!(
+                q.params,
+                vec![SqlParam::Timestamp(now), SqlParam::Timestamp(since)]
+            );
         }
-        // None ⇒ no time filter, no bind (full-history path).
-        let qs_all = build_locations_from_observations(&cfg, None).unwrap();
+        // None ⇒ full history, still ending at now (#1139).
+        let qs_all = build_locations_from_observations(&cfg, None, now).unwrap();
         for q in &qs_all {
-            assert!(!q.sql.contains("AT TIME ZONE"));
-            assert!(q.params.is_empty());
+            assert!(q.sql.contains(
+                "WHERE \"the_geom\" IS NOT NULL AND \"time\" <= ($1 AT TIME ZONE 'UTC') ORDER BY"
+            ));
+            assert_eq!(q.params, vec![SqlParam::Timestamp(now)]);
         }
     }
 
     #[test]
     fn obs_locations_recent_window_long_and_wide() {
         let since = t(2026, 6, 15, 0);
+        let now = t(2026, 6, 15, 12);
         // Long, naive-UTC column ⇒ bind wrapped with AT TIME ZONE.
         let long = mk_cfg(
             StationsMapping {
@@ -1929,12 +1951,15 @@ mod tests {
             }),
             vec![param("t2m", "t", "°C", "t2m", "t2m")],
         );
-        let ql = build_locations_from_observations(&long, Some(since)).unwrap();
+        let ql = build_locations_from_observations(&long, Some(since), now).unwrap();
         assert_eq!(ql.len(), 1);
-        assert!(ql[0]
-            .sql
-            .contains("AND \"obstime\" >= ($1 AT TIME ZONE 'UTC')"));
-        assert_eq!(ql[0].params, vec![SqlParam::Timestamp(since)]);
+        assert!(ql[0].sql.contains(
+            "AND \"obstime\" <= ($1 AT TIME ZONE 'UTC') AND \"obstime\" >= ($2 AT TIME ZONE 'UTC')"
+        ));
+        assert_eq!(
+            ql[0].params,
+            vec![SqlParam::Timestamp(now), SqlParam::Timestamp(since)]
+        );
 
         // Wide, timestamptz column (tz = None) ⇒ bind used bare, no AT TIME ZONE.
         let wide = mk_cfg(
@@ -1956,11 +1981,16 @@ mod tests {
             }),
             vec![param("t2m", "t", "°C", "t2m", "t2m")],
         );
-        let qw = build_locations_from_observations(&wide, Some(since)).unwrap();
+        let qw = build_locations_from_observations(&wide, Some(since), now).unwrap();
         assert_eq!(qw.len(), 1);
-        assert!(qw[0].sql.contains("AND \"valid_time\" >= $1"));
+        assert!(qw[0]
+            .sql
+            .contains("AND \"valid_time\" <= $1 AND \"valid_time\" >= $2"));
         assert!(!qw[0].sql.contains("AT TIME ZONE"));
-        assert_eq!(qw[0].params, vec![SqlParam::Timestamp(since)]);
+        assert_eq!(
+            qw[0].params,
+            vec![SqlParam::Timestamp(now), SqlParam::Timestamp(since)]
+        );
     }
 
     #[test]
@@ -1999,7 +2029,7 @@ mod tests {
         };
         let observations = ObservationSchema::from_config(&raw).unwrap();
         let cfg = mk_cfg_obs_only(observations);
-        let qs = build_locations_from_observations(&cfg, None).unwrap();
+        let qs = build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).unwrap();
         assert_eq!(qs.len(), 1);
         assert!(qs[0].sql.contains("ST_Y(\"the_geom\")"));
         assert!(qs[0].sql.contains("WHERE \"the_geom\" IS NOT NULL"));
@@ -2027,7 +2057,7 @@ mod tests {
             }),
             vec![param("t2m", "t", "°C", "t2m", "t2m")],
         );
-        let qs = build_locations_from_observations(&cfg, None).unwrap();
+        let qs = build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).unwrap();
         assert_eq!(qs.len(), 1);
         let q = &qs[0];
         assert!(q
@@ -2045,7 +2075,7 @@ mod tests {
     #[test]
     fn obs_locations_errors_without_geom() {
         let cfg = long_cfg(); // LongShape.geom_col == None
-        let err = build_locations_from_observations(&cfg, None).unwrap_err();
+        let err = build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).unwrap_err();
         assert!(matches!(err, BuildError::NoObservationGeom));
     }
 
@@ -2075,7 +2105,7 @@ mod tests {
             BuildError::NoStations
         ));
         // ...but the observations-derived builder works in this mode.
-        assert!(build_locations_from_observations(&cfg, None).is_ok());
+        assert!(build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).is_ok());
     }
 
     #[test]
@@ -3281,7 +3311,7 @@ mod tests {
         let cfg = mk_cfg_obs_only(ObservationSchema::Events(lightning_shape()));
         let err = build_location(&cfg, "s", None, &["peak_current"], 10).unwrap_err();
         assert!(matches!(err, BuildError::NoStations));
-        let err = build_locations_from_observations(&cfg, None).unwrap_err();
+        let err = build_locations_from_observations(&cfg, None, t(2026, 6, 15, 12)).unwrap_err();
         assert!(matches!(err, BuildError::NoStations));
     }
 
@@ -3472,7 +3502,8 @@ mod tests {
             );
         }
         statements.extend(registry);
-        let derived = build_locations_from_observations(&cfg, Some(window.0)).unwrap();
+        let derived =
+            build_locations_from_observations(&cfg, Some(window.0), t(2026, 6, 15, 12)).unwrap();
         for q in &derived {
             assert!(q.sql.contains(" AS mc_obs WHERE "), "{}", q.sql);
             assert_eq!(

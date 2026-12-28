@@ -145,7 +145,8 @@ missing_values = [-32766]    # optional, at most 16 codes
 
 Locations come from the registry, from `observations.geom_col`, or both. A
 registry alone advertises every station, with or without data. Observation
-geometry advertises the stations reporting within `locations_window`, with
+geometry advertises the stations reporting within `locations_window`, up to
+now (a station whose only rows are dated in the future is not listed), with
 the ID as label; with a registry too, registered reporters take its label,
 properties and geometry, and `where` filters only that metadata. For
 `per_parameter`, observation geometry counts only when every table has one.
