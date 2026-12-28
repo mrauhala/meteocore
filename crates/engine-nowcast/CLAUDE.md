@@ -103,6 +103,15 @@ counting allocator.
   the Ritvanen et al. (GMD 2025) object framework. `skill_spike` prints the
   object CSI-by-lead table (overall + per class + centroid error) next to
   the pixel table; every v2 quality change gates on BOTH.
+- **The verifier's growth label and the live `volume_trend` are independent
+  by contract (#654).** `objects::classify_growth` compares two frames, with
+  no memory or deadband, and counts equal volumes as growing;
+  `cells2d::volume_trend` holds its verdict inside an anchored deadband (see
+  "Severity and trend hysteresis"). They may disagree on the same cell, and
+  that is intended: a verifier must not depend on the logic it scores, and a
+  tracker change must not move the strata of earlier runs. Never share code
+  between them or make one follow the other. Pinned by
+  `verifier_and_live_growth_labels_differ_by_contract` (`cells2d` tests).
 - Each generation scores the previous one's lead-1 prediction against the
   fresh analysis (pixel CSI at `min_echo`) and the persistence baseline —
   exported as `nowcast_lead1_csi_permille` /
