@@ -597,6 +597,10 @@ async fn an_index_file_over_the_size_limit_is_skipped_with_one_warning() {
             .await
             .unwrap();
     }
+    // Read once: the `parameters` filter drops its one message.
+    let filtered = index_body("ecmwf-json", 4).replace("TMP", "RH");
+    let path = Path::from("f004.idx");
+    store.inner.put(&path, filtered.into()).await.unwrap();
     // Only this test and the engine hold the store.
     Arc::get_mut(&mut engine.source).unwrap().store =
         ds_storage::DataStore::new(Arc::new(ScanStore::default()));
@@ -629,7 +633,16 @@ async fn an_index_file_over_the_size_limit_is_skipped_with_one_warning() {
     let read: Vec<_> = origins(&engine).into_iter().map(|(path, _)| path).collect();
     assert_eq!(read, ["f000.grib2", "f001.grib2"]);
 
+    // A quiet poll asks only for the one whose read failed: the oversized
+    // file is not among those read and passed over, and is not asked for.
+    test_support::store::poll_reads(&store);
     let again = scan();
+    let (_, gets) = test_support::store::poll_reads(&store);
+    assert_eq!(gets, ["f003.idx"]);
+    {
+        let passed_over = engine.source.passed_over.lock().unwrap();
+        assert!(passed_over.contains("f004.idx") && !passed_over.contains("f002.idx"));
+    }
     assert_eq!(naming(&again, "f002.idx"), 0, "{again:?}");
     let attempts = store.reads.lock().unwrap().attempts.clone();
     assert!(!attempts.contains_key("f002.idx"), "{attempts:?}");

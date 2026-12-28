@@ -71,7 +71,8 @@ unlike GeoTIFF's one band per collection.
   after its HEAD, before the GET. A new way for a length to enter holds it
   too. Sum lengths with `saturating_add`. `MAX_INDEX_BYTES` (16 MiB) bounds
   an index file: one listed over it is never read and is remembered with its
-  listed version in `evicted_indexes`, so one WARN per scan that first finds
+  listed version in `evicted_indexes` (not `passed_over`, whose files were
+  read and have a run and step), so one WARN per scan that first finds
   some names the first and counts them; one the listing understates is
   refused by `get_many`'s cap before its body, a failed read like any other,
   tried again at the next listing.
@@ -306,8 +307,17 @@ unchanged: a fixed-prefix source, or a remote day's prefix holding
 several runs, lists them on every poll, which read them all again. One
 written again is read again, since a sync may reuse a file name for a
 newer run. Each is forgotten `EVICTED_MEMORY` (`SCAN_DAYS`) after a scan
-last listed it. A file the time window dropped is not remembered: a step
-past the window's end enters it later. Pinned by
+last listed it. An index read and not catalogued is remembered apart, in
+`passed_over` (memory, `passed_over.rs`), by the version it was read at:
+one the `parameters` filter emptied (#1604), or one whose step was outside
+`time_window`, which is read again once that step enters the window. It is
+in neither the catalog nor `known_indexes`. An entry goes when a full
+listing of its prefix lacks the file, or `EVICTED_MEMORY` after a scan
+last listed it. A step gets its `StepFile` from its first file with a kept
+message, so one the filter empties is on no axis: it was advertised, and
+its default map was a 500. An emptied file read into the newest run still
+counts as that run publishing. Pinned by `passed_over_tests.rs`, and the
+quiet polls and evicted runs by
 `quiet_polls_after_a_restart_list_only_the_kept_runs` and
 `a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll`
 (`run_eviction_tests.rs`, over a `TestStore` counting LISTs and index
@@ -362,12 +372,16 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - **What a snapshot holds**: per index file its path, listed size and
   last-modified time, run, step and messages after the `parameters`
   filter, derived from the catalog and `known_indexes` at write time; no
-  copy of the entries is kept in memory. A snapshot is rejected whole,
+  copy of the entries is kept in memory. A file the filter emptied is an
+  entry without messages (#1604), from `passed_over`: a restart takes it
+  into `passed_over` again, never into the catalog. A snapshot is rejected whole,
   logged at INFO, never a load error, when its format, version,
   collection or source settings (`SourceRepr`: store, index format and
   suffixes, `parameters`) differ, or it is malformed: the first scan then
   reads every index file. Bump `VERSION` on any non-additive change.
-- **Not in it**: `evicted_indexes` (#1567), the publication state (#1562),
+- **Not in it**: `evicted_indexes` (#1567), the files `time_window`
+  dropped (read once more after a restart; an entry without messages would
+  keep one unread when its step enters the window), the publication state (#1562),
   the settled prefixes and the deferred reads (#1530). A restart rebuilds
   them as a cold start does: it still lists, reads and keeps one run more
   than `max_runs` for the grace when the snapshot lacks that run, and a
