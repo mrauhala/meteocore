@@ -1148,28 +1148,33 @@ async fn a_request_read_has_a_permit_while_background_holds_its_share() {
     assert_eq!(host.take_peak(), INITIAL / 2 + 1);
 }
 
-/// At a limit of 1 background work has no share: a poll's 4 s read waits,
-/// and a request's read arriving after it has the only permit at once
-/// (#1530). The poll's read is not starved: once it has waited
-/// `BACKGROUND_PATIENCE` it takes a permit past the share.
+/// At a limit of 1 background work gives way to requests: while four
+/// request loops keep the host busy, a poll's read waits, and is not
+/// starved: once it has waited `BACKGROUND_PATIENCE` it takes its turn for
+/// the permit (#1530). With no request about it has the permit at once.
 #[tokio::test(start_paused = true)]
 async fn at_a_limit_of_one_background_work_waits_its_patience() {
     use super::limit::BACKGROUND_PATIENCE;
-    let slow = Duration::from_secs(4);
+    let slow = Duration::from_secs(1);
     let host = Scripted::new(slow);
     let (store, path) = limited("http://one.backoff.test/x", 1, &host);
     let poll = store.clone().for_background();
-    let ((poll_asked, poll_served), (asked, served)) = tokio::join!(
-        timed_read(&poll, &path, FetchBudget::Background, Duration::ZERO),
+    let end = Instant::now() + Duration::from_secs(60);
+    let (_, (asked, served)) = tokio::join!(
+        read_until(&store, &path, 4, end),
         timed_read(
-            &store,
+            &poll,
             &path,
-            FetchBudget::Request,
+            FetchBudget::Background,
             Duration::from_millis(100)
         ),
     );
-    assert_eq!(served - asked, slow, "the request has the permit at once");
-    assert_eq!(poll_served - poll_asked, BACKGROUND_PATIENCE + slow);
+    let waited = served - asked;
+    assert!(waited >= BACKGROUND_PATIENCE, "{waited:?}");
+    assert!(waited <= BACKGROUND_PATIENCE + slow * 6, "{waited:?}");
+
+    let (asked, served) = timed_read(&poll, &path, FetchBudget::Background, Duration::ZERO).await;
+    assert_eq!(served - asked, slow);
 }
 
 /// Places in the background share go first come, first served: one
@@ -1420,4 +1425,219 @@ async fn a_slowdown_over_http_backs_off_the_bucket() {
     };
     assert_eq!((bucket.limit, bucket.throttled), (INITIAL / 2, 3));
     assert_eq!(store.back_off().map(|b| b.backing_off), Some(true));
+}
+
+/// `n` keys a template probe would ask about.
+fn candidates(n: usize) -> Vec<Path> {
+    (0..n)
+        .map(|i| Path::from(format!("run_{i:03}.nc")))
+        .collect()
+}
+
+/// What a poll of `n` HEADs through `poll`, sixteen at once as a template
+/// probe's, comes to: `(answered, failed, sent, the time it took)`.
+async fn poll_of(host: &Scripted, poll: &DataStore, n: usize) -> (usize, usize, usize, Duration) {
+    let (from, asked) = (host.sent().len(), Instant::now());
+    let answers = poll
+        .probe_many(&candidates(n), crate::discovery::PROBE_CONCURRENCY)
+        .await;
+    let answered = answers.iter().filter(|answer| answer.is_ok()).count();
+    let sent = host.sent().len() - from;
+    (answered, n - answered, sent, asked.elapsed())
+}
+
+/// Cut `store`'s host, limited to 8, to one request: a 429 to a read in
+/// each of three cut windows.
+async fn cut_to_one(host: &Scripted, store: &DataStore, path: &Path) {
+    for _ in 0..3 {
+        host.throttle(None);
+        store.inner().head(path).await.unwrap();
+    }
+}
+
+/// A poll gets its HEADs through a host cut to one request, one after
+/// another at the pace, whether or not another reader's 429s keep the limit
+/// at 1. Their wait was charged to their 30 s and none was answered.
+#[tokio::test(start_paused = true)]
+async fn a_poll_is_answered_at_a_limit_of_one() {
+    // (HEADs, a 429 to another reader every so often, the poll's time)
+    let cases = [
+        (16, None, 20),
+        (16, Some(20), 20),
+        (64, None, 60),
+        (64, Some(20), 120),
+    ];
+    for (n, every, within) in cases {
+        let name = format!("poll{n}-{}.backoff.test", every.unwrap_or(0));
+        let host = Scripted::new(Duration::from_millis(100));
+        let (store, path) = limited(&format!("http://{name}/x"), 8, &host);
+        cut_to_one(&host, &store, &path).await;
+        assert_eq!(requests(&name).0, 1);
+        host.take_peak();
+        // The two reads at once engine-netcdf's background share allows.
+        let poll = store.with_request_limit(2).for_background();
+        let others = async {
+            let Some(every) = every else {
+                return std::future::pending().await;
+            };
+            loop {
+                tokio::time::sleep(Duration::from_secs(every)).await;
+                store
+                    .throttle()
+                    .unwrap()
+                    .throttled(StatusCode::TOO_MANY_REQUESTS, None, u64::MAX);
+            }
+        };
+        let (answered, failed, sent, took) = tokio::select! {
+            poll = poll_of(&host, &poll, n) => poll,
+            () = others => unreachable!(),
+        };
+        assert_eq!((answered, failed, sent), (n, 0, n), "{name}");
+        assert!(took <= Duration::from_secs(within), "{name}: {took:?}");
+        if every.is_some() {
+            assert_eq!(requests(&name).0, 1, "never past the limit");
+            assert_eq!(host.take_peak(), 1);
+        }
+    }
+}
+
+/// A `Retry-After` longer than a HEAD's 30 s holds a poll's HEADs and does
+/// not fail them. The same HEADs of a store requests read through, or under
+/// a request deadline, keep the one limit they had from the start.
+#[tokio::test(start_paused = true)]
+async fn a_poll_outwaits_a_retry_after_and_a_request_does_not() {
+    let host = Scripted::new(Duration::from_millis(10));
+    let (store, _) = limited("http://outwait.backoff.test/x", 8, &host);
+    let poll = store.clone().for_background();
+    let pause = || {
+        let refused = StatusCode::TOO_MANY_REQUESTS;
+        let throttle = store.throttle().unwrap();
+        throttle.throttled(refused, Some(MAX_RETRY_AFTER), 1);
+    };
+    pause();
+    let (answered, _, sent, took) = poll_of(&host, &poll, 16).await;
+    assert_eq!((answered, sent), (16, 16));
+    assert!(took >= MAX_RETRY_AFTER, "{took:?}");
+
+    pause();
+    let (answered, _, sent, took) = poll_of(&host, &store, 16).await;
+    assert_eq!(
+        (answered, sent, took),
+        (0, 0, FetchBudget::Request.timeout())
+    );
+
+    tokio::time::sleep(MAX_RETRY_AFTER).await;
+    pause();
+    let end = (Instant::now() + Duration::from_secs(3)).into_std();
+    let read = poll.within(FetchBudget::Request, Some(end), None, async {
+        poll.inner().head(&Path::from("x")).await.unwrap();
+        Ok(())
+    });
+    assert!(matches!(read.await, Err(DataServerError::DeadlineExceeded)));
+}
+
+/// A background read's budget runs from its first request, the one it was
+/// given: an answer that takes 60 s is in time under the background budget
+/// and late under the request one, after 40 s in the queue.
+#[tokio::test(start_paused = true)]
+async fn a_background_reads_budget_starts_when_it_is_sent() {
+    let host = Scripted::new(Duration::from_secs(60));
+    let (store, path) = limited("http://budget.backoff.test/x", 8, &host);
+    let poll = store.clone().for_background();
+    let queued = Duration::from_secs(40);
+    let read = async |budget| {
+        let refused = StatusCode::TOO_MANY_REQUESTS;
+        store.throttle().unwrap().quiet();
+        let throttle = store.throttle().unwrap();
+        throttle.throttled(refused, Some(queued), 1);
+        let asked = Instant::now();
+        let read = poll.within(budget, None, Some(&path), async {
+            let read = poll.inner().head(&path).await;
+            read.map_err(|e| DataServerError::from(StorageError::from(e)))
+        });
+        (read.await, asked.elapsed())
+    };
+    let (answer, took) = read(FetchBudget::Background).await;
+    answer.unwrap();
+    assert_eq!(took, queued + Duration::from_secs(60));
+    let (answer, took) = read(FetchBudget::Request).await;
+    assert!(
+        matches!(&answer, Err(DataServerError::Storage(e)) if e.contains("timed out after 30s")),
+        "{answer:?}"
+    );
+    assert_eq!(took, queued + FetchBudget::Request.timeout());
+}
+
+/// A background read never sent within `QUEUE_LIMIT` is `Unavailable`, a
+/// source that holds requests back, not a failed read.
+#[tokio::test(start_paused = true)]
+async fn a_background_read_never_sent_is_unavailable() {
+    let host = Scripted::new(Duration::from_secs(600));
+    let (store, path) = limited("http://unsent.backoff.test/x", 2, &host);
+    let poll = store.clone().for_background();
+    // The share's only place is taken, and so is the other permit.
+    let held = futures::future::join(poll.inner().head(&path), store.inner().head(&path));
+    let asked = Instant::now();
+    let answer = tokio::select! {
+        biased;
+        _ = held => unreachable!(),
+        answer = poll.probe_many(std::slice::from_ref(&path), 1) => answer,
+    };
+    assert_eq!(asked.elapsed(), super::QUEUE_LIMIT);
+    assert!(
+        matches!(&answer[0], Err(DataServerError::Unavailable(e)) if e.contains("not sent")),
+        "{answer:?}"
+    );
+    assert_eq!(host.sent().len(), 2);
+}
+
+/// A host that refuses everything is not asked about every file of a poll:
+/// after three HEADs refused in a row the others wait for the next poll,
+/// `Unavailable`.
+#[tokio::test(start_paused = true)]
+async fn a_poll_stops_at_a_host_that_refuses_everything() {
+    let host = Scripted::new(Duration::ZERO);
+    let (store, _) = limited("http://refusing.backoff.test/x", 8, &host);
+    for _ in 0..2000 {
+        host.throttle(None);
+    }
+    let poll = store.with_request_limit(2).for_background();
+    let asked = Instant::now();
+    let answers = poll.probe_many(&candidates(64), 16).await;
+    let (sent, took) = (host.sent().len(), asked.elapsed());
+    let unasked = |answer: &Result<_, DataServerError>| matches!(answer, Err(DataServerError::Unavailable(e)) if e.contains("not asked"));
+    assert!(answers.iter().all(Result::is_err));
+    assert_eq!(answers.iter().filter(|answer| unasked(answer)).count(), 61);
+    assert!(sent <= 45, "{sent} requests");
+    assert!(took <= Duration::from_secs(90), "{took:?}");
+}
+
+/// At a limit of 1 a background read that holds the only permit keeps no
+/// request waiting: each has a permit at once, one beside the background
+/// read, and the limit is 1 again when it ends.
+#[tokio::test(start_paused = true)]
+async fn requests_go_beside_a_background_read_at_a_limit_of_one() {
+    let host = Scripted::new(Duration::from_secs(10));
+    let (store, path) = limited("http://beside.backoff.test/x", 1, &host);
+    let poll = store.clone().for_background();
+    let asked = Instant::now();
+    let read = || {
+        timed_read(
+            &store,
+            &path,
+            FetchBudget::Background,
+            Duration::from_secs(1),
+        )
+    };
+    let ((_, polled), first, second) = tokio::join!(
+        timed_read(&poll, &path, FetchBudget::Background, Duration::ZERO),
+        read(),
+        read(),
+    );
+    let secs = |at: Instant| (at - asked).as_secs();
+    assert_eq!(secs(polled), 10);
+    assert_eq!((secs(first.1), secs(second.1)), (11, 21), "one at a time");
+    assert_eq!(host.take_peak(), 2);
+    heads(&store, &path, 3).await;
+    assert_eq!(host.take_peak(), 1, "the permit lent was paid back");
 }

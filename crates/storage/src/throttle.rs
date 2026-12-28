@@ -12,7 +12,8 @@
 //!   to the host, from every store on it, limited or not, wait until then,
 //!   at most [`MAX_RETRY_AFTER`]. The wait is part of the operation, so its
 //!   fetch budget and the request deadline bound it, as they bound the wait
-//!   for a limit permit.
+//!   for a limit permit. A background read's wait to be sent has a limit of
+//!   its own (`queue.rs`).
 //! - **The pace**: a limit on concurrency is not one on rate, and a 429
 //!   comes back at once, so after one the host's requests, from every store
 //!   on it, start at least the pace apart (#1290). It starts at
@@ -50,6 +51,7 @@
 
 mod limit;
 mod outage;
+mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -59,6 +61,7 @@ pub(crate) use outage::OUTAGE_TRIGGER;
 #[cfg(test)]
 pub(crate) use outage::TRIAL_PATIENCE;
 pub(crate) use outage::{Trouble, COOL_DOWN};
+pub(crate) use queue::{from_first_send, Expired, QUEUE_LIMIT};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -688,6 +691,7 @@ impl<S: HttpService> HttpService for Throttled<S> {
         }
         let key = request_key(&request);
         self.host.wait(key).await;
+        queue::sent();
         let response = self
             .inner
             .call(request)
