@@ -132,7 +132,8 @@ skipped with a warning in the log.
   recognised by code alone.
 - **Samples:** UInt8, UInt16, Int16, Float32, Float64; other types fail
   when read. A multi-band file serves one band (`band`). Value = raw ×
-  scale + offset; nodata is null.
+  scale + offset; nodata is null. Float32 samples are compared with the
+  nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
 - **Remote compression:** range reads decode uncompressed, LZW and Deflate
   tiles. Any other compression, sample type or predictor falls back to a
   whole-file download.
