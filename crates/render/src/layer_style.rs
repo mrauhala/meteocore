@@ -70,19 +70,20 @@ impl fmt::Debug for LayerStyleError<'_> {
 ///   layers relies on.
 /// - A request naming no parameter draws the engine's default parameter,
 ///   `info.parameter`. The collection's layer decides which styles it has.
-///   On a multi-parameter collection, one whose `info.parameters` lists
-///   more than one, a style that draws that default (one that names no
-///   parameter of its own) is taken from the default parameter's layer
-///   when that layer has it. So the default parameter draws with its own
+///   Where `info.parameters` lists parameters, one or more, a style that
+///   draws that default (one that names no parameter of its own) is taken
+///   from the default parameter's layer when that layer has it. So the default parameter draws with its own
 ///   colormap, the one a request naming it gets, never the collection's: a
 ///   precipitation default on a temperature collection stays on the
 ///   precipitation palette.
-/// - A single-parameter collection keeps the collection's style: its one
-///   layer, as WMS advertises it, is the collection's, and the operator's
-///   `[wms]` palette is the one it draws. With no palette configured, the
-///   loader gives that layer its parameter's built-in default
-///   (`StyleContext::base_layer_default`), since only the engine names
-///   the parameter.
+///   So both forms of a request share one style, and one cache key.
+/// - A single-parameter collection's one layer draws the operator's `[wms]`
+///   palette, named or not (#1160): its parameter's layer takes it before
+///   any built-in default (`StyleContext::parameter_layer_styles`). An
+///   engine that lists no parameters has only the collection's layer; with
+///   no palette configured, the loader gives that layer the drawn
+///   parameter's built-in default (`StyleContext::base_layer_default`),
+///   since only the engine names the parameter.
 ///
 /// `info` is `None` when the collection has no map engine; the request is
 /// then styled from the layer it names.
@@ -102,7 +103,7 @@ pub fn resolve_layer_style<'a>(
         .ok_or(LayerStyleError::UnknownStyle(layer_styles))?;
 
     let default_parameter = info
-        .filter(|info| info.parameters.len() > 1)
+        .filter(|info| !info.parameters.is_empty())
         .map(|info| info.parameter.as_str())
         .filter(|p| !p.is_empty());
     if let (None, None, Some(default_parameter)) = (
@@ -382,19 +383,13 @@ mod tests {
         assert_eq!(resolved.parameter, None);
     }
 
-    /// A single-parameter collection's one layer is the collection's, and
-    /// it draws with the collection's style even where the parameter's own
-    /// layer matched a built-in parameter default. The style layers come
-    /// from the server's resolution: a one-parameter `2t` collection in K
-    /// whose `[wms]` palette is viridis gets a `c1/2t` layer on the
-    /// built-in temperature default, which only a request naming `2t`
-    /// draws.
-    #[test]
-    fn single_parameter_collection_keeps_the_collection_style() {
+    /// The style layers the server builds for a one-parameter `2t`
+    /// collection in K with `wms` as its `[wms]` table.
+    fn single_parameter(wms: &str) -> (HashMap<String, HashMap<String, StyleInfo>>, RasterInfo) {
         let ctx = StyleContext::with_builtins();
-        let collection: ds_core::config::CollectionConfig = toml::from_str(
-            "id = \"c1\"\ntitle = \"t\"\ndescription = \"d\"\n[wms]\ncolormap = \"viridis\"\n",
-        )
+        let collection: ds_core::config::CollectionConfig = toml::from_str(&format!(
+            "id = \"c1\"\ntitle = \"t\"\ndescription = \"d\"\n[wms]\n{wms}"
+        ))
         .expect("test collection config parses");
         let mut info = info("2t", &["2t"]);
         // The temperature default is unit-gated.
@@ -407,15 +402,43 @@ mod tests {
             ctx.parameter_layer_styles(&collection, None, &info.parameters, &|_, cm| cm)
                 .unwrap(),
         );
-        assert_eq!(
-            styles["c1/2t"]["default"].palette.name, "temperature",
-            "the parameter layer matched the built-in default"
-        );
+        (styles, info)
+    }
 
-        let resolved = resolve_layer_style(&styles, "c1", None, Some(&info), "default").unwrap();
-        assert_eq!(resolved.layer, "c1");
-        assert_eq!(resolved.style.palette.name, "viridis");
-        assert_eq!(resolved.parameter, None);
+    /// A single-parameter collection draws one style whether or not the
+    /// request names its parameter, on one layer, so one cache key (#1160):
+    /// the configured palette, never the built-in default over it; the
+    /// built-in default with nothing configured, a configured range winning
+    /// its slot; and the parameter's own entry before either.
+    #[test]
+    fn single_parameter_collection_draws_one_style_named_or_not() {
+        for (wms, palette, range) in [
+            ("colormap = \"viridis\"\n", "viridis", (0.0, 1.0)),
+            (
+                "colormap = \"viridis\"\nmin = 250.0\nmax = 300.0\n",
+                "viridis",
+                (250.0, 300.0),
+            ),
+            ("", "temperature", (183.15, 323.15)),
+            ("min = 250.0\n", "temperature", (250.0, 323.15)),
+            ("parameter_defaults = false\n", "viridis", (0.0, 1.0)),
+            (
+                "colormap = \"viridis\"\n[[wms.parameters]]\nname = \"2t\"\ncolormap = \"pressure\"\n",
+                "pressure",
+                (950.0, 1050.0),
+            ),
+        ] {
+            let (styles, info) = single_parameter(wms);
+            let drawn = |parameter| {
+                let resolved =
+                    resolve_layer_style(&styles, "c1", parameter, Some(&info), "default").unwrap();
+                let style = resolved.style;
+                assert_eq!(style.palette.name, palette, "{wms:?} {parameter:?}");
+                assert_eq!((style.min, style.max), range, "{wms:?} {parameter:?}");
+                (resolved.layer, resolved.parameter)
+            };
+            assert_eq!(drawn(None), drawn(Some("2t")), "{wms:?}");
+        }
     }
 
     /// A named parameter without a layer falls back to the collection and

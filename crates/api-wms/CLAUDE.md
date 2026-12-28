@@ -178,7 +178,7 @@ path can leave the WMS symptom unchanged (#448 vs #452).
 `ds_render::RenderedCache`, shared with Maps and Tiles, holds encoded images
 under the request as resolved (`CacheKey`): the style layer and style name
 `ds_render::resolve_layer_style` returns, not the raw `LAYERS`/`STYLES`, so
-`STYLES=` and `STYLES=default`, and a multi-parameter collection's root
+`STYLES=` and `STYLES=default`, and a collection's root
 layer and `coll/<default>`, share entries (#1133); the meta-tile
 `TileKeyPrefix` keys the same pair. Maps keys the same way into the same
 instance, so a WMS view and a Maps request whose keys match (CRS code,

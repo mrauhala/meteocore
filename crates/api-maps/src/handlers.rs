@@ -76,9 +76,9 @@ pub(crate) fn lookup_engine<'a>(
 /// The style `style` a request on `collection_id` draws with, and the
 /// parameter it draws: [`ds_render::resolve_layer_style`], the resolution
 /// WMS and Tiles share, with this API's errors. A `parameter-name` styles
-/// from that parameter's own layer, and a request without one on a
-/// multi-parameter collection from the default parameter's (#1133), so the
-/// default parameter draws as it does when named.
+/// from that parameter's own layer, and a request without one from the
+/// default parameter's, where it has one (#1133, #1160), so the default
+/// parameter draws as it does when named.
 fn layer_style<'a>(
     styles: &'a HashMap<String, HashMap<String, StyleInfo>>,
     collection_id: &str,

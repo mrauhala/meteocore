@@ -782,3 +782,114 @@ async fn the_shared_definition_describes_every_legend_the_root_serves() {
         maps["paths"][&format!("/maps/collections/{ID}/styles/{{styleId}}/legend")]
     );
 }
+
+/// [`Model`] with one parameter, 2 m temperature.
+struct Temperature;
+
+impl MapEngine for Temperature {
+    fn get_raster_tile(
+        &self,
+        bbox: [f64; 4],
+        width: u32,
+        height: u32,
+        time: Option<DateTime<Utc>>,
+        crs: &OutputCrs,
+        parameter: Option<&str>,
+        z: Option<f64>,
+        run: Option<DateTime<Utc>>,
+    ) -> Result<RasterTile, DataServerError> {
+        Model.get_raster_tile(bbox, width, height, time, crs, parameter, z, run)
+    }
+
+    fn raster_info(&self) -> RasterInfo {
+        let mut info = Model.raster_info();
+        info.parameters.retain(|p| p.name == "2t");
+        info.parameter = "2t".into();
+        info.unit = "K".into();
+        info
+    }
+}
+
+/// A single-parameter collection with a configured palette draws it, and
+/// gives its legend, whether or not the request names the parameter (#1160):
+/// WMS, Maps and Tiles answer both forms with the same bytes, the second
+/// from the first one's cache entry.
+#[tokio::test]
+async fn a_single_parameter_collection_draws_one_palette_named_or_not() {
+    let config: CollectionConfig = serde_json::from_value(serde_json::json!({
+        "id": ID, "title": "T", "description": "Temperature",
+        "apis": EVERY_MAP_API, "engine_type": "grib",
+        "wms": {"colormap": "viridis", "min": 900.0, "max": 1100.0},
+    }))
+    .unwrap();
+    let app = app_over(|| {
+        let ctx = StyleContext::with_builtins();
+        let parameters = Temperature.raster_info().parameters;
+        let mut styles = ctx
+            .parameter_layer_styles(&config, None, &parameters, &|_, c| c)
+            .unwrap();
+        styles.insert(ID.into(), ctx.collection_styles(&config, None).unwrap());
+        (
+            HashMap::from([(ID.to_string(), config.clone())]),
+            HashMap::from([(ID.to_string(), Arc::new(Temperature) as Arc<dyn MapEngine>)]),
+            styles,
+        )
+    });
+    let wms = format!("{BASE}/wms?SERVICE=WMS&VERSION=1.3.0&FORMAT=image/png");
+    // Two boxes, so the meta-tiled and the direct WMS path are both covered.
+    let map = |crs: &str, bbox: &str| {
+        format!("{wms}&REQUEST=GetMap&CRS={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&STYLES=&LAYERS={ID}")
+    };
+    let maps = format!("{BASE}/maps/collections/{ID}");
+    let tiles = format!("{BASE}/tiles/collections/{ID}");
+    let mut drawn = Vec::new();
+    for (unnamed, named, cached) in [
+        (map("CRS:84", "0,45,10,55"), "/2t", true),
+        (map("EPSG:3857", "0,6000000,1000000,7000000"), "/2t", true),
+        (
+            format!("{wms}&REQUEST=GetLegendGraphic&LAYER={ID}"),
+            "/2t",
+            false,
+        ),
+        (
+            format!("{maps}/map?bbox=0,45,10,55&width=64&height=64"),
+            "&parameter-name=2t",
+            true,
+        ),
+        (
+            format!("{maps}/styles/default/legend?f=json"),
+            "&parameter-name=2t",
+            false,
+        ),
+        (
+            format!("{tiles}/tiles/WebMercatorQuad/3/2/4?width=128"),
+            "&parameter-name=2t",
+            true,
+        ),
+        (
+            format!("{tiles}/styles/default/legend?f=json"),
+            "&parameter-name=2t",
+            false,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for href in [unnamed.clone(), format!("{unnamed}{named}")] {
+            let uri = href.strip_prefix(BASE).unwrap().to_string();
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{href}");
+            let cache = response.headers().get("x-cache").cloned();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            answers.push((href, cache, body));
+        }
+        let (_, _, first) = &answers[0];
+        let (href, cache, second) = &answers[1];
+        assert!(first == second, "{href} draws another palette");
+        if cached {
+            assert_eq!(cache.as_ref().unwrap(), "HIT", "{href}");
+        }
+        drawn.push(first.clone());
+    }
+    let legend: Value = serde_json::from_slice(&drawn[4]).unwrap();
+    assert!(legend.to_string().contains("900"), "{legend}");
+}

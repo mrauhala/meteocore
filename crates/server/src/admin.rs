@@ -12295,7 +12295,7 @@ mod tests {
         // on the collection's style.
         let unnamed = info("Temp (t)", celsius.parameters.clone());
         assert_eq!(warned(&unstyled, &unnamed), some("c", None));
-        // A single-parameter collection keeps the collection's style.
+        // An engine that lists no parameters keeps the collection's style.
         assert_eq!(warned(&unstyled, &info("t", Vec::new())), some("c", None));
 
         // Configured palettes are never warned, a deliberate viridis
