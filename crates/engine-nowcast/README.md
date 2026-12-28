@@ -132,7 +132,7 @@ colormap = "radar_dbz"
 |---|---|---|
 | `source` | required | Raster collection in the same config, not a nowcast, with `wms`, `maps` or `tiles` in its `apis` |
 | `horizon` | `"PT2H"` | How far ahead, ISO 8601 duration |
-| `step` | source cadence | Lead spacing. Over 96 leads is a load error; with the default, leads past 96 are dropped with a warning |
+| `step` | source cadence | Lead spacing. Over 96 leads is a load error; with the default, leads past 96 are dropped with a warning. A source frame closer than `step / 16` to the next one is left out of the motion estimate, with a warning; a source with no other frame produces no forecast |
 | `history_frames` | `3` | Source frames per generation for motion, 2–8 |
 | `poll_interval_secs` | `30` | Source check interval, at least 5 |
 | `max_generations` | `6` | Generations retained, at least 1 |
