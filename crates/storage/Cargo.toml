@@ -11,7 +11,8 @@ ds-core = { path = "../core" }
 # was still pulling the vulnerable 0.37 line. It is also the version
 # `icechunk` already links under the `engine-zarr/icechunk` feature, so this
 # collapses what used to be two copies of object_store in the tree into one.
-object_store = { version = "0.14.1", features = ["aws", "http"] }
+# `azure`: Blob containers read with a SAS token (`azure.rs`, #1560).
+object_store = { version = "0.14.1", features = ["aws", "azure", "http"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 chrono = "0.4"
@@ -32,6 +33,10 @@ percent-encoding = "2"
 # own transport.
 http = "1"
 
+# The SAS token document an Azure token endpoint answers (`azure.rs`, #1560).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [features]
 # `test_util`: a store whose GET bodies stall and a paused-clock harness, for
 # the fetch-budget tests of crates that read through a `DataStore` (#1055).
@@ -46,4 +51,3 @@ tokio = { version = "1", features = ["macros", "test-util"] }
 # The `storage` span tests (#1233) read the log lines the server's
 # `LOG_FORMAT=json` subscriber writes.
 tracing-subscriber = { version = "0.3", features = ["json"] }
-serde_json = "1"

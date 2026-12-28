@@ -25,6 +25,10 @@
 //! endpoint. It lives as long as a store on it: a bucket a reload leaves
 //! without one goes from [`crate::host_requests`], and a store built on it
 //! later starts afresh.
+//!
+//! An Azure Blob container (`azure.rs`, #1560) is a bucket here as well:
+//! Azure throttles with `503 ServerBusy`, and its stores share the same
+//! throttle, limits and gauges, labelled `host[:port]/container`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
@@ -83,16 +87,15 @@ impl Entry {
 /// Every bucket a store is built on, by its label.
 static BUCKETS: LazyLock<Mutex<BTreeMap<String, Entry>>> = LazyLock::new(Default::default);
 
-/// The bucket `name` that `label` names, at an endpoint whose URL path is
-/// `endpoint_path` (empty, or `/s3` for `https://minio.example/s3`): the
-/// one its stores share, or a new one when it has none. The endpoint path
-/// of the first store is the bucket's.
-pub(crate) fn bucket(label: &str, name: &str, endpoint_path: &str) -> Bucket {
+/// The bucket that `label` names and `kind` governs, an S3 bucket
+/// ([`Kind::bucket`]) or an Azure container ([`Kind::container`]): the one
+/// its stores share, or a new one when it has none. The kind, and so the
+/// endpoint path, of the first store is the bucket's.
+pub(crate) fn bucket(label: &str, kind: Kind) -> Bucket {
     let mut buckets = BUCKETS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(bucket) = buckets.get(label).and_then(Entry::bucket) {
         return bucket;
     }
-    let kind = Kind::bucket(name, endpoint_path);
     let adaptive = Arc::new(
         AdaptiveLimit::new(label.to_string(), S3_REQUEST_LIMIT, &kind)
             .starting_at(S3_INITIAL_LIMIT)
@@ -127,20 +130,18 @@ pub(crate) fn endpoint_path(endpoint: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// A [`crate::DataStore`] on the S3 store `build` makes for the bucket
-/// `name`, labelled `label`, at an endpoint whose URL path is
-/// `endpoint_path`: `build` is handed the bucket's throttle for its
-/// connector ([`Connector`]), and its store is put under the bucket's
-/// limit and gauges.
-pub(crate) fn s3_store(
+/// A [`crate::DataStore`] on the store `build` makes for the bucket that
+/// `label` names and `kind` governs ([`bucket`]): `build` is handed the
+/// bucket's throttle for its connector ([`Connector`]), and its store is
+/// put under the bucket's limit and gauges.
+pub(crate) fn store(
     label: &str,
-    name: &str,
-    endpoint_path: &str,
+    kind: Kind,
     build: impl FnOnce(
         &Arc<HostThrottle>,
     ) -> Result<Arc<dyn ObjectStore>, ds_core::error::DataServerError>,
 ) -> Result<crate::DataStore, ds_core::error::DataServerError> {
-    let bucket = bucket(label, name, endpoint_path);
+    let bucket = bucket(label, kind);
     let counted: Arc<dyn ObjectStore> = Arc::new(Gauged {
         inner: build(&bucket.throttle)?,
         count: bucket.gauges.in_flight.clone(),

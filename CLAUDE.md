@@ -5,7 +5,7 @@ OGC API - Maps, OGC API - Tiles, OGC WMS 1.3.0, and OGC 3D Tiles servers for
 weather data (radar, NWP models, observations, alerts).
 
 Crates: `ds-core` (traits + types + shared utilities, directory `crates/core`),
-`ds-storage` (S3/HTTP/local object store, directory `crates/storage`; its
+`ds-storage` (S3/Azure Blob/HTTP/local object store, directory `crates/storage`; its
 `discovery` module is the one home for time windows, strftime prefix
 expansion, the filename → timestamp (and `{lead}`) matcher, the catalog scan
 with bounded concurrent prefix LISTs (#816/#817), listing-free template
@@ -19,7 +19,10 @@ collection with `DataStore::for_collection(id)` where it builds the store,
 429: `Retry-After` and the adaptive host limit, #1235, and for an S3
 bucket's on `503 SlowDown` (`bucket.rs`, one throttle and limit per
 bucket for every store on it; `DataStore::back_off` tells an engine its
-source is backing off, #1530); THREDDS catalog
+source is backing off, #1530); `azure.rs` is the one home for Azure Blob
+containers read with a SAS token, fetched, renewed and shared per container,
+which back off as an S3 bucket does, #1560: never log or format a token;
+THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with
 `DataStore::get_documents`, never a second client: object_store's GET fails
