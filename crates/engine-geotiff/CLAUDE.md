@@ -545,6 +545,10 @@ depends on the kind:
 
 ## Rendering gotchas (hard-won)
 
+- **Mask IFDs are not overviews.** GDAL puts the overviews of an internal
+  mask (NewSubfileType bit 4) after the image's, at the same sizes, so the
+  metadata reader skips them; the mask itself is not applied. Fixture:
+  `tests/fixtures/mask-cog/`.
 - **Overview selection:** pick overviews with bounded upscale
   (`select_overview`, `MIN_OVERVIEW_FRACTION = 0.5`) — selecting full-res
   just above the largest overview caused 36 MP decodes for desktop WMS.
