@@ -626,8 +626,7 @@ pub struct CollectionConfig {
     /// Accept this collection's remote sources over plain `http://` (or a
     /// WIS2 broker over `mqtt://`), whose data is neither encrypted nor
     /// authenticated on the way (#1613). Without it such a source logs a
-    /// WARN at each load, and from [`INSECURE_HTTP_ERROR_RELEASE`] on is to
-    /// be a load error; a loopback host needs none
+    /// WARN at each load, and in a future release is to be a load error; a loopback host needs none
     /// ([`ServerConfig::plain_http_warnings`]).
     #[serde(default)]
     pub allow_insecure_http: bool,
@@ -1461,11 +1460,6 @@ fn quoted_collection_ids(ids: &[&str]) -> String {
     }
 }
 
-/// The release from which a plain `http://` source without
-/// `allow_insecure_http` is to be a load error (#1613). Until then it is a
-/// WARN.
-pub const INSECURE_HTTP_ERROR_RELEASE: &str = "0.18.0";
-
 impl CollectionConfig {
     /// The settings of this collection that name a remote server it reads
     /// or lets data be read from, as `(key, URL)`. A `data_path` may be a
@@ -1531,7 +1525,7 @@ impl ServerConfig {
     /// or replaced on the way. A loopback host is exempt, and nothing else
     /// is: a private network is still a network. They load anyway, as a
     /// deployed config must not stop the server at its next restart without
-    /// notice; [`INSECURE_HTTP_ERROR_RELEASE`] is the notice.
+    /// notice; the WARN, naming a future release, is the notice.
     pub fn plain_http_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for collection in &self.collections {
@@ -1556,7 +1550,7 @@ impl ServerConfig {
                     "Collection '{}': {key} '{}' is plain {scheme}, so its data is neither \
                      encrypted nor authenticated on the way; use {secure} where the server \
                      offers it, or set `allow_insecure_http = true` on the collection to \
-                     accept it. Without either, {INSECURE_HTTP_ERROR_RELEASE} will refuse \
+                     accept it. Without either, a future release will refuse \
                      to load this config",
                     collection.id,
                     crate::redact::url(url)
@@ -7066,7 +7060,11 @@ url = "https://creativecommons.org/licenses/by/4.0/"
             let start =
                 format!("Collection 'c': {key} '{plain}://10.0.0.7:8080/d/' is plain {plain}");
             assert!(logged[0].starts_with(&start), "{}", logged[0]);
-            assert!(logged[0].contains("0.18.0 will refuse"), "{}", logged[0]);
+            assert!(
+                logged[0].contains("a future release will refuse"),
+                "{}",
+                logged[0]
+            );
             assert!(!logged[0].contains("s3cret"), "{}", logged[0]);
 
             let none: [String; 0] = [];

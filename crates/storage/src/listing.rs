@@ -25,11 +25,11 @@
 //! ([`refused_listings`]).
 //!
 //! The figures, 2026-12-27: the largest prefix a shipped collection lists is
-//! a GFS run's `atmos/`, 2827 keys. The largest a public bucket holds for a
-//! whole day, wider than any shipped collection asks for, were 209 152
+//! FMI's polar volumes for one day, 3456 keys. The largest a public bucket holds for
+//! a whole day, wider than any shipped collection asks for, were 209 152
 //! (Himawari-9 ISatSS), 80 184 (FMI's radar GeoTIFFs) and 71 468 (GFS). An
 //! S3 reply takes 325 to 395 bytes a key, an entry about 250 in memory, so a
-//! listing at the ceiling holds about 60 MB. Apache's mod_dav takes 770
+//! listing at the ceiling holds about 250 MB. Apache's mod_dav takes 770
 //! bytes a file, so its reply reaches its ceiling at about 87 000 files.
 //!
 //! Local directories have no ceiling: they are the operator's own, and a
@@ -53,14 +53,17 @@ use reqwest::header::CONTENT_LENGTH;
 use crate::traced::Labels;
 
 /// The most entries one remote listing may return.
-pub const MAX_LISTED_ENTRIES: usize = 250_000;
+pub const MAX_LISTED_ENTRIES: usize = 1_000_000;
 
 /// The most bytes of the one reply that lists an HTTP store's prefix.
 pub const MAX_PROPFIND_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The most bytes the pages of one S3 or Azure listing may add up to.
-/// [`MAX_LISTED_ENTRIES`] ordinary keys take under 100 MB.
-pub const MAX_PAGED_BYTES: u64 = 128 * 1024 * 1024;
+/// [`MAX_LISTED_ENTRIES`] keys at the 395 bytes measured take 377 MiB, so
+/// the entry ceiling is the one ordinary keys meet.
+pub const MAX_PAGED_BYTES: u64 = 512 * 1024 * 1024;
+
+const _: () = assert!(MAX_LISTED_ENTRIES as u64 * 395 < MAX_PAGED_BYTES);
 
 /// Prefixes whose refusal is remembered, so it is logged once. Dated
 /// prefixes come and go; past this many the memory starts afresh, and a

@@ -1611,7 +1611,7 @@ derive_wind = false     # opt out (default on); a load error on other engines
 # derive_humidity = false              # likewise
 # allow_insecure_http = true           # any engine: accept http:// and mqtt://
                                        # sources (#1613); without it each is a WARN
-                                       # at load, a load error from 0.18.0.
+                                       # at load, a load error in a future release.
                                        # Loopback hosts need none
 [collections.grib]
 data_path = "testdata/grib-local"

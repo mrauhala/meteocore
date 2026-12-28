@@ -26468,7 +26468,7 @@
         "spec": {
           "id": 236,
           "title": "Refused listings by collection",
-          "description": "Listings of a remote prefix refused in the last hour for being over a ceiling, by collection, store and which ceiling: 250000 entries, or the bytes of the reply. A refused prefix is not read, and the collection keeps what it serves from it, so its data stops advancing there. Zero is normal. The log names the prefix once: point the collection at a narrower one. A blank collection is a store no engine named.",
+          "description": "Listings of a remote prefix refused in the last hour for being over a ceiling, by collection, store and which ceiling: 1000000 entries, or the bytes of the reply. A refused prefix is not read, and the collection keeps what it serves from it, so its data stops advancing there. Zero is normal. The log names the prefix once: point the collection at a narrower one. A blank collection is a store no engine named.",
           "links": [],
           "data": {
             "kind": "QueryGroup",

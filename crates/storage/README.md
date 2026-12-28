@@ -161,9 +161,9 @@ ceilings (#1613, `listing.rs`), one constant per kind:
 
 | Constant | Bounds | Value |
 |---|---|---|
-| `MAX_LISTED_ENTRIES` | entries of one listing, counted as its pages arrive | 250 000 |
+| `MAX_LISTED_ENTRIES` | entries of one listing, counted as its pages arrive | 1 000 000 |
 | `MAX_PROPFIND_BYTES` | the one reply that lists an HTTP (WebDAV) prefix | 64 MiB |
-| `MAX_PAGED_BYTES` | the pages of one S3 or Azure listing together | 128 MiB |
+| `MAX_PAGED_BYTES` | the pages of one S3 or Azure listing together | 512 MiB |
 | `discovery::thredds::MAX_CATALOG_BYTES` | one THREDDS catalog | 16 MiB |
 
 Measured on 2026-12-27, the largest prefix a shipped collection lists is
@@ -171,7 +171,10 @@ FMI's polar volumes for one day, 3456 keys; a GFS run holds 2827. Whole days
 wider than any shipped collection asks for held 209 152 (Himawari-9 tiles),
 80 184 (FMI's radar GeoTIFFs) and 71 468 (GFS) keys. An S3 reply takes 325 to
 395 bytes a key and an entry about 250 in memory, so a listing at the ceiling
-holds about 60 MB, and eight listed at once eight times that. Apache's
+holds about 250 MB, and eight listed at once about 2 GB. Its pages, up to
+377 MiB in all, are read one at a time and not held. The 30-second budget of
+a LIST still applies and may end a long one first: a million keys are 1000
+pages in turn. Apache's
 mod_dav takes 770 bytes a file: about 87 000 files reach `MAX_PROPFIND_BYTES`.
 There is no setting: a prefix near a ceiling wants a dated `prefix_pattern`.
 
