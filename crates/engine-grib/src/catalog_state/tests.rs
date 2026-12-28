@@ -3,6 +3,7 @@
 //! no longer lists, and treats a snapshot it cannot use as no snapshot.
 
 use super::*;
+use crate::passed_over::Why;
 use crate::publication::PUBLISHING_GRACE;
 use crate::test_support::log::capture;
 use crate::test_support::store::{mirror, poll_reads, TestStore};
@@ -429,6 +430,55 @@ fn a_snapshot_naming_no_fallback_restores_only_a_collection_without_one() {
     assert_eq!(runs(&rebuilt).len(), 3);
 }
 
+/// An index file whose messages the `parameters` filter all drops is in
+/// the snapshot too (#1604): a restart does not read it, nor a poll after.
+#[test]
+fn a_restart_reads_no_index_file_the_filter_emptied() {
+    let mut bucket = Bucket::new(2);
+    bucket.config.parameters = Some(vec!["TMP".into()]);
+    bucket.write(R00, 0, "DPT");
+    bucket.write(R00, 6, "TMP");
+    let boot = t("2026-04-06T12:00:00Z");
+    let cold = bucket.start(boot);
+    assert_eq!(poll_reads(&bucket.store).1.len(), 2);
+    assert!(written(cold.write_state(false)));
+    // An entry as any other, without messages: what a snapshot of version
+    // 4 already held for such a file when its step had no other.
+    let mut json = Vec::new();
+    GzDecoder::new(&bucket.snapshot()[..])
+        .read_to_end(&mut json)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let fields = |i: usize| -> Vec<&String> {
+        let entry = json["indexes"][i].as_object().unwrap();
+        entry.keys().collect()
+    };
+    assert_eq!(json["version"], 4);
+    assert_eq!(json["indexes"][0]["path"], "20260406/00/f000.idx");
+    assert_eq!(json["indexes"][0]["messages"], serde_json::json!([]));
+    assert_eq!(fields(0), fields(1));
+
+    let restarted = bucket.start(boot + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+    let steps = |engine: &GribEngine| -> Vec<u32> {
+        engine.catalog().runs[&reference(R00)]
+            .steps
+            .keys()
+            .copied()
+            .collect()
+    };
+    assert_eq!(steps(&restarted), [6]);
+    restarted.scan_at(boot + minutes(10)).unwrap();
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+
+    // Written back by the restarted server, and read when written again.
+    assert!(written(restarted.write_state(true)));
+    bucket.write(R00, 0, "TMP");
+    let again = bucket.start(boot + minutes(15));
+    assert_eq!(poll_reads(&bucket.store).1, ["20260406/00/f000.idx"]);
+    assert_eq!(steps(&again), [0, 6]);
+}
+
 /// A fixed-prefix source holding more runs than `max_runs` keeps reads,
 /// after a restart, the index files of the runs it evicts once, as a cold
 /// start does: the evicted-file memory (#1567) is not in the snapshot.
@@ -587,38 +637,37 @@ fn the_snapshot_round_trips_every_entry() {
         run,
         crate::catalog::ForecastRun {
             reference_time: run,
-            steps: BTreeMap::from([
-                (
-                    6,
-                    StepFile {
-                        grib_url: sfc.into(),
-                        messages,
-                    },
-                ),
-                (
-                    12,
-                    StepFile {
-                        grib_url: "r/f012.grib2".into(),
-                        messages: Vec::new(),
-                    },
-                ),
-            ]),
+            steps: BTreeMap::from([(
+                6,
+                StepFile {
+                    grib_url: sfc.into(),
+                    messages,
+                },
+            )]),
         },
     );
     let known = HashMap::from([
         ("r/f006.idx".to_string(), (1, modified)),
         ("r/f006-pl.idx".to_string(), (2, modified)),
-        ("r/f012.idx".to_string(), (3, modified)),
         // Its data file is not catalogued: left out.
         ("r/f018.idx".to_string(), (4, modified)),
     ]);
+    let mut passed_over = PassedOver::default();
+    for (path, version, step, why) in [
+        ("r/f012.idx", (3, modified), 12, Why::Filter),
+        // It is read again when its step enters the window: left out.
+        ("r/f240.idx", (5, modified), 240, Why::Window),
+    ] {
+        passed_over.insert(path.into(), version, (run, step), why, modified);
+    }
     let config = GribConfig::auto_local("x".into(), ".idx".into(), ".grib2".into(), None);
     let source = SourceRepr::of(&config, IndexFormat::Wgrib2);
     let none = Restored::default();
-    let (bytes, count) = encode(ID, &source, &catalog, &known, &none, modified).unwrap();
+    let (bytes, count) =
+        encode(ID, &source, &catalog, &known, &passed_over, &none, modified).unwrap();
     assert_eq!(count, 3);
     // Same state, same bytes.
-    let again = encode(ID, &source, &catalog, &known, &none, modified);
+    let again = encode(ID, &source, &catalog, &known, &passed_over, &none, modified);
     assert_eq!(again.unwrap().0, bytes);
 
     let decoded = decode(&bytes, ID, &source).unwrap();
@@ -664,7 +713,16 @@ fn snapshot_size_of_an_ecmwf_run() {
     ) {
         let none = Restored::default();
         let started = Instant::now();
-        let (bytes, count) = encode(ID, source, catalog, known, &none, Utc::now()).unwrap();
+        let (bytes, count) = encode(
+            ID,
+            source,
+            catalog,
+            known,
+            &PassedOver::default(),
+            &none,
+            Utc::now(),
+        )
+        .unwrap();
         let encoded = started.elapsed();
         let started = Instant::now();
         let decoded = decode(&bytes, ID, source).unwrap();

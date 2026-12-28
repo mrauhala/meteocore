@@ -29,8 +29,9 @@
 //!
 //! **Not in the snapshot**, each rebuilt by the first scan as on a cold
 //! start: the index files of runs `max_runs` evicted (`evicted_indexes`,
-//! #1567), whether the newest run still publishes (#1562), the settled run
-//! prefixes and the files a back-off left unread (#1530). The evicted
+//! #1567), those of steps outside `time_window` (`passed_over`), whether
+//! the newest run still publishes (#1562), the settled run prefixes and the
+//! files a back-off left unread (#1530). The evicted
 //! files stay out because a restart is where the catalog is rebuilt from
 //! what the store holds: were the runs kept gone from the store, a restart
 //! that still skipped the older runs as evicted would serve nothing, where
@@ -50,7 +51,8 @@
 //! filter), then one entry per index file, sorted by path: its listed size
 //! and last-modified time, its run and step, and its messages after the
 //! `parameters` filter, each `[param, levtype, level, offset, length,
-//! kind]`. An offset is `null` where the message starts where the one
+//! kind]`; none when the filter dropped them all (#1604), which keeps a
+//! restart from reading the file and gives the catalog no step. An offset is `null` where the message starts where the one
 //! before it ends, as in every ECMWF and wgrib2 index; `kind` is `null` for
 //! an instant. A snapshot whose `format`, `version`, `collection` or
 //! `source` does not match, or that is malformed in any way, is rejected
@@ -85,6 +87,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Catalog, MessageEntry, StepFile};
 use crate::index::{IndexFormat, IndexResult};
+use crate::passed_over::PassedOver;
 use crate::publication::Version;
 use crate::wgrib2_index::StepKind;
 use crate::GribEngine;
@@ -286,8 +289,10 @@ impl<'a> IndexOut<'a> {
 }
 
 /// The snapshot of `catalog`, whose index files are `known` (each with
-/// its version as listed), and of the `restored` entries no scan has
-/// taken yet. Returns the bytes and how many index files they hold.
+/// its version as listed), of the files the `parameters` filter emptied,
+/// each without messages (`passed_over`, #1604), and of the `restored`
+/// entries no scan has taken yet. Returns the bytes and how many index
+/// files they hold.
 ///
 /// An index file's entries are the catalog's messages from its data file
 /// (`path` with `index_suffix` replaced by `data_suffix`) at its run and
@@ -298,6 +303,7 @@ pub(crate) fn encode(
     source: &SourceRepr,
     catalog: &Catalog,
     known: &HashMap<String, Version>,
+    passed_over: &PassedOver,
     restored: &Restored,
     written_at: DateTime<Utc>,
 ) -> Result<(Vec<u8>, usize), String> {
@@ -320,6 +326,11 @@ pub(crate) fn encode(
         };
         let messages = file.messages.iter().filter(|m| file.message_url(m) == data);
         indexes.push(IndexOut::new(path, version, run, step, messages));
+    }
+    for (path, version, run, step) in passed_over.filtered() {
+        // Never a known file too: a scan forgets it before reading it again.
+        let none = std::iter::empty();
+        indexes.push(IndexOut::new(path, version, run, step, none));
     }
     for (path, (version, parsed)) in &restored.indexes {
         // A path both read and restored is never both: taking removes it.
@@ -626,13 +637,20 @@ impl GribEngine {
 
     /// What the catalog snapshot's write policy compares: moves when the
     /// catalog does (its content fingerprint, which covers every message
-    /// and data file) or the restored entries do.
+    /// and data file), the files the filter emptied or the restored entries
+    /// do.
     fn state_revision(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         self.source.catalog.load().content_version.hash(&mut hasher);
         self.source
             .restored
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation()
+            .hash(&mut hasher);
+        self.source
+            .passed_over
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .generation()
@@ -670,12 +688,18 @@ impl GribEngine {
                 .restored
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let source = SourceRepr::of(&self.source.config, self.source.index_format);
             let (bytes, count) = encode(
                 &self.collection_id,
                 &source,
                 &catalog,
                 &known,
+                &passed_over,
                 &restored,
                 Utc::now(),
             )
