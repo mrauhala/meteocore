@@ -2864,7 +2864,7 @@ For multi-parameter engines, GetCapabilities emits a parent layer with no `<Name
 | `HEIGHT` | yes | Image height in pixels (max 8000) |
 | `FORMAT` | no | `image/png` (the default when absent), `image/jpeg`, or `image/webp`; see [Choosing an image format](#choosing-an-image-format) |
 | `STYLES` | no | One style name per layer, by position (empty or missing = `default`; `STYLES=a,,b`) |
-| `TIME` | no | ISO 8601 timestamp; defaults to the latest available |
+| `TIME` | no | ISO 8601 timestamp, or a reduced one such as `2026-03-24T23Z` read as the start of its period; defaults to the latest available |
 | `TRANSPARENT` | no | `FALSE` (default, as WMS 1.3.0 specifies) returns an opaque image with nodata painted in `BGCOLOR`; `TRUE` keeps nodata transparent. Send `TRUE` for a layer overlaid on others; OpenLayers' WMS sources do unless told otherwise. With several layers it applies once, to the image they make together |
 | `BGCOLOR` | no | `0xRRGGBB` background for `TRANSPARENT=FALSE` and JPEG output; default `0xFFFFFF` (white) |
 | `QUALITY` | no | Vendor parameter: encoder quality, an integer from 1 to 100, for `image/webp` and `image/jpeg`. WebP 1–99 is lossy at that quality, 100 lossless; without it WebP uses the collection's `[wms] webp_quality`, else lossless. JPEG defaults to 85. With `image/png`, or out of range, it is `InvalidParameterValue` (400). GetMap only: GetLegendGraphic ignores it and stays lossless. |
