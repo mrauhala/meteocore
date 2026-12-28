@@ -239,6 +239,10 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `DIM_REFERENCE_TIME`, the run's own latest step (#1451, below). CAP advertises
   future warnings while keeping its snapshot's `as_of` as the "active now"
   default.
+- **Reduced precision (#1483).** `params::parse_time`, which `TIME` and
+  `DIM_REFERENCE_TIME` share, reads Annex D.2.1's `ccyy` … `ccyy-mm-ddThh:mmZ`
+  as the start of the period named, then resolves it as any instant: never
+  another frame of the period. Nothing past the parser sees the written form.
 - **Per-parameter TIME (#819).** When `MapEngine::parameter_times(param)` is
   `Some`, `RasterInfo.times` is the union over parameters and each child
   layer (`coll/param`) re-declares `<Dimension name="time">` with its own
