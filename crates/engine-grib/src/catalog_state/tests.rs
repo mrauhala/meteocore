@@ -408,7 +408,7 @@ fn a_snapshot_naming_no_fallback_restores_only_a_collection_without_one() {
     let good = bucket.snapshot();
     let mut json = String::new();
     GzDecoder::new(&good[..]).read_to_string(&mut json).unwrap();
-    assert!(json.contains("\"version\":3,"));
+    assert!(json.contains("\"version\":4,"));
     assert!(!json.contains("fallback"));
 
     let restarted = bucket.start(boot + minutes(5));
