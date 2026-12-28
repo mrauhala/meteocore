@@ -8,12 +8,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use ds_core::config::GribLevelType;
 
-/// The longest forecast step the index parsers accept, in hours: 100 years.
-/// Seasonal forecasts reach about a year and decadal predictions ten; a
-/// longer one is a corrupt index. A step a `u32` holds can still end past
-/// the last date chrono has (about 2.3 billion hours from now), and one of
-/// centuries would stretch the collection's time axis for nothing.
-pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
+use crate::step::Step;
 
 /// The longest GRIB2 message an index may name, in bytes: 1 GiB. A longer
 /// one is a corrupt index or data file, and reading it would buffer it
@@ -23,15 +18,6 @@ pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
 /// Every way a length enters holds it: both index parsers, the catalog
 /// snapshot, and the `HEAD` that resolves a wgrib2 index's last record.
 pub(crate) const MAX_MESSAGE_LEN: u64 = 1 << 30;
-
-/// When the forecast `step` hours into the run of `reference_time` is
-/// valid. A step past chrono's last date is valid at that date: adding it
-/// with `+` panics, and the scan would again at every restart of its poll loop.
-pub(crate) fn step_time(reference_time: DateTime<Utc>, step: u32) -> DateTime<Utc> {
-    reference_time
-        .checked_add_signed(chrono::Duration::hours(i64::from(step)))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
-}
 
 /// The level identity behind a public parameter name. Keep the level type:
 /// pressure at 2 hPa and height at 2 m must never name the same message.
@@ -252,8 +238,8 @@ impl StepFile {
 pub struct ForecastRun {
     /// Model reference time (analysis time).
     pub reference_time: DateTime<Utc>,
-    /// Available forecast steps, keyed by step in hours.
-    pub steps: BTreeMap<u32, StepFile>,
+    /// Available forecast steps.
+    pub steps: BTreeMap<Step, StepFile>,
 }
 
 impl ForecastRun {
@@ -261,7 +247,7 @@ impl ForecastRun {
     pub fn valid_times(&self) -> Vec<DateTime<Utc>> {
         self.steps
             .keys()
-            .map(|&step| step_time(self.reference_time, step))
+            .map(|&step| step.valid_time(self.reference_time))
             .collect()
     }
 
@@ -276,35 +262,35 @@ impl ForecastRun {
         self.steps
             .iter()
             .map(|(&step, file)| {
-                let time = step_time(self.reference_time, step);
+                let time = step.valid_time(self.reference_time);
                 (time, file)
             })
             .filter(move |(time, _)| start <= *time && *time <= end)
     }
 
     /// Find the closest step within this run's available valid-time extent.
-    pub fn find_step_for_time(&self, valid_time: DateTime<Utc>) -> Option<(u32, &StepFile)> {
+    pub fn find_step_for_time(&self, valid_time: DateTime<Utc>) -> Option<(Step, &StepFile)> {
         let (&first, _) = self.steps.first_key_value()?;
         let (&last, _) = self.steps.last_key_value()?;
-        let first_time = step_time(self.reference_time, first);
-        let last_time = step_time(self.reference_time, last);
+        let first_time = first.valid_time(self.reference_time);
+        let last_time = last.valid_time(self.reference_time);
         if valid_time < first_time || valid_time > last_time {
             return None;
         }
         // Only the preceding and following steps can be closest. Compare
-        // actual instants (including fractional hours), preferring the earlier
+        // actual instants (including fractional minutes), preferring the earlier
         // step on ties, without scanning every step on each render request.
-        let hour = (valid_time - self.reference_time).num_hours() as u32;
-        let before = self.steps.range(..=hour).next_back();
+        let last = Step::at_or_before(self.reference_time, valid_time)?;
+        let before = self.steps.range(..=last).next_back();
         let after = self
             .steps
-            .range((std::ops::Bound::Excluded(hour), std::ops::Bound::Unbounded))
+            .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
             .next();
         before
             .into_iter()
             .chain(after)
             .min_by_key(|(&step, _)| {
-                let time = step_time(self.reference_time, step);
+                let time = step.valid_time(self.reference_time);
                 (time - valid_time).abs()
             })
             .map(|(&step, file)| (step, file))
@@ -318,7 +304,7 @@ pub enum CarriedSteps<'a> {
     /// Every step of the run.
     Every(&'a ForecastRun),
     /// Only the listed steps, possibly none.
-    Listed(&'a ForecastRun, Cow<'a, [u32]>),
+    Listed(&'a ForecastRun, Cow<'a, [Step]>),
 }
 
 impl<'a> CarriedSteps<'a> {
@@ -328,22 +314,22 @@ impl<'a> CarriedSteps<'a> {
         }
     }
 
-    fn valid(&self, step: u32) -> DateTime<Utc> {
-        step_time(self.run().reference_time, step)
+    fn valid(&self, step: Step) -> DateTime<Utc> {
+        step.valid_time(self.run().reference_time)
     }
 
-    fn file(&self, step: u32) -> Option<(u32, &'a StepFile)> {
+    fn file(&self, step: Step) -> Option<(Step, &'a StepFile)> {
         self.run().steps.get(&step).map(|file| (step, file))
     }
 
-    fn first(&self) -> Option<u32> {
+    fn first(&self) -> Option<Step> {
         match self {
             Self::Every(run) => run.steps.keys().next().copied(),
             Self::Listed(_, steps) => steps.first().copied(),
         }
     }
 
-    pub fn last(&self) -> Option<(u32, &'a StepFile)> {
+    pub fn last(&self) -> Option<(Step, &'a StepFile)> {
         match self {
             Self::Every(run) => run.steps.iter().next_back().map(|(&s, f)| (s, f)),
             Self::Listed(_, steps) => steps.last().and_then(|&s| self.file(s)),
@@ -352,7 +338,7 @@ impl<'a> CarriedSteps<'a> {
 
     /// The last of these steps before `step`: the frame a map animation
     /// stepping forward drew before it (#1335).
-    pub fn before(&self, step: u32) -> Option<u32> {
+    pub fn before(&self, step: Step) -> Option<Step> {
         match self {
             Self::Every(run) => run.steps.range(..step).next_back().map(|(&s, _)| s),
             Self::Listed(_, steps) => {
@@ -364,7 +350,7 @@ impl<'a> CarriedSteps<'a> {
 
     /// These steps after `step`, ascending: the frames a map animation
     /// draws next (#1335).
-    pub fn after(&self, step: u32) -> impl Iterator<Item = (u32, &'a StepFile)> + '_ {
+    pub fn after(&self, step: Step) -> impl Iterator<Item = (Step, &'a StepFile)> + '_ {
         let after = (std::ops::Bound::Excluded(step), std::ops::Bound::Unbounded);
         let (every, listed) = match self {
             Self::Every(run) => (Some(run.steps.range(after)), None),
@@ -389,22 +375,20 @@ impl<'a> CarriedSteps<'a> {
     /// The step closest to `time`, the earlier one on a tie, wherever
     /// `time` lies. Only the steps either side of it can be closest, so this
     /// is a range lookup, never a scan of the run.
-    pub fn nearest(&self, time: DateTime<Utc>) -> Option<(u32, &'a StepFile)> {
+    pub fn nearest(&self, time: DateTime<Utc>) -> Option<(Step, &'a StepFile)> {
         let reference = self.run().reference_time;
-        // Steps up to `hour` are valid at or before `time`; later ones after.
-        let hour = (time >= reference)
-            .then(|| u32::try_from((time - reference).num_hours()).unwrap_or(u32::MAX));
-        let (before, after) = match (self, hour) {
+        let last = Step::at_or_before(reference, time);
+        let (before, after) = match (self, last) {
             (Self::Every(run), None) => (None, run.steps.keys().next().copied()),
-            (Self::Every(run), Some(hour)) => (
-                run.steps.range(..=hour).next_back().map(|(&s, _)| s),
+            (Self::Every(run), Some(last)) => (
+                run.steps.range(..=last).next_back().map(|(&s, _)| s),
                 run.steps
-                    .range((std::ops::Bound::Excluded(hour), std::ops::Bound::Unbounded))
+                    .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
                     .next()
                     .map(|(&s, _)| s),
             ),
-            (Self::Listed(_, steps), hour) => {
-                let split = hour.map_or(0, |hour| steps.partition_point(|&s| s <= hour));
+            (Self::Listed(_, steps), last) => {
+                let split = last.map_or(0, |last| steps.partition_point(|&s| s <= last));
                 (
                     split.checked_sub(1).map(|i| steps[i]),
                     steps.get(split).copied(),
@@ -455,7 +439,7 @@ pub struct Catalog {
     /// Per run, the steps carrying each parameter that some of the run's
     /// steps lack (#1005): hour-window aggregates, `TMAX` at the analysis.
     /// A parameter of the run that is not listed here is at every step.
-    partial_steps: BTreeMap<DateTime<Utc>, HashMap<String, Vec<u32>>>,
+    partial_steps: BTreeMap<DateTime<Utc>, HashMap<String, Vec<Step>>>,
     /// Each advertised parameter's valid times over every retained run,
     /// kept only where they differ from `valid_times` (#1005).
     parameter_times: HashMap<String, Arc<[DateTime<Utc>]>>,
@@ -496,7 +480,7 @@ impl Catalog {
 
     /// Find the best run+step for a requested valid time.
     /// Prefers the most recent run that has a step close to the requested time.
-    pub fn find_for_time(&self, valid_time: DateTime<Utc>) -> Option<(u32, &StepFile)> {
+    pub fn find_for_time(&self, valid_time: DateTime<Utc>) -> Option<(Step, &StepFile)> {
         // Try runs from most recent to oldest
         for run in self.runs.values().rev() {
             if let Some(result) = run.find_step_for_time(valid_time) {
@@ -611,7 +595,7 @@ impl Catalog {
     ) -> CarriedSteps<'a> {
         let keys = self.parameter_keys.get(&run.reference_time);
         let partial = self.partial_steps.get(&run.reference_time);
-        let mut listed: Option<Cow<'a, [u32]>> = None;
+        let mut listed: Option<Cow<'a, [Step]>> = None;
         for &name in parameters {
             if !keys.is_some_and(|keys| keys.contains_key(name)) {
                 return CarriedSteps::Listed(run, Cow::Borrowed(&[]));
@@ -636,11 +620,11 @@ impl Catalog {
 
     /// Per run, the steps carrying each of its parameters, for the
     /// parameters some steps lack: one pass over each step's messages.
-    fn build_partial_steps(&self) -> BTreeMap<DateTime<Utc>, HashMap<String, Vec<u32>>> {
+    fn build_partial_steps(&self) -> BTreeMap<DateTime<Utc>, HashMap<String, Vec<Step>>> {
         self.runs
             .iter()
             .map(|(reference_time, run)| {
-                let mut carried: HashMap<&str, Vec<u32>> = HashMap::new();
+                let mut carried: HashMap<&str, Vec<Step>> = HashMap::new();
                 if let Some(keys) = self.parameter_keys.get(reference_time) {
                     for (&step, file) in &run.steps {
                         for message in &file.messages {
@@ -672,7 +656,7 @@ impl Catalog {
         self.runs
             .iter()
             .map(|(&reference_time, run)| {
-                let valid = |step: &u32| step_time(reference_time, *step);
+                let valid = |step: &Step| step.valid_time(reference_time);
                 let partial = self
                     .partial_steps
                     .get(&reference_time)
@@ -699,13 +683,13 @@ impl Catalog {
                     .runs
                     .values()
                     .flat_map(|run| {
-                        let steps: Vec<u32> = match self.carried_steps(run, &[name]) {
+                        let steps: Vec<Step> = match self.carried_steps(run, &[name]) {
                             CarriedSteps::Every(run) => run.steps.keys().copied().collect(),
                             CarriedSteps::Listed(_, steps) => steps.into_owned(),
                         };
                         steps
                             .into_iter()
-                            .map(move |step| step_time(run.reference_time, step))
+                            .map(move |step| step.valid_time(run.reference_time))
                     })
                     .collect();
                 times.sort_unstable();
@@ -904,6 +888,7 @@ mod tests {
         let run = ForecastRun {
             reference_time,
             steps: [3, 6]
+                .map(Step::hours)
                 .into_iter()
                 .map(|step| {
                     (
@@ -919,32 +904,35 @@ mod tests {
         let at = |minutes| reference_time + chrono::Duration::minutes(minutes);
         assert!(run.find_step_for_time(at(179)).is_none());
         assert!(run.find_step_for_time(at(361)).is_none());
-        assert_eq!(run.find_step_for_time(at(180)).unwrap().0, 3);
-        assert_eq!(run.find_step_for_time(at(270)).unwrap().0, 3); // tie
-        assert_eq!(run.find_step_for_time(at(271)).unwrap().0, 6);
-        assert_eq!(run.find_step_for_time(at(360)).unwrap().0, 6);
+        assert_eq!(run.find_step_for_time(at(180)).unwrap().0, Step::hours(3));
+        assert_eq!(run.find_step_for_time(at(270)).unwrap().0, Step::hours(3)); // tie
+        assert_eq!(run.find_step_for_time(at(271)).unwrap().0, Step::hours(6));
+        assert_eq!(run.find_step_for_time(at(360)).unwrap().0, Step::hours(6));
     }
 
     /// The parsers bound the step, so no index gives one like this; one that
     /// got here some other way must not panic a poll or a request.
     #[test]
     fn a_step_past_the_calendar_does_not_panic() {
-        let reference_time = parse_reference_time("20260405", "0000").unwrap();
+        let reference_time = DateTime::<Utc>::MAX_UTC - chrono::Duration::hours(7);
         let file = StepFile {
             grib_url: "unused".into(),
             messages: vec![],
         };
         let run = ForecastRun {
             reference_time,
-            steps: [(6, file.clone()), (u32::MAX, file)].into_iter().collect(),
+            steps: BTreeMap::from([
+                (Step::hours(6), file.clone()),
+                (Step::minutes(u32::MAX), file),
+            ]),
         };
         let six = reference_time + chrono::Duration::hours(6);
         assert_eq!(run.valid_times(), [six, DateTime::<Utc>::MAX_UTC]);
         assert_eq!(run.steps_within(six, six).count(), 1);
-        assert_eq!(run.find_step_for_time(six).unwrap().0, 6);
+        assert_eq!(run.find_step_for_time(six).unwrap().0, Step::hours(6));
         let carried = CarriedSteps::Every(&run);
         assert!(carried.covers(six));
-        assert_eq!(carried.nearest(six).unwrap().0, 6);
+        assert_eq!(carried.nearest(six).unwrap().0, Step::hours(6));
         let mut catalog = Catalog::default();
         catalog.runs.insert(reference_time, run);
         catalog.refresh_metadata();

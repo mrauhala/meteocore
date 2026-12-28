@@ -29,7 +29,8 @@
 //!
 //! **Not in the snapshot**, each rebuilt by the first scan as on a cold
 //! start: the index files of runs `max_runs` evicted (`evicted_indexes`,
-//! #1567), those of steps outside `time_window` (`passed_over`), whether
+//! #1567), those of steps outside `time_window` (`passed_over`), those that gave no
+//! entries (`refused`), whether
 //! the newest run still publishes (#1562), the settled run prefixes and the
 //! files a back-off left unread (#1530). The evicted
 //! files stay out because a restart is where the catalog is rebuilt from
@@ -49,7 +50,7 @@
 //! `written_at`, and the `source` settings that decide what an index file's
 //! entries are: the store, the index format and suffixes, the `parameters`
 //! filter), then one entry per index file, sorted by path: its listed size
-//! and last-modified time, its run and step, and its messages after the
+//! and last-modified time, its run and step in minutes, and its messages after the
 //! `parameters` filter, each `[param, levtype, level, offset, length,
 //! kind]`; none when the filter dropped them all (#1604), which keeps a
 //! restart from reading the file and gives the catalog no step. An offset is `null` where the message starts where the one
@@ -89,6 +90,7 @@ use crate::catalog::{Catalog, MessageEntry, StepFile, MAX_MESSAGE_LEN};
 use crate::index::{IndexFormat, IndexResult};
 use crate::passed_over::PassedOver;
 use crate::publication::Version;
+use crate::step::Step;
 use crate::wgrib2_index::StepKind;
 use crate::GribEngine;
 
@@ -99,7 +101,7 @@ const FORMAT: &str = "meteocore/grib-catalog";
 /// Bump on any non-additive change to this file's types, and when a parser
 /// change gives an index file other entries: an unchanged file is taken from
 /// the snapshot and never parsed again.
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Refuse to inflate a snapshot past this: a corrupt or foreign file must
 /// not exhaust memory before it is rejected. Three runs of a GFS 0.25°
@@ -187,8 +189,8 @@ impl SourceRepr {
     }
 }
 
-/// [`StepKind`] other than an instant, kept apart so the parser's type is
-/// not the file format.
+/// [`StepKind`] other than an instant, its window in minutes, kept apart so
+/// the parser's type is not the file format.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum KindRepr {
@@ -202,20 +204,35 @@ impl KindRepr {
     fn of(kind: StepKind) -> Option<Self> {
         match kind {
             StepKind::Instant => None,
-            StepKind::Accumulation { start, end } => Some(Self::Accumulation(start, end)),
-            StepKind::Average { start, end } => Some(Self::Average(start, end)),
-            StepKind::MaxOverWindow { start, end } => Some(Self::Max(start, end)),
-            StepKind::MinOverWindow { start, end } => Some(Self::Min(start, end)),
+            StepKind::Accumulation { start, end } => {
+                Some(Self::Accumulation(start.as_minutes(), end.as_minutes()))
+            }
+            StepKind::Average { start, end } => {
+                Some(Self::Average(start.as_minutes(), end.as_minutes()))
+            }
+            StepKind::MaxOverWindow { start, end } => {
+                Some(Self::Max(start.as_minutes(), end.as_minutes()))
+            }
+            StepKind::MinOverWindow { start, end } => {
+                Some(Self::Min(start.as_minutes(), end.as_minutes()))
+            }
         }
     }
 
     fn kind(repr: Option<Self>) -> StepKind {
+        let Some(repr) = repr else {
+            return StepKind::Instant;
+        };
+        let (Self::Accumulation(start, end)
+        | Self::Average(start, end)
+        | Self::Max(start, end)
+        | Self::Min(start, end)) = repr;
+        let (start, end) = (Step::minutes(start), Step::minutes(end));
         match repr {
-            None => StepKind::Instant,
-            Some(Self::Accumulation(start, end)) => StepKind::Accumulation { start, end },
-            Some(Self::Average(start, end)) => StepKind::Average { start, end },
-            Some(Self::Max(start, end)) => StepKind::MaxOverWindow { start, end },
-            Some(Self::Min(start, end)) => StepKind::MinOverWindow { start, end },
+            Self::Accumulation(..) => StepKind::Accumulation { start, end },
+            Self::Average(..) => StepKind::Average { start, end },
+            Self::Max(..) => StepKind::MaxOverWindow { start, end },
+            Self::Min(..) => StepKind::MinOverWindow { start, end },
         }
     }
 }
@@ -258,7 +275,7 @@ impl<'a> IndexOut<'a> {
         path: &'a str,
         (size, modified): Version,
         run: DateTime<Utc>,
-        step: u32,
+        step: Step,
         messages: impl Iterator<Item = &'a MessageEntry>,
     ) -> Self {
         let mut end = None;
@@ -282,7 +299,7 @@ impl<'a> IndexOut<'a> {
             size,
             modified,
             run,
-            step,
+            step: step.as_minutes(),
             messages,
         }
     }
@@ -308,7 +325,7 @@ pub(crate) fn encode(
     written_at: DateTime<Utc>,
 ) -> Result<(Vec<u8>, usize), String> {
     // Each data file the catalog holds, with its run, step and step file.
-    let mut files: HashMap<&str, (DateTime<Utc>, u32, &StepFile)> = HashMap::new();
+    let mut files: HashMap<&str, (DateTime<Utc>, Step, &StepFile)> = HashMap::new();
     for run in catalog.runs.values() {
         for (&step, file) in &run.steps {
             let at = (run.reference_time, step, file);
@@ -491,7 +508,7 @@ pub(crate) fn decode(
         runs.insert(index.run);
         let parsed = IndexResult {
             reference_time: index.run,
-            step: index.step,
+            step: Step::minutes(index.step),
             messages,
         };
         if indexes

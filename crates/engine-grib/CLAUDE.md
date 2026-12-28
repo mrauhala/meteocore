@@ -45,8 +45,18 @@ unlike GeoTIFF's one band per collection.
 - **Index formats** via `index_format`: `"ecmwf-json"` (default, JSON-lines
   as shipped by ECMWF open data) and `"wgrib2"` (colon-separated text as
   shipped by NOAA GFS).
-- An index is one forecast step (`IndexResult::step`). An ECMWF range step
-  (`"0-24"`) is its end; a step that cannot be read refuses the file with a
+- A forecast step is a `step::Step`, whole minutes, never a number of hours:
+  a `30 min fcst` once stood at step 0, on the analysis. Print one with
+  `Display` (`6 h`, `90 min`). Windows (`StepKind`) are `Step`s too, named
+  in hours when whole (`APCP_acc_6h`, `0-60 min` included), else in minutes
+  (`APCP_acc_15min`). wgrib2 seconds and months are refused.
+- An index is one forecast step (`IndexResult::step`). HRRR's sub-hourly
+  files (`wrfsubhf01`) hold four, 15 to 60 minutes, and are refused whole:
+  serving them needs an index of several steps in `IndexResult`,
+  `known_indexes`' data-file lookups, `passed_over` and the snapshot, and
+  HRRR's Lambert grid is not decoded anyway. `subhour_tests.rs` pins the
+  real file (`testdata/hrrr-subhourly`), whole and cut into one per step. An ECMWF range step
+  (`"0-24"`) is its end, a step with `m` (`"90m"`) minutes; a step that cannot be read refuses the file with a
   WARN naming it, never step 0. Where an ECMWF file's lines disagree
   (`index::file_step`), its step is the one more than half of them give,
   and the lines of other steps are left out, counted in one INFO per file.
@@ -66,12 +76,24 @@ unlike GeoTIFF's one band per collection.
 - A parser change that gives an index other entries must bump
   `catalog_state::VERSION`, or restored files keep the old ones. One that
   only accepts files refused before need not: a refused file is in neither
-  `known_indexes` nor `passed_over`, so no snapshot holds it and a restart
-  reads it (`a_restart_reads_an_index_file_the_parser_refused`).
-- Both parsers refuse a step past `catalog::MAX_STEP_HOURS` (100 years):
+  `known_indexes` nor `passed_over` but in `refused`, memory only, so no
+  snapshot holds it and a restart reads it (`a_restart_reads_an_index_file_the_parser_refused`).
+- An index that gives no entries (not UTF-8, refused by the parser, every
+  message over the length cap, or larger than `MAX_INDEX_BYTES` though
+  listed within it) is remembered by path and listed version in `refused`
+  (`refused.rs`), with one WARN per version from the scan. Quiet polls make
+  no GET for it. It may have been cut short mid-upload under a listing that
+  already states the final size, so it is read once more, at the first
+  listing 10 minutes (`RETRY_AFTER`) after its first refusal, then only at
+  another version; a GET that fails does not use up that read. It is
+  forgotten as `passed_over` forgets. Never put it in `passed_over`: it must
+  stay unread for `publication::Reads::read`. A parser refuses with an
+  `Err(reason)` and logs nothing of its own for a file it refuses, or the
+  second read would warn again. Pinned by `refused_tests.rs`.
+- Both parsers refuse a step past `Step::MAX` (100 years):
   wgrib2 skips the record, ECMWF JSON the file, with a WARN. Compute a
-  step's valid time with `catalog::step_time`, never `reference_time +
-  Duration::hours(step)`, which panics past chrono's last date, at every
+  step's valid time with `Step::valid_time`, never `reference_time +
+  Duration::minutes(..)`, which panics past chrono's last date, at every
   poll that reads the index again.
 - Wgrib2 indexes carry only byte offsets. A message ends where the next
   record of the index starts, a record the parser skips (fractional-mb
@@ -90,8 +112,8 @@ unlike GeoTIFF's one band per collection.
   listed version in `evicted_indexes` (not `passed_over`, whose files were
   read and have a run and step), so one WARN per scan that first finds
   some names the first and counts them; one the listing understates is
-  refused by `get_many`'s cap before its body, a failed read like any other,
-  tried again at the next listing.
+  cut off by its GET (`DataStore::get_many_capped`, `Capped::Over`) before
+  its body and joins `refused`.
 - Fetch new indexes through `DataStore::get_many` in chunks of at most eight.
   Bound the chunk as well as concurrency so raw sidecar bodies do not collect
   for the entire scan. Read and merge the newest run's first (its prefix's
@@ -99,8 +121,9 @@ unlike GeoTIFF's one band per collection.
   digits as numbers, so `-6h-` before `-12h-`; ties by bytes), regardless
   of completion order; mark only successfully parsed indexes as known. A
   fixed-prefix source (a local directory, a remote `data_path`) is one
-  prefix, so its indexes go in natural path order only: static data. Failed reads/parses
-  remain eligible when their prefix is next listed. Do not add per-index HEADs.
+  prefix, so its indexes go in natural path order only: static data. Failed reads
+  remain eligible when their prefix is next listed; a refused file waits
+  (`refused`, above). Do not add per-index HEADs.
   The ignored `scan_tests::index_scan_latency_replay` test compares one versus
   eight concurrent reads over 120 indexes with 150 ms simulated GET latency.
   Run with `--ignored --nocapture`; timings are measurements, not CI gates.
@@ -386,7 +409,7 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   `RESTORED_MEMORY` (two days) after the first scan and are written back,
   so a restart during a store outage keeps the snapshot.
 - **What a snapshot holds**: per index file its path, listed size and
-  last-modified time, run, step and messages after the `parameters`
+  last-modified time, run, step in minutes and messages after the `parameters`
   filter, derived from the catalog and `known_indexes` at write time; no
   copy of the entries is kept in memory. A file the filter emptied is an
   entry without messages (#1604), from `passed_over`: a restart takes it
@@ -395,7 +418,7 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   collection or source settings (`SourceRepr`: store, index format and
   suffixes, `parameters`) differ, or it is malformed: the first scan then
   reads every index file. Bump `VERSION` on any non-additive change.
-- **Not in it**: `evicted_indexes` (#1567), the files `time_window`
+- **Not in it**: `evicted_indexes` (#1567), `refused`, the files `time_window`
   dropped (read once more after a restart; an entry without messages would
   keep one unread when its step enters the window), the publication state (#1562),
   the settled prefixes and the deferred reads (#1530). A restart rebuilds
@@ -416,10 +439,10 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - All rectangular scan orders are normalized to eastward columns and
   north-to-south rows using the decoder's grid-index iterator. Basic-angle
   units are honored; unsupported staggered scan flags are rejected.
-- `acc fcst` and `ave fcst` records over windows of whole hours or days are
-  preserved (#80). wgrib2 reduces a window to days when its start and length
+- `acc fcst` and `ave fcst` records over windows of minutes, hours or days
+  are preserved (#80). wgrib2 reduces a window to days when its start and length
   are both whole days (GFS APCP: `0-30 hour` at f030, `0-1 day` at f024);
-  `parse_wgrib2_step` turns days into hours, so `0-16 day acc fcst` is
+  `parse_wgrib2_step` turns every unit into a `Step`, so `0-16 day acc fcst` is
   `APCP_acc_384h`. A parser change that gives an index other entries must
   bump `catalog_state::VERSION`, or restored files keep the old ones.
   They use distinct keys (`APCP_acc_6h`, `DSWRF_avg_6h`), so two window
@@ -443,7 +466,7 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - Parameter discovery and bounded metadata probes include every step of
   every retained run: the analysis step commonly has no aggregates. An aggregate
   absent from a time step is a null in a position series, never a zero.
-  A wgrib2 index with mixed window-end times is rejected rather than assigning
+  A wgrib2 index with several steps or window ends is rejected rather than assigning
   all its records the first record's time.
 - Strongly advise a `parameters` filter with `index_format = "wgrib2"` — a
   single GFS 0.25° file has ~700 messages.

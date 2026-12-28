@@ -388,6 +388,7 @@ cargo run --release -p engine-grib --example bench_grid_cache  # grid memory
   at 150 hPa) with its JSON-lines index.
 - `testdata/ecmwf-open-data`: the real 0 h index of an IFS run, without its
   data file (ECMWF open data, CC-BY-4.0).
+- `testdata/hrrr-subhourly`: a real HRRR 15-minute wgrib2 sidecar only.
 - `testdata/gfs`: real GFS wgrib2 sidecars (f000, f003, f006, f384) only.
 - `testdata/grib-arpege-wind`: a Météo-France ARPEGE subset with 10 m u/v
   and native speed and direction, to check derived wind.

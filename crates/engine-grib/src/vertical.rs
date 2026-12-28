@@ -137,7 +137,10 @@ mod tests {
         owner.populate_metadata(
             &key("FIELD", "pl", 500),
             &grid,
-            wgrib2_index::StepKind::Average { start: 0, end: 6 },
+            wgrib2_index::StepKind::Average {
+                start: Step::ZERO,
+                end: Step::hours(6),
+            },
         );
         // Distinct WMO units under the same provider name must not leak
         // between the pressure and model indexes.
@@ -509,7 +512,7 @@ mod tests {
         // A no-change scan must not append already-known messages again.
         engine.scan_once().unwrap();
         assert_eq!(
-            engine.catalog().latest_run().unwrap().steps[&0]
+            engine.catalog().latest_run().unwrap().steps[&Step::ZERO]
                 .messages
                 .len(),
             5

@@ -51,6 +51,41 @@ pub(crate) async fn collect_whole(
     result: GetResult,
     max_bytes: Option<u64>,
 ) -> Result<Bytes, DataServerError> {
+    collect_capped(path, result, max_bytes)
+        .await?
+        .into_bytes(path)
+}
+
+/// What a whole-object read under a size cap found.
+#[derive(Debug)]
+pub enum Capped {
+    Read(Bytes),
+    /// The GET advertised `size` bytes, over the `cap`: none of its body was
+    /// read.
+    Over {
+        size: u64,
+        cap: u64,
+    },
+}
+
+impl Capped {
+    /// The body, or the `Storage` error of an object over the cap.
+    pub(crate) fn into_bytes(self, path: &ObjectPath) -> Result<Bytes, DataServerError> {
+        match self {
+            Self::Read(bytes) => Ok(bytes),
+            Self::Over { size, cap } => Err(DataServerError::Storage(format!(
+                "object `{path}` is {size} bytes — exceeds the {cap}-byte limit"
+            ))),
+        }
+    }
+}
+
+/// [`collect_whole`], an object over the cap told apart from a failed read.
+pub(crate) async fn collect_capped(
+    path: &ObjectPath,
+    result: GetResult,
+    max_bytes: Option<u64>,
+) -> Result<Capped, DataServerError> {
     let range = result.range.clone();
     let Some(size) = range.end.checked_sub(range.start) else {
         return Err(DataServerError::Storage(format!(
@@ -58,12 +93,11 @@ pub(crate) async fn collect_whole(
         )));
     };
     if let Some(cap) = max_bytes.filter(|&cap| size > cap) {
-        return Err(DataServerError::Storage(format!(
-            "object `{path}` is {size} bytes — exceeds the {cap}-byte limit"
-        )));
+        return Ok(Capped::Over { size, cap });
     }
     collect(result, size)
         .await
+        .map(Capped::Read)
         .map_err(|e| e.of_object(path, size))
 }
 

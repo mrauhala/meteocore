@@ -4,6 +4,7 @@
 //! `s3://noaa-gfs-bdp-pds/gfs.YYYYMMDD/00/atmos/gfs.t00z.pgrb2.0p25.f006.idx`
 //! and committed under `testdata/gfs/`.
 
+use engine_grib::step::Step;
 use engine_grib::wgrib2_index::{parse_wgrib2, StepKind};
 
 fn load_fixture() -> Option<String> {
@@ -70,7 +71,8 @@ fn parses_real_gfs_fixture() {
     );
 
     assert!(parsed.messages.iter().any(|m| m.short_name == "APCP"
-        && matches!(m.step_kind, StepKind::Accumulation { start: 0, end: 6 })));
+        && matches!(m.step_kind, StepKind::Accumulation { start, end }
+            if (start, end) == (Step::ZERO, Step::hours(6)))));
     assert!(parsed
         .messages
         .iter()
