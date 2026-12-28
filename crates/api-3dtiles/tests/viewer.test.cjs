@@ -412,7 +412,7 @@ test('a collection list the server refuses is an error, never an empty server', 
   h.cesiumScript().listeners.get('error')();
   assert.equal(h.elements.get('fallback').hidden, false);
   assert.equal(h.elements.get('fallbackList').children.length, 0);
-  assert.match(h.elements.get('fallbackText').textContent, /cesium\.com/);
+  assert.ok(h.elements.get('fallbackText').textContent.includes('cesium.com'));
   assert.doesNotMatch(h.elements.get('fallbackText').textContent, /still served/);
   assert.match(h.elements.get('fallbackText').textContent, /list of volumes could not be read/);
 });
