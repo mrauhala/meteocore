@@ -296,7 +296,7 @@ and never under an instance.
   (`response::RESOLUTION_MEMBER`, `{native, served}` `[dx, dy]` degrees),
   absent at native resolution. A `datetime` list shares the budget among
   its instants (`AreaShare::answers`, entered in each instant's job of
-  `query_instants`: the scope is a thread-local, and an instant runs on
+  `answer_instants`: the scope is a thread-local, and an instant runs on
   another thread than the list), and the derived
   wrapper reserves its added ranges (`AreaShare::extra_parameters`):
   without either, a grid filling the budget alone turns into the list's or
@@ -372,7 +372,17 @@ and never under an instance.
   steps it does not hold. A coverage without a `t` axis to merge along is
   dropped only when it is identical to another instant's, range values
   included; one whose values differ stays, in a `CoverageCollection`.
-- A list's instants run side by side (#1522): `query_instants` hands them
+- `area` and `radius` call `datetime_list::run_stations`: on a station
+  collection the merge never joins coverages at a place several stations
+  share. A `QueryResult` carries no station id, and an instant leaves out a
+  station without data, so nothing tells whose coverage it is. Shared means
+  several `get_locations()` entries there (`LocationSnapshot::is_shared`) or
+  several coverages there in one instant's response; both are needed, for
+  stations that never report at the same instant and for stations the
+  inventory does not list. Never key this on position within a response.
+  `position` and a location id answer one station per point or id, so they
+  keep `run`.
+- A list's instants run side by side (#1522): `answer_instants` hands them
   to `ds_executor::field_jobs::run_field_jobs`, at most
   `INSTANT_CONCURRENCY` (4) at once, each past the first only in a query
   slot free at the start and never the last free one
