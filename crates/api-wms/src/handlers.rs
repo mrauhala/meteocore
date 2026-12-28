@@ -30,8 +30,9 @@ const SLOW_RENDER_LOG_MS: u64 = 400;
 /// render, a meta render that *fell back* to direct, and a genuine non-meta
 /// render) rather than conflating the last three under one "direct" label.
 enum RenderPath {
-    /// Web Mercator meta-tiling, with per-phase stats. Its `encode` is 0: the
-    /// layer's pixels are encoded with the others' ([`MapRender::encode`]).
+    /// Web Mercator meta-tiling, with per-phase stats. Its `encode` is 0 and
+    /// its `assemble` only the mapping of its axes: its pixels are copied out
+    /// and encoded with the others' ([`MapRender`]).
     Meta(ds_render::MetaTileStats),
     /// Meta-tiling path, every covered pixel nodata — carries the tile-loop
     /// timing (assemble/encode skipped).
@@ -87,8 +88,9 @@ struct MapRender {
     /// One path per layer drawn. Empty for a view wholly outside its CRS,
     /// which no layer is asked for.
     layers: Vec<RenderPath>,
-    /// Drawing layers over the ones below them (several layers only).
-    compose: Duration,
+    /// Copying meta-tiled layers' pixels into the image, and drawing layers
+    /// over the ones below them.
+    assemble: Duration,
     /// Encoding the image; `None` for an all-nodata view, which is not.
     encode: Option<Duration>,
 }
@@ -109,8 +111,8 @@ impl MapRender {
         }
     }
 
-    /// The render's phases (#147): its layers' phases summed, drawing them
-    /// over each other as `assemble`, and the one encode as `encode`. A
+    /// The render's phases (#147): its layers' phases summed, making one
+    /// image of them as `assemble`, and the one encode as `encode`. A
     /// single layer's are what its path measured, its encode included.
     fn phases(&self) -> RenderPhases {
         let mut phases = RenderPhases::default();
@@ -119,8 +121,8 @@ impl MapRender {
                 phases.add(phase, elapsed);
             }
         }
-        if !self.compose.is_zero() {
-            phases.add(RenderPhase::Assemble, self.compose);
+        if !self.assemble.is_zero() {
+            phases.add(RenderPhase::Assemble, self.assemble);
         }
         if let Some(encode) = self.encode {
             phases.add(RenderPhase::Encode, encode);
@@ -219,9 +221,26 @@ fn request_base_url(state: &WmsState, headers: &HeaderMap) -> String {
 /// view, and how its layers rendered.
 type Rendered = Result<(Option<Vec<u8>>, MapRender), DataServerError>;
 
-/// One layer's render: its RGBA pixels, background-free, `None` when every
-/// pixel is nodata, and the path it took.
-type LayerPixels = Result<(Option<Vec<u8>>, RenderPath), DataServerError>;
+/// One layer's render: its image, background-free, `None` when every pixel
+/// is nodata, and the path it took.
+type LayerPixels = Result<(Option<LayerImage>, RenderPath), DataServerError>;
+
+/// One layer's background-free image.
+enum LayerImage {
+    /// RGBA pixels, of a direct render or of layers drawn together.
+    Rgba(Vec<u8>),
+    /// A meta-tiled view, whose pixels are still in its tiles.
+    Tiled(ds_render::MetaTileView),
+}
+
+impl LayerImage {
+    fn into_rgba(self) -> Vec<u8> {
+        match self {
+            LayerImage::Rgba(rgba) => rgba,
+            LayerImage::Tiled(view) => view.into_rgba(),
+        }
+    }
+}
 
 /// What a GetMap render job hands back: the image to serve, already encoded
 /// on the render worker that held the CPU slot (#1093), never on the async
@@ -1532,32 +1551,45 @@ fn render_layers(
     {
         return Ok((None, render));
     }
-    let mut image: Option<Vec<u8>> = None;
+    let mut image: Option<LayerImage> = None;
     for layer in layers {
         let (pixels, path) = render_layer(frame, layer, tile_cache)?;
         render.layers.push(path);
         let Some(pixels) = pixels else {
             continue;
         };
-        match image.as_mut() {
-            None => image = Some(pixels),
+        image = Some(match image {
+            None => pixels,
             Some(below) => {
                 let compose_start = Instant::now();
-                ds_render::draw_over(below, &pixels)?;
-                render.compose += compose_start.elapsed();
+                let mut below = below.into_rgba();
+                ds_render::draw_over(&mut below, &pixels.into_rgba())?;
+                render.assemble += compose_start.elapsed();
+                LayerImage::Rgba(below)
             }
-        }
+        });
     }
-    let Some(mut rgba) = image else {
-        return Ok((None, render));
+    let bytes = match image {
+        None => return Ok((None, render)),
+        Some(LayerImage::Rgba(mut rgba)) => {
+            let encode_start = Instant::now();
+            let (width, height) = (frame.width, frame.height);
+            let bytes = ds_render::encode_rgba(&mut rgba, width, height, format, background)?;
+            render.encode = Some(encode_start.elapsed());
+            bytes
+        }
+        // A single meta-tiled layer, assembled as it is encoded.
+        Some(LayerImage::Tiled(view)) => {
+            let encoded = view.encode(format, background)?;
+            render.assemble += encoded.assemble;
+            render.encode = Some(encoded.encode);
+            encoded.bytes
+        }
     };
-    let encode_start = Instant::now();
-    let bytes = ds_render::encode_rgba(&mut rgba, frame.width, frame.height, format, background)?;
-    render.encode = Some(encode_start.elapsed());
     Ok((Some(bytes), render))
 }
 
-/// One layer's background-free RGBA pixels: meta-tiled for a supported
+/// One layer's background-free image: meta-tiled for a supported
 /// projected CRS, else (or when meta-tiling declines) one direct engine
 /// read for the whole view.
 fn render_layer(
@@ -1684,7 +1716,8 @@ fn render_layer(
     // the kill switch: it bypasses meta-tiling so an operator can revert to
     // the direct path via config reload, no redeploy.
     if *output_crs == OutputCrs::Wgs84 || tile_cache.capacity() == 0 {
-        return direct().map(|(rgba, phases)| (rgba, RenderPath::Direct(phases)));
+        return direct()
+            .map(|(rgba, phases)| (rgba.map(LayerImage::Rgba), RenderPath::Direct(phases)));
     }
     // Projected output retains its exact metre rectangle; the helper
     // supplies each tile's own OutputCrs and WGS84 source-read envelope to
@@ -1757,13 +1790,12 @@ fn render_layer(
         )?,
     };
     match outcome {
-        ds_render::MetaTilePixels::Image { rgba, stats } => {
-            Ok((Some(rgba), RenderPath::Meta(stats)))
+        ds_render::MetaTilePixels::Image { view, stats } => {
+            Ok((Some(LayerImage::Tiled(view)), RenderPath::Meta(stats)))
         }
         ds_render::MetaTilePixels::Empty { stats } => Ok((None, RenderPath::MetaEmpty(stats))),
-        ds_render::MetaTilePixels::Fallback => {
-            direct().map(|(rgba, phases)| (rgba, RenderPath::Fallback(phases)))
-        }
+        ds_render::MetaTilePixels::Fallback => direct()
+            .map(|(rgba, phases)| (rgba.map(LayerImage::Rgba), RenderPath::Fallback(phases))),
     }
 }
 
@@ -1790,7 +1822,7 @@ fn log_slow_render(
             tiles = s.tiles,
             misses = s.misses,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
-            assemble_ms = s.assemble.as_millis() as u64,
+            assemble_ms = (s.assemble + render.assemble).as_millis() as u64,
             encode_ms,
             width,
             height,
@@ -1850,7 +1882,7 @@ fn log_slow_render(
                 render_ms,
                 tiles,
                 misses,
-                compose_ms = render.compose.as_millis() as u64,
+                compose_ms = render.assemble.as_millis() as u64,
                 encode_ms,
                 width,
                 height,

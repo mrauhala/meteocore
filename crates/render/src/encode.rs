@@ -12,7 +12,7 @@ const PALETTE_TABLE_SLOTS: usize = 512;
 // power-of-two slot count (a non-power-of-two would silently cluster every
 // key into a few slots: correct output, catastrophic probing).
 const _: () = assert!(PALETTE_TABLE_SLOTS.is_power_of_two());
-// The probe loop in `encode_png_indexed` terminates only because the table
+// The probe loop in `IndexedImage::push` terminates only because the table
 // always has a free slot to land on; growing the palette cap without growing
 // the table would otherwise turn the 257th-distinct-colour probe into an
 // infinite loop.
@@ -94,7 +94,11 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DataS
 ///
 /// Internal helper for the >256-colour fallback path of [`encode_png`].
 /// `rgba` length is assumed pre-validated by the caller.
-fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DataServerError> {
+pub(crate) fn encode_png_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, DataServerError> {
     // Rough estimate to limit regrowth; `exact_len` trims it on return.
     let mut buf = Vec::with_capacity(rgba.len() / 2);
     {
@@ -124,133 +128,177 @@ fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Data
 ///
 /// Returns `Ok(Some(bytes))` when the buffer fits in ≤256 distinct RGBA
 /// colours, `Ok(None)` when it doesn't (caller's signal to fall back to
-/// the 32-bit RGBA path), or `Err(_)` on a true encoder failure.
-///
-/// The scan is single-pass and deterministic: the palette is ordered by
-/// first pixel-occurrence, so two encodes of the same buffer produce
-/// byte-identical output. `rgba` length is assumed pre-validated by the
-/// caller.
+/// the 32-bit RGBA path), or `Err(_)` on a true encoder failure. `rgba`
+/// length is assumed pre-validated by the caller.
 fn encode_png_indexed(
     rgba: &[u8],
     width: u32,
     height: u32,
 ) -> Result<Option<Vec<u8>>, DataServerError> {
-    let mut palette: Vec<[u8; 4]> = Vec::with_capacity(PNG8_MAX_COLORS);
-    let mut indices: Vec<u8> = Vec::with_capacity((width as usize) * (height as usize));
+    let mut image = IndexedImage::new(width, height);
+    if !image.push(rgba) {
+        return Ok(None);
+    }
+    image.encode().map(Some)
+}
 
+/// An image of at most 256 colours, scanned to palette indices from RGBA
+/// pixels pushed in raster order, whole or a line at a time, then encoded as
+/// PNG8.
+///
+/// The scan is single-pass and deterministic: the palette is ordered by
+/// first pixel-occurrence, so two scans of the same pixels, however they are
+/// split, encode to the same bytes.
+pub(crate) struct IndexedImage {
+    width: u32,
+    height: u32,
+    palette: Vec<[u8; 4]>,
+    indices: Vec<u8>,
     // Open-addressing probe table replacing the former per-pixel SipHash
     // HashMap lookup (#376): `table_idx[slot]` holds palette-index + 1
     // (0 = empty slot), `table_key[slot]` the packed RGBA it maps. Colormapped
     // rasters are extremely run-heavy, so a previous-pixel memo short-circuits
     // most probes entirely, and a run that has lasted a few pixels is
     // followed a block at a time.
-    let mut table_idx = [0u16; PALETTE_TABLE_SLOTS];
-    let mut table_key = [0u32; PALETTE_TABLE_SLOTS];
+    table_idx: [u16; PALETTE_TABLE_SLOTS],
+    table_key: [u32; PALETTE_TABLE_SLOTS],
+}
 
-    // The colour of the pixel before, its palette index, and how many pixels
-    // in a row have had it.
-    let mut last: Option<(u32, u8)> = None;
-    let mut repeats = 0u32;
+impl IndexedImage {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            palette: Vec::with_capacity(PNG8_MAX_COLORS),
+            indices: Vec::with_capacity((width as usize) * (height as usize)),
+            table_idx: [0; PALETTE_TABLE_SLOTS],
+            table_key: [0; PALETTE_TABLE_SLOTS],
+        }
+    }
 
-    let pixels = rgba.as_chunks::<4>().0;
-    let mut at = 0;
-    while let Some(&pixel) = pixels.get(at) {
-        at += 1;
-        let key = u32::from_le_bytes(pixel);
-        if let Some((last_key, last_idx)) = last {
-            if last_key == key {
-                indices.push(last_idx);
-                repeats += 1;
-                // Tried once per run, so speckle does not pay for it.
-                if repeats == RUN_REPEATS {
-                    for block in pixels[at..].as_chunks::<RUN_BLOCK>().0 {
-                        // No early exit: the block folds into one vector
-                        // compare.
-                        let same = |all, p: &[u8; 4]| all & (u32::from_le_bytes(*p) == key);
-                        if !block.iter().fold(true, same) {
-                            break;
+    /// Scan the next pixels. `false` when they bring a 257th colour: the
+    /// image is no PNG8, and this value no use.
+    #[must_use]
+    pub(crate) fn push(&mut self, rgba: &[u8]) -> bool {
+        // A local, so the hot loop keeps its length in a register.
+        let mut indices = std::mem::take(&mut self.indices);
+        // The colour of the pixel before, its palette index, and how many
+        // pixels in a row have had it.
+        let mut last: Option<(u32, u8)> = None;
+        let mut repeats = 0u32;
+
+        let pixels = rgba.as_chunks::<4>().0;
+        let mut at = 0;
+        while let Some(&pixel) = pixels.get(at) {
+            at += 1;
+            let key = u32::from_le_bytes(pixel);
+            if let Some((last_key, last_idx)) = last {
+                if last_key == key {
+                    indices.push(last_idx);
+                    repeats += 1;
+                    // Tried once per run, so speckle does not pay for it.
+                    if repeats == RUN_REPEATS {
+                        for block in pixels[at..].as_chunks::<RUN_BLOCK>().0 {
+                            // No early exit: the block folds into one vector
+                            // compare.
+                            let same = |all, p: &[u8; 4]| all & (u32::from_le_bytes(*p) == key);
+                            if !block.iter().fold(true, same) {
+                                break;
+                            }
+                            indices.extend_from_slice(&[last_idx; RUN_BLOCK]);
+                            at += RUN_BLOCK;
                         }
-                        indices.extend_from_slice(&[last_idx; RUN_BLOCK]);
-                        at += RUN_BLOCK;
                     }
+                    continue;
                 }
-                continue;
             }
-        }
-        repeats = 0;
-        let mut slot = palette_slot(key);
-        let idx = loop {
-            let stored = table_idx[slot];
-            if stored == 0 {
-                // Empty slot — `key` is a new colour.
-                if palette.len() >= PNG8_MAX_COLORS {
-                    // Palette would overflow — signal the caller to fall
-                    // through to the RGBA path. No partial state escapes this
-                    // function.
-                    return Ok(None);
+            repeats = 0;
+            let mut slot = palette_slot(key);
+            let idx = loop {
+                let stored = self.table_idx[slot];
+                if stored == 0 {
+                    // Empty slot — `key` is a new colour.
+                    if self.palette.len() >= PNG8_MAX_COLORS {
+                        // Palette would overflow — signal the caller to fall
+                        // through to the RGBA path. No partial state escapes this
+                        // scan.
+                        return false;
+                    }
+                    let idx = self.palette.len() as u8;
+                    self.table_idx[slot] = idx as u16 + 1;
+                    self.table_key[slot] = key;
+                    self.palette.push(key.to_le_bytes());
+                    break idx;
                 }
-                let idx = palette.len() as u8;
-                table_idx[slot] = idx as u16 + 1;
-                table_key[slot] = key;
-                palette.push(key.to_le_bytes());
-                break idx;
-            }
-            if table_key[slot] == key {
-                break (stored - 1) as u8;
-            }
-            slot = (slot + 1) % PALETTE_TABLE_SLOTS;
-        };
-        indices.push(idx);
-        last = Some((key, idx));
-    }
-
-    // Flatten the palette into the PLTE chunk (RGB triples) and, when any
-    // entry has α < 255, the tRNS chunk (per-entry alpha bytes). PNG specifies
-    // tRNS as a prefix: entries beyond its length default to opaque, so we
-    // emit it only up to the last non-opaque entry to keep it short.
-    let mut plte = Vec::with_capacity(palette.len() * 3);
-    for &[r, g, b, _] in &palette {
-        plte.extend_from_slice(&[r, g, b]);
-    }
-    let last_non_opaque = palette
-        .iter()
-        .rposition(|&[_, _, _, a]| a != 255)
-        .map(|i| i + 1);
-    let trns: Option<Vec<u8>> = last_non_opaque.map(|len| {
-        let mut v = Vec::with_capacity(len);
-        for &[_, _, _, a] in &palette[..len] {
-            v.push(a);
+                if self.table_key[slot] == key {
+                    break (stored - 1) as u8;
+                }
+                slot = (slot + 1) % PALETTE_TABLE_SLOTS;
+            };
+            indices.push(idx);
+            last = Some((key, idx));
         }
-        v
-    });
-
-    // Indexed PNG compresses dramatically better than RGBA at the same zlib
-    // level — keep `Fast` so encoding stays well under the render budget
-    // while still shrinking the body 3–4× vs the RGBA path.
-    let mut buf = Vec::with_capacity((width as usize) * (height as usize) / 2);
-    {
-        let mut encoder = png::Encoder::new(&mut buf, width, height);
-        encoder.set_color(png::ColorType::Indexed);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::Sub); // see encode_png
-        encoder.set_palette(plte);
-        // Move `trns` into the encoder rather than cloning — it's a local that
-        // drops right after this block, and this fires on every indexed encode
-        // with a transparent class (≈ every radar tile).
-        if let Some(t) = trns {
-            encoder.set_trns(t);
-        }
-
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| DataServerError::Render(format!("PNG8 header error: {e}")))?;
-        writer
-            .write_image_data(&indices)
-            .map_err(|e| DataServerError::Render(format!("PNG8 write error: {e}")))?;
+        self.indices = indices;
+        true
     }
 
-    Ok(Some(exact_len(buf)))
+    /// The PNG8 bytes of the image, once all its pixels are pushed.
+    pub(crate) fn encode(self) -> Result<Vec<u8>, DataServerError> {
+        let Self {
+            width,
+            height,
+            palette,
+            indices,
+            ..
+        } = self;
+        // Flatten the palette into the PLTE chunk (RGB triples) and, when any
+        // entry has α < 255, the tRNS chunk (per-entry alpha bytes). PNG specifies
+        // tRNS as a prefix: entries beyond its length default to opaque, so we
+        // emit it only up to the last non-opaque entry to keep it short.
+        let mut plte = Vec::with_capacity(palette.len() * 3);
+        for &[r, g, b, _] in &palette {
+            plte.extend_from_slice(&[r, g, b]);
+        }
+        let last_non_opaque = palette
+            .iter()
+            .rposition(|&[_, _, _, a]| a != 255)
+            .map(|i| i + 1);
+        let trns: Option<Vec<u8>> = last_non_opaque.map(|len| {
+            let mut v = Vec::with_capacity(len);
+            for &[_, _, _, a] in &palette[..len] {
+                v.push(a);
+            }
+            v
+        });
+
+        // Indexed PNG compresses dramatically better than RGBA at the same zlib
+        // level — keep `Fast` so encoding stays well under the render budget
+        // while still shrinking the body 3–4× vs the RGBA path.
+        let mut buf = Vec::with_capacity((width as usize) * (height as usize) / 2);
+        {
+            let mut encoder = png::Encoder::new(&mut buf, width, height);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::Filter::Sub); // see encode_png
+            encoder.set_palette(plte);
+            // Move `trns` into the encoder rather than cloning — it's a local that
+            // drops right after this block, and this fires on every indexed encode
+            // with a transparent class (≈ every radar tile).
+            if let Some(t) = trns {
+                encoder.set_trns(t);
+            }
+
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| DataServerError::Render(format!("PNG8 header error: {e}")))?;
+            writer
+                .write_image_data(&indices)
+                .map_err(|e| DataServerError::Render(format!("PNG8 write error: {e}")))?;
+        }
+
+        Ok(exact_len(buf))
+    }
 }
 
 /// Straight-alpha "over" of one RGBA pixel onto an opaque background colour.
