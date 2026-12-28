@@ -802,7 +802,9 @@ fn parse_bgcolor(raw: Option<&str>) -> Result<[u8; 3], WmsError> {
         })
 }
 
-/// Parse an ISO 8601 timestamp for the TIME parameter.
+/// Parse a `TIME` value: RFC 3339, the same without a zone (a MeteoCore
+/// leniency, read as UTC), or a reduced-precision form
+/// ([`reduced_time_start`]).
 fn parse_time(s: &str) -> Result<DateTime<Utc>, WmsError> {
     // Try RFC 3339 first
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
@@ -818,9 +820,46 @@ fn parse_time(s: &str) -> Result<DateTime<Utc>, WmsError> {
     if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M") {
         return Ok(dt.and_utc());
     }
-    Err(WmsError::InvalidDimensionValue(format!(
-        "Cannot parse TIME '{s}' as ISO 8601"
-    )))
+    reduced_time_start(s).ok_or_else(|| {
+        WmsError::InvalidDimensionValue(format!("Cannot parse TIME '{s}' as ISO 8601"))
+    })
+}
+
+/// The instant a time with its least significant digits omitted names (WMS
+/// 1.3.0 D.2.1: `ccyy`, `ccyy-mm`, `ccyy-mm-dd`, `ccyy-mm-ddThhZ`,
+/// `ccyy-mm-ddThh:mmZ`), or `None` for any other text.
+///
+/// The omitted digits take their least value, so it is the start of the
+/// period the value names. Annex D encodes moments, not intervals (a period
+/// is `start/end`, D.4), and the frame then follows from that moment as from
+/// any other `TIME`. The caches never see the written form: they key on the
+/// step the engine resolves it to (#507).
+///
+/// A zone suffix is mandatory once the hours appear (D.2.1): `Z`, `±hh:mm`
+/// or `±hh` (ISO 8601:2004, 5.3.4.1).
+fn reduced_time_start(s: &str) -> Option<DateTime<Utc>> {
+    let completed = match s.split_once('T') {
+        None => match s.len() {
+            4 => format!("{s}-01-01T00:00:00Z"),
+            7 => format!("{s}-01T00:00:00Z"),
+            10 => format!("{s}T00:00:00Z"),
+            _ => return None,
+        },
+        Some((date, time)) => {
+            let (clock, zone) = time.split_at(time.find(['Z', '+', '-'])?);
+            let seconds = match clock.len() {
+                2 => ":00:00",
+                5 => ":00",
+                _ => "",
+            };
+            let zone_minutes = if zone.len() == 3 { ":00" } else { "" };
+            format!("{date}T{clock}{seconds}{zone}{zone_minutes}")
+        }
+    };
+    // The strict parse checks every digit, separator and range.
+    DateTime::parse_from_rfc3339(&completed)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Parse a `DIM_REFERENCE_TIME` value (the forecast model run / reference time).
@@ -969,6 +1008,67 @@ mod tests {
         assert!(parse_time("2024-01-01T00:00:00+00:00").is_ok());
         assert!(parse_time("2024-01-01T00:00").is_ok());
         assert!(parse_time("not-a-time").is_err());
+    }
+
+    /// WMS 1.3.0 Annex D.2.1 (#1483): a value with its least significant
+    /// digits omitted is the start of the period it names, and the hours
+    /// field needs a zone suffix.
+    #[test]
+    fn a_reduced_precision_time_is_the_start_of_its_period() {
+        for (value, start) in [
+            ("2026", "2026-01-01T00:00:00Z"),
+            ("2026-03", "2026-03-01T00:00:00Z"),
+            ("2026-03-24", "2026-03-24T00:00:00Z"),
+            ("2026-03-24T23Z", "2026-03-24T23:00:00Z"),
+            ("2026-03-24T23:15Z", "2026-03-24T23:15:00Z"),
+            ("2026-03-24T23+02:00", "2026-03-24T21:00:00Z"),
+            ("2026-03-24T23:15-05:30", "2026-03-25T04:45:00Z"),
+            // ISO 8601's hour-only zone suffix, with or without seconds.
+            ("2026-03-24T23+02", "2026-03-24T21:00:00Z"),
+            ("2026-03-24T23:15:30+02", "2026-03-24T21:15:30Z"),
+        ] {
+            let start: DateTime<Utc> = start.parse().unwrap();
+            assert_eq!(parse_time(value).unwrap(), start, "TIME={value}");
+            assert_eq!(
+                parse_reference_time(value).unwrap(),
+                start,
+                "DIM_REFERENCE_TIME={value}"
+            );
+        }
+        for value in [
+            "",
+            "26",
+            "202",
+            "20260324",
+            "2026-3",
+            "2026-13",
+            "2026-02-30",
+            "+026",
+            " 026",
+            "2026-03 ",
+            "2026-03-24T",
+            "2026-03-24TZ",
+            "2026-03-24T23", // no zone
+            "2026-03-24T24Z",
+            "2026-03-24T2Z",
+            "2026-03-24T23:Z",
+            "2026-03-24T23:60Z",
+            "2026-03-24T23+2",
+            "2026-03-24T23+0200",
+            "2026-03-24T23 02:00", // an unencoded '+' in a query string
+            "2026-03T23Z",
+            "2026-03-24Z",
+            "2026-03-24,2026-03-25",
+            "2026-03/2026-04",
+            "\u{e4}\u{e4}",
+            "2026-03-24T\u{e4}Z",
+            "2026-03-24T23+\u{e4}",
+        ] {
+            assert!(
+                matches!(parse_time(value), Err(WmsError::InvalidDimensionValue(_))),
+                "TIME={value}"
+            );
+        }
     }
 
     #[test]

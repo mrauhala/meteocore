@@ -20,6 +20,9 @@
 //!   no geometry source wired) drops out of both numerator and denominator.
 //!   The same weight table therefore works before and after such a source is
 //!   added — no flag day.
+//! - **Thin evidence weighs less.** A value estimated from a few samples
+//!   carries [`Term::with_evidence`], which scales its weight in both
+//!   numerator and denominator, down to absent.
 //! - **Weights may be negative.** A data-quality term is a *discount*: a
 //!   storm cell at 200 km range has its lowest surveyed beam near 3 km, so
 //!   its derived volume attributes are systematically biased and it should
@@ -85,6 +88,9 @@ pub struct Term {
     pub name: &'static str,
     pub value: f64,
     pub kind: TermKind,
+    /// How well supported `value` is, `0.0..=1.0`: the fraction of the
+    /// term's weight that counts. 1.0 unless [`Term::with_evidence`] set it.
+    pub evidence: f64,
 }
 
 impl Term {
@@ -94,6 +100,7 @@ impl Term {
             name,
             value,
             kind: TermKind::Graded,
+            evidence: 1.0,
         }
     }
 
@@ -103,7 +110,24 @@ impl Term {
             name,
             value,
             kind: TermKind::Bonus,
+            evidence: 1.0,
         }
+    }
+
+    /// Scale the term's WEIGHT by how much evidence is behind its value, for
+    /// a value estimated from a sample that can be small (#634).
+    ///
+    /// Scaling the value instead would say something else: a graded term at
+    /// half its value is a lower measurement and pulls the mean down, one at
+    /// half its weight is the same measurement counting half as much. At 0.0
+    /// the term is absent, as if it had not been emitted. Clamped, NaN → 0.0.
+    pub fn with_evidence(mut self, evidence: f64) -> Self {
+        self.evidence = if evidence.is_nan() {
+            0.0
+        } else {
+            evidence.clamp(0.0, 1.0)
+        };
+        self
     }
 
     /// A boolean signal as a bonus term: fires or does not.
@@ -233,7 +257,8 @@ impl WeightedScorer {
     /// Terms whose name is absent from the weight table are IGNORED — the
     /// weight table is authoritative about what counts. Terms present with a
     /// zero weight are likewise dropped from the denominator, so zeroing a
-    /// weight fully disables that term rather than diluting the others.
+    /// weight fully disables that term rather than diluting the others. A
+    /// term's weight is scaled by its [`Term::evidence`] first.
     pub fn score_one<T: SignificanceTerms + ?Sized>(&self, item: &T) -> SignificanceScore {
         let terms = item.terms();
         let mut contributions = Vec::with_capacity(terms.len());
@@ -247,6 +272,7 @@ impl WeightedScorer {
             let Some(weight) = self.weights.get(term.name).copied() else {
                 continue;
             };
+            let weight = weight * term.evidence;
             if weight == 0.0 {
                 continue;
             }
@@ -578,6 +604,31 @@ mod tests {
             score.score
         );
         assert_eq!(score.contributions.len(), 1);
+    }
+
+    #[test]
+    fn evidence_scales_the_weight_not_the_value() {
+        let score = |evidence: f64| {
+            scorer().score_one(&Item(vec![
+                Term::new("severity", 0.4),
+                Term::new("impact", 1.0).with_evidence(evidence),
+            ]))
+        };
+        // (1.0 x 0.4 + 1.5 x 0.5 x 1.0) / (1.0 + 1.5 x 0.5)
+        assert!((score(0.5).score - 1.15 / 1.75).abs() < 1e-12);
+        let full = scorer().score_one(&Item(vec![
+            Term::new("severity", 0.4),
+            Term::new("impact", 1.0),
+        ]));
+        assert_eq!(score(1.0), full);
+        // No evidence, or garbage, is an absent term: no weight, no
+        // contribution, the rest renormalized.
+        for none in [0.0, -1.0, f64::NAN] {
+            let s = score(none);
+            assert!((s.score - 0.4).abs() < 1e-12);
+            assert_eq!(s.contributions.len(), 1);
+        }
+        assert_eq!(score(7.0), full, "clamped to full weight");
     }
 
     #[test]
