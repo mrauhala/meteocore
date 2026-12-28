@@ -1,7 +1,7 @@
 //! Per-URL deadpool-postgres pool registry.
 //!
-//! Collections sharing a normalized DSN `(host, port, db, user, sslmode)`
-//! share one `Arc<Pool>`. Pool lifecycle is independent of engine lifecycle
+//! Collections sharing a normalized DSN `(host, port, db, user, sslmode,
+//! sslrootcert)` share one `Arc<DbPool>`. Pool lifecycle is independent of engine lifecycle
 //! so `/admin/collections/reload` can reuse pools across config swaps by
 //! identity — see the reload contract in the plan doc.
 //!
@@ -9,13 +9,12 @@
 //! db, user, sslmode)` two different passwords. This prevents a config
 //! typo from silently splitting a pool into two.
 //!
-//! TLS: v1 ships `NoTls`. Real TLS wiring lands with #110. The TLS-
-//! related crates (rustls, tokio-postgres-rustls, rustls-native-certs,
-//! webpki-roots) are deliberately NOT in Cargo.toml until then —
-//! carrying them would imply support that doesn't exist.
+//! TLS: [`crate::tls`]. A pool keeps the connector its connections were
+//! opened with ([`DbPool`]), so nothing reaches the database another way.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +22,11 @@ use std::time::Duration;
 use deadpool_postgres::{ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, TimeoutType};
 use ds_core::error::DataServerError;
 use thiserror::Error;
-use tokio_postgres::config::{Host, SslMode};
-use tokio_postgres::{Config as PgConfig, NoTls};
+use tokio::task::JoinHandle;
+use tokio_postgres::config::Host;
+use tokio_postgres::{Client, Config as PgConfig};
+
+use crate::tls::{Connector, Driver, SslMode, TlsError, TlsSettings};
 
 /// Hard cap enforced on every pool. Server-side `max_connections` is usually
 /// 100; 32 leaves plenty of headroom for multiple collections on one DB.
@@ -57,6 +59,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum RegistryError {
     #[error("DSN parse error: {0}")]
     DsnParse(#[from] tokio_postgres::Error),
+    #[error("DSN: {0}")]
+    Tls(#[from] TlsError),
     #[error(
         "pool for {host}:{port}/{db} (user '{user}') already registered with a different password"
     )]
@@ -80,6 +84,7 @@ pub struct PoolKey {
     pub db: String,
     pub user: String,
     pub sslmode: String,
+    pub sslrootcert: Option<String>,
 }
 
 impl std::fmt::Display for PoolKey {
@@ -110,16 +115,31 @@ pub fn clamp_pool_size(size: u32) -> Result<NonZeroU32, RegistryError> {
     Ok(NonZeroU32::new(size).expect("non-zero checked above"))
 }
 
-/// Parse a DSN and derive the pool key + extracted password.
-///
-/// Returned `PgConfig` is the tokio-postgres config ready for `Manager::new`.
-/// Password is returned separately so the registry can detect two callers
-/// registering the same `(host, port, db, user, sslmode)` with different
-/// passwords.
-pub fn normalize_dsn(dsn: &str) -> Result<(PgConfig, PoolKey, Option<String>), RegistryError> {
-    let pg_config = PgConfig::from_str(dsn)?;
+/// A parsed DSN.
+#[derive(Debug, Clone)]
+pub struct Dsn {
+    /// The tokio-postgres config; [`Connector::new`] sets its `sslmode`.
+    pub config: PgConfig,
+    pub key: PoolKey,
+    /// Apart from the key, so the registry can detect two callers
+    /// registering one key with different passwords.
+    pub password: Option<String>,
+    pub tls: TlsSettings,
+}
 
-    let host = pg_config
+/// Parse a DSN and derive its pool key. Reads no file.
+pub fn normalize_dsn(dsn: &str) -> Result<Dsn, RegistryError> {
+    let (tls, dsn) = crate::tls::take_ssl_params(dsn)?;
+    let mut config = PgConfig::from_str(&dsn)?;
+    if config.get_hosts().is_empty() {
+        // An address without a host name is the name, as in libpq: what TLS
+        // verifies the server against, and the driver refuses TLS without.
+        for address in config.get_hostaddrs().to_vec() {
+            config.host(address.to_string());
+        }
+    }
+
+    let host = config
         .get_hosts()
         .first()
         .map(|h| match h {
@@ -129,36 +149,119 @@ pub fn normalize_dsn(dsn: &str) -> Result<(PgConfig, PoolKey, Option<String>), R
             Host::Unix(p) => p.to_string_lossy().into_owned(),
         })
         .unwrap_or_else(|| "localhost".to_string());
-    let port = pg_config.get_ports().first().copied().unwrap_or(5432);
-    let db = pg_config.get_dbname().unwrap_or("").to_string();
-    let user = pg_config.get_user().unwrap_or("").to_string();
-    let sslmode = sslmode_str(pg_config.get_ssl_mode());
-    let password = pg_config
-        .get_password()
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-
     let key = PoolKey {
         host,
-        port,
-        db,
-        user,
-        sslmode,
+        port: config.get_ports().first().copied().unwrap_or(5432),
+        db: config.get_dbname().unwrap_or("").to_string(),
+        user: config.get_user().unwrap_or("").to_string(),
+        sslmode: tls.mode.as_str().to_string(),
+        sslrootcert: tls.root_cert.clone(),
     };
-    Ok((pg_config, key, password))
+    let password = config
+        .get_password()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    Ok(Dsn {
+        config,
+        key,
+        password,
+        tls,
+    })
 }
 
-fn sslmode_str(mode: SslMode) -> String {
-    // `SslMode` is `#[non_exhaustive]` in tokio-postgres so a literal
-    // match forces a catch-all — that would silently collapse any future
-    // variant into a single string and let two collections with
-    // different TLS modes accidentally share a pool. Use the Debug
-    // representation instead: every variant produces a unique string,
-    // forward-compatible when new variants are added upstream.
-    format!("{mode:?}").to_ascii_lowercase()
+/// Whether every host of `config` is this machine: a loopback name or
+/// address, or a Unix socket.
+fn is_local(config: &PgConfig) -> bool {
+    config.get_hosts().iter().all(|host| match host {
+        Host::Tcp(host) => matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"),
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    })
+}
+
+/// What an `sslmode` leaves open to someone on the network between here and
+/// the server; `None` for one that verifies the server.
+fn exposure(tls: &TlsSettings) -> Option<&'static str> {
+    match tls.mode {
+        SslMode::Disable => Some("connections are not encrypted"),
+        SslMode::Prefer => Some(
+            "connections are encrypted only if the server offers TLS, and the server is not \
+             verified",
+        ),
+        SslMode::Require if tls.root_cert.is_none() => {
+            Some("connections are encrypted, but the server is not verified")
+        }
+        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => None,
+    }
+}
+
+/// A pool and the one way to connect to its database: the pool's
+/// connections, a connection beside it ([`Self::connect_apart`]) and a
+/// cancel request all follow the DSN's TLS settings.
+pub struct DbPool {
+    pool: Pool,
+    config: PgConfig,
+    connector: Arc<Connector>,
+}
+
+impl Deref for DbPool {
+    type Target = Pool;
+
+    fn deref(&self) -> &Pool {
+        &self.pool
+    }
+}
+
+impl std::fmt::Debug for DbPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The driver's `Debug` of a config leaves the password out.
+        f.debug_struct("DbPool")
+            .field("config", &self.config)
+            .field("status", &self.pool.status())
+            .finish()
+    }
+}
+
+impl DbPool {
+    /// A connection outside the pool, for work that must not wait for a
+    /// pooled one. The caller polls the driver beside its statements, so
+    /// dropping both closes the socket.
+    pub(crate) async fn connect_apart(&self) -> Result<(Client, Driver), tokio_postgres::Error> {
+        self.connector.connect(&self.config).await
+    }
+
+    pub(crate) fn connector(&self) -> &Arc<Connector> {
+        &self.connector
+    }
+}
+
+/// Opens the pool's connections through its [`Connector`].
+struct PoolConnect(Arc<Connector>);
+
+type Connecting<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(Client, JoinHandle<()>), tokio_postgres::Error>>
+            + Send
+            + 'a,
+    >,
+>;
+
+impl deadpool_postgres::Connect for PoolConnect {
+    fn connect(&self, config: &PgConfig) -> Connecting<'_> {
+        let config = config.clone();
+        Box::pin(async move {
+            let (client, driver) = self.0.connect(&config).await?;
+            let task = tokio::spawn(async move {
+                if let Err(e) = driver.await {
+                    tracing::warn!(error = %e, "postgis: a pooled connection failed");
+                }
+            });
+            Ok((client, task))
+        })
+    }
 }
 
 struct PoolEntry {
-    pool: Arc<Pool>,
+    pool: Arc<DbPool>,
     size_used: u32,
     password: Option<String>,
 }
@@ -200,11 +303,16 @@ impl PoolRegistry {
         &mut self,
         dsn: &str,
         size: NonZeroU32,
-    ) -> Result<Arc<Pool>, RegistryError> {
+    ) -> Result<Arc<DbPool>, RegistryError> {
         if size.get() > HARD_POOL_CAP {
             return Err(RegistryError::SizeCapped { size: size.get() });
         }
-        let (pg_config, key, password) = normalize_dsn(dsn)?;
+        let Dsn {
+            config,
+            key,
+            password,
+            tls,
+        } = normalize_dsn(dsn)?;
 
         if let Some(entry) = self.pools.get(&key) {
             if entry.password != password {
@@ -226,28 +334,20 @@ impl PoolRegistry {
             return Ok(entry.pool.clone());
         }
 
-        // WARN unconditionally on non-loopback hosts until #110 wires
-        // real TLS. Previously the warning was suppressed when the
-        // operator set `sslmode=require` — which is exactly the case
-        // that deserves the loudest signal: they asked for TLS and are
-        // silently getting plaintext.
-        let loopback = matches!(
-            key.host.as_str(),
-            "localhost" | "127.0.0.1" | "::1" | "[::1]"
-        );
-        if !loopback {
+        if let Some(exposed) = exposure(&tls).filter(|_| !is_local(&config)) {
             tracing::warn!(
                 pool_key = %key,
                 sslmode = %key.sslmode,
-                "v1 hardcodes NoTls regardless of sslmode='{}'; credentials are sent in plaintext for this non-loopback host. TLS is tracked in #110; until then, reach the database over a private network, VPN, or SSH tunnel.",
-                key.sslmode
+                "postgis: {exposed}; sslmode=verify-full protects both. Without it, reach the \
+                 database over a private network, a VPN or an SSH tunnel"
             );
         }
 
-        let pg_config = with_connect_timeout(pg_config);
-        let create = create_timeout(&pg_config);
+        let config = with_connect_timeout(config);
+        let create = create_timeout(&config);
         let pool = Arc::new(build_pool(
-            pg_config,
+            config,
+            &tls,
             size.get() as usize,
             Some(POOL_WAIT_TIMEOUT),
             create,
@@ -273,8 +373,8 @@ impl PoolRegistry {
     /// ratchet DSN-sharing collections toward one dedicated pool each (the
     /// registry is per-load and only dedups among freshly built engines).
     /// First registration wins — an existing entry for the key is kept.
-    pub fn seed(&mut self, dsn: &str, pool: Arc<Pool>) -> Result<(), RegistryError> {
-        let (_pg_config, key, password) = normalize_dsn(dsn)?;
+    pub fn seed(&mut self, dsn: &str, pool: Arc<DbPool>) -> Result<(), RegistryError> {
+        let Dsn { key, password, .. } = normalize_dsn(dsn)?;
         self.pools.entry(key).or_insert_with(|| PoolEntry {
             size_used: pool.status().max_size as u32,
             pool,
@@ -313,11 +413,13 @@ fn create_timeout(pg_config: &PgConfig) -> Duration {
 /// A pool of `max_size` connections to `pg_config`, whose checkouts wait at
 /// most `wait` for one to come free and `create` for a new one to open.
 fn build_pool(
-    pg_config: PgConfig,
+    mut config: PgConfig,
+    tls: &TlsSettings,
     max_size: usize,
     wait: Option<Duration>,
     create: Duration,
-) -> Result<Pool, RegistryError> {
+) -> Result<DbPool, RegistryError> {
+    let connector = Arc::new(Connector::new(tls, &mut config)?);
     // Recycling is `Fast` — no SQL probe on checkout. Session
     // limits (statement_timeout, lock_timeout) are enforced via
     // `ALTER ROLE meteocore_ro SET ...` (see crate README). A
@@ -327,27 +429,32 @@ fn build_pool(
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
-    // TODO(#110): wire rustls so sslmode=require is actually enforced.
-    // Until then ALL connections use NoTls regardless of the parsed
-    // sslmode — the WARN above is the only signal for non-loopback,
-    // non-require deployments.
-    let manager = deadpool_postgres::Manager::from_config(pg_config, NoTls, mgr_config);
+    let manager = deadpool_postgres::Manager::from_connect(
+        config.clone(),
+        PoolConnect(Arc::clone(&connector)),
+        mgr_config,
+    );
     // The timeouts need the runtime: deadpool times them on it.
-    Pool::builder(manager)
+    let pool = Pool::builder(manager)
         .max_size(max_size)
         .runtime(Runtime::Tokio1)
         .wait_timeout(wait)
         .create_timeout(Some(create))
         .build()
-        .map_err(|e| RegistryError::PoolBuild(e.to_string()))
+        .map_err(|e| RegistryError::PoolBuild(e.to_string()))?;
+    Ok(DbPool {
+        pool,
+        config,
+        connector,
+    })
 }
 
 /// A pool to a database nothing listens on, with room for `max_size`
 /// connections: at `0` every checkout waits, for `wait` or for good.
 #[cfg(test)]
-pub(crate) fn test_pool(max_size: usize, wait: Option<Duration>) -> Pool {
-    let (pg_config, _, _) = normalize_dsn("postgres://user:pw@127.0.0.1:1/db").expect("test DSN");
-    build_pool(pg_config, max_size, wait, CONNECT_TIMEOUT).expect("test pool")
+pub(crate) fn test_pool(max_size: usize, wait: Option<Duration>) -> DbPool {
+    let dsn = normalize_dsn("postgres://user:pw@127.0.0.1:1/db").expect("test DSN");
+    build_pool(dsn.config, &dsn.tls, max_size, wait, CONNECT_TIMEOUT).expect("test pool")
 }
 
 /// A failed checkout as the engine answers it: a wait the pool's
@@ -381,7 +488,7 @@ mod tests {
     /// connection by that per host plus the startup allowance.
     #[test]
     fn opening_a_connection_is_bounded() {
-        let config = |dsn: &str| with_connect_timeout(normalize_dsn(dsn).unwrap().0);
+        let config = |dsn: &str| with_connect_timeout(normalize_dsn(dsn).unwrap().config);
         let default = config("postgres://u:p@db.example.com/d");
         assert_eq!(default.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
         assert_eq!(create_timeout(&default), CONNECT_TIMEOUT + STARTUP_TIMEOUT);
@@ -407,10 +514,9 @@ mod tests {
     async fn a_checkout_gives_up_on_a_silent_server() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent.local_addr().unwrap().port();
-        let (pg_config, _, _) =
-            normalize_dsn(&format!("postgres://u:p@127.0.0.1:{port}/d")).unwrap();
+        let dsn = normalize_dsn(&format!("postgres://u:p@127.0.0.1:{port}/d")).unwrap();
         let create = Duration::from_millis(50);
-        let pool = build_pool(pg_config, 1, Some(POOL_WAIT_TIMEOUT), create).unwrap();
+        let pool = build_pool(dsn.config, &dsn.tls, 1, Some(POOL_WAIT_TIMEOUT), create).unwrap();
         for _ in 0..2 {
             let checkout = tokio::time::timeout(Duration::from_secs(5), pool.get()).await;
             let error = match checkout.expect("the create timeout ends the checkout") {
@@ -450,8 +556,9 @@ mod tests {
 
     #[test]
     fn normalize_minimal_dsn() {
-        let (_cfg, key, pw) =
-            normalize_dsn("postgres://alice:secret@db.example.com:5433/weather").unwrap();
+        let Dsn {
+            key, password: pw, ..
+        } = normalize_dsn("postgres://alice:secret@db.example.com:5433/weather").unwrap();
         assert_eq!(key.host, "db.example.com");
         assert_eq!(key.port, 5433);
         assert_eq!(key.db, "weather");
@@ -461,30 +568,122 @@ mod tests {
 
     #[test]
     fn normalize_default_port() {
-        let (_cfg, key, _pw) = normalize_dsn("postgres://alice@db.example.com/weather").unwrap();
+        let key = normalize_dsn("postgres://alice@db.example.com/weather")
+            .unwrap()
+            .key;
         assert_eq!(key.port, 5432);
     }
 
     #[test]
     fn normalize_sslmode_default_is_prefer() {
         // tokio-postgres default SslMode is Prefer.
-        let (_cfg, key, _pw) = normalize_dsn("postgres://alice@db.example.com/weather").unwrap();
+        let key = normalize_dsn("postgres://alice@db.example.com/weather")
+            .unwrap()
+            .key;
         assert_eq!(key.sslmode, "prefer");
     }
 
     #[test]
     fn normalize_sslmode_override() {
-        let (_cfg, key, _pw) =
-            normalize_dsn("postgres://alice@db.example.com/weather?sslmode=require").unwrap();
+        let key = normalize_dsn("postgres://alice@db.example.com/weather?sslmode=require")
+            .unwrap()
+            .key;
         assert_eq!(key.sslmode, "require");
+    }
+
+    /// Two collections that trust different CAs, or verify differently, never
+    /// share a pool: the first one's check would stand for both.
+    #[test]
+    fn tls_settings_are_part_of_the_key() {
+        let key = |params: &str| {
+            normalize_dsn(&format!("postgres://alice@h/d?{params}"))
+                .unwrap()
+                .key
+        };
+        let full = key("sslmode=verify-full&sslrootcert=/ca/a.pem");
+        assert_eq!(full.sslmode, "verify-full");
+        assert_eq!(full, key("sslrootcert=/ca/a.pem&sslmode=verify-full"));
+        assert_ne!(full, key("sslmode=verify-full&sslrootcert=/ca/b.pem"));
+        assert_ne!(full, key("sslmode=verify-ca&sslrootcert=/ca/a.pem"));
+        assert_ne!(full, key("sslmode=verify-full"));
+        assert_eq!(full.to_string(), "alice@h:5432/d");
+    }
+
+    /// An address given without a name is the host: in the key, where two
+    /// addresses used to share one, and for TLS.
+    #[test]
+    fn an_address_without_a_host_names_the_server() {
+        let dsn = normalize_dsn("hostaddr=192.0.2.7 dbname=d user=u").unwrap();
+        assert_eq!(dsn.key.host, "192.0.2.7");
+        assert_eq!(dsn.config.get_hosts(), [Host::Tcp("192.0.2.7".into())]);
+        let named = normalize_dsn("host=db.example.com hostaddr=192.0.2.7 dbname=d").unwrap();
+        assert_eq!(named.key.host, "db.example.com");
+        assert_eq!(named.config.get_hosts().len(), 1);
+    }
+
+    /// The warning at load says what the mode leaves open, and only the
+    /// modes that verify the server leave nothing.
+    #[test]
+    fn a_mode_that_does_not_verify_says_what_is_exposed() {
+        let exposed = |params: &str| {
+            exposure(
+                &normalize_dsn(&format!("postgres://u@db.example.com/d{params}"))
+                    .unwrap()
+                    .tls,
+            )
+        };
+        assert!(exposed("?sslmode=disable")
+            .unwrap()
+            .contains("not encrypted"));
+        assert!(exposed("")
+            .unwrap()
+            .contains("only if the server offers TLS"));
+        assert!(exposed("?sslmode=require")
+            .unwrap()
+            .contains("not verified"));
+        assert_eq!(exposed("?sslmode=require&sslrootcert=/ca.pem"), None);
+        assert_eq!(exposed("?sslmode=verify-ca&sslrootcert=/ca.pem"), None);
+        assert_eq!(exposed("?sslmode=verify-full"), None);
+        let local = |dsn: &str| is_local(&normalize_dsn(dsn).unwrap().config);
+        assert!(local("postgres://u@localhost/d"));
+        assert!(!local("postgres://u@localhost,db.example.com/d"));
+        #[cfg(unix)]
+        assert!(local("host=/var/run/postgresql dbname=d"));
+    }
+
+    /// A CA file that cannot be read fails the load instead of connecting
+    /// unverified.
+    #[test]
+    fn an_unreadable_root_certificate_fails_the_pool() {
+        let error = PoolRegistry::new()
+            .get_or_create(
+                "postgres://u:s3cret@h/d?sslmode=verify-full&sslrootcert=/nonexistent/ca.pem",
+                nz(1),
+            )
+            .unwrap_err();
+        assert!(matches!(error, RegistryError::Tls(TlsError::RootCert(_))));
+        let shown = error.to_string();
+        assert!(shown.contains("sslrootcert"), "{shown}");
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("/nonexistent"),
+            "{shown}"
+        );
     }
 
     #[test]
     fn pool_key_equality_ignores_password_identity() {
         // Two DSNs with the same identity but different passwords produce the
         // same PoolKey (password tracked separately).
-        let (_c1, k1, p1) = normalize_dsn("postgres://alice:p1@h/d").unwrap();
-        let (_c2, k2, p2) = normalize_dsn("postgres://alice:p2@h/d").unwrap();
+        let Dsn {
+            key: k1,
+            password: p1,
+            ..
+        } = normalize_dsn("postgres://alice:p1@h/d").unwrap();
+        let Dsn {
+            key: k2,
+            password: p2,
+            ..
+        } = normalize_dsn("postgres://alice:p2@h/d").unwrap();
         assert_eq!(k1, k2);
         assert_ne!(p1, p2);
     }

@@ -2808,7 +2808,7 @@ missing_values = [-32766]           # optional, ≤ 16 sentinels stored instead 
 
 - Requires PostgreSQL ≥ 13, PostGIS ≥ 3.0; TimescaleDB optional but recommended.
 - A value outside a parameter's `valid_range` or equal to one of its `missing_values` is served as null, like a NULL ([#1210](https://github.com/mrauhala/meteocore/issues/1210)): EDR series keep its time, and the station map layers and a `station-grid` collection over the source use each station's latest valid value.
-- TLS is deferred to [#110](https://github.com/mrauhala/meteocore/issues/110); v1 connects with `NoTls` — deploy the DB behind a private network or loopback.
+- TLS follows the DSN's `sslmode`: `verify-full` with an optional `sslrootcert` for a database on another host; the default `prefer` encrypts when the server offers it and verifies nothing.
 - Add `wms` or `maps` to `apis`, or a `[collections.postgis.map]` section, for one map layer per parameter, each station a marker coloured by its latest value within `max_age` (default `PT1H`), on `time_step` frames (default `PT10M`), the most extreme value on top (see [Station symbol layers](#station-symbol-layers)). With either, `tiles` serves them as raster tiles beside the vector tiles.
 - Full reference lives in `crates/engine-postgis/README.md` (role SQL, index recipes, station map layers, startup hard-error vs. WARN list).
 
