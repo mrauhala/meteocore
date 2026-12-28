@@ -14,12 +14,13 @@
 //! staging call or scrape. `ds-cache` cannot hold these: its hot ring never
 //! ages out an entry nobody reads.
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
 use super::PayloadKey;
+use crate::read_budget::Permit;
 
 /// The longest a range waits for its decode: a request's whole deadline.
 pub(super) const HELD_FOR: Duration = Duration::from_secs(30);
@@ -36,10 +37,18 @@ pub(crate) fn weight(length: u64) -> u64 {
 #[derive(Default)]
 pub(super) struct Staging(Mutex<Staged>);
 
+struct Range {
+    /// Staging sequence number.
+    seq: u64,
+    bytes: Bytes,
+    weight: u64,
+    /// The read budget's reservation for `bytes` (#777), released with them.
+    _body: Option<Arc<Permit>>,
+}
+
 #[derive(Default)]
 struct Staged {
-    /// Each staged range: its staging sequence number, bytes and weight.
-    ranges: HashMap<PayloadKey, (u64, Bytes, u64)>,
+    ranges: HashMap<PayloadKey, Range>,
     /// Staging order: sequence number → key and when it was staged.
     order: BTreeMap<u64, (PayloadKey, Instant)>,
     /// Weight of the staged ranges, and of the room reserved for ranges
@@ -71,9 +80,17 @@ impl Staging {
         staged.reserved = staged.reserved.saturating_sub(weight);
     }
 
-    /// Stage `bytes` for `key` into the `weight` reserved for it. `false`,
-    /// the reservation left to its holder, when `key` is staged already.
-    pub(super) fn stage(&self, key: PayloadKey, bytes: Bytes, weight: u64, now: Instant) -> bool {
+    /// Stage `bytes` for `key` into the `weight` reserved for it, with their
+    /// read budget reservation. `false`, the room left to its holder, when
+    /// `key` is staged already.
+    pub(super) fn stage(
+        &self,
+        key: PayloadKey,
+        bytes: Bytes,
+        body: Option<Arc<Permit>>,
+        weight: u64,
+        now: Instant,
+    ) -> bool {
         let mut staged = self.lock();
         if staged.ranges.contains_key(&key) {
             return false;
@@ -82,7 +99,13 @@ impl Staging {
         staged.next += 1;
         let seq = staged.next;
         staged.order.insert(seq, (key.clone(), now));
-        staged.ranges.insert(key, (seq, bytes, weight));
+        let range = Range {
+            seq,
+            bytes,
+            weight,
+            _body: body,
+        };
+        staged.ranges.insert(key, range);
         staged.weight += weight;
         true
     }
@@ -97,10 +120,7 @@ impl Staging {
 
     /// The range staged for `key`, left staged for its decode.
     pub(super) fn peek(&self, key: &PayloadKey) -> Option<Bytes> {
-        self.lock()
-            .ranges
-            .get(key)
-            .map(|(_, bytes, _)| bytes.clone())
+        self.lock().ranges.get(key).map(|range| range.bytes.clone())
     }
 
     /// Drop the ranges that have waited [`HELD_FOR`]; how many.
@@ -126,10 +146,10 @@ impl Staging {
 
 impl Staged {
     fn remove(&mut self, key: &PayloadKey) -> Option<Bytes> {
-        let (seq, bytes, weight) = self.ranges.remove(key)?;
-        self.order.remove(&seq);
-        self.weight -= weight;
-        Some(bytes)
+        let range = self.ranges.remove(key)?;
+        self.order.remove(&range.seq);
+        self.weight -= range.weight;
+        Some(range.bytes)
     }
 
     fn expire(&mut self, now: Instant) -> u64 {
@@ -167,16 +187,16 @@ mod tests {
         let staging = Staging::default();
         let now = Instant::now();
         assert!(staging.reserve(weight(100), u64::MAX));
-        assert!(staging.stage(key(0), range(), weight(100), now));
+        assert!(staging.stage(key(0), range(), None, weight(100), now));
         assert_eq!(staging.peek(&key(0)), Some(range()));
         assert_eq!(staging.take(&key(0), now), (Some(range()), 0));
         assert_eq!(staging.take(&key(0), now), (None, 0));
         assert_eq!(staging.weight(), 0);
         // A second copy is refused, its reservation left to its holder.
         assert!(staging.reserve(weight(100), u64::MAX));
-        assert!(staging.stage(key(0), range(), weight(100), now));
+        assert!(staging.stage(key(0), range(), None, weight(100), now));
         assert!(staging.reserve(weight(100), u64::MAX));
-        assert!(!staging.stage(key(0), range(), weight(100), now));
+        assert!(!staging.stage(key(0), range(), None, weight(100), now));
         staging.release(weight(100));
         assert_eq!(staging.lock().reserved, 0);
     }
@@ -193,7 +213,7 @@ mod tests {
         }
         assert!(!staging.reserve(1, room), "the first plan holds the room");
         for i in 0..3 {
-            assert!(staging.stage(key(i * 100), range(), weight(100), now));
+            assert!(staging.stage(key(i * 100), range(), None, weight(100), now));
         }
         assert!(!staging.reserve(1, room), "staged ranges hold it too");
         assert_eq!(staging.weight(), room);
@@ -210,8 +230,8 @@ mod tests {
         let staging = Staging::default();
         let start = Instant::now();
         staging.reserve(2 * weight(100), u64::MAX);
-        staging.stage(key(0), range(), weight(100), start);
-        staging.stage(key(100), range(), weight(100), start + HELD_FOR / 2);
+        staging.stage(key(0), range(), None, weight(100), start);
+        staging.stage(key(100), range(), None, weight(100), start + HELD_FOR / 2);
         assert_eq!(staging.expire(start + HELD_FOR / 2), 0);
         let (taken, dropped) = staging.take(&key(500), start + HELD_FOR);
         assert_eq!((taken, dropped), (None, 1));

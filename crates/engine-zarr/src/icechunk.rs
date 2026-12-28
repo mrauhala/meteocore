@@ -183,7 +183,9 @@ impl Store {
     /// staging, beside what other queries hold there ([`Meter::plan_ahead`]);
     /// then, as its fetch starts, two copies of its bytes, the body read and
     /// Icechunk's, from the read budget, only while half the budget stays
-    /// free ([`Budget::try_reserve_spare`]). A range refused either, or whose
+    /// free ([`Budget::try_reserve_spare`]). The body's copy stays reserved
+    /// while it is staged, until a decode, which has reserved its own copies
+    /// by then, takes it or it is dropped (#777). A range refused either, or whose
     /// fetch fails, is left to its decode's serial read, as every range was
     /// before. Every planned range is counted once, and gives back the room
     /// it did not stage into, when its [`metered::Ahead`] drops: after the
@@ -203,13 +205,15 @@ impl Store {
         let fetches = futures::stream::iter(planned.clone())
             .map(|(range, ahead)| {
                 // Reserved when its fetch starts, never waited for.
-                let permit = budget.try_reserve_spare(range.length.saturating_mul(2));
+                let body = budget.try_reserve_spare(range.length);
+                let copy = budget.try_reserve_spare(range.length);
                 let scope = ahead.clone();
                 let fetch = async move {
-                    let Some(_permit) = permit else {
+                    let (Some(body), Some(_copy)) = (body, copy) else {
                         ahead.end(Prefetched::Serial);
                         return;
                     };
+                    ahead.hold(body);
                     ahead.end(match self.fetch(&range).await {
                         Ok(()) => Prefetched::Skipped,
                         Err(_) => Prefetched::Failed,

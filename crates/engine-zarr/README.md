@@ -84,13 +84,16 @@ or map window. Nothing is converted or copied first.
   room, a fetch that fails, a query with one cold chunk and a plain store
   all read as before. A position or `MULTIPOINT` response past the API's
   million-value cap is refused before anything is read. Shards of runs other than the default are fetched ahead only
-  once a first read has loaded their index.
+  once a first read has loaded their index. A range that waits for its
+  decode keeps one copy of its bytes reserved.
 - **Memory admission.** A read first reserves its estimated source buffers
   from one process-wide budget, `[memory.caches] zarr_read` (default 1024 MiB,
   an estimate, not a RAM limit); one that does not fit fails at once with
-  503. An Icechunk read then reserves each inner chunk it decodes: four
-  times its decoded size, twice its stored size, and for Blosc three times
-  the encoder's block. gzip, zstd and Blosc output is capped at the chunk's decoded size,
+  503. Each chunk it decodes takes four times its decoded size, twice its
+  stored size, for Blosc up to three times the encoder's block, and 256 KiB
+  for the decoders' own state. An Icechunk read decodes up to four chunks at
+  once, but a second one only while half the budget stays free, so one
+  request's fan-out does not refuse another's first chunk. gzip, zstd and Blosc output is capped at the chunk's decoded size,
   and a Blosc block must be a whole number of elements. Coordinate
   variables, read at each catalog build, take nothing from the budget:
   each is at most 4 Mi values by its metadata, decodes through the same
