@@ -94,7 +94,7 @@ pub(crate) const WRITE_POLICY: WritePolicy = WritePolicy {
 /// was read from them. A snapshot written under others is not used. The
 /// window, run hours, leads and `max_runs` are not among them: the restore
 /// applies the current ones to the files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SourceRepr {
     data_path: Option<String>,
     opendap: bool,
@@ -105,12 +105,38 @@ pub(crate) struct SourceRepr {
     member: u64,
 }
 
+/// The locations without the credentials their URLs may carry (#1609).
+impl std::fmt::Debug for SourceRepr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            data_path,
+            opendap,
+            catalog_url,
+            prefix_pattern,
+            filename_template,
+            variables,
+            member,
+        } = self;
+        let shown = |url: &Option<String>| url.as_deref().map(ds_core::redact::url);
+        f.debug_struct("SourceRepr")
+            .field("data_path", &shown(data_path))
+            .field("opendap", opendap)
+            .field("catalog_url", &shown(catalog_url))
+            .field("prefix_pattern", prefix_pattern)
+            .field("filename_template", filename_template)
+            .field("variables", variables)
+            .field("member", member)
+            .finish()
+    }
+}
+
 impl SourceRepr {
     pub(crate) fn of(config: &NetcdfConfig) -> Self {
         SourceRepr {
-            data_path: config.data_path.clone(),
+            data_path: config.data_path.as_deref().map(str::to_string),
             opendap: config.access() == NetcdfAccess::Opendap,
-            catalog_url: config.catalog_url.clone(),
+            catalog_url: config.catalog_url.as_deref().map(str::to_string),
             prefix_pattern: config.prefix_pattern.clone(),
             filename_template: config.filename_template.clone(),
             variables: config.variables.clone(),

@@ -185,7 +185,7 @@ impl DapFile {
             host,
             key: key.to_string(),
             id: Arc::new(FileId {
-                url: format!("{origin}/{key}"),
+                url: format!("{origin}/{key}").into(),
                 version,
             }),
             ingest,
