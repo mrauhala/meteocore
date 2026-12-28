@@ -239,6 +239,16 @@ pub const TREND_MIN_VOLUME_CHANGE: f32 = 1.0;
 ///
 /// `None` propagates only when there was no previous verdict AND the change
 /// is too small to call — "no trend established yet" rather than a coin flip.
+///
+/// This is the live label, served as the cell property `volume_trend`: it is
+/// steadied for people and clients who watch one cell over time.
+///
+/// **Independent of the verifier's label by contract (#654).**
+/// [`crate::objects::classify_growth`], which `skill_spike` stratifies its
+/// object scores by, compares two frames with no memory and no deadband. The
+/// two may disagree on the same cell, and that is intended: a verifier must
+/// not depend on the logic it scores. Do not share code between them.
+/// Pinned by `verifier_and_live_growth_labels_differ_by_contract`.
 fn volume_trend(volume_now: f32, anchor: f32, prev_verdict: Option<bool>) -> (Option<bool>, f32) {
     let base = anchor.abs().max(f32::EPSILON);
     let delta = volume_now - anchor;
@@ -285,8 +295,9 @@ pub struct CellTrack {
     /// [`Self::net_displacement_km`].
     pub path_length_km: f32,
     pub severity: Severity,
-    /// Volume-proxy trend vs the previous observation: `Some(true)` =
-    /// growing, `Some(false)` = decaying, `None` = newborn (#546 iter 1).
+    /// Volume-proxy trend against [`Self::trend_anchor_volume`]:
+    /// `Some(true)` = growing, `Some(false)` = decaying, `None` = newborn, or
+    /// no change yet large enough to call (#546 iter 1, #623).
     pub growing: Option<bool>,
     /// Volume at which [`Self::growing`] was last confirmed — the reference
     /// the deadband is measured from, NOT the previous frame's volume.
@@ -1970,6 +1981,61 @@ mod tests {
             "monotonic growth reported as decaying: {verdicts:?}"
         );
         assert_eq!(verdicts.last().copied().flatten(), Some(true));
+    }
+
+    /// The contract of #654: the offline verifier's growth label and the live
+    /// tracker's are independent, and may disagree on the same cell. If this
+    /// fails because the two agree, one was changed to follow the other.
+    #[test]
+    fn verifier_and_live_growth_labels_differ_by_contract() {
+        use crate::objects::{classify_growth, GrowthClass, PixelScale};
+        use GrowthClass::{Decaying, Growing};
+
+        // One cell that stays in place, so only its volume differs by frame.
+        let cell = |volume: f32| CellBlob {
+            volume,
+            ..blob_at(45.0, 10)
+        };
+        let volumes = [100.0f32, 104.0, 130.0, 125.0, 125.0, 100.0, 105.0];
+
+        let verifier: Vec<GrowthClass> = volumes
+            .windows(2)
+            .map(|w| classify_growth(&[cell(w[0])], &[cell(w[1])], PixelScale::UNIT, 20.0)[0])
+            .collect();
+        let live = walk_trend(volumes[0], &volumes[1..]);
+
+        assert_eq!(
+            verifier,
+            [
+                Growing,  // 100 -> 104: any increase
+                Growing,  // 104 -> 130
+                Decaying, // 130 -> 125: any decrease
+                Growing,  // 125 -> 125: a tie counts as growing
+                Decaying, // 125 -> 100
+                Growing,  // 100 -> 105
+            ]
+        );
+        assert_eq!(
+            live,
+            [
+                None,        // +4 % of the anchor 100: too small to call
+                Some(true),  // +30 % of 100, anchor now 130
+                Some(true),  // -4 % of 130: held
+                Some(true),  // unchanged volume: held
+                Some(false), // -23 % of 130, anchor now 100
+                Some(false), // +5 % of 100: held
+            ]
+        );
+
+        // Equal volumes alone: growing for the verifier, while the live label
+        // keeps whatever it had, undecided and decaying included.
+        assert_eq!(
+            classify_growth(&[cell(100.0)], &[cell(100.0)], PixelScale::UNIT, 20.0),
+            [Growing]
+        );
+        for held in [None, Some(false), Some(true)] {
+            assert_eq!(volume_trend(100.0, 100.0, held), (held, 100.0));
+        }
     }
 
     // ---- #629 path straightness ------------------------------------------

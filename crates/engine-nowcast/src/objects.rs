@@ -453,6 +453,26 @@ pub enum GrowthClass {
 /// volume-proxy change against their matched predecessor in `previous`
 /// (Ritvanen et al. 2025 use the volume-rain-rate derivative at creation
 /// time). Returns one class per `current` cell.
+///
+/// This is the offline verifier's label: it sorts observed cells into the
+/// growing and decaying strata of [`score_objects`], in `skill_spike`. It
+/// compares two frames, keeps no memory and has no deadband. Equal volumes
+/// count as growing, and a cell without a predecessor is
+/// [`GrowthClass::Unknown`].
+///
+/// **Independent of the live label by contract (#654).** The tracker's
+/// verdict, `volume_trend` in [`crate::cells2d`], served as the cell property
+/// of that name, holds its answer inside a deadband around an anchor volume.
+/// The two may disagree on the same cell, and that is intended: a verifier
+/// must not depend on the logic it scores, or a change to the tracker would
+/// also move the strata it is judged by, and scores from before and after it
+/// would not compare. Do not share code between them. Pinned by
+/// `verifier_and_live_growth_labels_differ_by_contract` in `cells2d`.
+///
+/// It is the paper's idea, not its exact rule: the paper estimates the
+/// derivative from three to five values around the creation time, also calls
+/// a track that ends at the next step decaying, and gives no rule for a zero
+/// derivative.
 pub fn classify_growth(
     previous: &[CellBlob],
     current: &[CellBlob],

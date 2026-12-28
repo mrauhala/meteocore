@@ -202,7 +202,10 @@ A named source that is missing or of the wrong kind fails the collection.
   per byte source at the defaults and a 5-minute cadence (24 leads). The
   `+ 4` is the fixed-lead skill forecasts.
 - Skill is pixel CSI only: forecast frames are not segmented, so there is
-  no object (cell) CSI in operation; `examples/skill_spike.rs` has it.
+  no object (cell) CSI in operation; `examples/skill_spike.rs` has it. Its
+  growing and decaying classes compare two frames and are independent of
+  the served `volume_trend`, which ignores small changes, so the two may
+  disagree on the same cell. That is intended.
 - Cell rules (35 dBZ, severity steps) assume a dBZ source. Cells describe
   the anchor frame only; there are no forecast cell positions.
 - EDR serves the motion field, not the extrapolated values. WMS
