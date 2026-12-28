@@ -18,9 +18,13 @@
 //!
 //! Background work (`throttle::BACKGROUND`, a store's reads
 //! `DataStore::for_background` marked) holds or queues for at most half
-//! the limit now, rounded down ([`AdaptiveLimit::share`]): none at a limit
-//! of 1, so a request never waits behind a poll's read for the only
-//! permit. Its reads take their places in the share first come, first
+//! the limit now, rounded down ([`AdaptiveLimit::share`]). At a limit of 1
+//! that is none, so its reads go one at a time while no request holds or
+//! waits for the permit: a host nothing else reads serves a poll as fast
+//! as the pace allows. A request that comes while a background read holds
+//! the only permit is lent one ([`AdaptiveLimit::lend`]), so it never waits
+//! behind a poll's read; the next one released pays it back, as after a
+//! cut. Background reads take their places in the share first come, first
 //! served, and one that has waited [`BACKGROUND_PATIENCE`] may hold one
 //! permit past it, so background work is never starved. Within the share
 //! its reads queue for permits first come, first served with every other
@@ -55,9 +59,9 @@ use super::{CUT_WINDOW, QUIET_INTERVAL};
 const GROWTH_PARTS: usize = 8;
 
 /// How long a background read waits for its place in the share before it
-/// may hold a permit past it: a quarter of its 120 s background budget, so
-/// it still has the time to be read when requests keep the share full or a
-/// limit of 1 leaves none.
+/// may hold a permit past it, when requests keep the share full or a limit
+/// of 1 leaves none: a quarter of the time it may wait to be sent
+/// ([`super::QUEUE_LIMIT`]).
 pub(crate) const BACKGROUND_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// At most one WARN per limit per this long that requests wait for a
@@ -82,7 +86,7 @@ pub(crate) struct AdaptiveLimit {
     /// Background reads' places in the share, and those waiting for one.
     places: Mutex<Places>,
     /// Told when a background read may take its place in the share: one
-    /// left it, or the limit grew.
+    /// left it, the limit grew, or no request holds or waits for a permit.
     freed: Notify,
 }
 
@@ -94,6 +98,11 @@ struct LimitState {
     /// Permits a cut took from the limit while they were held: the next
     /// ones released are forgotten instead of freed.
     owed: usize,
+    /// The requests holding or waiting for a permit, background work not
+    /// counted.
+    requests: usize,
+    /// The permits background reads hold.
+    background: usize,
     /// When the limit was last cut.
     cut_at: Option<Instant>,
     /// Since when the host has sent no 429: its last one, or the last
@@ -123,6 +132,8 @@ impl AdaptiveLimit {
             state: Mutex::new(LimitState {
                 current: configured,
                 owed: 0,
+                requests: 0,
+                background: 0,
                 cut_at: None,
                 quiet_since: Instant::now(),
                 was_cut: false,
@@ -157,15 +168,18 @@ impl AdaptiveLimit {
     /// the [`Self::share`].
     pub(crate) async fn acquire(self: &Arc<Self>) -> Permit {
         self.grow(&mut self.state(), Instant::now());
-        let share = if super::background() {
-            Some(self.background_place().await)
+        let (share, asking) = if super::background() {
+            (Some(self.background_place().await), None)
         } else {
-            None
+            (None, Some(Asking::new(self)))
         };
         let permit = match self.semaphore.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 self.full();
+                if asking.is_some() {
+                    self.lend(&mut self.state());
+                }
                 self.semaphore
                     .clone()
                     .acquire_owned()
@@ -173,17 +187,39 @@ impl AdaptiveLimit {
                     .expect("the semaphore is never closed")
             }
         };
+        if share.is_some() {
+            let mut state = self.state();
+            state.background += 1;
+            self.lend(&mut state);
+        }
         Permit {
             permit: Some(permit),
             limit: self.clone(),
-            _share: share,
+            asking,
+            share,
+        }
+    }
+
+    /// At a limit of 1 whose permit a background read holds, one more for
+    /// the requests waiting, owed as a held permit is after a cut: a
+    /// request goes beside the background read, never behind it.
+    fn lend(&self, state: &mut LimitState) {
+        if state.current == 1 && state.owed == 0 && state.background > 0 && state.requests > 0 {
+            state.owed = 1;
+            self.semaphore.add_permits(1);
         }
     }
 
     /// The permits background work may hold or queue for now: half the
-    /// limit, rounded down, none at a limit of 1.
+    /// limit, rounded down. At a limit of 1, one while no request holds or
+    /// waits for a permit, else none.
     pub(crate) fn share(&self) -> usize {
-        self.state().current / 2
+        let mut state = self.state();
+        self.grow(&mut state, Instant::now());
+        match state.current {
+            1 => usize::from(state.requests == 0),
+            current => current / 2,
+        }
     }
 
     fn places(&self) -> MutexGuard<'_, Places> {
@@ -329,9 +365,12 @@ impl AdaptiveLimit {
     }
 
     /// A request is done with `permit`: free it, or forget it when a cut
-    /// is owed one.
-    fn release(&self, permit: OwnedSemaphorePermit) {
+    /// is owed one, or a permit lent.
+    fn release(&self, permit: OwnedSemaphorePermit, background: bool) {
         let mut state = self.state();
+        if background {
+            state.background -= 1;
+        }
         if state.owed > 0 {
             state.owed -= 1;
             permit.forget();
@@ -339,6 +378,30 @@ impl AdaptiveLimit {
             drop(permit);
         }
         self.grow(&mut state, Instant::now());
+        self.lend(&mut state);
+    }
+}
+
+/// A request holding or waiting for a permit, until dropped. The last one
+/// gone, background work may use a limit of 1.
+struct Asking(Arc<AdaptiveLimit>);
+
+impl Asking {
+    fn new(limit: &Arc<AdaptiveLimit>) -> Self {
+        limit.state().requests += 1;
+        Self(limit.clone())
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.requests -= 1;
+        let last = state.requests == 0;
+        drop(state);
+        if last {
+            self.0.freed.notify_waiters();
+        }
     }
 }
 
@@ -383,14 +446,17 @@ pub(crate) struct Permit {
     /// `None` once released.
     permit: Option<OwnedSemaphorePermit>,
     limit: Arc<AdaptiveLimit>,
+    /// `None` for a background read, and once released.
+    asking: Option<Asking>,
     /// A background read's place in the share, left after the permit.
-    _share: Option<Share>,
+    share: Option<Share>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(permit) = self.permit.take() {
-            self.limit.release(permit);
+            self.asking = None;
+            self.limit.release(permit, self.share.is_some());
         }
     }
 }
