@@ -310,27 +310,12 @@ pub fn parse_datetime_param(
 
 /// Parse an OGC datetime parameter value.
 /// Supports: instant ("2024-01-01T00:00:00Z"), interval ("start/end"),
-/// and open intervals ("../end", "start/..", "../..").
+/// and open intervals ("../end", "start/..", "../.."), a half-bounded one's
+/// open side also empty ("/end", "start/"), as
+/// [`ds_core::datetime::parse_interval_bounds`] reads them.
 pub fn parse_datetime(s: &str) -> Result<DatetimeInterval, DataServerError> {
     if let Some((start_str, end_str)) = s.split_once('/') {
-        let start = if start_str == ".." {
-            None
-        } else {
-            Some(
-                start_str
-                    .parse()
-                    .map_err(|e| DataServerError::InvalidDatetime(format!("{start_str}: {e}")))?,
-            )
-        };
-        let end = if end_str == ".." {
-            None
-        } else {
-            Some(
-                end_str
-                    .parse()
-                    .map_err(|e| DataServerError::InvalidDatetime(format!("{end_str}: {e}")))?,
-            )
-        };
+        let (start, end) = ds_core::datetime::parse_interval_bounds(start_str, end_str)?;
         let interval = DatetimeInterval { start, end };
         if let (Some(start), Some(end)) = (interval.start, interval.end) {
             if start > end {
@@ -446,6 +431,24 @@ mod tests {
         let dt = parse_datetime("../..").unwrap();
         assert!(dt.start.is_none());
         assert!(dt.end.is_none());
+    }
+
+    #[test]
+    fn parse_datetime_empty_side_is_open() {
+        const T: &str = "2024-01-01T00:00:00Z";
+        for (empty, dots) in [
+            (format!("/{T}"), format!("../{T}")),
+            (format!("{T}/"), format!("{T}/..")),
+        ] {
+            assert_eq!(
+                parse_datetime(&empty).unwrap(),
+                parse_datetime(&dots).unwrap(),
+                "{empty}"
+            );
+        }
+        for bad in ["/", "../", "/.."] {
+            assert!(parse_datetime(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

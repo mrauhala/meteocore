@@ -1,5 +1,6 @@
 # MeteoCore alert rules (#1375): stale or empty collections, failed
-# collections, error rates, shed requests, upstream throttling and memory.
+# collections, panicking polls, error rates, shed requests, upstream
+# throttling and memory.
 #
 # Loaded by docker/prometheus.yml (rule_files) and shipped by the Helm chart
 # as a PrometheusRule (prometheusRule.enabled), which reads this file through
@@ -48,6 +49,18 @@ groups:
         annotations:
           summary: "{{ $value }} collection(s) still loading on {{ $labels.instance }}"
           description: "Collections have not finished loading 15 minutes after start: their source is slow or unreachable. /health lists them as loading."
+
+      # A panicked poll loop starts again after a backoff, so one panic heals
+      # by itself; an input file that always panics does so at each restart,
+      # and the collection falls behind. Over an hour, as the next poll of a
+      # collection polled every half hour comes that late.
+      - alert: PollLoopPanicking
+        expr: increase(poll_loop_panics_total{job="meteocore"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Polling of {{ $labels.collection }} panicked on {{ $labels.instance }}"
+          description: "The background poll loop of {{ $labels.collection }} panicked within the last hour. It is started again each time, and the collection serves the data it had meanwhile. The server log has the panic's message at ERROR; an input file it cannot read is the usual cause."
 
   - name: meteocore.freshness
     rules:

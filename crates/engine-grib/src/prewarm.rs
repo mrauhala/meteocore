@@ -107,11 +107,11 @@ impl BackgroundGets {
     /// One of the [`CONCURRENCY`] GETs, waiting at most `wait` for one to
     /// free; `None` past it.
     pub(crate) fn acquire(&self, wait: Duration) -> Option<GetPermit<'_>> {
-        let in_flight = self.in_flight.lock().unwrap();
+        let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         let (mut in_flight, _) = self
             .freed
             .wait_timeout_while(in_flight, wait, |n| *n >= CONCURRENCY)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         if *in_flight >= CONCURRENCY {
             return None;
         }
@@ -134,7 +134,7 @@ pub(crate) struct GetPermit<'a>(&'a BackgroundGets);
 
 impl Drop for GetPermit<'_> {
     fn drop(&mut self) {
-        *self.0.in_flight.lock().unwrap() -= 1;
+        *self.0.in_flight.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         self.0.freed.notify_one();
     }
 }
@@ -165,7 +165,7 @@ impl RecentReads {
     }
 
     fn note_at<'a>(&self, keys: impl IntoIterator<Item = &'a ParameterKey>, at: i64) {
-        let mut reads = self.0.lock().unwrap();
+        let mut reads = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
             if let Some(last) = reads.get_mut(key) {
                 *last = at;
@@ -192,7 +192,7 @@ impl RecentReads {
     /// are forgotten.
     fn recent(&self) -> Vec<ParameterKey> {
         let now = clock_secs();
-        let mut reads = self.0.lock().unwrap();
+        let mut reads = self.0.lock().unwrap_or_else(|e| e.into_inner());
         reads.retain(|_, &mut last| within_window(last, now));
         let mut keys: Vec<ParameterKey> = reads.keys().cloned().collect();
         keys.sort_by(|a, b| (&a.param, &a.levtype, a.level).cmp(&(&b.param, &b.levtype, b.level)));
@@ -230,13 +230,13 @@ impl Prewarm {
     /// Bytes `run`'s pre-warm may still fetch into `cache`.
     fn remaining(&self, run: DateTime<Utc>, cache: &MessageCache) -> u64 {
         let share = cache.capacity_bytes() / 100 * SHARE_PERCENT;
-        let spent = self.spent.lock().unwrap();
+        let spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
         let spent = if spent.0 == Some(run) { spent.1 } else { 0 };
         share.saturating_sub(spent)
     }
 
     fn spend(&self, run: DateTime<Utc>, bytes: u64) {
-        let mut spent = self.spent.lock().unwrap();
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != Some(run) {
             *spent = (Some(run), 0);
         }
@@ -246,7 +246,12 @@ impl Prewarm {
     /// The fetches deferred for `run`, taken; those of an older run are
     /// dropped, as a poll leaves an older run's messages to queries.
     fn take_deferred(&self, run: DateTime<Utc>) -> Vec<Fetch> {
-        match self.deferred.lock().unwrap().take() {
+        match self
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             Some((deferred, fetches)) if deferred == run => fetches,
             _ => Vec::new(),
         }
@@ -254,14 +259,15 @@ impl Prewarm {
 
     /// Keep `fetches` of `run` for a poll after the source's back-off.
     fn defer(&self, run: DateTime<Utc>, fetches: Vec<Fetch>) {
-        *self.deferred.lock().unwrap() = (!fetches.is_empty()).then_some((run, fetches));
+        *self.deferred.lock().unwrap_or_else(|e| e.into_inner()) =
+            (!fetches.is_empty()).then_some((run, fetches));
     }
 
     /// The messages waiting for the source's back-off to clear.
     pub(crate) fn deferred_len(&self) -> usize {
         self.deferred
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |(_, fetches)| fetches.len())
     }

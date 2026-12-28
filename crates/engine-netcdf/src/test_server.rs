@@ -586,7 +586,7 @@ impl Dataset {
                     values.join(", ")
                 ));
             }
-            if var.dtype == netcdf_reader::NcType::Byte {
+            if var.dtype == netcdf_reader::NcType::Byte && var.attribute("_Unsigned").is_none() {
                 das.push_str("        String _Unsigned \"false\";\n");
             }
             das.push_str("    }\n");
