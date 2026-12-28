@@ -330,6 +330,16 @@ impl Catalog {
             .collect()
     }
 
+    /// Whether [`trim_to_latest`](Self::trim_to_latest) with `max` drops every
+    /// entry at or before `end` that a listing could add: `max` live entries
+    /// are newer. A gone entry holds no slot, since it is screened out before
+    /// the trim.
+    pub(crate) fn trims_all_until(&self, end: DateTime<Utc>, max: usize) -> bool {
+        max.checked_sub(1)
+            .and_then(|last| self.live().rev().nth(last))
+            .is_some_and(|(oldest_kept, _)| *oldest_kept > end)
+    }
+
     /// Trim to keep only the most recent `max` entries by timestamp.
     pub fn trim_to_latest(&mut self, max: usize) {
         if self.entries.len() <= max {
@@ -956,7 +966,9 @@ pub fn merge_range_listing(
             items.len()
         ))),
         StacListing::Refused => Err(crate::stac::listing_refused()),
-        StacListing::Stopped => unreachable!("a listing that never has enough is not stopped"),
+        StacListing::Stopped | StacListing::Paused(..) => {
+            unreachable!("a listing with no end of its own is not stopped")
+        }
     }
 }
 
