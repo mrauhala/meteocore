@@ -175,6 +175,13 @@ colormap = "cap_severity"
 `warmup = "PT24H"`, `degrade_after_secs = 120`, `max_download_bytes` 8 MiB,
 `dedup_window = "PT1H"`, `session_expiry_secs = 900`, `keep_alive_secs = 30`.
 
+Links in notifications are downloaded over https from public addresses only:
+the server resolves the host itself, connects to an address it checked, and
+follows no redirect. It ignores `HTTPS_PROXY` and similar variables, since a
+proxy would resolve the name itself, so it needs direct outbound https.
+`download_allowlist` narrows this to URL prefixes, each `https://…/`,
+compared with the link after its `..` segments are resolved.
+
 Runnable examples: `collections.d/cap-alerts.toml` serves the demo alerts in
 `testdata/cap/`; `collections.d/cap-meteoalarm-wis2.toml` subscribes to the
 MeteoAlarm warnings topic.

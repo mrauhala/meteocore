@@ -1408,7 +1408,7 @@ static WIS2_MESSAGES_DROPPED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     pg_int_counter(
         "wis2_messages_dropped_total",
         "WIS2 notifications dropped before reaching the engine, by reason \
-         (parse, duplicate, policy, integrity, size, download, decode, pubtime)",
+         (parse, duplicate, policy, integrity, size, download, decode, pubtime, topic)",
         &["collection", "reason"],
     )
 });
@@ -17769,7 +17769,8 @@ colormap = "no_such_map"
         };
         let notification = |data_id: &str, metadata_id: &str| ds_wis2::Notification {
             topic: "cache/a/wis2/test/data/core/weather".into(),
-            centre_id: None,
+            // The record's own centre: no other teaches it (#1612).
+            centre_id: metadata_id.split(':').nth(3).map(String::from),
             id: format!("id-{data_id}"),
             data_id: data_id.into(),
             pubtime: chrono::Utc::now(),

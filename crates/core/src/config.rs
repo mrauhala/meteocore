@@ -3275,7 +3275,8 @@ pub struct Wis2Config {
     pub keep_alive_secs: u64,
     /// Optional URL-prefix allowlist for notification downloads (each entry
     /// `https://…/`). Empty = the default policy (https only, public DNS
-    /// host, no redirects). Non-empty = downloads must ALSO match a prefix —
+    /// host, no redirects, no proxy). Non-empty = the parsed link must ALSO
+    /// match a prefix —
     /// recommended for `origin/` subscriptions, whose canonical links point at
     /// arbitrary producer servers rather than the Global Caches.
     #[serde(default)]

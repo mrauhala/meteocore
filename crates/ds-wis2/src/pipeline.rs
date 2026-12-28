@@ -55,6 +55,17 @@ pub fn spawn_pipeline(
         );
     }
 
+    // A deployment that downloaded through a proxy before #1612 finds out why
+    // its downloads fail. The value can hold credentials: only the name.
+    let proxies = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+    let set = |name: &&str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if let Some(name) = proxies.iter().find(|name| set(name)) {
+        tracing::warn!(
+            "[{label}] wis2: {name} is set, but notification downloads do not use a proxy: the \
+             server must reach the Global Caches over https itself"
+        );
+    }
+
     let notifications =
         Subscriber::spawn(opts, label.to_string(), shutdown.clone(), status.clone());
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);

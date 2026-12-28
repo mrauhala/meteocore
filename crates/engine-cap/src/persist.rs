@@ -98,6 +98,9 @@ struct EntryRepr {
 struct TombstoneRepr {
     pubtime: DateTime<Utc>,
     received: DateTime<Utc>,
+    /// Absent when unknown, and in a snapshot written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valid_until: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     centre: Option<String>,
 }
@@ -109,6 +112,7 @@ fn tombstone_repr<K>(((centre, key), t): (Scoped<K>, Tombstone)) -> (K, Tombston
         TombstoneRepr {
             pubtime: t.pubtime,
             received: t.received,
+            valid_until: t.valid_until,
             centre,
         },
     )
@@ -120,6 +124,7 @@ fn tombstone_of<K>((key, t): (K, TombstoneRepr)) -> (Scoped<K>, Tombstone) {
         Tombstone {
             pubtime: t.pubtime,
             received: t.received,
+            valid_until: t.valid_until,
         },
     )
 }
@@ -649,8 +654,8 @@ mod tests {
         restored.assert_index_consistent();
     }
 
-    /// A snapshot written before centres were recorded decodes as it did:
-    /// its alerts and tombstones belong to every centre, so a restart
+    /// A snapshot written before centres and tombstones' validity ends were
+    /// recorded decodes as it did: its alerts and tombstones belong to every centre, so a restart
     /// changes nothing for them. The next revision records its centre.
     #[test]
     fn a_snapshot_without_centres_restores_records_of_every_centre() {
@@ -661,7 +666,9 @@ mod tests {
         }
         for list in ["tombstones", "data_tombstones"] {
             for t in v[list].as_array_mut().unwrap() {
-                t[1].as_object_mut().unwrap().remove("centre");
+                let t = t[1].as_object_mut().unwrap();
+                t.remove("centre");
+                t.remove("valid_until");
             }
         }
         let old = serde_json::to_vec(&v).unwrap();
@@ -749,7 +756,8 @@ mod tests {
         let bytes = encode("coll", state, at(10)).unwrap();
 
         // Tombstones live an hour past receipt (07:40Z): both still there
-        // at 08:40Z, gone at 09:59Z.
+        // at 08:40Z. At 09:59Z the deletion of a data_id never received is
+        // gone; the cancelled C, valid for days, still has its own (#1612).
         let restored = Wis2CapSource::new(cfg(true));
         let s = restored.restore(decode(&bytes, "coll").unwrap().state, at(3600));
         assert_eq!((s.alerts, s.expired, s.tombstones), (3, 0, 2));
@@ -757,7 +765,14 @@ mod tests {
         let restored = Wis2CapSource::new(cfg(true));
         let t0959 = Utc.with_ymd_and_hms(2026, 9, 12, 9, 59, 0).unwrap();
         let s = restored.restore(decode(&bytes, "coll").unwrap().state, t0959);
-        assert_eq!((s.alerts, s.expired, s.tombstones), (3, 0, 0));
+        assert_eq!((s.alerts, s.expired, s.tombstones), (3, 0, 1));
+        restored.apply_with_hint(
+            resolved("d-c", 6, Some(cap_xml("C", "Alert", "", FAR))),
+            None,
+            "t",
+            t0959,
+        );
+        assert_eq!(restored.len(), 3, "C stays cancelled across the restart");
         let restored = Wis2CapSource::new(cfg(true));
         let t1001 = Utc.with_ymd_and_hms(2026, 9, 12, 10, 1, 0).unwrap();
         let s = restored.restore(decode(&bytes, "coll").unwrap().state, t1001);

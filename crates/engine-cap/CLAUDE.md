@@ -112,9 +112,16 @@ memory. Things that differ from the pull sources:
   upstream concurrent resolver can finish a deletion before its document.
   Known withdrawn messages are also tombstoned by `(sender, identifier,
   sent)` to prevent resurrection through another cache URL. Ordering uses
-  publication time; retention uses receipt time (at least one hour, or
-  `retention_grace` when longer). Both tombstone maps are capped at 100,000
-  entries per rebuild. A genuinely newer reissue can return. Documents with
+  publication time. A tombstone is kept until the withdrawn alert's own
+  validity end plus `retention_grace` (`Tombstone::valid_until`, #1612):
+  the duplicate filter forgets after `dedup_window`, and a copy delivered
+  later would bring the alert back while it is valid. A withdrawal that
+  arrives first learns the end from the copy it keeps out
+  (`extend_tombstones`). Never less than an hour since receipt, or
+  `retention_grace` when longer, which is all there is while the end is
+  unknown (no copy seen, or no `<expires>` and no `default_ttl`). Both
+  tombstone maps are capped at 100,000 entries per rebuild, the oldest
+  received leaving first. A genuinely newer reissue can return. Documents with
   several `<alert>`s are indexed per sender/identifier.
   `Update`/`Cancel` references are applied **at ingest** using the exact CAP
   triple and publication ordering; a stale cancellation cannot remove newer
@@ -218,8 +225,8 @@ memory. Things that differ from the pull sources:
   `<id>.cap` through `ds_core::state` — an `Arc<dyn StateStore>`, never a
   path (the file backend writes `<state_dir>/<id>.cap.state`; see
   `crates/server/CLAUDE.md`): alerts with their hints, both tombstone maps,
-  each record's centre-id (`centre`, optional: an older snapshot decodes
-  with none), `filling_since` and the warm-up cause; the `data_id` index is
+  each record's centre-id and each tombstone's `valid_until` (both
+  optional: an older snapshot decodes with none), `filling_since` and the warm-up cause; the `data_id` index is
   rebuilt.
   Written on the poll runtime from the 5 s rebuild tick when the source's
   `revision` moved (every ingest, deletion and eviction bumps it), at most
