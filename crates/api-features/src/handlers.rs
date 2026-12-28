@@ -24,6 +24,7 @@ use crate::params::{
 use crate::response::{
     feature_page_to_geojson, feature_to_geojson, preserved_query, Annotations, PageLinks,
 };
+use crate::response_budget::{self, Footprint};
 
 /// Shared state for the Features API: a registry of collection engines + metadata.
 #[derive(Clone)]
@@ -67,18 +68,13 @@ pub(crate) fn request_base_url(state: &FeaturesState, headers: &HeaderMap) -> St
     api_common::request_base_url(&state.base_url, state.trust_proxy_headers, headers)
 }
 
-/// Custom response type for GeoJSON with correct Content-Type.
-pub struct GeoJsonResponse(pub serde_json::Value);
-
-impl IntoResponse for GeoJsonResponse {
-    fn into_response(self) -> axum::response::Response {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/geo+json"),
-        );
-        (headers, Json(self.0)).into_response()
-    }
+/// An items `body` in the representation `wanted`.
+fn items_response(wanted: ds_core::html::Wanted, body: axum::body::Bytes) -> Response {
+    let content_type = match wanted {
+        ds_core::html::Wanted::Json => "application/geo+json",
+        ds_core::html::Wanted::Html => "text/html; charset=utf-8",
+    };
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 /// [`lookup_collection`] for the `/items` resources. At the shared OGC
@@ -947,19 +943,22 @@ pub(crate) fn items_overview(engine: &dyn FeatureEngine) -> api_common::workbenc
     }
 }
 
-/// What the features of collection `config` carry beyond the engine's
+/// What the features of collection `id` carry beyond the engine's
 /// properties (#1143): their labels and related links.
 fn annotations<'a>(
     state: &'a FeaturesState,
     engine: &'a dyn FeatureEngine,
-    config: &CollectionConfig,
+    id: &str,
     base: &'a str,
 ) -> Annotations<'a> {
     Annotations {
         engine: Some(engine),
         base,
         collection_pages: Some(&state.collection_pages),
-        edr: config.apis.iter().any(|api| api == "edr"),
+        edr: state
+            .collections
+            .get(id)
+            .is_some_and(|config| config.apis.iter().any(|api| api == "edr")),
     }
 }
 
@@ -1026,68 +1025,97 @@ pub async fn items(
         Err(e) => return Ok(engine_failure(&e, "items")),
     };
 
-    // Hash the ETag over the document with an empty `timeStamp` placeholder:
-    // the field is the response *generation* time, so a hash over the final
-    // body would change on every request and `If-None-Match` would never
-    // match. The `caching::conditional_get` middleware honours this
-    // precomputed ETag instead of hashing the body.
-    // Carry the caller's filters and ordering onto the pagination links:
-    // following `rel="next"` is the OGC-recommended pattern, and a next link
-    // that drops them silently serves page 2 unfiltered and unsorted.
-    // `self` repeats the request; `next` and `prev` carry the interval the
-    // page read, which is the engine's named default window when the request
-    // gave none (#503), so the chain stays on it.
-    let links = |datetime: Option<&ds_core::feature::DatetimeInterval>| {
-        preserved_query(
-            query.bbox.as_ref(),
-            datetime,
-            &query.sortby,
-            &query.property_filters,
-        )
+    // Admitted before anything is built: a page's memory follows its
+    // vertices, which `limit` does not bound (#1610).
+    let footprint = Footprint::of(&page.features, &id, root);
+    let held = match wanted {
+        ds_core::html::Wanted::Json => footprint.geojson(),
+        ds_core::html::Wanted::Html => footprint.listing(),
     };
-    let filters = links(requested_datetime.as_ref());
-    let onward = (requested_datetime != query.datetime).then(|| links(query.datetime.as_ref()));
-    let mut doc = feature_page_to_geojson(
-        &page,
-        &id,
-        limit,
-        offset,
-        query.cursor.as_deref(),
-        PageLinks {
-            this: &filters,
-            onward: onward.as_deref(),
-        },
-        "",
-        root,
-        &crs,
-        &annotations(&state, engine.as_ref(), config, base),
-    );
-    crate::html::representation_links(&mut doc, wanted);
-    let time_stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    // Hash the selected representation with the volatile timestamp blanked.
-    // The HTML page is rendered once: the hash covers that render, and the
-    // generation time is written into it afterwards (#1135).
-    let (etag, mut resp) = match wanted {
-        ds_core::html::Wanted::Json => {
-            let blank = serde_json::to_string(&doc).expect("GeoJSON Value serializes");
-            let etag = api_common::caching::etag(blank.as_bytes());
-            doc["timeStamp"] = json!(time_stamp);
-            (etag, GeoJsonResponse(doc).into_response())
+    let permit = match response_budget::reserve(held, || {
+        let smaller = "request fewer with a smaller limit";
+        let n = page.features.len();
+        if wanted == ds_core::html::Wanted::Html && response_budget::could_fit(footprint.geojson())
+        {
+            format!("These {n} features are too large for an HTML page: request them with f=json, or {smaller}")
+        } else {
+            format!("These {n} features are too large for one response: {smaller}")
         }
-        ds_core::html::Wanted::Html => {
-            let mut page = crate::html::features_html(
-                &doc,
-                &config.title,
-                &id,
-                base,
-                root,
-                &html_controls(engine.as_ref()),
-            );
-            let etag = api_common::caching::etag(page.as_bytes());
-            crate::html::stamp_generation_time(&mut page, &time_stamp);
-            (etag, Html(page).into_response())
-        }
+    }) {
+        Ok(permit) => permit,
+        Err(e) => return Ok(engine_failure(&e, "items")),
     };
+
+    let (engine, title) = (engine.clone(), config.title.clone());
+    let (base, root) = (base.clone(), root.clone());
+    let owner = state.clone();
+    let built = crate::executor::encode(held, move || {
+        // Carry the caller's filters and ordering onto the pagination links:
+        // following `rel="next"` is the OGC-recommended pattern, and a next link
+        // that drops them silently serves page 2 unfiltered and unsorted.
+        // `self` repeats the request; `next` and `prev` carry the interval the
+        // page read, which is the engine's named default window when the request
+        // gave none (#503), so the chain stays on it.
+        let links = |datetime: Option<&ds_core::feature::DatetimeInterval>| {
+            preserved_query(
+                query.bbox.as_ref(),
+                datetime,
+                &query.sortby,
+                &query.property_filters,
+            )
+        };
+        let filters = links(requested_datetime.as_ref());
+        let onward = (requested_datetime != query.datetime).then(|| links(query.datetime.as_ref()));
+        let mut doc = feature_page_to_geojson(
+            &page,
+            &id,
+            limit,
+            offset,
+            query.cursor.as_deref(),
+            PageLinks {
+                this: &filters,
+                onward: onward.as_deref(),
+            },
+            "",
+            &root,
+            &crs,
+            &annotations(&owner, engine.as_ref(), &id, &base),
+        );
+        crate::html::representation_links(&mut doc, wanted);
+        let time_stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // The ETag covers the representation without its `timeStamp`: that is
+        // the response *generation* time, so a hash over the final body would
+        // change on every request and `If-None-Match` would never match. The
+        // `caching::conditional_get` middleware honours this precomputed ETag
+        // instead of hashing the body. Either form is written once, and the
+        // time put in afterwards (#1135, #1610).
+        let (body, etag) = match wanted {
+            ds_core::html::Wanted::Json => {
+                response_budget::encode(&doc, &time_stamp, footprint.body())
+            }
+            ds_core::html::Wanted::Html => {
+                let mut page = crate::html::features_html(
+                    &doc,
+                    &title,
+                    &id,
+                    &base,
+                    &root,
+                    &html_controls(engine.as_ref()),
+                );
+                let etag = api_common::caching::etag(page.as_bytes());
+                crate::html::stamp_generation_time(&mut page, &time_stamp);
+                (page.into_bytes(), etag)
+            }
+        };
+        drop(doc);
+        Ok((permit.into_body(body)?, crs, etag))
+    })
+    .await;
+    let (body, crs, etag) = match built {
+        Ok(built) => built,
+        Err(e) => return Ok(engine_failure(&e, "items")),
+    };
+    let mut resp = items_response(wanted, body);
     resp.headers_mut().insert(header::ETAG, etag);
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1346,26 +1374,59 @@ pub async fn item(
 
     let base = &request_base_url(&state, &headers);
     let root = &mount.root(base);
-    let mut doc = feature_to_geojson(
-        &feature,
-        &id,
-        root,
-        &crs,
-        &annotations(&state, engine.as_ref(), config, base),
-    );
-    crate::html::representation_links(&mut doc, wanted);
-    let resp = match wanted {
-        ds_core::html::Wanted::Json => GeoJsonResponse(doc).into_response(),
-        ds_core::html::Wanted::Html => Html(crate::html::features_html(
-            &doc,
-            &config.title,
-            &id,
-            base,
-            root,
-            &html_controls(engine.as_ref()),
-        ))
-        .into_response(),
+    let footprint = Footprint::of(std::slice::from_ref(&feature), &id, root);
+    let held = match wanted {
+        ds_core::html::Wanted::Json => footprint.geojson(),
+        ds_core::html::Wanted::Html => footprint.item_page(),
     };
+    let permit = match response_budget::reserve(held, || {
+        if wanted == ds_core::html::Wanted::Html && response_budget::could_fit(footprint.geojson())
+        {
+            "This feature is too large for an HTML page: request it with f=json".into()
+        } else {
+            "This feature is too large for the server to send".into()
+        }
+    }) {
+        Ok(permit) => permit,
+        Err(e) => return Ok(engine_failure(&e, "item")),
+    };
+    let (engine, title) = (engine.clone(), config.title.clone());
+    let (base, root) = (base.clone(), root.clone());
+    let owner = state.clone();
+    let built = crate::executor::encode(held, move || {
+        let mut doc = feature_to_geojson(
+            &feature,
+            &id,
+            &root,
+            &crs,
+            &annotations(&owner, engine.as_ref(), &id, &base),
+        );
+        crate::html::representation_links(&mut doc, wanted);
+        let body = match wanted {
+            ds_core::html::Wanted::Json => {
+                let mut body = Vec::with_capacity(footprint.body() as usize);
+                serde_json::to_writer(&mut body, &doc).expect("GeoJSON Value serializes");
+                body
+            }
+            ds_core::html::Wanted::Html => crate::html::features_html(
+                &doc,
+                &title,
+                &id,
+                &base,
+                &root,
+                &html_controls(engine.as_ref()),
+            )
+            .into_bytes(),
+        };
+        drop(doc);
+        Ok((permit.into_body(body)?, crs))
+    })
+    .await;
+    let (body, crs) = match built {
+        Ok(built) => built,
+        Err(e) => return Ok(engine_failure(&e, "item")),
+    };
+    let resp = items_response(wanted, body);
     Ok(with_vary(with_content_crs(resp, &crs)))
 }
 

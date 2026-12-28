@@ -97,6 +97,11 @@ impl MapEngine for Model {
 /// The WMS router over the model, with the style layers the server
 /// resolves for it; `metatile_cache_mb = 0` renders every view directly.
 fn app(metatile_cache_mb: u64) -> axum::Router {
+    app_on(metatile_cache_mb, Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// [`app`], rendering on `slots`.
+fn app_on(metatile_cache_mb: u64, slots: Arc<tokio::sync::Semaphore>) -> axum::Router {
     let collection: CollectionConfig = serde_json::from_value(serde_json::json!({
         "id": ID, "title": "NWP", "description": "A model",
         "apis": ["wms"], "engine_type": "grib",
@@ -116,7 +121,7 @@ fn app(metatile_cache_mb: u64) -> axum::Router {
         point_engines: HashMap::new(),
         collections: HashMap::from([(ID.to_string(), collection)]),
         styles,
-        render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        render_semaphore: slots,
         rendered_cache: Arc::new(RenderedCache::new(0)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(metatile_cache_mb)),
         base_url: String::new(),
@@ -357,4 +362,31 @@ async fn contours_are_colorized_on_both_paths() {
         let counted = timing.phases.view_tiles.map(|t| t.colorized > 0);
         assert_eq!(counted, tiles.then_some(true));
     }
+}
+
+/// #1610: a legend image takes a render slot, so without one it is shed
+/// with 503 and `Retry-After`, as a map is, instead of joining the blocking
+/// pool unbounded. The JSON legend renders nothing and needs none. The pool
+/// is closed: a wait for one of its slots ends at once.
+#[tokio::test]
+async fn legend_images_are_admitted_as_renders() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(0));
+    slots.close();
+    let app = app_on(16, slots);
+    let uri = "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetLegendGraphic&LAYER=nwp/msl\
+               &STYLE=contours&FORMAT=image/png"
+        .to_string();
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let json = uri.replace("image/png", "application/json");
+    let response = app
+        .oneshot(Request::builder().uri(json).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

@@ -1,4 +1,4 @@
-//! Engine reads off the request workers (#503).
+//! Engine reads (#503) and large encodings (#1610) off the request workers.
 //!
 //! An engine whose `get_features`/`get_feature` answer from memory is
 //! called in place, as before. One that reads a database per call
@@ -54,6 +54,25 @@ where
     }
     let engine = Arc::clone(engine);
     run_on(&ADMISSION, READ_TIMEOUT, move || read(engine.as_ref())).await
+}
+
+/// Bytes a response may hold and still be built on the request worker:
+/// past it, building and writing it takes long enough to hold up the
+/// requests that worker serves (#1610).
+const INLINE_BYTES: u64 = 1024 * 1024;
+
+/// Run `build`, which encodes a response holding about `bytes`: in place
+/// when that is small, else as [`read`] runs a database read, on the query
+/// runtime under this module's admission and deadline.
+pub(crate) async fn encode<T, F>(bytes: u64, build: F) -> Result<T, DataServerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DataServerError> + Send + 'static,
+{
+    if bytes <= INLINE_BYTES {
+        return build();
+    }
+    run_on(&ADMISSION, READ_TIMEOUT, build).await
 }
 
 async fn run_on<T, F>(
@@ -124,6 +143,26 @@ mod tests {
             "{thread:?}"
         );
         assert!(deadline.is_some());
+    }
+
+    /// #1610: a large page is built on the query runtime, a small one where
+    /// it is.
+    #[tokio::test]
+    async fn a_large_response_is_built_off_the_request_worker() {
+        let built_on = |bytes| {
+            encode(bytes, || {
+                Ok(std::thread::current().name().map(str::to_owned))
+            })
+        };
+        let here = std::thread::current().name().map(str::to_owned);
+        assert_eq!(built_on(INLINE_BYTES).await.unwrap(), here);
+        let thread = built_on(INLINE_BYTES + 1).await.unwrap();
+        assert!(
+            thread
+                .as_deref()
+                .is_some_and(|name| name.starts_with(ds_executor::QUERY_THREAD_NAME)),
+            "{thread:?}"
+        );
     }
 
     #[tokio::test]

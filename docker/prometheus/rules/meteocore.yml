@@ -240,8 +240,8 @@ groups:
           summary: "WMS refuses most GetMaps for {{ $labels.collection }}"
           description: "{{ $value | humanizePercentage }} of GetMap responses for {{ $labels.collection }} on {{ $labels.instance }} over the past 30 minutes are the red error tile of a refused request or of data that was gone, and over half have been for an hour. One client's bad requests rarely do this; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The server log has the render errors."
 
-      # Requests answered 503 by admission: a full render queue, a render too
-      # large for memory, an expired render deadline, and each read budget.
+      # Requests answered 503 by admission: a full render or 3D content queue, a
+      # render too large for memory, an expired render deadline, and each read budget.
       # render_budget_rejected_total{reason="deadline"} is left out: it is
       # also a render_deadline_exceeded_total. Each counter gets its own
       # `counter` label, as series of different names that rate() strips to
@@ -252,11 +252,15 @@ groups:
           sum by (job, instance) (
               label_replace(rate(render_queue_rejected_total{job="meteocore"}[5m]), "counter", "render_queue", "", "")
             or
+              label_replace(rate(tiles3d_queue_rejected_total{job="meteocore"}[5m]), "counter", "tiles3d_queue", "", "")
+            or
               label_replace(rate(render_budget_rejected_total{job="meteocore", reason="oversize"}[5m]), "counter", "render_budget", "", "")
             or
               label_replace(rate(render_deadline_exceeded_total{job="meteocore"}[5m]), "counter", "render_deadline", "", "")
             or
               label_replace(rate(edr_response_rejected_total{job="meteocore"}[5m]), "counter", "edr_response", "", "")
+            or
+              label_replace(rate(features_response_rejected_total{job="meteocore"}[5m]), "counter", "features_response", "", "")
             or
               label_replace(rate(geotiff_decode_rejected_total{job="meteocore"}[5m]), "counter", "geotiff_decode", "", "")
             or

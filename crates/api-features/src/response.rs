@@ -72,10 +72,14 @@ fn property_value_to_json(v: &PropertyValue) -> Value {
 }
 
 fn coords_to_json(ring: &[[f64; 2]], crs: &ResponseCrs) -> Option<Value> {
-    ring.iter()
-        .map(|c| crs.position(c[0], c[1]).map(|[a, b]| json!([a, b])))
-        .collect::<Option<Vec<_>>>()
-        .map(Value::Array)
+    // Sized once: collecting an `Option` grows by doubling, up to twice what
+    // the response budget counts (`response_budget::Footprint`).
+    let mut positions = Vec::with_capacity(ring.len());
+    for c in ring {
+        let [a, b] = crs.position(c[0], c[1])?;
+        positions.push(json!([a, b]));
+    }
+    Some(Value::Array(positions))
 }
 
 fn polygon_to_json(

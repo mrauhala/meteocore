@@ -22,6 +22,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +36,7 @@ use api_features::params::{parse_bbox, parse_datetime_param};
 use api_features::response::{
     feature_page_to_geojson, feature_to_geojson, preserved_query, Annotations,
 };
+use api_features::response_budget::{encode, Footprint};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{Bbox, DatetimeInterval, Feature, FeatureQuery, Geometry, PropertyValue};
@@ -44,11 +46,12 @@ use ds_core::model::LocationSnapshot;
 use crate::geojson::encode_path_segment;
 use crate::handlers::{
     bad_request, error_response, execute_query, lookup_collection, map_query_error,
-    request_base_url, server_error, with_format_vary, AppState, EdrState, HandlerError,
+    request_base_url, response_budget_error, with_format_vary, AppState, EdrState, HandlerError,
 };
 use crate::params::{
     negotiate_list_format, EdrFormat, NegotiatedFormat, LOCATIONS_FORMATS, MAX_WITHIN_M,
 };
+use crate::response_budget::{reserve_body, Failure, Reservation};
 
 /// Page size without `limit` (`/req/edr/rc-limit-definition`).
 pub const DEFAULT_LIMIT: usize = 10;
@@ -282,6 +285,16 @@ impl<'a> EdrMembers<'a> {
         })
     }
 
+    /// What encoding `features` with these members holds in memory.
+    fn footprint(&self, features: &[Feature], id: &str, root: &str) -> Footprint {
+        let names: usize = self.parameter_names.iter().map(String::len).sum();
+        // The four members, whose endpoint repeats the collection's URL.
+        Footprint::of(features, id, root).with_members(
+            4 + self.parameter_names.len(),
+            names + self.collection_url.len() + self.datetime.len() + 256,
+        )
+    }
+
     /// Add the members to `json`, the GeoJSON of `feature`. They replace an
     /// engine property of the same name: their meaning is EDR's.
     fn apply(&self, feature: &Feature, json: &mut Value) {
@@ -366,15 +379,34 @@ fn edr_root(state: &EdrState, headers: &HeaderMap) -> String {
     )
 }
 
-fn geojson_response(body: String) -> Response {
+fn geojson_response(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/geo+json")], body).into_response()
 }
 
-fn serialize(doc: &Value) -> Result<String, HandlerError> {
-    serde_json::to_string(doc).map_err(|e| {
-        tracing::error!("EDR items GeoJSON serialise error: {e}");
-        server_error()
+/// Reserve what the items of `footprint` hold while they are encoded as
+/// `format`, before anything is built (#1610): 503 when the EDR response
+/// budget cannot hold it now, a 400 with `oversize`'s message when it never
+/// could.
+fn reserve(
+    footprint: &Footprint,
+    format: EdrFormat,
+    oversize: impl FnOnce() -> String,
+) -> Result<Reservation, HandlerError> {
+    let bytes = match format {
+        EdrFormat::Html => footprint.table(),
+        _ => footprint.geojson(),
+    };
+    reserve_body(usize::try_from(bytes).unwrap_or(usize::MAX)).map_err(|failure| match failure {
+        Failure::BodyOversize => bad_request(&DataServerError::QueryTooLarge(oversize())),
+        failure => response_budget_error(Some(failure), || ()),
     })
+}
+
+/// `body`, charged what it holds until it is delivered.
+fn into_body(reservation: Reservation, body: Vec<u8>) -> Result<Bytes, HandlerError> {
+    reservation
+        .into_bytes(body)
+        .map_err(|failure| response_budget_error(Some(failure), || ()))
 }
 
 /// `GET /collections/{id}/items`: a GeoJSON `FeatureCollection` page with
@@ -426,6 +458,15 @@ pub async fn items(
         let page = features
             .get_features(&query)
             .map_err(|e| map_query_error(&e, "Items"))?;
+        let members =
+            EdrMembers::new(edr.as_ref(), &root, &id).map_err(|e| map_query_error(&e, "Items"))?;
+        let footprint = members.footprint(&page.features, &id, &root);
+        let reservation = reserve(&footprint, format.format, || {
+            format!(
+                "These {} items are too large for one response: request fewer with a smaller limit",
+                page.features.len()
+            )
+        })?;
         let mut doc = feature_page_to_geojson(
             &page,
             &id,
@@ -438,8 +479,6 @@ pub async fn items(
             &ResponseCrs::default(),
             &labels(features.as_ref()),
         );
-        let members =
-            EdrMembers::new(edr.as_ref(), &root, &id).map_err(|e| map_query_error(&e, "Items"))?;
         if let Some(json) = doc["features"].as_array_mut() {
             for (feature, json) in page.features.iter().zip(json) {
                 members.apply(feature, json);
@@ -457,11 +496,14 @@ pub async fn items(
                 let filled = format!("<time data-generated>{time_stamp}</time>");
                 html.replace_range(at..at + crate::html::TIMESTAMP_SLOT.len(), &filled);
             }
-            return Ok((crate::html::response(html), etag));
+            drop(doc);
+            let body = into_body(reservation, html.into_bytes())?;
+            return Ok((crate::html::response(body), etag));
         }
-        let etag = api_common::caching::etag(serialize(&doc)?.as_bytes());
-        doc["timeStamp"] = json!(time_stamp);
-        Ok((geojson_response(serialize(&doc)?), etag))
+        // Written once, `timeStamp` left out of the hash (#1610).
+        let (body, etag) = encode(&doc, &time_stamp, footprint.body());
+        drop(doc);
+        Ok((geojson_response(into_body(reservation, body)?), etag))
     })
     .await?;
 
@@ -496,6 +538,12 @@ pub async fn item(
         let feature = features
             .get_feature(&item_id)
             .map_err(|e| map_query_error(&e, "Item"))?;
+        let members =
+            EdrMembers::new(edr.as_ref(), &root, &id).map_err(|e| map_query_error(&e, "Item"))?;
+        let footprint = members.footprint(std::slice::from_ref(&feature), &id, &root);
+        let reservation = reserve(&footprint, format.format, || {
+            "This item is too large for the server to send".into()
+        })?;
         let mut doc = feature_to_geojson(
             &feature,
             &id,
@@ -503,16 +551,18 @@ pub async fn item(
             &ResponseCrs::default(),
             &labels(features.as_ref()),
         );
-        EdrMembers::new(edr.as_ref(), &root, &id)
-            .map_err(|e| map_query_error(&e, "Item"))?
-            .apply(&feature, &mut doc);
+        members.apply(&feature, &mut doc);
         if format.format == EdrFormat::Html {
             let page = html_page(&doc, &root, &id, &title, None);
-            return Ok(crate::html::response(crate::html::features_page(
-                &doc, &page, false,
-            )));
+            let html = crate::html::features_page(&doc, &page, false);
+            drop(doc);
+            let body = into_body(reservation, html.into_bytes())?;
+            return Ok(crate::html::response(body));
         }
-        Ok(geojson_response(serialize(&doc)?))
+        // No `timeStamp` member: written as it is.
+        let (body, _) = encode(&doc, "", footprint.body());
+        drop(doc);
+        Ok(geojson_response(into_body(reservation, body)?))
     })
     .await?;
     Ok(with_format_vary(response, format))

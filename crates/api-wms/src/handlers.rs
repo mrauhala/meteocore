@@ -1390,7 +1390,15 @@ pub async fn wms_handler(
 
             // An RGB composite layer's legend is its channel list (#819).
             if let Some(spec) = composite {
-                return composite_legend(&query, layer_name, style_name, &info, spec).await;
+                return composite_legend(
+                    &query,
+                    layer_name,
+                    style_name,
+                    &info,
+                    spec,
+                    &state.render_semaphore,
+                )
+                .await;
             }
 
             // Resolve the style exactly as GetMap does
@@ -1461,25 +1469,26 @@ pub async fn wms_handler(
             // A contour style's legend is its line swatch (#1378).
             let style_info = style_info.clone();
 
-            let legend_bytes = tokio::task::spawn_blocking(move || {
-                ds_render::render_style_legend(
-                    &style_info,
-                    unit.as_deref(),
-                    width,
-                    height,
-                    format,
-                    title.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| {
-                WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}"))
-            })?
-            .map_err(|e| {
-                WmsError::Internal(format!(
-                    "Legend render for layer '{layer_name}' failed: {e}"
-                ))
-            })?;
+            // Admitted as a map render is (#1610): a burst of legends queues
+            // and sheds instead of filling the blocking pool.
+            let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone()).await?;
+            let legend_bytes = job
+                .run(move || {
+                    ds_render::render_style_legend(
+                        &style_info,
+                        unit.as_deref(),
+                        width,
+                        height,
+                        format,
+                        title.as_deref(),
+                    )
+                })
+                .await?
+                .map_err(|e| {
+                    WmsError::Internal(format!(
+                        "Legend render for layer '{layer_name}' failed: {e}"
+                    ))
+                })?;
 
             Ok((
                 [
@@ -1939,6 +1948,7 @@ async fn composite_legend(
     style_name: &str,
     info: &ds_core::map_engine::RasterInfo,
     spec: Arc<CompositeSpec>,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<axum::response::Response, WmsError> {
     if style_name != ds_render::COMPOSITE_STYLE {
         return Err(WmsError::StyleNotDefined(format!(
@@ -1969,17 +1979,18 @@ async fn composite_legend(
         crate::params::LegendFormat::Image(format) => format,
     };
     let (width, height) = legend_size(query);
-    let legend_bytes = tokio::task::spawn_blocking(move || {
-        let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
-        ds_render::render_composite_legend(&spec, &units, width, height, format)
-    })
-    .await
-    .map_err(|e| WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}")))?
-    .map_err(|e| {
-        WmsError::Internal(format!(
-            "Legend render for layer '{layer_name}' failed: {e}"
-        ))
-    })?;
+    let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+    let legend_bytes = job
+        .run(move || {
+            let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
+            ds_render::render_composite_legend(&spec, &units, width, height, format)
+        })
+        .await?
+        .map_err(|e| {
+            WmsError::Internal(format!(
+                "Legend render for layer '{layer_name}' failed: {e}"
+            ))
+        })?;
     Ok((
         [
             (header::CONTENT_TYPE, format.content_type()),

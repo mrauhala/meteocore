@@ -2304,7 +2304,7 @@ pub async fn style_legend(
         if style_id != ds_render::COMPOSITE_STYLE {
             return Err(composite_style_not_found(&id, &spec.name, &style_id));
         }
-        return composite_legend(engine.as_ref(), spec, format).await;
+        return composite_legend(engine.as_ref(), spec, format, &state.render_semaphore).await;
     }
 
     // The style resolves as on the tile routes: `?parameter-name=` selects
@@ -2350,19 +2350,20 @@ pub async fn style_legend(
             let title = ds_render::legend_title(style_info, parameter.as_deref(), unit.as_deref());
             // A contour style's legend is its line swatch (#1378).
             let style_info = style_info.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
-                ds_render::render_style_legend(
-                    &style_info,
-                    unit.as_deref(),
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                    title.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| TilesError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    ds_render::render_style_legend(
+                        &style_info,
+                        unit.as_deref(),
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                        title.as_deref(),
+                    )
+                })
+                .await?
+                .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
 
             Ok((
                 [
@@ -2382,11 +2383,12 @@ pub async fn style_legend(
 
 /// The legend of an RGB composite (#819): its channel list, each channel's
 /// bands, range, gamma and unit, with no colour bar. The units are the
-/// bands' own.
+/// bands' own. The image takes one of the render `slots`, as a style's does.
 async fn composite_legend(
     engine: &dyn MapEngine,
     spec: Arc<CompositeSpec>,
     format: LegendFormat,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<Response, TilesError> {
     let info = engine.raster_info_shared();
     let units: Vec<Option<String>> = ds_render::composite_units(&spec, &info)
@@ -2409,19 +2411,20 @@ async fn composite_legend(
             return Ok(response);
         }
         LegendFormat::Png => {
-            let bytes = tokio::task::spawn_blocking(move || {
-                let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
-                ds_render::render_composite_legend(
-                    &spec,
-                    &units,
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                )
-            })
-            .await
-            .map_err(|e| TilesError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
+                    ds_render::render_composite_legend(
+                        &spec,
+                        &units,
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                    )
+                })
+                .await?
+                .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
             ("image/png", bytes)
         }
     };

@@ -61,6 +61,43 @@ fn layered_timeout(timeout: Duration, layers: usize) -> Duration {
 static FEATURE_INFO_TIMEOUT: LazyLock<Duration> =
     LazyLock::new(|| env_millis("MC_FEATURE_INFO_TIMEOUT_MS", 10_000));
 static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// How many cold 3D Tiles contents compute at once: a quarter of the
+/// available CPUs, at least two, so one slow encode cannot stall every other
+/// 3D load. api-3dtiles sizes its content pool with it.
+pub fn content_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|cpus| (cpus.get() / 4).max(2))
+        .unwrap_or(2)
+}
+
+/// The 3D content computations that may wait for a content slot (#1610):
+/// three per slot, but at least 24, since one 3D viewer loads six frames at
+/// once whatever the host's size.
+static VOLUME_QUEUE_CAPACITY: LazyLock<usize> =
+    LazyLock::new(|| content_concurrency().saturating_mul(3).max(24));
+/// 3D content waiters' own queue. They wait for the content pool, not a
+/// render slot, for up to 30 s: in [`WAITING`] they would leave map bursts
+/// less room and shed them earlier (#1610).
+static VOLUME_WAITING: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(*VOLUME_QUEUE_CAPACITY)));
+static VOLUME_REJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// The 3D content queue's figures, for `/metrics`.
+pub struct VolumeQueueMetrics {
+    pub queued: usize,
+    pub capacity: usize,
+    /// Shed at once because the queue was full: never a deadline.
+    pub rejected: u64,
+}
+pub fn volume_queue_metrics() -> VolumeQueueMetrics {
+    VolumeQueueMetrics {
+        queued: VOLUME_QUEUE_CAPACITY.saturating_sub(VOLUME_WAITING.available_permits()),
+        capacity: *VOLUME_QUEUE_CAPACITY,
+        rejected: VOLUME_REJECTED.load(Ordering::Relaxed),
+    }
+}
+
 /// Deadline expiries by stage: waiting for memory or a slot, or admitted.
 static TIMED_OUT_QUEUE: AtomicU64 = AtomicU64::new(0);
 static TIMED_OUT_RENDER: AtomicU64 = AtomicU64::new(0);
@@ -469,10 +506,17 @@ impl RenderJob {
         Self::acquire_on(slots, WAITING.clone(), *TIMEOUT).await
     }
 
-    /// 3D meshing legitimately takes longer than an interactive raster. It
-    /// shares the bounded admission queue, with a separate 30-second budget.
+    /// 3D meshing legitimately takes longer than an interactive raster: it
+    /// has a 30-second deadline, and waits for the content pool's `slots` in
+    /// a bounded queue of its own, never in the raster render queue (#1610).
     pub async fn acquire_volume(slots: Arc<Semaphore>) -> Result<Self, ExecutionError> {
-        Self::acquire_on(slots, WAITING.clone(), Duration::from_secs(30)).await
+        Self::admit(
+            slots,
+            VOLUME_WAITING.clone(),
+            Duration::from_secs(30),
+            &VOLUME_REJECTED,
+        )
+        .await
     }
 
     /// WMS GetFeatureInfo's admission, for [`Self::run_query`]: the render
@@ -489,6 +533,17 @@ impl RenderJob {
         waiting: Arc<Semaphore>,
         timeout: Duration,
     ) -> Result<Self, ExecutionError> {
+        Self::admit(slots, waiting, timeout, &REJECTED).await
+    }
+
+    /// Take a slot, waiting for one in `waiting` until `timeout`; a full
+    /// queue sheds at once and counts in `rejected`.
+    async fn admit(
+        slots: Arc<Semaphore>,
+        waiting: Arc<Semaphore>,
+        timeout: Duration,
+        rejected: &AtomicU64,
+    ) -> Result<Self, ExecutionError> {
         let deadline = Instant::now() + timeout;
         let permit = match slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -496,7 +551,7 @@ impl RenderJob {
                 // Only actual waiters count; zero queue capacity still allows
                 // immediately available CPU slots. RAII releases on disconnect.
                 let _queued = waiting.clone().try_acquire_owned().map_err(|_| {
-                    REJECTED.fetch_add(1, Ordering::Relaxed);
+                    rejected.fetch_add(1, Ordering::Relaxed);
                     ExecutionError::Busy
                 })?;
                 tokio::time::timeout_at(deadline.into(), slots.acquire_owned())
@@ -1189,6 +1244,45 @@ mod tests {
                     "{budget:?} for a {timeout:?} deadline"
                 );
             }
+        });
+    }
+
+    /// #1610: 3D content waiters hold no place in the raster render queue,
+    /// and a full 3D queue sheds into its own counter. In a child process:
+    /// both queues are process-wide.
+    #[test]
+    fn volume_waiters_use_a_queue_of_their_own() {
+        if ran_in_child("tests::volume_waiters_use_a_queue_of_their_own") {
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let slots = Arc::new(Semaphore::new(0));
+            let capacity = volume_queue_metrics().capacity;
+            assert!(capacity >= 24);
+            let waiters: Vec<_> = (0..capacity)
+                .map(|_| tokio::spawn(RenderJob::acquire_volume(slots.clone())))
+                .collect();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while volume_queue_metrics().queued < capacity {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("every waiter is in the volume queue");
+            assert_eq!(metrics().queued, 0, "none in the raster queue");
+            assert!(matches!(
+                RenderJob::acquire_volume(slots.clone()).await,
+                Err(ExecutionError::Busy)
+            ));
+            assert_eq!(volume_queue_metrics().rejected, 1);
+            assert_eq!(metrics().rejected, 0);
+            for waiter in &waiters {
+                waiter.abort();
+            }
+            for waiter in waiters {
+                assert!(waiter.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(volume_queue_metrics().queued, 0);
         });
     }
 

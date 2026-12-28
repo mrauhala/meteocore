@@ -436,14 +436,18 @@ A reload cannot resize the slots: a changed value logs a restart WARN, and
 full queues shed immediately with 503 + Retry-After, and cached bytes bypass it.
 `MC_RENDER_TIMEOUT_MS` defaults to 3000 for raster work and MVT encoding. The
 absolute deadline includes memory and semaphore waits, blocking-pool dispatch, engine
-read and normal encoding. 3D points, meshes and voxels share the queue with a
-30 s compute budget, on the 3D Tiles content pool. Synchronous CPU work cannot
+read and normal encoding. 3D points, meshes and voxels wait in a queue of
+their own (`tiles3d_queue_*`, #1610) for the 3D Tiles content pool, with a 30 s
+compute budget. Synchronous CPU work cannot
 be preempted: it retains its CPU/memory permits after timeout/disconnect until
 completion. Pending blocking jobs are aborted before they start.
 
 `render_queue_depth`, `render_queue_capacity`, `render_queue_rejected_total`,
 and `render_deadline_exceeded_total{stage}` are exposed in /metrics and
-Grafana. Immediate 503s are `render_queue_rejected_total` plus
+Grafana. `metrics_handler` builds one body at a time on the blocking pool and
+serves it to scrapes within `METRICS_BODY_AGE` (1 s, #1610); only
+`encode_metrics` takes the budgets' peaks. A test that reads what it just
+changed calls `encode_metrics`. Immediate 503s are `render_queue_rejected_total` plus
 `render_budget_rejected_total{reason="oversize"}`; expiries are
 `render_deadline_exceeded_total`, `stage` `queue` (waiting for memory or a
 slot) or `render` (after admission), and an expired memory wait is also

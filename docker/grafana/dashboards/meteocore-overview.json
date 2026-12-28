@@ -6518,7 +6518,7 @@
         "spec": {
           "id": 38,
           "title": "Render queue",
-          "description": "Requests waiting for raster memory or a render slot, against MC_RENDER_QUEUE_CAPACITY (default 3× render concurrency). A full queue answers 503 at once.",
+          "description": "Requests waiting for raster memory or a render slot, against MC_RENDER_QUEUE_CAPACITY (default 3× render concurrency), and cold 3D Tiles contents waiting for a content slot in a queue of their own. A full queue answers 503 at once.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -6561,6 +6561,50 @@
                       "spec": {
                         "expr": "sum(render_queue_capacity{job=~\"$job\"})",
                         "legendFormat": "capacity",
+                        "range": true,
+                        "instant": false,
+                        "editorMode": "code"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "C",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${DS_PROMETHEUS}"
+                      },
+                      "spec": {
+                        "expr": "sum(tiles3d_queue_depth{job=~\"$job\"})",
+                        "legendFormat": "3D waiting",
+                        "range": true,
+                        "instant": false,
+                        "editorMode": "code"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "D",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${DS_PROMETHEUS}"
+                      },
+                      "spec": {
+                        "expr": "sum(tiles3d_queue_capacity{job=~\"$job\"})",
+                        "legendFormat": "3D capacity",
                         "range": true,
                         "instant": false,
                         "editorMode": "code"
@@ -6853,7 +6897,7 @@
         "spec": {
           "id": 40,
           "title": "Shedding & deadlines",
-          "description": "Raster renders refused with 503 by the shared render executor, per minute. At once: queue full, or oversize (larger than the whole memory budget). Deadline by stage: queue = expired waiting for memory or a slot, render = expired after admission. `memory wait expired` is the part of the queue deadlines spent waiting for memory (dashed: already counted).",
+          "description": "Raster renders refused with 503 by the shared render executor, per minute. At once: queue full, the 3D Tiles content queue full, or oversize (larger than the whole memory budget). Deadline by stage: queue = expired waiting for memory or a slot, render = expired after admission. `memory wait expired` is the part of the queue deadlines spent waiting for memory (dashed: already counted).",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -6874,6 +6918,28 @@
                       "spec": {
                         "expr": "sum(rate(render_queue_rejected_total{job=~\"$job\"}[$__rate_interval])) * 60",
                         "legendFormat": "queue full",
+                        "range": true,
+                        "instant": false,
+                        "editorMode": "code"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "E",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${DS_PROMETHEUS}"
+                      },
+                      "spec": {
+                        "expr": "sum(rate(tiles3d_queue_rejected_total{job=~\"$job\"}[$__rate_interval])) * 60",
+                        "legendFormat": "3D queue full",
                         "range": true,
                         "instant": false,
                         "editorMode": "code"
@@ -9713,7 +9779,7 @@
         "spec": {
           "id": 59,
           "title": "Admission budgets — use",
-          "description": "Transient memory reserved against each admission budget: render ([memory.caches] render_budget), GeoTIFF decode ([memory.caches] geotiff_decode), Zarr read ([memory.caches] zarr_read), NetCDF field read ([memory.caches] netcdf_read), station-grid compute ([memory.caches] station_grid_compute), EDR response bodies ([memory.caches] edr_response), PVOL EDR reads and the ODIM composite EDR reads beside a query's first ([memory.caches] pvol_read). These are admission estimates, not measured RSS; a request that does not fit is answered 503.",
+          "description": "Transient memory reserved against each admission budget: render ([memory.caches] render_budget), GeoTIFF decode ([memory.caches] geotiff_decode), Zarr read ([memory.caches] zarr_read), NetCDF field read ([memory.caches] netcdf_read), station-grid compute ([memory.caches] station_grid_compute), EDR response bodies ([memory.caches] edr_response), Features items ([memory.caches] features_response), PVOL EDR reads and the ODIM composite EDR reads beside a query's first ([memory.caches] pvol_read). These are admission estimates, not measured RSS; a request that does not fit is answered 503.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -9732,7 +9798,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) / (sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) > 0)",
+                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) / (sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) > 0)",
                         "legendFormat": "{{budget}}",
                         "range": true,
                         "instant": false,
@@ -9992,6 +10058,28 @@
                 {
                   "kind": "PanelQuery",
                   "spec": {
+                    "refId": "H",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "prometheus",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${DS_PROMETHEUS}"
+                      },
+                      "spec": {
+                        "expr": "sum(rate(features_response_rejected_total{job=~\"$job\"}[$__rate_interval])) * 60",
+                        "legendFormat": "features_response",
+                        "range": true,
+                        "instant": false,
+                        "editorMode": "code"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
                     "refId": "G",
                     "hidden": false,
                     "query": {
@@ -10109,7 +10197,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}) - sum(render_budget_available_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")",
+                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}) - sum(render_budget_available_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")",
                         "legendFormat": "",
                         "format": "table",
                         "range": false,
@@ -10132,7 +10220,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")",
+                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")",
                         "legendFormat": "",
                         "format": "table",
                         "range": false,
@@ -10155,7 +10243,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "(sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}) - sum(render_budget_available_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")) / ((sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")) > 0)",
+                        "expr": "(sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_reserved_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}) - sum(render_budget_available_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")) / ((sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) or label_replace(sum(render_budget_total_bytes{job=~\"$job\"}), \"budget\", \"render\", \"\", \"\")) > 0)",
                         "legendFormat": "",
                         "format": "table",
                         "range": false,
@@ -10178,7 +10266,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "label_replace(sum(increase(geotiff_decode_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"geotiff_decode\", \"\", \"\") or label_replace(sum(increase(zarr_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"zarr_read\", \"\", \"\") or label_replace(sum(increase(netcdf_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"netcdf_read\", \"\", \"\") or label_replace(sum(increase(station_grid_compute_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"station_grid_compute\", \"\", \"\") or label_replace(sum(increase(edr_response_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"edr_response\", \"\", \"\") or label_replace(sum(increase(pvol_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"pvol_read\", \"\", \"\") or label_replace(sum(increase(render_budget_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"render\", \"\", \"\")",
+                        "expr": "label_replace(sum(increase(geotiff_decode_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"geotiff_decode\", \"\", \"\") or label_replace(sum(increase(zarr_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"zarr_read\", \"\", \"\") or label_replace(sum(increase(netcdf_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"netcdf_read\", \"\", \"\") or label_replace(sum(increase(station_grid_compute_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"station_grid_compute\", \"\", \"\") or label_replace(sum(increase(edr_response_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"edr_response\", \"\", \"\") or label_replace(sum(increase(features_response_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"features_response\", \"\", \"\") or label_replace(sum(increase(pvol_read_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"pvol_read\", \"\", \"\") or label_replace(sum(increase(render_budget_rejected_total{job=~\"$job\"}[$__range])), \"budget\", \"render\", \"\", \"\")",
                         "legendFormat": "",
                         "format": "table",
                         "range": false,
@@ -10201,7 +10289,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "label_replace(max(max_over_time(geotiff_decode_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"geotiff_decode\", \"\", \"\") or label_replace(max(max_over_time(zarr_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"zarr_read\", \"\", \"\") or label_replace(max(max_over_time(netcdf_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"netcdf_read\", \"\", \"\") or label_replace(max(max_over_time(station_grid_compute_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"station_grid_compute\", \"\", \"\") or label_replace(max(max_over_time(edr_response_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"edr_response\", \"\", \"\") or label_replace(max(max_over_time(pvol_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"pvol_read\", \"\", \"\") or label_replace(max(max_over_time(render_budget_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"render\", \"\", \"\")",
+                        "expr": "label_replace(max(max_over_time(geotiff_decode_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"geotiff_decode\", \"\", \"\") or label_replace(max(max_over_time(zarr_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"zarr_read\", \"\", \"\") or label_replace(max(max_over_time(netcdf_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"netcdf_read\", \"\", \"\") or label_replace(max(max_over_time(station_grid_compute_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"station_grid_compute\", \"\", \"\") or label_replace(max(max_over_time(edr_response_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"edr_response\", \"\", \"\") or label_replace(max(max_over_time(features_response_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"features_response\", \"\", \"\") or label_replace(max(max_over_time(pvol_read_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"pvol_read\", \"\", \"\") or label_replace(max(max_over_time(render_budget_reserved_peak_bytes{job=~\"$job\"}[$__range])), \"budget\", \"render\", \"\", \"\")",
                         "legendFormat": "",
                         "format": "table",
                         "range": false,
@@ -19473,7 +19561,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_reserved_peak_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_peak_bytes\")) / (sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) > 0)",
+                        "expr": "sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_reserved_peak_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_reserved_peak_bytes\")) / (sum by (budget) (label_replace({job=~\"$job\", __name__=~\"(geotiff_decode|zarr_read|netcdf_read|station_grid_compute|edr_response|features_response|pvol_read)_capacity_bytes\"}, \"budget\", \"$1\", \"__name__\", \"(.+)_capacity_bytes\")) > 0)",
                         "legendFormat": "{{budget}}",
                         "range": true,
                         "instant": false,

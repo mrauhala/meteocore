@@ -105,7 +105,12 @@ Raster default: MC_RENDER_TIMEOUT_MS=3000, once per layer for a layered
 render. Shared 3D content (points, meshes, voxels) uses 30 s,
 GetFeatureInfo MC_FEATURE_INFO_TIMEOUT_MS=10000.
 MC_RENDER_QUEUE_CAPACITY defaults to 3× render concurrency; zero permits no
-waiting. Global slots and queue survive reload. Metrics snapshot is exported
+waiting. 3D content waits in a queue of its own (`acquire_volume`, #1610):
+three places per content slot (`content_concurrency()`), at least 24, with its
+own rejected counter (`volume_queue_metrics`), so its waiters, up to 30 s for a
+pool no raster uses, never shed a map; its expiries still count in
+`timed_out_queue`. Legend images take a render slot through `acquire`, never a
+bare `spawn_blocking`. Global slots and queue survive reload. Metrics snapshot is exported
 through server and its Grafana dashboard. `RenderTiming` is the response
 extension raster handlers attach (registry collection id + fixed
 `RenderOutcome`); server records it as `render_duration_seconds` (#466).
@@ -138,8 +143,9 @@ not render admission: engine-geotiff's `decode_budget::BUDGET`
 another one, never a copy (#1067). Each instance enters the memory plan
 with `register(id, scope, source)`, the id its `/metrics` family prefix
 (`geotiff_decode`); `RENDER_MEMORY` registers as `render_budget` (#1306). Both budgets keep a high-water mark (`take_peak`: the most reserved at once since the previous read); only `/metrics` takes it (#1307). Outside the engines, api-edr's
-`response_budget` (`[memory.caches] edr_response`, #1041) admits response
-bodies on the same type. Keep it apart from `RenderBudget`: it
+`response_budget` (`[memory.caches] edr_response`, #1041) and api-features' (`features_response`,
+#1610) admit response bodies on the same type; `BytePermit::into_body` keeps a
+body charged its own length until it is delivered. Keep it apart from `RenderBudget`: it
 never waits, because its callers hold an executor slot and may hold another
 reservation. `reserve` fails at once with `ResourceExhausted` and counts a
 rejection; `try_reserve`, a batch's probe for one more slot, and

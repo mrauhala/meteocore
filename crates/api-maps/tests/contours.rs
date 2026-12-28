@@ -94,6 +94,11 @@ impl MapEngine for Model {
 }
 
 fn app() -> axum::Router {
+    app_on(Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// [`app`], rendering on `slots`.
+fn app_on(slots: Arc<tokio::sync::Semaphore>) -> axum::Router {
     let collection: CollectionConfig = serde_json::from_value(serde_json::json!({
         "id": ID, "title": "NWP", "description": "A model",
         "apis": ["maps"], "engine_type": "grib",
@@ -112,7 +117,7 @@ fn app() -> axum::Router {
         engines: HashMap::from([(ID.to_string(), Arc::new(Model) as Arc<dyn MapEngine>)]),
         collections: HashMap::from([(ID.to_string(), collection)]),
         styles,
-        render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        render_semaphore: slots,
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
@@ -420,4 +425,29 @@ async fn phases_and_image_labels_per_style_format_and_size() {
         assert_eq!(ran, expected, "{style} {extra}");
         assert_eq!(encoded, image, "{style} {extra}");
     }
+}
+
+/// #1610: a legend image takes a render slot, so without one it is shed
+/// with 503 and `Retry-After`, as a map is, instead of joining the blocking
+/// pool unbounded. The JSON legend renders nothing and needs none. The pool
+/// is closed: a wait for one of its slots ends at once.
+#[tokio::test]
+async fn legend_images_are_admitted_as_renders() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(0));
+    slots.close();
+    let app = app_on(slots);
+    let uri = format!("/collections/{ID}/styles/contours/legend?parameter-name=msl&f=png");
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let json = uri.replace("f=png", "f=json");
+    let response = app
+        .oneshot(Request::builder().uri(json).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
