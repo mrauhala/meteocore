@@ -355,6 +355,16 @@ coasting, joins, or raw-byte forecast encoding. See
   essentially never occur. Test the RAMP, not just the ordering — a relative
   `assert!(a > b)` passes with no ramp at all, which is how the missing one
   reached review.
+- **`positive_cg`'s weight follows `cg_polarity_known` (#634).** One flash
+  that happened to be positive used to score as 300 of 300. The term is
+  absent at `POSITIVE_CG_EVIDENCE_FLOOR` (2) classified CG flashes or fewer,
+  and its weight grows linearly to the full 0.6 at
+  `POSITIVE_CG_EVIDENCE_FULL` (10), through `Term::with_evidence`. Scale the
+  weight, never the value: a scaled-down value is a low share and would
+  demote the cell. Absent is right here, not present at 0: one classified
+  flash then scores like none, whichever its polarity. The two counts come
+  from binomial sampling error, not from labelled storms. The served
+  `positive_cg_fraction` stays the raw share, 1.0 for 1 of 1.
 
 ## The clutter detector has two sides, and they are measured separately
 
