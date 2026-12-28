@@ -1937,13 +1937,16 @@ fn resolve_nearest_station(
 /// great-circle distance. Used by `query_position` in the observations-derived
 /// modes (A/B) — a linear scan over the cached set (a few thousand points)
 /// instead of a spatial query against the obs hypertable. Returns the
-/// location id, or `None` when nothing is in range.
+/// location id, or `None` when nothing is in range. Of equally near stations
+/// the first id in byte order wins, as in [`build_position`], so the answer
+/// does not follow the list's order.
 fn nearest_in_memory(meta: &CollectionMeta, lon: f64, lat: f64, radius_m: f64) -> Option<String> {
     let mut best: Option<(f64, &str)> = None;
     for loc in meta.locations.iter() {
         let d = haversine_m(lat, lon, loc.latitude, loc.longitude);
-        if d <= radius_m && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, loc.id.as_str()));
+        let id = loc.id.as_str();
+        if d <= radius_m && best.is_none_or(|(bd, bid)| d < bd || (d == bd && id < bid)) {
+            best = Some((d, id));
         }
     }
     best.map(|(_, id)| id.to_string())
@@ -4287,6 +4290,36 @@ mod tests {
         // A point right next to Helsinki resolves to Helsinki.
         let id = nearest_in_memory(&meta, 24.95, 60.16, 25_000.0).unwrap();
         assert_eq!(id, "helsinki");
+    }
+
+    /// Stations at one place are equally near: the first id in byte order
+    /// answers, whatever order the location list came in, and an id that
+    /// sorts before it does not win from farther away.
+    #[test]
+    fn nearest_in_memory_breaks_a_tie_by_station_id() {
+        let mut locations = vec![
+            loc("b-second-scheme", 24.94, 60.17),
+            loc("B-first-scheme", 24.94, 60.17),
+            loc("a-third-scheme", 24.94, 60.17),
+            loc("A-farther", 24.96, 60.17),
+        ];
+        for turn in 0..locations.len() {
+            locations.rotate_left(1);
+            for reversed in [false, true] {
+                let mut list = locations.clone();
+                if reversed {
+                    list.reverse();
+                }
+                // On the place itself, and beside it.
+                for (lon, lat) in [(24.94, 60.17), (24.93, 60.16)] {
+                    assert_eq!(
+                        nearest_in_memory(&meta_with(list.clone()), lon, lat, 25_000.0).as_deref(),
+                        Some("B-first-scheme"),
+                        "turn {turn}, reversed {reversed}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

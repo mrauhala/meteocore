@@ -56,6 +56,14 @@ Derivation rules (hard-won from production timeouts):
   The per-request observation fetch (`WHERE station_fk = $1`, or
   `= ANY($1)` on the set-based area path, #1062) is identical in every
   mode.
+- **The nearest station is a total order: distance, then id in byte
+  order**, in `build_position` (`id_byte_order`, `::text COLLATE "C"`) and
+  `nearest_in_memory` (`str` comparison) alike; engine-bufr answers the
+  same from its id-sorted snapshot. Keep both in step: distance alone let
+  the database, or the list order, choose between co-located stations.
+  The station is chosen before its data is read, as in engine-bufr: a pick
+  by data would let a `datetime` list, one query per instant, switch
+  stations inside one series.
 - Scaling for very large tables: pre-materialize a distinct `(id, geom)`
   view and wire it as the `stations` block, and/or raise
   `metadata_refresh_secs`.
@@ -519,7 +527,7 @@ in step when changing this lifecycle.
   same way (`time`, parameters filtered as in EDR, `type`,
   `peak_current_ka`). Add an event property there, never in one caller.
 - **Keyset, never offset.** Order `time DESC, id::text COLLATE "C" DESC`
-  (`event_id_order`: any id type, one byte order in ORDER BY and the
+  (`id_byte_order`: any id type, one byte order in ORDER BY and the
   cursor predicate). A page starts after the cursor's key
   with `time <= t AND (time < t OR id < k)`: the bare-column time bound is
   the index range, the `OR` only resolves ties. The key `(time, id)` must be
