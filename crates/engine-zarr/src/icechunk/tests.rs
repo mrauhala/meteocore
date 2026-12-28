@@ -548,7 +548,8 @@ async fn cold_shards_keep_encoded_and_blosc_scratch_headroom_under_tight_budgets
         // Source: 12 f32 values. Each inner chunk: 8 native bytes + 96
         // index bytes, times four buffers. Native-only admission filled the
         // entire transient budget with four chunks and rejected encoded I/O.
-        let budget = Arc::new(Budget::new(288 + 4 * 416));
+        let capacity = 288 + 4 * 416 + crate::read_budget::DECODER_STATE;
+        let budget = Arc::new(Budget::new(capacity));
         let permit = budget.reserve(&array, &subset, Some(0), true).unwrap();
         {
             let _encoded = encoded::enter(Some(budget.clone()));
@@ -565,7 +566,7 @@ async fn cold_shards_keep_encoded_and_blosc_scratch_headroom_under_tight_budgets
                 vec![10.; 12]
             );
         }
-        assert_eq!(budget.metrics(), (288, 1952, 0));
+        assert_eq!(budget.metrics(), (288, capacity, 0));
         drop(permit);
         assert_eq!(budget.metrics().0, 0);
     }
@@ -627,7 +628,7 @@ async fn stacked_blosc_shards_fit_peak_scratch_headroom_with_cold_and_cached_pay
             // Each eight-byte inner chunk: 416 native/index workspace bytes,
             // 328 retained encoded/intermediate bytes, 1092 peak scratch bytes.
             // The previous sum also reserved the first Blosc stage's 1044.
-            let per_chunk = 416 + 328 + 1092;
+            let per_chunk = 416 + 328 + 1092 + crate::read_budget::DECODER_STATE;
             let budget = Arc::new(Budget::new(source_bytes + 2 * per_chunk));
             let permit = budget.reserve(&array, &subset, Some(0), true).unwrap();
             let scope = encoded::enter(Some(budget.clone()));

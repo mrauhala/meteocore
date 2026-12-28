@@ -57,11 +57,17 @@ memory, and answers EDR and Features queries from that store.
 - **WIS2 deletions**: a `rel=deletion` notification removes the rows its
   `data_id` produced, from the same centre-id: with several centres
   subscribed, one centre's deletion never removes another's rows. The last
-  200 000 `data_id`s are remembered.
+  200 000 `data_id`s are remembered. A deletion that arrives before its
+  document keeps that document out, for `dedup_window` and at least an hour;
+  one published after the deletion is served.
+- **WIS2 downloads**: a notification without inline content is downloaded
+  over https from public addresses only, with no redirect and no proxy (see
+  `crates/engine-cap/README.md`, the same `[….wis2]` block).
 - **WIS2 discovery records**: the WCMP2 record each notification names
   (`properties.metadata_id`) is linked from the collection's descriptions as
   `describedby` (#1356), sorted by id. Ids that are not
-  `urn:wmo:md:<centre-id>:<local-id>` are ignored, and a collection keeps at
+  `urn:wmo:md:<centre-id>:<local-id>`, or name another centre than the
+  notification's topic, are ignored, and a collection keeps at
   most 64, with one WARN when it turns one away. A configured
   `[discovery] wcmp2_record` replaces them. They live in memory: a reload
   keeps them, removing the collection drops them, and a restart relearns

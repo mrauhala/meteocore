@@ -1,4 +1,5 @@
 use super::*;
+use crate::read_budget::DECODER_STATE as STATE;
 use zarrs::{
     array::{
         codec::{BloscCodec, BloscCompressor, BloscShuffleMode, ShardingCodecBuilder},
@@ -81,13 +82,14 @@ fn peak_scratch_headroom_admits_two_cold_chunks_where_summed_scratch_admitted_on
             // the first stage's 1596 bytes, even though its call is sequential.
             let per_chunk = if sharded {
                 // Four-entry index: 64 native bytes and a four-byte CRC trailer.
-                4 * (192 + 64) + 864 + 1644 + 2 * (64 + 4)
+                4 * (192 + 64) + 864 + 1644 + 2 * (64 + 4) + STATE
             } else {
-                4 * 192 + 864 + 1644
+                4 * 192 + 864 + 1644 + STATE
             };
-            let available = 2 * per_chunk;
-            assert_eq!(available / (per_chunk + 1596), 1);
-            let budget = Arc::new(Budget::new(source_bytes + available));
+            // The second chunk fits in half the budget with the first; a
+            // third, or a second 1596 bytes larger, does not.
+            let held = source_bytes + 2 * per_chunk;
+            let budget = Arc::new(Budget::new(2 * held));
             let (started, ready) = mpsc::channel();
             let probe = Arc::new(Probe {
                 deadline: None,
@@ -128,10 +130,7 @@ fn peak_scratch_headroom_admits_two_cold_chunks_where_summed_scratch_admitted_on
                     ready.recv_timeout(Duration::from_secs(2)).unwrap();
                 }
                 assert_eq!(probe.active.load(Ordering::SeqCst), 2);
-                assert_eq!(
-                    budget.metrics(),
-                    (source_bytes + available, source_bytes + available, 0)
-                );
+                assert_eq!(budget.metrics(), (held, 2 * held, 0));
                 *probe.open.lock().unwrap() = true;
                 probe.wake.notify_all();
                 assert_eq!(
@@ -146,10 +145,7 @@ fn peak_scratch_headroom_admits_two_cold_chunks_where_summed_scratch_admitted_on
                 );
             });
             assert_eq!(probe.peak.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                budget.metrics(),
-                (source_bytes, source_bytes + available, 0)
-            );
+            assert_eq!(budget.metrics(), (source_bytes, 2 * held, 0));
             drop(source);
             assert_eq!(budget.metrics().0, 0);
         }

@@ -106,12 +106,87 @@ struct Produced {
     by_data_id: HashMap<String, Vec<(String, DateTime<Utc>)>>,
     owner: HashMap<(String, DateTime<Utc>), String>,
     order: VecDeque<String>,
+    /// Deleted `data_id`s: the resolver downloads concurrently, so a
+    /// deletion can arrive before its document, which must then stay out
+    /// (#1612). At most [`MAX_REMEMBERED`], oldest out first, for
+    /// [`Wis2Source::tombstone_lifetime`] after receipt.
+    tombstones: HashMap<String, Tombstone>,
+    /// `tombstones` by receipt. A `data_id` deleted again has a later record
+    /// as well; its earlier one then expires without effect.
+    tombstone_order: VecDeque<(DateTime<Utc>, String)>,
     /// Heap the entries own (their strings and key lists), kept as they
     /// change: the variable part of [`Self::heap_bytes`].
     held: usize,
 }
 
+/// A deletion's own `pubtime`, which a document must be newer than to be
+/// served again, and when it was received.
+#[derive(Clone, Copy)]
+struct Tombstone {
+    pubtime: DateTime<Utc>,
+    received: DateTime<Utc>,
+}
+
 impl Produced {
+    /// Remember that `data_id` was deleted at `pubtime`.
+    fn bury(&mut self, data_id: &str, pubtime: DateTime<Utc>, now: DateTime<Utc>) {
+        match self.tombstones.get_mut(data_id) {
+            Some(t) => {
+                t.pubtime = t.pubtime.max(pubtime);
+                t.received = now;
+            }
+            None => {
+                let id = data_id.to_owned();
+                self.held += id.heap_size();
+                let t = Tombstone {
+                    pubtime,
+                    received: now,
+                };
+                self.tombstones.insert(id, t);
+            }
+        }
+        let id = data_id.to_owned();
+        self.held += id.heap_size();
+        self.tombstone_order.push_back((now, id));
+        while self.tombstone_order.len() > MAX_REMEMBERED {
+            self.drop_oldest_tombstone();
+        }
+    }
+
+    /// Whether a document of `data_id` published at `pubtime` was deleted.
+    fn is_buried(&self, data_id: &str, pubtime: DateTime<Utc>) -> bool {
+        self.tombstones
+            .get(data_id)
+            .is_some_and(|t| pubtime <= t.pubtime)
+    }
+
+    /// Forget the deletions received before `cutoff`.
+    fn expire_tombstones(&mut self, cutoff: DateTime<Utc>) {
+        while self
+            .tombstone_order
+            .front()
+            .is_some_and(|(received, _)| *received < cutoff)
+        {
+            self.drop_oldest_tombstone();
+        }
+    }
+
+    fn drop_oldest_tombstone(&mut self) {
+        let Some((received, id)) = self.tombstone_order.pop_front() else {
+            return;
+        };
+        self.held -= id.heap_size();
+        if self
+            .tombstones
+            .get(&id)
+            .is_some_and(|t| t.received == received)
+        {
+            if let Some((key, _)) = self.tombstones.remove_entry(&id) {
+                self.held -= key.heap_size();
+            }
+        }
+    }
+
     /// Record that `data_id` now holds `keys`, taking each key over from
     /// whichever `data_id` produced it before.
     fn record(&mut self, data_id: String, keys: Vec<(String, DateTime<Utc>)>) {
@@ -187,6 +262,8 @@ impl Produced {
             + hash_table::<(String, Vec<(String, DateTime<Utc>)>)>(self.by_data_id.capacity())
             + hash_table::<((String, DateTime<Utc>), String)>(self.owner.capacity())
             + self.order.capacity() * std::mem::size_of::<String>()
+            + hash_table::<(String, Tombstone)>(self.tombstones.capacity())
+            + self.tombstone_order.capacity() * std::mem::size_of::<(DateTime<Utc>, String)>()
     }
 }
 
@@ -448,12 +525,20 @@ impl Wis2Source {
         // The deletion index's key: a deletion acts only on what the same
         // centre recorded under its data_id.
         let data_id = n.scoped(&n.data_id);
+        let now = Utc::now();
         let Some(payload) = r.payload else {
-            self.delete(engine, &data_id);
+            self.delete(engine, &data_id, n.pubtime, now);
             return;
         };
+        if self.is_deleted(&data_id, n.pubtime, now) {
+            tracing::debug!(
+                "[{}] bufr/wis2: {data_id} skipped: its deletion arrived first",
+                engine.collection_id()
+            );
+            return;
+        }
         engine.health.files_total.fetch_add(1, Ordering::Relaxed);
-        let outcome = match engine.ingest_bytes_keyed(&payload.bytes, &n.data_id, Utc::now()) {
+        let outcome = match engine.ingest_bytes_keyed(&payload.bytes, &n.data_id, now) {
             Ok(o) => o,
             Err(e) => {
                 self.record_failure(engine, &n, &e);
@@ -535,9 +620,35 @@ impl Wis2Source {
         }
     }
 
-    fn delete(&self, engine: &BufrEngine, data_id: &str) {
+    /// How long a deletion is remembered: the duplicate filter's window,
+    /// at least an hour, since the document may still wait for a download
+    /// behind others.
+    fn tombstone_lifetime(&self) -> chrono::Duration {
+        let hour = chrono::Duration::hours(1);
+        // Validated at load.
+        ds_core::datetime::parse_iso8601_duration(&self.config.dedup_window)
+            .map_or(hour, |window| window.max(hour))
+    }
+
+    /// Whether `data_id` (centre-scoped) was deleted at or after `pubtime`.
+    fn is_deleted(&self, data_id: &str, pubtime: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        let mut produced = self.produced.lock().unwrap_or_else(|e| e.into_inner());
+        produced.expire_tombstones(now - self.tombstone_lifetime());
+        self.publish_deletions(&produced);
+        produced.is_buried(data_id, pubtime)
+    }
+
+    fn delete(
+        &self,
+        engine: &BufrEngine,
+        data_id: &str,
+        pubtime: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
         let keys = {
             let mut produced = self.produced.lock().unwrap_or_else(|e| e.into_inner());
+            produced.expire_tombstones(now - self.tombstone_lifetime());
+            produced.bury(data_id, pubtime, now);
             let keys = produced.forget(data_id);
             self.publish_deletions(&produced);
             keys
@@ -747,6 +858,41 @@ mod tests {
                 .map(|(key, owner)| key.heap_size() + owner.heap_size())
                 .sum::<usize>()
             + p.order.iter().map(HeapSize::heap_size).sum::<usize>()
+            + p.tombstones.keys().map(HeapSize::heap_size).sum::<usize>()
+            + p.tombstone_order
+                .iter()
+                .map(|(_, id)| id.heap_size())
+                .sum::<usize>()
+    }
+
+    /// Deletions are remembered for their lifetime from the last receipt,
+    /// and at most `MAX_REMEMBERED` of them.
+    #[test]
+    fn tombstones_are_bounded_in_time_and_number() {
+        let t = |secs: i64| DateTime::from_timestamp(1_789_200_000 + secs, 0).unwrap();
+        let mut p = Produced::default();
+        p.bury("c/a", t(0), t(0));
+        p.bury("c/b", t(0), t(5));
+        p.bury("c/a", t(-3), t(10));
+        assert_eq!(p.held, walked(&p));
+        assert!(p.is_buried("c/a", t(0)) && !p.is_buried("c/a", t(1)));
+        p.expire_tombstones(t(6));
+        assert!(p.is_buried("c/a", t(0)), "received again at 10");
+        assert!(!p.is_buried("c/b", t(0)));
+        assert_eq!(p.held, walked(&p));
+        p.expire_tombstones(t(11));
+        assert_eq!((p.held, p.tombstones.len()), (0, 0));
+        for i in 0..MAX_REMEMBERED + 2 {
+            p.bury(&format!("c/{i}"), t(0), t(0));
+        }
+        assert_eq!(p.tombstones.len(), MAX_REMEMBERED);
+        assert!(!p.is_buried("c/1", t(0)) && p.is_buried("c/2", t(0)));
+
+        let e = engine();
+        let Source::Wis2(src) = e.source() else {
+            panic!()
+        };
+        assert_eq!(src.tombstone_lifetime(), chrono::Duration::hours(1));
     }
 
     /// The deletion index's estimate (#1307) follows records, take-overs of
@@ -887,6 +1033,42 @@ mod tests {
         src.apply(&e, resolved_from("fi-fmi", "obs/b", None));
         e.snapshot_if_dirty();
         assert_eq!(e.get_locations().unwrap().len(), 0);
+    }
+
+    /// The resolver can deliver a deletion before its document's download
+    /// ends: the document then stays out, for its own centre and up to the
+    /// deletion's `pubtime`.
+    #[test]
+    fn a_deletion_that_arrives_first_keeps_its_document_out() {
+        let e = engine();
+        let Source::Wis2(src) = e.source() else {
+            panic!()
+        };
+        let smhi = fixture("synop_se-smhi_20260912T0800Z.bufr");
+        let t0 = Utc::now();
+        let at = |centre: &str, secs: i64, bytes: Option<Vec<u8>>| {
+            let mut r = resolved_from(centre, "obs/a", bytes);
+            r.notification.pubtime = t0 + chrono::Duration::seconds(secs);
+            r
+        };
+        let held = || {
+            e.snapshot_if_dirty();
+            e.get_locations().unwrap().len()
+        };
+        src.apply(&e, at("se-smhi", 10, None));
+        src.apply(&e, at("se-smhi", 0, Some(smhi.clone())));
+        assert_eq!(held(), 0, "the deleted document stays out");
+        // Another cache's copy of it, too.
+        src.apply(&e, at("se-smhi", 10, Some(smhi.clone())));
+        assert_eq!(held(), 0);
+        // Another centre's document of that data_id is another document.
+        src.apply(&e, at("fi-fmi", 0, Some(smhi.clone())));
+        assert_eq!(held(), 1);
+        src.apply(&e, at("fi-fmi", 1, None));
+        assert_eq!(held(), 0);
+        // Published again after its deletion, it is served.
+        src.apply(&e, at("se-smhi", 20, Some(smhi)));
+        assert_eq!(held(), 1);
     }
 
     #[test]

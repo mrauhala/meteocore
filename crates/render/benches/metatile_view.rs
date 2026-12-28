@@ -87,7 +87,7 @@ fn render_png(
 }
 
 /// A mostly transparent full-screen PNG from cached tiles: the whole render,
-/// and the part of it `render_phase_seconds` reports as `encode`. Work can
+/// and the part of it `render_phase_seconds` reports as `palette` and `encode`. Work can
 /// move between the two, such as the first touch of a buffer one of them
 /// allocates, so compare both. The two larger buffers are fresh pages on
 /// every render under the server's allocator, which this bench runs on.
@@ -109,7 +109,14 @@ fn bench_view_png(c: &mut Criterion) {
         group.throughput(Throughput::Elements(u64::from(width * height)));
         group.bench_function(format!("total/{width}x{height}"), |b| b.iter(render));
         group.bench_function(format!("encode/{width}x{height}"), |b| {
-            b.iter_custom(|n| (0..n).map(|_| render().encode).sum())
+            b.iter_custom(|n| {
+                (0..n)
+                    .map(|_| {
+                        let stats = render();
+                        stats.palette + stats.encode
+                    })
+                    .sum()
+            })
         });
     }
     for (name, layer, background, size @ (width, height)) in [

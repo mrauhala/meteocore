@@ -2817,7 +2817,8 @@ pub struct NetcdfConfig {
     #[serde(default)]
     pub member: u32,
     /// Model runs kept, newest first (each one a WMS `reference_time`
-    /// value).
+    /// value). In a local directory the newest run is kept on top of them
+    /// while its files still arrive (#1564).
     #[serde(default = "default_netcdf_max_runs")]
     pub max_runs: usize,
     /// Most files kept open, over all runs: older runs, or without runs the
@@ -3275,7 +3276,8 @@ pub struct Wis2Config {
     pub keep_alive_secs: u64,
     /// Optional URL-prefix allowlist for notification downloads (each entry
     /// `https://…/`). Empty = the default policy (https only, public DNS
-    /// host, no redirects). Non-empty = downloads must ALSO match a prefix —
+    /// host, no redirects, no proxy). Non-empty = the parsed link must ALSO
+    /// match a prefix —
     /// recommended for `origin/` subscriptions, whose canonical links point at
     /// arbitrary producer servers rather than the Global Caches.
     #[serde(default)]

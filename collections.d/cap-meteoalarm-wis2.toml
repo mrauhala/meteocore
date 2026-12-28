@@ -31,7 +31,7 @@ topics = ["cache/a/wis2/eu-eumetnet-warnings/data/core/weather/advisories-warnin
 # broker = "mqtts://globalbroker.meteo.fr:8883"   # default; any Global Broker works
 # username = "everyone"                          # default (public account)
 # password = "everyone"                          # default; or password_env = "..."
-# download_allowlist = []                        # default policy: https + public DNS host
+# download_allowlist = []                        # default policy: https, public addresses, no proxy
 # warmup = "PT24H"   # default: after a cold start (no [server] state_dir snapshot)
                      # /health reports "warming up after cold start: N alerts
                      # received" this long — standing warnings only return as

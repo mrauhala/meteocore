@@ -3,6 +3,10 @@
 # CI runs a bare `cargo audit` from the repo root, so this file IS the gate:
 # whatever a developer sees locally is exactly what CI enforces. Keep the
 # policy here, not in the workflow.
+#
+# CI then runs `python3 scripts/check_audit_ignores.py`, which fails on an
+# `ignore` entry that matches no advisory for Cargo.lock: delete the entry
+# in the change that removes or updates its crate.
 
 [output]
 # Fail on *everything* the advisory DB reports — vulnerabilities plus the

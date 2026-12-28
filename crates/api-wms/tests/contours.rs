@@ -331,3 +331,30 @@ async fn contours_off_the_ladder_render_directly() {
         ds_executor::RenderOutcome::Assembled
     );
 }
+
+/// Tracing lines is `colorize` on the meta-tiled and the direct path.
+#[tokio::test]
+async fn contours_are_colorized_on_both_paths() {
+    let quarter = std::f64::consts::PI * ds_core::web_mercator::EARTH_RADIUS / 2.0;
+    let uri = format!(
+        "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=nwp/msl&STYLES=contours\
+         &CRS=EPSG:3857&BBOX=0,0,{quarter},{quarter}&WIDTH=512&HEIGHT=512\
+         &FORMAT=image/png&TRANSPARENT=TRUE&TIME=2026-11-01T00:00:00Z"
+    );
+    let meta = [
+        "queue", "engine", "colorize", "assemble", "palette", "encode",
+    ];
+    let direct = ["queue", "engine", "colorize", "palette", "encode"];
+    for (cache_mb, expected, tiles) in [(64, &meta[..], true), (0, &direct[..], false)] {
+        let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+        let response = app(cache_mb).oneshot(request).await.unwrap();
+        let timing = response
+            .extensions()
+            .get::<ds_executor::RenderTiming>()
+            .expect("a render timing");
+        let ran: Vec<_> = timing.phases.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(ran, expected);
+        let counted = timing.phases.view_tiles.map(|t| t.colorized > 0);
+        assert_eq!(counted, tiles.then_some(true));
+    }
+}

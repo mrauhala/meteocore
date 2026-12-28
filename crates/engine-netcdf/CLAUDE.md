@@ -255,6 +255,24 @@ size, modification time or `Last-Modified`, ETag):
   they come back into the kept set); unservable files are remembered as
   `Skipped` and not opened again until they change.
 
+**A local run still arriving is kept on top of `max_runs`** (#1564,
+`arrivals.rs`, engine-grib's #1562 rule; `retained` adds one to its limit):
+until no scan has found a new or rewritten file of the newest run for
+`ARRIVAL_GRACE` (`ds_storage::discovery::DEFAULT_RUN_GRACE`, 30 min), its
+first leads never replace the oldest run. A file arrives when a scan first
+lists it, by the engine's clock (`rsync -t` keeps old modification times);
+only the first listing's files are judged by their modification time, no
+later than now, so a restart over a settled directory keeps no extra run.
+Once finished a run stays finished until another run is the newest: a
+rewrite reopens no dropped run. A sync that rewrites every file on each
+pass keeps one extra run for good. `max_files` still bounds the files: with
+no room for the extra run, the oldest is dropped at once. A remote source
+is never observed (its prober publishes a run whole or after `run_grace`),
+nor is a run-less timeline. Pinned by
+`scan_tests::a_run_still_arriving_drops_no_finished_run` and
+`arrivals::tests`. A test over a local directory that counts runs must
+backdate its files: a fresh checkout's are a run still arriving.
+
 Opens happen in two phases so remote files open in parallel (Critical
 Rule 9): `open_inspect` (no poll state; `REMOTE_OPEN_CONCURRENCY` = 8
 scoped threads for a remote source, inline for a local one), then `admit`

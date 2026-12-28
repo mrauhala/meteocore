@@ -617,6 +617,49 @@ async fn without_read_budget_to_spare_every_chunk_is_left_to_its_serial_read() {
     assert_eq!(budget.metrics(), (0, 64 * ds_cache::MIB, 0));
 }
 
+/// Ranges fetched ahead stay reserved in the read budget while they wait in
+/// staging, and until then only (#777): a decode takes each with its own
+/// copies reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_ranges_stay_reserved_until_their_decodes_take_them() {
+    let dir = tempfile::tempdir().unwrap();
+    forecast_repository_with(dir.path(), &NINE, &LONS[..4], blosc()).await;
+    let (engine, _) = engine("staged", &config(dir.path()));
+    let budget = Arc::new(Budget::new(64 * ds_cache::MIB));
+    let catalog = crate::catalog::build(
+        session(&engine),
+        "staged",
+        None,
+        Arc::new(DecodedCache::new(4 * ds_cache::MIB)),
+    )
+    .unwrap()
+    .with_read_budget(budget.clone());
+    assert!(!catalog.preload("staged", crate::catalog::PRELOAD_BOUND));
+    let run = catalog.resolve_run(None).unwrap();
+    let steps: Vec<usize> = (0..3).collect();
+    let reads: Vec<_> = catalog
+        .vars
+        .iter()
+        .map(|var| {
+            let read = catalog
+                .position_read(var, run, 10.5, 59.5, &steps)
+                .unwrap()
+                .unwrap();
+            (var, read.subset)
+        })
+        .collect();
+    catalog.prefetch(&reads);
+    let keys = NINE.len() as u64 * metered::staging_weight(0);
+    let lengths = meter(&engine).staged_bytes() - keys;
+    assert!(lengths > 0);
+    assert_eq!(budget.metrics(), (lengths, 64 * ds_cache::MIB, 0));
+    for (var, _) in &reads {
+        catalog.sample_series(var, run, 10.5, 59.5, &steps).unwrap();
+    }
+    assert_eq!(read_ahead(&engine).used, NINE.len() as u64);
+    assert_eq!(budget.metrics(), (0, 64 * ds_cache::MIB, 0));
+}
+
 /// MULTIPOINT, area and trajectory plan from the reads they sample: both
 /// variables' cold inner chunks come in one round trip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

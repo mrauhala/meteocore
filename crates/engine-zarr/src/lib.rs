@@ -47,6 +47,7 @@ use ds_core::config::ZarrConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{check_area_budget, parse_area_coords};
+use ds_core::geo::crs84_lon;
 use ds_core::instances::{self, RunInfo};
 
 /// Most variables one EDR area request may address. Each is a separate
@@ -698,12 +699,17 @@ impl EdrEngine for ZarrEngine {
             // The 1-D lon/lat axes make the window position separable: each
             // output column's and row's fractional window pixel once per
             // seam side (every step of a side shares its axes), not two
-            // axis searches per cell and step.
+            // axis searches per cell and step. A side's window holds
+            // longitudes within ±180°, where the answer's axis runs on past
+            // 180° (#1679).
             let positions: Vec<(Vec<f64>, Vec<f64>)> = windows
                 .iter()
                 .map(|side| match side.first() {
                     Some(window) => (
-                        axes.x.iter().map(|&x| window.frac_px(x, 0.0).0).collect(),
+                        axes.x
+                            .iter()
+                            .map(|&x| window.frac_px(crs84_lon(x), 0.0).0)
+                            .collect(),
                         axes.y.iter().map(|&y| window.frac_px(0.0, y).1).collect(),
                     ),
                     None => (Vec::new(), Vec::new()),

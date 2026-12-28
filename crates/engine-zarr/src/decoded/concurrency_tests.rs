@@ -1,6 +1,6 @@
 //! Controlled storage gates test actual chunk fan-out without network timing.
 use super::*;
-use crate::read_budget::Budget;
+use crate::read_budget::{Budget, DECODER_STATE};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc, Condvar, Mutex,
@@ -154,7 +154,7 @@ fn fanout_joins_workers_and_holds_memory_on_success_error_panic_and_deadline() {
         let subset = original.subset_all();
         let options = crate::catalog::single_threaded_opts();
         let expected = read_native(&original, &subset, &options).unwrap();
-        let budget = Arc::new(Budget::new(MIB));
+        let budget = Arc::new(Budget::new(4 * MIB));
         let (started, ready) = mpsc::channel();
         let end = Instant::now() + Duration::from_secs(1);
         let probe = Arc::new(Probe {
@@ -246,7 +246,7 @@ fn concurrent_requests_share_the_worker_limit() {
     let subset = original.subset_all();
     let options = crate::catalog::single_threaded_opts();
     let expected = read_native(&original, &subset, &options).unwrap();
-    let budget = Arc::new(Budget::new(MIB));
+    let budget = Arc::new(Budget::new(4 * MIB));
     let (started, ready) = mpsc::channel();
     let probe = Arc::new(Probe {
         deadline: None,
@@ -335,7 +335,9 @@ fn tight_budgets_reduce_cold_and_mixed_batches_without_rejecting() {
             // 105 source values; each cold chunk needs four 192-byte native
             // buffers and two copies of gzip's 242-byte encoder bound. Padding
             // counts even for the missing edge chunks.
-            let budget = Arc::new(Budget::new(2520 + slots * (768 + 484)));
+            // Chunks beside the first are admitted into half the budget.
+            let cold = 768 + 484 + DECODER_STATE;
+            let budget = Arc::new(Budget::new(2 * (2520 + slots * cold)));
             let (started, ready) = mpsc::channel();
             let probe = Arc::new(Probe {
                 deadline: None,
@@ -412,17 +414,21 @@ fn tight_budgets_reduce_cold_and_mixed_batches_without_rejecting() {
 #[test]
 fn headroom_prevents_native_fanout_from_exhausting_the_encoded_budget() {
     let _exclusive = GATED_TESTS.lock().unwrap();
-    // 3072 bytes would admit four native workspaces with no space for even
-    // one encoded buffer. 800 fits one actual read but not its encoder bound.
-    for (available, expected_workers, unknown) in
-        [(3072, 2, false), (800, 1, false), (MIB, 1, true)]
-    {
+    // Half the first budget holds the source and two chunks with their encoded
+    // buffers, and not a third. Beside the source and decoder state,
+    // 800 fits one actual read but not its encoder bound.
+    let native = 768 + DECODER_STATE;
+    for (capacity, expected_workers, unknown) in [
+        (2 * (2520 + 2 * native + 3 * 484), 2, false),
+        (2520 + 800 + DECODER_STATE, 1, false),
+        (4 * MIB, 1, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let original = super::tests::fixture(dir.path(), "/a", false, 0.0);
         let subset = original.subset_all();
         let options = crate::catalog::single_threaded_opts();
         let expected = read_native(&original, &subset, &options).unwrap();
-        let budget = Arc::new(Budget::new(2520 + available));
+        let budget = Arc::new(Budget::new(capacity));
         let (started, ready) = mpsc::channel();
         let probe = Arc::new(Probe {
             deadline: None,
@@ -466,7 +472,11 @@ fn headroom_prevents_native_fanout_from_exhausting_the_encoded_budget() {
             assert!(budget.metrics().0 <= budget.metrics().1);
             assert_eq!(
                 budget.metrics().0,
-                if expected_workers == 2 { 5024 } else { 3320 }
+                if expected_workers == 2 {
+                    2520 + 2 * (native + 484)
+                } else {
+                    2520 + native + 32
+                }
             );
             assert_eq!(budget.metrics().2, 0);
             *probe.open.lock().unwrap() = true;
@@ -483,7 +493,7 @@ fn headroom_prevents_native_fanout_from_exhausting_the_encoded_budget() {
             );
         });
         assert!(probe.peak.load(Ordering::SeqCst) <= expected_workers);
-        assert_eq!(budget.metrics(), (2520, 2520 + available, 0));
+        assert_eq!(budget.metrics(), (2520, capacity, 0));
         drop(source);
         assert_eq!(budget.metrics().0, 0);
     }

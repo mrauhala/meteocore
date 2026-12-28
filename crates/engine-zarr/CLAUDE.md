@@ -10,7 +10,7 @@ practice native, since the native read below has the same budget — ONE
 per variable for the whole timestep span — two across the antimeridian —
 cells outside the polygon masked to null — `QueryPolygon::fit_grid`,
 #671; the NATIVE read is budgeted too via `Catalog::window_dims`, and at
-most 8 variables per request since each is a sequential blocking read — up to 16 subsets across the antimeridian, each potentially many network reads; across the seam the two windows do not
+most 8 variables per request since each is a sequential blocking read — up to 16 subsets across the antimeridian, each potentially many network reads; across the seam the answer's axis runs on past 180° (#1679), each window read at `crs84_lon` of it, and the two windows do not
 bracket each other, so cells within half a native cell of ±180° on a
 periodic store are nearest-only or null, and a native 0..360 longitude
 axis is not normalised — position and area alike only answer requests in
@@ -140,7 +140,13 @@ pool: they do not use the Icechunk runtime bridge.
   `ds_executor::budget::ByteBudget`, shared with engine-geotiff.
   Reserve before variable payload reads: native subset + typed conversion +
   raw/physical f64 buffers + axes/window overhead. Cold reads also reserve a
-  four-buffer decode/index allowance. Use full stored chunk shapes, not clipped overlaps. Sharded reads
+  four-buffer decode/index allowance and `DECODER_STATE` (256 KiB): what the
+  decoders allocate for themselves whatever the chunk's size (a zstd context,
+  gzip's or zlib's window). `workspace_bytes` holds both, for every path;
+  it is never prepaid credit, or a frame larger than its metadata states
+  would spend it. `decoded/peak_tests.rs` compares whole reads with what they
+  allocate over 13 codec chains, sharded, nested and outer-compressed, on
+  both paths: extend it with any new chain or path. Use full stored chunk shapes, not clipped overlaps. Sharded reads
   account for full-shard fast paths when decoded-cache splitting is absent.
   `Window` owns an `Arc<Permit>` until the last window of its span is dropped;
   position reads hold it through interpolation. Admission fails immediately
@@ -192,7 +198,10 @@ pool: they do not use the Icechunk runtime bridge.
   evicted; never relookup and fall back to an unadmitted decode. Release chunk
   permits after copying, before sampling. Drop unadmitted candidates before
   batch I/O and reduce fan-out when another slot cannot fit; only rejecting
-  the first slot counts as a failed request. Claim cache fills before cold
+  the first slot counts as a failed request. A slot beside the first is
+  admitted with `try_reserve_spare`, so only while half the budget stays
+  free: fan-out must never take what another request's first chunk needs
+  (#777, `five_concurrent_cold_tiles_fit_the_default_budgets_proportion`). Claim cache fills before cold
   admission. Coalesced readers wait with source buffers only, then admit and
   pin the returned Vec capacity. Replacement owners must pass cold admission;
   on failure/unwind drop encoded scopes and native permits before the fill
@@ -216,11 +225,7 @@ pool: they do not use the Icechunk runtime bridge.
   frame's header sets what `blosc::validate_and_admit` reserves before the
   native call, taking any excess from the budget or refusing. The encoded copies take the
   chunk's stored length where its shard's index is resident
-  (`DecodedArray::stored_length`), else the encoder's bound. A tightened
-  estimate adds `DECODER_CONTEXT` for the decoder's own state, which the
-  bounds' slack used to hide: it is reserved but never part of the credit,
-  or a frame larger than its metadata states would spend it, and the serial
-  fallback for a chunk whose whole estimate does not fit reserves it too. The native four
+  (`DecodedArray::stored_length`), else the encoder's bound. The native four
   copies stay: a cold inner chunk of a shard holds all four at once.
   `decoded/estimate_tests.rs` compares every layout's reservation with the
   heap its decode takes (`alloc_meter`, the test binary's allocator); extend
@@ -368,9 +373,11 @@ errors clearly if the table is set without the feature.
   the request deadline, at most 8 at once. Each range first reserves its
   staging room (`Meter::plan_ahead`, `staging::weight`, the weight staging
   then charges) against what every query has staged and reserved: never
-  drop another query's staged range to make room. Its read-budget permit is
-  `Budget::try_reserve_spare` (half the budget stays free for requests),
-  never waited for. A refusal or failed fetch leaves the range to the
+  drop another query's staged range to make room. Its read-budget permits,
+  one per copy, are `Budget::try_reserve_spare` (half the budget stays free
+  for requests), never waited for. The body's goes into staging with it and
+  is released when a decode takes the range or it is dropped (#777), so an
+  unread range holds budget until the next staging call or scrape past 30 s. A refusal or failed fetch leaves the range to the
   decode's serial read, as before. Dropping a planned range's
   `metered::Ahead` counts it exactly once (used, unused, skipped, serial,
   failed, expired) and gives back the room it did not stage into: keep

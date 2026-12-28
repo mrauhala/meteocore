@@ -488,12 +488,15 @@ fn area_query_across_the_antimeridian_reads_both_sides() {
         panic!("expected a Grid domain");
     };
     assert_eq!(t.as_ref().map(Vec::len), Some(2));
-    assert!(x.iter().any(|&lon| lon > 170.0) && x.iter().any(|&lon| lon < -170.0));
+    // One ascending axis, on past 180° (#1679).
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    assert!(x.iter().any(|&lon| lon < 180.0) && x.iter().any(|&lon| lon > 180.0));
     let nd = &qr.ranges["temp"];
     let per_t = x.len() * y.len();
     let (mut east_side, mut west_side) = (0, 0);
     for (iy, &lat) in y.iter().enumerate() {
         for (ix, &lon) in x.iter().enumerate() {
+            let lon = ds_core::geo::crs84_lon(lon);
             let v = nd.values[iy * x.len() + ix];
             let v1 = nd.values[per_t + iy * x.len() + ix];
             // Cells beyond the outermost native columns (|lon| > 178) are

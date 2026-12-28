@@ -43,7 +43,7 @@ fn tiny_subset_budgets_full_native_chunk_including_edge_padding() {
     let decode_bytes = 61 * 241 * 240 * 4;
     assert_eq!(
         estimate(&a, &subset, 0, false, u64::MAX).unwrap(),
-        24 + decode_bytes * 4
+        24 + decode_bytes * 4 + DECODER_STATE
     );
     let budget = Arc::new(Budget::new(ds_cache::MIB));
     assert!(matches!(
@@ -80,17 +80,17 @@ fn sharded_estimate_distinguishes_inner_reads_from_full_shard_fast_path() {
     // 8 f32 values per inner chunk, 16 index entries of 16 bytes each.
     assert_eq!(
         estimate(&a, &one, 0, false, u64::MAX).unwrap(),
-        24 + 4 * (32 + 256)
+        24 + 4 * (32 + 256) + DECODER_STATE
     );
     let all = a.subset_all();
     let source = 128 * 24;
     assert_eq!(
         estimate(&a, &all, 0, false, u64::MAX).unwrap(),
-        source + 4 * (512 + 256)
+        source + 4 * (512 + 256) + DECODER_STATE
     );
     assert_eq!(
         estimate(&a, &all, 0, true, u64::MAX).unwrap(),
-        source + 4 * (32 + 256)
+        source + 4 * (32 + 256) + DECODER_STATE
     );
 }
 
@@ -159,7 +159,7 @@ fn outer_compression_reserves_a_full_shard_even_for_one_value() {
     let subset = ArraySubset::new_with_ranges(&[0..1, 0..1]);
     assert_eq!(
         estimate(&array, &subset, 0, false, u64::MAX).unwrap(),
-        24 + 4 * (256 + 256)
+        24 + 4 * (256 + 256) + DECODER_STATE
     );
 }
 

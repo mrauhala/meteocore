@@ -1618,7 +1618,7 @@ pub(crate) fn chunk_read_error(error: ArrayError) -> DataServerError {
 
 /// Retrieve an array subset as raw `f64` values (no CF scaling), branching on
 /// the array's data type. Integer and float types are widened to `f64`.
-fn retrieve_raw_f64(
+pub(crate) fn retrieve_raw_f64(
     array: &Array<Store>,
     subset: &ArraySubset,
     decoded: Option<&DecodedArray>,

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::error::DataServerError;
+use crate::geo::{ascending_longitudes, crs84_lon};
 use crate::model::GridResolution;
 
 /// GeoJSON-style geometry.
@@ -483,10 +484,11 @@ pub fn check_area_budget(
 /// outside the polygon to null via [`QueryPolygon::cell_mask`].
 ///
 /// `x` ascends west→east, `y` descends north→south (index 0 = north),
-/// matching raster row order and the `[t, y, x]` NdArray layout. An
-/// antimeridian-crossing bbox (`west > east`, see [`Bbox`]) spans the seam:
-/// `x` keeps ascending through +180 and is wrapped into `(-180, 180]`, so
-/// the values are not monotonic in that one case.
+/// matching raster row order and the `[t, y, x]` NdArray layout. Over an
+/// antimeridian-crossing bbox (`west > east`, see [`Bbox`]) `x` runs on past
+/// 180° (170…190), by the one rule of every engine,
+/// [`crate::geo::ascending_longitudes`] (#1679). A lookup that is not
+/// periodic in longitude takes each `x` through [`crate::geo::crs84_lon`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AreaGridAxes {
     pub x: Vec<f64>,
@@ -784,16 +786,13 @@ impl QueryPolygon {
         let cell_w = lon_span / nx as f64;
         let cell_h = lat_span / ny as f64;
         AreaGridAxes {
-            x: (0..nx)
-                .map(|ix| {
-                    let lon = west + (ix as f64 + 0.5) * cell_w;
-                    if lon > 180.0 {
-                        lon - 360.0
-                    } else {
-                        lon
-                    }
-                })
-                .collect(),
+            x: ascending_longitudes(
+                (0..nx)
+                    .map(|ix| west + (ix as f64 + 0.5) * cell_w)
+                    .collect(),
+                west,
+                cell_w,
+            ),
             y: (0..ny)
                 .map(|iy| north - (iy as f64 + 0.5) * cell_h)
                 .collect(),
@@ -880,7 +879,7 @@ impl QueryPolygon {
         let mut mask: Vec<bool> = y
             .iter()
             .flat_map(|&yy| x.iter().map(move |&xx| (xx, yy)))
-            .map(|(xx, yy)| self.contains(xx, yy))
+            .map(|(xx, yy)| self.contains(crs84_lon(xx), yy))
             .collect();
         if mask.iter().any(|&m| m) || nx == 0 || ny == 0 {
             return mask;
@@ -895,10 +894,10 @@ impl QueryPolygon {
             axis.iter()
                 .enumerate()
                 .map(|(i, &c)| {
-                    // Longitude distance modulo 360 so a seam-wrapped axis
-                    // still finds its cell.
-                    let d = (c - v).abs();
-                    (i, d.min((d - 360.0).abs()))
+                    // Longitude distance modulo 360, so an axis running
+                    // on past 180° still finds its cell.
+                    let d = (c - v).abs() % 360.0;
+                    (i, d.min(360.0 - d))
                 })
                 .filter(|&(_, d)| d <= tol)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -917,7 +916,7 @@ impl QueryPolygon {
 /// offsets from its centre: halfway to each neighbour, so the footprints
 /// tile the grid. An end cell mirrors its one neighbour; a lone cell spans
 /// `single`. With `wrap` (longitude) a step is taken modulo 360, so an axis
-/// wrapped at the seam stays regular.
+/// a caller wrapped at the seam stays regular.
 fn cell_footprints(axis: &[f64], single: f64, wrap: bool) -> Vec<(f64, f64)> {
     let step = |from: f64, to: f64| {
         let d = to - from;
@@ -2891,14 +2890,54 @@ mod tests {
         let poly = parse_area_coords("170,10,-170,20").unwrap();
         assert!(poly.bbox.crosses_antimeridian());
         let axes = poly.fit_grid(5.0, 5.0, 1, 1).unwrap();
-        assert_eq!(axes.x, vec![172.5, 177.5, -177.5, -172.5]);
+        // One ascending axis, on past 180° (#1679): CoverageJSON axis values
+        // are monotonic.
+        assert_eq!(axes.x, vec![172.5, 177.5, 182.5, 187.5]);
         assert_eq!(axes.y, vec![17.5, 12.5]);
         let mask = poly.cell_mask(&axes);
         assert!(mask.iter().all(|&m| m), "every centre lies in the bbox");
+        // A cell lying wholly past the seam is within ±180°.
+        let past = parse_area_coords("180,10,-170,20").unwrap();
+        assert_eq!(past.fit_grid(5.0, 10.0, 1, 1).unwrap().x, [-177.5, -172.5]);
+        let one_past = parse_area_coords("179,10,-160,20").unwrap();
+        assert_eq!(one_past.grid_axes(1, 1).x, [-170.5]);
         // Coarsened to one cell: its centre is the seam itself.
         let one = poly.fit_grid(0.0, 0.0, 1, 1).unwrap();
         assert_eq!(one.x, vec![180.0]);
         assert!(poly.cell_mask(&one)[0]);
+    }
+
+    /// A polygon's mask reads the axis past 180° as the longitudes its
+    /// vertices state, and so does the vertex fallback (#1679).
+    #[test]
+    fn a_polygon_masks_an_axis_past_the_antimeridian() {
+        let ring = vec![[170.0, 10.0], [-170.0, 10.0], [-170.0, 20.0], [170.0, 10.0]];
+        let poly = QueryPolygon {
+            exterior: ring,
+            holes: Vec::new(),
+            bbox: Bbox::new(170.0, 10.0, -170.0, 20.0).unwrap(),
+        };
+        let axes = poly.grid_axes(4, 2);
+        assert_eq!(axes.x, [172.5, 177.5, 182.5, 187.5]);
+        assert_eq!(
+            poly.cell_mask(&axes),
+            [false, false, false, true, false, true, true, true]
+        );
+        // No centre inside: the cells nearest the vertices.
+        let sliver = QueryPolygon {
+            exterior: vec![
+                [-179.0, 10.1],
+                [-178.9, 10.1],
+                [-178.9, 10.2],
+                [-179.0, 10.1],
+            ],
+            holes: Vec::new(),
+            bbox: Bbox::new(170.0, 10.0, -170.0, 20.0).unwrap(),
+        };
+        assert_eq!(
+            sliver.mask_cells(&axes.x, &axes.y),
+            [false, false, false, false, false, false, true, false]
+        );
     }
 
     #[test]

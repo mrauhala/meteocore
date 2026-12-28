@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{parse_area_coords, AreaGridAxes, QueryPolygon, MAX_EXACT_AREA_CELLS};
-use ds_core::geo::Crs;
+use ds_core::geo::{crs84_lon, Crs};
 use ds_core::map_engine::OutputCrs;
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
@@ -441,7 +441,11 @@ fn area_positions(
             .iter()
             .flat_map(|&y| axes.x.iter().map(move |&x| (x, y)))
             .zip(mask)
-            .map(|((x, y), &inside)| inside.then(|| source_px(composite, x, y)).flatten())
+            .map(|((x, y), &inside)| {
+                inside
+                    .then(|| source_px(composite, crs84_lon(x), y))
+                    .flatten()
+            })
             .collect();
     }
     let b = &polygon.bbox;

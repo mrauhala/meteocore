@@ -275,6 +275,13 @@ jobs:
       - name: cargo audit
         run: cargo audit
 
+      # `cargo audit` does not report an ignore that matches nothing in
+      # Cargo.lock. This fails on one, so the pull request that removes or
+      # updates the crate also deletes its entry. It uses the advisory
+      # database the step above fetched.
+      - name: No stale ignores in .cargo/audit.toml
+        run: python3 scripts/check_audit_ignores.py --no-fetch
+
   # Dependency licence policy (#1081). `deny.toml` holds the allow-list, so a
   # copyleft-only or unlicensed crate, a workspace member included, fails
   # here. Only the `licenses` check runs: advisories belong to the `audit`

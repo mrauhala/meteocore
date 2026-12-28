@@ -198,6 +198,63 @@ pub fn wrap_lon(lon_deg: f64) -> f64 {
     }
 }
 
+/// The CRS84 longitude, within ±180°, of a value on a longitude axis that
+/// may run on past the antimeridian ([`ascending_longitudes`]): 190° is
+/// −170°. A value within ±180° is returned as is, −180° included. A lookup
+/// that is not periodic in longitude (a polygon's edges, a source's window
+/// or a projection's forward transform) takes an axis value through this.
+pub fn crs84_lon(lon_deg: f64) -> f64 {
+    if (-180.0..=180.0).contains(&lon_deg) {
+        lon_deg
+    } else {
+        wrap_lon(lon_deg)
+    }
+}
+
+/// A grid's cell-centre longitudes `x`, listed eastwards in whatever turns
+/// the source names them, as the one axis every EDR engine answers (#1679).
+/// `west` is the west edge of the box asked for and `cell` the cell width.
+///
+/// The axis ascends, because CoverageJSON requires a `primitive` axis whose
+/// reference system orders its values to be monotonic. So an answer across
+/// the antimeridian runs on past 180° (170…190), never back to −180°, and
+/// its values stay evenly spaced. It is moved by whole turns, the whole
+/// axis alike:
+///
+/// - within ±180° wherever it fits there: an answer wholly east of the
+///   antimeridian is −175…−170 however the box or the source reaches it;
+/// - else to start in the turn eastwards from `west`, or up to one `cell`
+///   west of it, where a node enclosing an unaligned edge lies.
+///
+/// Values already in place are returned as given, to the bit.
+pub fn ascending_longitudes(mut x: Vec<f64>, west: f64, cell: f64) -> Vec<f64> {
+    let turns_up = |from: f64, to: f64| 360.0 * ((to - from) / 360.0).ceil();
+    for i in 1..x.len() {
+        if x[i] < x[i - 1] {
+            x[i] += turns_up(x[i], x[i - 1]);
+        }
+    }
+    let (Some(&first), Some(&last)) = (x.first(), x.last()) else {
+        return x;
+    };
+    // A hair of slack keeps a node computed onto the edge of the cell.
+    let start = west - cell.abs() * (1.0 + 1e-6);
+    let placed = if (start..start + 360.0).contains(&first) {
+        0.0
+    } else {
+        turns_up(first, start)
+    };
+    let fits = |shift: &f64| first + shift >= -180.0 - 1e-9 && last + shift <= 180.0 + 1e-9;
+    let shift = [placed, placed - 360.0, placed + 360.0]
+        .into_iter()
+        .find(fits)
+        .unwrap_or(placed);
+    if shift != 0.0 {
+        x.iter_mut().for_each(|lon| *lon += shift);
+    }
+    x
+}
+
 /// `lon_deg` moved by whole turns into `[centre_deg − 180°, centre_deg +
 /// 180°)`: the longitude a grid or projection centred on `centre_deg` is
 /// meant to be given. A Lambert conformal conic's forward is not periodic
@@ -3318,6 +3375,57 @@ mod tests {
         let gt = wgs84_transform();
         assert!(gt.world_to_pixel(-10.0, 65.0).is_none());
         assert!(gt.world_to_pixel(10.0, 80.0).is_none());
+    }
+
+    #[test]
+    fn ascending_longitudes_run_on_past_the_antimeridian() {
+        let axis = |x: &[f64], west: f64| ascending_longitudes(x.to_vec(), west, 1.0);
+        // Across the seam, whichever turn the source names its columns in.
+        let across = [178.5, 179.5, 180.5, 181.5];
+        assert_eq!(axis(&[178.5, 179.5, -179.5, -178.5], 178.0), across);
+        assert_eq!(axis(&across, 178.0), across);
+        assert_eq!(axis(&[-181.5, -180.5, -179.5, -178.5], 178.0), across);
+        // A box round the world starts at -180°, its grid at 178.5°.
+        assert_eq!(axis(&across, -180.0), across);
+        // Wholly one side of the seam: within ±180°.
+        assert_eq!(axis(&[180.5, 181.5], 170.0), [-179.5, -178.5]);
+        assert_eq!(axis(&[180.5, 181.5], -180.0), [-179.5, -178.5]);
+        assert_eq!(axis(&[-179.5, -178.5], 180.0), [-179.5, -178.5]);
+        // The antimeridian itself takes the name the axis ascends to.
+        assert_eq!(axis(&[178.0, 179.0, -180.0], 178.0), [178.0, 179.0, 180.0]);
+        assert_eq!(axis(&[180.0, -179.0], 180.0), [-180.0, -179.0]);
+        assert_eq!(axis(&[180.0], 170.0), [180.0]);
+        assert_eq!(axis(&[-180.0], -180.0), [-180.0]);
+        // A raster stored 0…360° under a box round the world.
+        assert_eq!(
+            ascending_longitudes(vec![225.0, 315.0, 45.0, 135.0], -180.0, 90.0),
+            [-135.0, -45.0, 45.0, 135.0]
+        );
+        // The node enclosing an unaligned west edge stays just west of it.
+        assert_eq!(
+            ascending_longitudes(vec![-180.5, -90.5, -0.5, 89.5, 179.5], -180.0, 90.0),
+            [-180.5, -90.5, -0.5, 89.5, 179.5]
+        );
+        // Two runs with a gap ascend too.
+        assert_eq!(
+            axis(&[-161.0, -160.0, 160.0], -160.5),
+            [-161.0, -160.0, 160.0]
+        );
+        assert!(axis(&[], 0.0).is_empty());
+    }
+
+    #[test]
+    fn crs84_lon_names_an_axis_value_within_180() {
+        for (lon, named) in [
+            (-180.0, -180.0),
+            (180.0, 180.0),
+            (12.5, 12.5),
+            (190.0, -170.0),
+            (360.0, 0.0),
+            (-180.5, 179.5),
+        ] {
+            assert_eq!(crs84_lon(lon), named);
+        }
     }
 
     #[test]

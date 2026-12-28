@@ -30,8 +30,7 @@
 //! **Not in the snapshot**, each rebuilt by the first scan as on a cold
 //! start: the index files of runs `max_runs` evicted (`evicted_indexes`,
 //! #1567), those of steps outside `time_window` (`passed_over`), those that gave no
-//! entries (`refused`), whether
-//! the newest run still publishes (#1562), the settled run prefixes and the
+//! entries (`refused`), the settled run prefixes and the
 //! files a back-off left unread (#1530). The evicted
 //! files stay out because a restart is where the catalog is rebuilt from
 //! what the store holds: were the runs kept gone from the store, a restart
@@ -39,11 +38,17 @@
 //! a cold start serves them. They cost reads only where one listed prefix
 //! holds more runs than `max_runs` keeps (a fixed-prefix source): a remote
 //! run is mostly evicted by a poll that skips its settled prefix, so it is
-//! rarely in that memory. The publication state stays out with it: a
-//! restart still lists and keeps one run more than `max_runs` for the
-//! publishing grace, as #1562 describes, and reads that run whole when the
-//! snapshot does not hold it, as when no run was publishing at the
-//! snapshot's last write.
+//! rarely in that memory.
+//!
+//! **The newest run, once it has finished publishing**, is named by
+//! `finished_run` (#1603). A restart then keeps no run on top of `max_runs`
+//! for the publishing grace (#1562), and its first scan does not list, nor
+//! read, the run below the kept ones, provided the newest run prefix with
+//! files still lists that run's files as the snapshot holds them
+//! ([`Restored::holds_run`]). Any other listing (a newer run, files written
+//! again, the kept runs gone) lists one run more, as a cold start does.
+//! Absent while the newest run publishes, and from the snapshots of earlier
+//! builds, whose restart reads that run once more.
 //!
 //! **Format: gzip-compressed JSON**, as the BUFR and CAP snapshots, at
 //! gzip's fast level. A header (`format`, `version`, `collection`,
@@ -89,7 +94,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{Catalog, MessageEntry, StepFile, MAX_MESSAGE_LEN};
 use crate::index::{IndexFormat, IndexResult};
 use crate::passed_over::PassedOver;
-use crate::publication::Version;
+use crate::publication::{Publication, Version};
 use crate::step::Step;
 use crate::wgrib2_index::StepKind;
 use crate::GribEngine;
@@ -276,6 +281,8 @@ struct SnapshotOut<'a> {
     collection: &'a str,
     written_at: DateTime<Utc>,
     source: &'a SourceRepr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_run: Option<DateTime<Utc>>,
     indexes: Vec<IndexOut<'a>>,
 }
 
@@ -338,7 +345,8 @@ impl<'a> IndexOut<'a> {
 /// The snapshot of `catalog`, whose index files are `known` (each with
 /// its version as listed), of the files the `parameters` filter emptied,
 /// each without messages (`passed_over`, #1604), and of the `restored`
-/// entries no scan has taken yet. Returns the bytes and how many index
+/// entries no scan has taken yet; `finished_run` is the newest run once it
+/// has finished publishing (#1603). Returns the bytes and how many index
 /// files they hold.
 ///
 /// An index file's entries are the catalog's messages from its data file
@@ -352,7 +360,7 @@ pub(crate) fn encode(
     known: &HashMap<String, Version>,
     passed_over: &PassedOver,
     restored: &Restored,
-    written_at: DateTime<Utc>,
+    (written_at, finished_run): (DateTime<Utc>, Option<DateTime<Utc>>),
 ) -> Result<(Vec<u8>, usize), String> {
     // Each data file the catalog holds, with its run, step and step file.
     let mut files: HashMap<&str, (DateTime<Utc>, Step, &StepFile)> = HashMap::new();
@@ -398,6 +406,7 @@ pub(crate) fn encode(
         collection,
         written_at,
         source,
+        finished_run,
         indexes,
     };
     let mut out = BufWriter::with_capacity(
@@ -429,6 +438,8 @@ struct Header {
 struct SnapshotIn {
     written_at: DateTime<Utc>,
     source: SourceRepr,
+    #[serde(default)]
+    finished_run: Option<DateTime<Utc>>,
     indexes: Vec<IndexIn>,
 }
 
@@ -455,6 +466,8 @@ struct MessageIn(
 /// A decoded snapshot.
 pub(crate) struct Decoded {
     pub written_at: DateTime<Utc>,
+    /// The newest run, if it had finished publishing.
+    pub finished_run: Option<DateTime<Utc>>,
     pub restored: Restored,
     /// The runs its index files belong to.
     pub runs: usize,
@@ -550,6 +563,7 @@ pub(crate) fn decode(
     }
     Ok(Decoded {
         written_at: snapshot.written_at,
+        finished_run: snapshot.finished_run,
         restored: Restored {
             indexes,
             since: None,
@@ -583,6 +597,23 @@ impl Restored {
         let (held, parsed) = self.indexes.remove(path)?;
         self.generation += 1;
         (held == version).then_some(parsed)
+    }
+
+    /// Whether the files `listed` in one run prefix are those the snapshot
+    /// holds of `run`: at least one of them, and none held at another
+    /// version.
+    pub(crate) fn holds_run(&self, run: DateTime<Utc>, listed: &HashMap<String, Version>) -> bool {
+        let mut found = false;
+        for (path, version) in listed {
+            let Some((held, parsed)) = self.indexes.get(path) else {
+                continue;
+            };
+            if held != version {
+                return false;
+            }
+            found |= parsed.reference_time == run;
+        }
+        found
     }
 
     /// Forget the entries below a prefix `listed` in full: a scan offered
@@ -680,6 +711,12 @@ impl GribEngine {
                     .restored
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = decoded.restored;
+                *self
+                    .source
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Publication::restored(decoded.finished_run);
             }
             Err(reason) => tracing::info!(
                 "Collection '{id}': GRIB catalog snapshot {at} not used ({reason}); the \
@@ -692,8 +729,8 @@ impl GribEngine {
     /// What the catalog snapshot's write policy compares: moves when the
     /// catalog does (its content fingerprint, which covers every message
     /// and data file), the files the filter emptied or the restored entries
-    /// do.
-    fn state_revision(&self) -> u64 {
+    /// do, or the newest run finishes publishing.
+    fn state_revision(&self, finished_run: Option<DateTime<Utc>>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
         self.source.catalog.load().content_version.hash(&mut hasher);
@@ -709,6 +746,7 @@ impl GribEngine {
             .unwrap_or_else(|e| e.into_inner())
             .generation()
             .hash(&mut hasher);
+        finished_run.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -730,7 +768,14 @@ impl GribEngine {
         let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let mut indexes = 0;
-        let outcome = writer.write_if_due(self.state_revision(), Instant::now(), force, || {
+        let finished_run = self
+            .source
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished_run();
+        let revision = self.state_revision(finished_run);
+        let outcome = writer.write_if_due(revision, Instant::now(), force, || {
             let catalog = self.source.catalog.load_full();
             let known = self
                 .source
@@ -755,7 +800,7 @@ impl GribEngine {
                 &known,
                 &passed_over,
                 &restored,
-                Utc::now(),
+                (Utc::now(), finished_run),
             )
             .map_err(StateError::Encode)?;
             indexes = count;

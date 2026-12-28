@@ -415,6 +415,20 @@ const LATENCY_BUCKETS: [f64; 15] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 10.0,
 ];
 
+/// Buckets for a render's phases. A warm view's assembly, palette scan and
+/// encode each take 0.5–15 ms, where [`LATENCY_BUCKETS`] has three bounds;
+/// queue and engine waits reach the render deadline.
+const RENDER_PHASE_BUCKETS: [f64; 18] = [
+    0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0,
+    3.0, 5.0, 10.0,
+];
+
+/// [`RENDER_PHASE_BUCKETS`] cut to CPU work on one image, whose histogram
+/// has up to 70 label sets.
+const RENDER_IMAGE_BUCKETS: [f64; 11] = [
+    0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.025, 0.05, 0.25,
+];
+
 static HTTP_REQUEST_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     let histogram = HistogramVec::new(
         HistogramOpts::new(
@@ -452,8 +466,9 @@ static RENDER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Where served raster renders spend their time (#147), by API and phase:
 /// `queue` (memory + render-slot admission), `engine` (`get_raster_tile`),
-/// `assemble` (WMS meta-tile resample) and `encode` (colorize + image
-/// encode). Fed from the phases in the same `RenderTiming` extension; a hit
+/// `colorize` (values to pixels), `assemble` (WMS: pixels copied out of
+/// meta-tiles, layers drawn over each other), `palette` (PNG: background and
+/// palette scan) and `encode` (the image encoder). Fed from the phases in the same `RenderTiming` extension; a hit
 /// runs none. No `collection` label: queue wait is a property of the shared
 /// render slots, the per-collection tail is already `render_duration_seconds`,
 /// and the fixed labels need no reload pruning.
@@ -463,11 +478,56 @@ static RENDER_PHASE: LazyLock<HistogramVec> = LazyLock::new(|| {
             "render_phase_seconds",
             "WMS GetMap, Maps map and Tiles map-tile render time per phase in seconds, for \
              renders that ran it. phase: queue = memory + render-slot admission, engine = \
-             engine get_raster_tile, assemble = WMS meta-tile resample, encode = colorize + \
-             image encode",
+             engine get_raster_tile, colorize = values to pixels (colormap, composite, \
+             contours), assemble = WMS pixels copied out of meta-tiles and layers drawn over \
+             each other, palette = PNG background and palette scan, encode = image encoder",
         )
-        .buckets(LATENCY_BUCKETS.to_vec()),
+        .buckets(RENDER_PHASE_BUCKETS.to_vec()),
         &["api", "phase"],
+    )
+    .unwrap();
+    REGISTRY.register(Box::new(histogram.clone())).unwrap();
+    histogram
+});
+
+/// The phases that work on the output image, by what it was encoded as and
+/// its size class, for every render that encoded one. No `api` label: a
+/// phase means the same in each, and `render_phase_seconds` splits them.
+/// Every label is a fixed list (`ds_render::EncodedFormat`,
+/// `RenderedImage::SIZE_CLASSES`): at most 70 label sets, as JPEG and WebP
+/// have no `palette`.
+static RENDER_IMAGE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    let histogram = HistogramVec::new(
+        HistogramOpts::new(
+            "render_image_seconds",
+            "Render time of the phases colorize, assemble, palette and encode \
+             (render_phase_seconds) in seconds, for renders that encoded an image, by format \
+             (png8 = up to 256 colours, png_rgba = PNG past them, jpeg, webp) and output size \
+             in megapixels",
+        )
+        .buckets(RENDER_IMAGE_BUCKETS.to_vec()),
+        &["phase", "format", "megapixels"],
+    )
+    .unwrap();
+    REGISTRY.register(Box::new(histogram.clone())).unwrap();
+    histogram
+});
+
+/// How many meta-tiles one WMS view took from where, which the process-wide
+/// `metatile_cache_{hits,misses}_total` cannot say: one sample per source
+/// and served meta-tiled view, zeros included.
+static WMS_VIEW_TILES: LazyLock<HistogramVec> = LazyLock::new(|| {
+    let histogram = HistogramVec::new(
+        HistogramOpts::new(
+            "wms_view_tiles",
+            "Meta-tiles covering one served meta-tiled WMS GetMap, summed over its layers. \
+             source: cached = in the meta-tile cache, colorized = rendered and colourised for \
+             this view, empty = rendered and all nodata",
+        )
+        .buckets(vec![
+            0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0,
+        ]),
+        &["source"],
     )
     .unwrap();
     REGISTRY.register(Box::new(histogram.clone())).unwrap();
@@ -1408,7 +1468,7 @@ static WIS2_MESSAGES_DROPPED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     pg_int_counter(
         "wis2_messages_dropped_total",
         "WIS2 notifications dropped before reaching the engine, by reason \
-         (parse, duplicate, policy, integrity, size, download, decode, pubtime)",
+         (parse, duplicate, policy, integrity, size, download, decode, pubtime, topic)",
         &["collection", "reason"],
     )
 });
@@ -11422,6 +11482,18 @@ pub async fn metrics_middleware(
             RENDER_PHASE
                 .with_label_values(&[api, phase.as_str()])
                 .observe(elapsed.as_secs_f64());
+            if let Some(image) = timing.phases.image.filter(|_| phase.is_image()) {
+                RENDER_IMAGE
+                    .with_label_values(&[phase.as_str(), image.format, image.size_class()])
+                    .observe(elapsed.as_secs_f64());
+            }
+        }
+        if let Some(tiles) = timing.phases.view_tiles {
+            for (source, count) in tiles.by_source() {
+                WMS_VIEW_TILES
+                    .with_label_values(&[source])
+                    .observe(f64::from(count));
+            }
         }
     }
     if let Some(tile) = response.extensions().get::<api_wms::ErrorTile>() {
@@ -15411,7 +15483,9 @@ prewarm_sweeps = 0
     /// ran, in seconds, none for a phase it skipped and none for a hit.
     #[tokio::test]
     async fn render_phases_are_exported_per_api_and_phase() {
-        use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming};
+        use ds_executor::{
+            RenderOutcome, RenderPhase, RenderPhases, RenderTiming, RenderedImage, ViewTiles,
+        };
         use std::time::{Duration, Instant};
         use tower::ServiceExt;
         // Its own `api` value keeps these series apart from real renders.
@@ -15420,7 +15494,23 @@ prewarm_sweeps = 0
             let mut phases = RenderPhases::default();
             phases.add(RenderPhase::Queue, Duration::from_millis(2));
             phases.add(RenderPhase::Engine, Duration::from_millis(30));
-            phases.add(RenderPhase::Encode, Duration::from_millis(4));
+            phases.add(RenderPhase::Colorize, Duration::from_millis(3));
+            // A format no encoder names keeps these series apart too.
+            let image = RenderedImage {
+                format: "render-image-test",
+                width: 1920,
+                height: 1080,
+            };
+            phases.add_image(
+                image,
+                Some(Duration::from_millis(1)),
+                Duration::from_millis(4),
+            );
+            phases.add_view_tiles(ViewTiles {
+                cached: 30,
+                colorized: 5,
+                empty: 0,
+            });
             let timing = RenderTiming::since("radar", RenderOutcome::Cold, Instant::now());
             (axum::Extension(timing.with_phases(phases)), "cold")
         });
@@ -15446,8 +15536,33 @@ prewarm_sweeps = 0
         };
         assert_eq!(
             phase_series(API),
-            phases(&[("encode", 1), ("engine", 1), ("queue", 1)])
+            phases(&[
+                ("colorize", 1),
+                ("encode", 1),
+                ("engine", 1),
+                ("palette", 1),
+                ("queue", 1)
+            ])
         );
+        // The image phases, by format and size class; never queue or engine.
+        for (phase, count) in [
+            ("queue", 0),
+            ("engine", 0),
+            ("colorize", 1),
+            ("palette", 1),
+            ("encode", 1),
+        ] {
+            let labels = [phase, "render-image-test", "1-2.5"];
+            let series = super::RENDER_IMAGE.with_label_values(&labels);
+            assert_eq!(series.get_sample_count(), count, "{phase}");
+        }
+        // One sample per source, a zero included; other tests may add to
+        // these series.
+        for (source, sum) in [("cached", 30.0), ("colorized", 5.0), ("empty", 0.0)] {
+            let series = super::WMS_VIEW_TILES.with_label_values(&[source]);
+            assert!(series.get_sample_count() >= 1, "{source}");
+            assert!(series.get_sample_sum() >= sum, "{source}");
+        }
         let engine = super::RENDER_PHASE.with_label_values(&[API, "engine"]);
         assert!((engine.get_sample_sum() - 0.030).abs() < 1e-9);
     }
@@ -15550,7 +15665,8 @@ prewarm_sweeps = 0
         // The two cold direct renders' phases (#147); the hits ran none.
         let phases = phase_series("wms");
         let phases: Vec<_> = phases.iter().map(|(p, n)| (p.as_str(), *n)).collect();
-        assert_eq!(phases, [("encode", 2), ("engine", 2), ("queue", 2)]);
+        let ran = ["colorize", "encode", "engine", "palette", "queue"];
+        assert_eq!(phases, ran.map(|phase| (phase, 2)));
 
         std::fs::write(&config_path, format!("{server}{}", collection(kept))).unwrap();
         super::do_reload(&state).unwrap();
@@ -17769,7 +17885,8 @@ colormap = "no_such_map"
         };
         let notification = |data_id: &str, metadata_id: &str| ds_wis2::Notification {
             topic: "cache/a/wis2/test/data/core/weather".into(),
-            centre_id: None,
+            // The record's own centre: no other teaches it (#1612).
+            centre_id: metadata_id.split(':').nth(3).map(String::from),
             id: format!("id-{data_id}"),
             data_id: data_id.into(),
             pubtime: chrono::Utc::now(),

@@ -247,8 +247,16 @@ fact, download policy). Engine-side specifics:
   (overlapping bulletins, a correction under a new id, another centre
   reporting the same station, whose identity stays the decoded BUFR's) the
   row is replaced and a later deletion of the first, stale `data_id` leaves
-  it alone; deleting the owner removes it. Nothing here orders on
-  `pubtime`; ds-wis2 drops one past its skew before it arrives.
+  it alone; deleting the owner removes it.
+- **A deletion can arrive before its document** (#1612): the resolver
+  downloads concurrently. Every deletion leaves a centre-scoped tombstone
+  (`Produced::bury`, 200 k at most, kept for `dedup_window` and at least an
+  hour), and a payload of that `data_id` whose `pubtime` is not later is
+  skipped, logged at DEBUG; one published after the deletion is served.
+  That is the only ordering on `pubtime` here; ds-wis2 drops one past its
+  skew before it arrives. The tombstones move with the index on a reload
+  and, like it, are not in the snapshot; their heap is in
+  `bufr_deletion_index_bytes`, their number in no gauge.
 - **Health:** `Ready` = subscribed ∧ not disconnected for longer than
   `degrade_after_secs` ∧ a notification accepted within `stale_after`
   (default PT2H — hourly SYNOP with slack) ∧ at least one report ever
