@@ -29,8 +29,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Check, Lint & Test
+  # Everything that can fail without building a test binary: formatting, the
+  # safety scripts, the dashboard check and Clippy. The tests and the macOS
+  # and Windows checks wait for it, so a pull request that fails here ends
+  # its round in minutes, with no test or platform build started.
+  lint:
+    name: Lint
     # Skip on scheduled runs — only Docker needs to rebuild weekly
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
@@ -38,23 +42,10 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    # `cmake` and `clang` are pre-installed on `ubuntu-24.04`
-    # (the current `ubuntu-latest`), so no `apt-get` step is needed.
-    # The previous step spent ~3 min mostly on `apt-get update` against
-    # 30+ repo indexes for two packages that the runner image ships.
-
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       with:
         components: clippy, rustfmt
-
-    # `Swatinem/rust-cache` is the de-facto Rust cache action — faster
-    # restore than `actions/cache`, GC's stale fingerprints/incremental
-    # artifacts before save (keeps target/ small so we hit the cache
-    # more often before the repo-wide 10 GiB limit evicts entries),
-    # keys on Cargo.lock + rustc version + workspace members.
-    - name: Rust cache
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: Viewer loading and state tests
       run: node --test crates/api-3dtiles/tests/viewer.test.cjs
@@ -83,6 +74,14 @@ jobs:
     - name: Grafana dashboard check (every /metrics family on a panel)
       run: python3 scripts/check_grafana_dashboard.py
 
+    # `Swatinem/rust-cache` is the de-facto Rust cache action — faster
+    # restore than `actions/cache`, GC's stale fingerprints/incremental
+    # artifacts before save (keeps target/ small so we hit the cache
+    # more often before the repo-wide 10 GiB limit evicts entries),
+    # keys on Cargo.lock + rustc version + workspace members.
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
     - name: Clippy
       run: cargo clippy --all-targets -- -D warnings
 
@@ -106,18 +105,56 @@ jobs:
         echo "Linting server with --features \"$features\""
         cargo clippy -p server --features "$features" --all-targets -- -D warnings
 
+    # The Zarr engine's `icechunk` feature is off by default (heavy dep tree),
+    # so the default-feature Clippy above doesn't compile it (#335). Its
+    # tests run in the test job.
+    - name: Clippy engine-zarr icechunk feature
+      run: cargo clippy -p engine-zarr --features icechunk --all-targets -- -D warnings
+
+  check:
+    name: Check, Lint & Test
+    needs: lint
+    # A required check. A job skipped because the one it needs failed counts
+    # as passed for branch protection, so this one always starts, and fails
+    # in its first step unless Lint passed.
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Lint passed
+      if: needs.lint.result != 'success'
+      run: |
+        echo "::error::Lint ${{ needs.lint.result }}; the tests were not run."
+        exit 1
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    # `cmake` and `clang` are pre-installed on `ubuntu-24.04`
+    # (the current `ubuntu-latest`), so no `apt-get` step is needed.
+    # The previous step spent ~3 min mostly on `apt-get update` against
+    # 30+ repo indexes for two packages that the runner image ships.
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+    # `Swatinem/rust-cache` is the de-facto Rust cache action — faster
+    # restore than `actions/cache`, GC's stale fingerprints/incremental
+    # artifacts before save (keeps target/ small so we hit the cache
+    # more often before the repo-wide 10 GiB limit evicts entries),
+    # keys on Cargo.lock + rustc version + workspace members.
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
     # `cargo test` builds everything `cargo build` does, plus test
     # binaries — a separate build step would just duplicate work.
     - name: Run tests
       run: cargo test
 
     # The Zarr engine's `icechunk` feature is off by default (heavy dep tree),
-    # so the default jobs above don't compile it. Guard it from bitrot: lint +
-    # run its network-free unit and end-to-end tests (#335).
-    - name: Clippy + test engine-zarr icechunk feature
-      run: |
-        cargo clippy -p engine-zarr --features icechunk --all-targets -- -D warnings
-        cargo test -p engine-zarr --features icechunk
+    # so the default tests above don't compile it. Guard it from bitrot: run
+    # its network-free unit and end-to-end tests (#335).
+    - name: Test engine-zarr icechunk feature
+      run: cargo test -p engine-zarr --features icechunk
 
   # macOS and Windows (#1049). Every other job here runs on Linux, and
   # build-binaries.yml builds those platforms' release binaries without
@@ -132,6 +169,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, windows-2025]
+    # After Lint on a pull request or a push; scheduled runs have no Lint.
+    needs: lint
+    if: ${{ !cancelled() && (needs.lint.result == 'success' || github.event_name == 'schedule') }}
     runs-on: ${{ matrix.os }}
     # A cold Windows build checks every target, then builds the tests;
     # a warm run takes a fraction of it.
