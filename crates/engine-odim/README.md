@@ -147,7 +147,8 @@ available.
   per volume under a 2-D `LINESTRING`: nodes about 500 m apart (at most
   1024), heights above the antenna placed with the 4/3-Earth beam model (at
   most 100 levels, 25 km), and the per-node height of the lowest surveyed
-  beam, which api-edr emits as `meteocore:beamCoverage`.
+  beam, which api-edr emits as `meteocore:beamCoverage`. Range axes are
+  `["z", "composite"]`: the whole path at the lowest height first.
 - **`CELLS`** (sites with a dBZ moment): storm cells at 35 dBZ, drawn as
   footprint outlines and centroid markers at each cell's peak dBZ, with
   tracks over the six previous scans. `ELEVATION` is ignored. WMS

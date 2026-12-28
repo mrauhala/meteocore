@@ -537,7 +537,9 @@ around `ds-storage` calls (Critical Rules 6–7).
 
 - **Cross-sections:** `query_trajectory` returns a CoverageJSON `Section`
   (composite `[t,x,y]` axis + numeric `z` = height above antenna via the
-  4/3-Earth beam model). `z` selects sweeps exactly as position/area do
+  4/3-Earth beam model). Ranges are `["z", "composite"]`, level-major with
+  the bottom level first (#1438), and `section_plan`'s cells are in that
+  order. `z` selects sweeps exactly as position/area do
   (`resolve_levels`, `SWEEP_MATCH_TOLERANCE_DEG`; none matching → 400), and
   `section_plan` keeps only the cells whose nearest sweep is selected —
   never the nearest *selected* sweep, and never a ±1° band around `z`

@@ -5487,8 +5487,8 @@ fn volume_section(
 struct SectionPlan {
     /// Lowest-beam coverage floor per node (#514).
     coverage_floor: Vec<f64>,
-    /// Each cell's gate, row-major `[node][height]` — shared by every
-    /// quantity.
+    /// Each cell's gate, row-major `[height][node]`, bottom height first,
+    /// the order the ranges are written in; shared by every quantity.
     cells: Vec<Option<(usize, usize, usize)>>,
 }
 
@@ -5562,14 +5562,14 @@ fn section_plan<'v>(
         .map(|&(d, _)| beam_height_at_ground(envelope.0, d))
         .collect();
 
-    // Each cell's gate, row-major [node][height] — geometry only, shared by
+    // Each cell's gate, row-major [height][node] — geometry only, shared by
     // every quantity. The sweeps the cells land in name exactly the moments
     // the section reads, prefetched with one GET of the file (#994).
-    let cells: Vec<Option<(usize, usize, usize)>> = geom
+    let cells: Vec<Option<(usize, usize, usize)>> = heights_m
         .iter()
-        .flat_map(|&(d, bearing)| {
+        .flat_map(|&h| {
             let keep = keep.as_deref();
-            heights_m.iter().map(move |&h| {
+            geom.iter().map(move |&(d, bearing)| {
                 let (r, el) = ground_height_to_slant(d, h);
                 slant_cell(&entry.volume, envelope, keep, r, bearing, el)
             })
@@ -5601,7 +5601,9 @@ fn section_plan<'v>(
 /// One `Section` coverage from `plan` ([`section_plan`]): exposed via the
 /// CoverageJSON composite axis `[t, lon, lat]` plus a numeric `z` axis in
 /// metres, sampled from `pix`, which holds the volume's batch for the
-/// plan's moments.
+/// plan's moments. A range's axes are `["z", "composite"]`, the order
+/// CoverageJSON 1.0 §9.10 asks for: one level along the whole path, then
+/// the next one up (#1438).
 fn sample_section(
     entry: &VolumeEntry,
     plan: SectionPlan,
@@ -5635,8 +5637,8 @@ fn sample_section(
         ranges.insert(
             quantity.clone(),
             NdArray {
-                shape: vec![nn, nz],
-                axis_names: vec!["composite".to_string(), "z".to_string()],
+                shape: vec![nz, nn],
+                axis_names: vec!["z".to_string(), "composite".to_string()],
                 values,
                 precision: VALUE_PRECISION,
             },
@@ -8302,11 +8304,12 @@ mod tests {
         .unwrap()
         .expect("section produced");
         let nd = qr.ranges.get("DBZH").expect("DBZH range");
-        // Layout is row-major [node][height]; the far node is index 1, so
-        // its first cell starts at `heights.len()`.
-        let nz = heights.len();
-        let far_surface = nd.values[nz]; // (10 km, 0 m)
-        let far_high = nd.values[nz + 1]; // (10 km, 1500 m)
+        // Layout is row-major [height][node], bottom height first, as the
+        // axis names say (#1438); the far node is index 1 of each level.
+        assert_eq!(nd.axis_names, ["z", "composite"]);
+        assert_eq!(nd.shape, [heights.len(), path.len()]);
+        let far_surface = nd.values[1]; // (0 m, 10 km)
+        let far_high = nd.values[path.len() + 1]; // (1500 m, 10 km)
         assert!(
             far_surface.is_some(),
             "the surface cell grazes the 0.5° sweep and must sample"

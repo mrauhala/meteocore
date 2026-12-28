@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 
 use ds_core::error::DataServerError;
 use ds_core::model::{
-    CoverageResponse, DomainDescription, ParameterDescription, QueryResult, VerticalCoord,
+    CoverageResponse, DomainDescription, NdArray, ParameterDescription, QueryResult, VerticalCoord,
 };
 use ds_render::{ColorMap, Heatmap, Panel, Series};
 
@@ -363,8 +363,7 @@ pub fn section_response_to_heatmaps(
                 )
             }
         };
-        // Section ndarray is row-major [n_nodes, n_z] — exactly the
-        // order `render_heatmap` expects.
+        let values = section_columns(nd, nodes.len(), z.values.len())?;
         let desc = qr.parameters.get(p);
         let unit = desc.map(|d| d.unit.clone()).unwrap_or_default();
         let label = desc.map(|d| d.label.clone()).unwrap_or_else(|| p.clone());
@@ -375,7 +374,7 @@ pub fn section_response_to_heatmaps(
             value_label: unit,
             x_values: x_values.clone(),
             y_values: z.values.clone(),
-            values: nd.values.clone(),
+            values,
             colormap,
             value_min,
             value_max,
@@ -384,6 +383,27 @@ pub fn section_response_to_heatmaps(
     }
 
     Ok(heatmaps)
+}
+
+/// A section range's values as `[node][level]`, the order `render_heatmap`
+/// takes, from the `["z", "composite"]` range the engine answers (#1438).
+fn section_columns(
+    range: &NdArray,
+    nodes: usize,
+    levels: usize,
+) -> Result<Vec<Option<f64>>, DataServerError> {
+    if range.axis_names != ["z", "composite"]
+        || range.shape != [levels, nodes]
+        || range.values.len() != levels * nodes
+    {
+        return Err(DataServerError::Engine(format!(
+            "cross-section range has axes {:?} and shape {:?}, not z × composite",
+            range.axis_names, range.shape
+        )));
+    }
+    Ok((0..nodes)
+        .flat_map(|node| (0..levels).map(move |level| range.values[level * nodes + node]))
+        .collect())
 }
 
 /// The finite `(min, max)` of `values`, or `(0, 1)` when they hold no
@@ -407,7 +427,7 @@ fn finite_range(values: &[Option<f64>]) -> (f64, f64) {
 mod tests {
     use std::collections::HashMap;
 
-    use ds_core::model::{NdArray, ValuePrecision};
+    use ds_core::model::ValuePrecision;
     use ds_core::vertical::VerticalKind;
 
     use super::*;
@@ -666,7 +686,7 @@ mod tests {
     // -- Section → heatmap --
 
     fn section(quantity: &str, unit: &str) -> QueryResult {
-        // 3 nodes × 2 levels, row-major [node][level].
+        // 3 nodes × 2 levels, row-major [level][node], bottom level first.
         let t = DateTime::from_timestamp(1_778_889_600, 0).unwrap();
         let nodes = vec![(t, 25.0, 60.0), (t, 25.2, 60.1), (t, 25.4, 60.2)];
         let mut parameters = HashMap::new();
@@ -675,14 +695,14 @@ mod tests {
         ranges.insert(
             quantity.to_string(),
             NdArray {
-                shape: vec![3, 2],
-                axis_names: vec!["composite".into(), "z".into()],
+                shape: vec![2, 3],
+                axis_names: vec!["z".into(), "composite".into()],
                 values: vec![
                     Some(10.0),
-                    Some(20.0),
                     Some(15.0),
-                    None,
                     Some(5.0),
+                    Some(20.0),
+                    None,
                     Some(25.0),
                 ],
                 precision: ValuePrecision::F64,
@@ -746,8 +766,18 @@ mod tests {
         assert!(hm.x_values[1] > 0.0 && hm.x_values[2] > hm.x_values[1]);
         // y axis: the two heights.
         assert_eq!(hm.y_values, vec![0.0, 1000.0]);
-        // values are the row-major ndarray verbatim.
-        assert_eq!(hm.values.len(), 6);
+        // The panel's cells are [node][level], the range's [level][node].
+        assert_eq!(
+            hm.values,
+            [
+                Some(10.0),
+                Some(20.0),
+                Some(15.0),
+                None,
+                Some(5.0),
+                Some(25.0)
+            ]
+        );
         assert_eq!(hm.value_label, "dBZ");
     }
 

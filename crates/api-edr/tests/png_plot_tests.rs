@@ -379,14 +379,14 @@ impl EdrEngine for SectionEngine {
             ranges.insert(
                 name,
                 NdArray {
-                    shape: vec![3, 2],
-                    axis_names: vec!["composite".into(), "z".into()],
+                    shape: vec![2, 3],
+                    axis_names: vec!["z".into(), "composite".into()],
                     values: vec![
                         Some(10.0),
-                        Some(20.0),
                         None,
-                        Some(15.0),
                         Some(5.0),
+                        Some(20.0),
+                        Some(15.0),
                         Some(25.0),
                     ],
                     precision: ValuePrecision::F64,
