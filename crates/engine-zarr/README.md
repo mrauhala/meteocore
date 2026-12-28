@@ -18,9 +18,8 @@ or map window. Nothing is converted or copied first.
   Blosc, CRC32C, sharding, transpose); zstd is engine-zarr's own codec. CF
   rules are applied here.
 - **zstd.** engine-zarr registers its own `zstd` codec for Zarr V3 and V2,
-  and zarrs' `zstd` feature is off. That feature pins the zstd 0.13 line,
-  which has RustSec advisories with no 0.13 fix (RUSTSEC-2026-0391 and
-  0395 to 0406), and its decoder ignores the chunk's size. The plugin reads
+  and zarrs' `zstd` feature is off. Its decoder ignores the chunk's
+  size, and it would link a second zstd line, 0.13. The plugin reads
   and writes the same metadata as zarrs' codec, `level` and `checksum`, and
   for V2 also numcodecs' level-only form. It decodes through the same
   bounded path as gzip and Blosc, below. Legacy zstd frames, the pre-v0.8

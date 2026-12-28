@@ -34,42 +34,50 @@ quiet = false
 # bumping a version is fixed, not ignored.
 ignore = [
     # RUSTSEC-2024-0436 — `paste` is unmaintained (no vulnerability).
-    # Pulled in only as a proc-macro by `tikv-jemalloc-ctl` and the `zarrs`
-    # family. It expands to token pasting at compile time and is absent from
-    # the runtime binary, so there is no attack surface. Not fixable from
-    # here — both upstreams have to migrate. Tracked in #594.
+    # A proc macro, used by `tikv-jemalloc-ctl` 0.7 and by the `zarrs` family.
+    # It pastes tokens at compile time and is absent from the runtime binary,
+    # so there is no attack surface. tikv-jemalloc-ctl 0.8 dropped it, but
+    # that bump alone does not remove it: zarrs 0.23.15, the latest, and its
+    # development branch still use it. Tracked in #594.
     "RUSTSEC-2024-0436",
 
-    # RUSTSEC-2026-0253 — `lru` <= 0.16.4: `LruCache::pop()` is not panic
-    # safe, so a payload whose `Drop`/`Hash`/`Eq` impl panics can leave a
-    # dangling entry. Reached only through `hdf5-reader` and `zarrs`, whose
-    # cache payloads are plain byte buffers and POD structs with no
-    # user-supplied `Drop`, `Hash` or `Eq` — none of them can panic in the
-    # window the advisory describes. No patched release exists yet.
-    # Tracked in #594.
+    # RUSTSEC-2026-0253 — `lru` before 0.18.2 (unsound): `LruCache::pop()`
+    # leaves dangling pointers when the `Drop` of a stored key panics. We
+    # have 0.16.4, through `hdf5-reader` 0.10 and through `zarrs` and
+    # `zarrs_filesystem`. hdf5-reader never calls `pop()`: it evicts with
+    # `pop_lru()`, which detaches the entry first. The one caller is
+    # zarrs_filesystem's file handle cache, off by default, in a store only
+    # engine-zarr's tests construct; its key wraps a `String`, whose `Drop`
+    # cannot panic. zarrs 0.23.15, the latest, requires lru ^0.16, so
+    # hdf5-reader 0.13, which moved to lru 0.19, does not remove it alone.
+    # Removed by both: hdf5-reader and netcdf-reader >= 0.13, and a zarrs
+    # release after 0.23. Tracked in #594.
     "RUSTSEC-2026-0253",
 
     # RUSTSEC-2024-0449 — `unsafe-libyaml` is unmaintained (no vulnerability).
     # Reached only through `icechunk` -> `serde_yaml_ng` 0.10, behind
-    # engine-zarr's `icechunk` feature. Icechunk uses it to read and write a
-    # repository's `config.yaml`. We only open operator-configured
-    # repositories read-only, so the YAML parsed is that config file from a
-    # store the operator chose. No icechunk release avoids it yet: 2.3.0, the
-    # latest, still depends on serde_yaml_ng 0.10. Tracked in #594.
+    # engine-zarr's `icechunk` feature, which the Docker image and the
+    # release binaries enable. Opening a repository parses its `config.yaml`;
+    # we never save one, and open read-only sessions. The YAML therefore comes
+    # only from a store the operator configured, never from a request. No
+    # icechunk release avoids it yet: 2.6.0, the latest, still depends on
+    # serde_yaml_ng 0.10, itself without a newer release. Tracked in #594.
     "RUSTSEC-2024-0449",
 
     # rumqttc 0.25.1 (the WIS2 MQTT client behind `ds-wis2`) pins
     # `rustls-webpki 0.102.8` and the unmaintained `rustls-pemfile 2.2.0`
-    # through its `use-rustls` feature. Neither is reachable from our TLS
-    # path: `ds-wis2` passes a fully built `TlsConfiguration::Rustls(
-    # rustls::ClientConfig)`, so chain verification runs in rustls 0.23's own
-    # rustls-webpki 0.103 (patched); rumqttc's 0.102 copy is only an error
-    # type conversion, and rustls-pemfile is used solely by the
-    # `TlsConfiguration::Simple` PEM path we never construct. Upstream fix
-    # pending (bytebeamio/rumqtt#1067, #1010). Tracked in #689.
-    # RUSTSEC-2026-0382 (distrusted intermediates) is the same crate and
-    # path: rustls 0.23's copy is bumped to the patched 0.103.16, and 0.102
-    # has no patched release.
+    # through its `use-rustls` feature. The first five IDs are webpki
+    # vulnerabilities (0049 and 0104 in CRL handling, 0098 and 0099 in name
+    # constraints, 0382 distrusted intermediates), the last is pemfile.
+    # Neither crate is reachable from our TLS path: `ds-wis2` passes a fully
+    # built `TlsConfiguration::Rustls(rustls::ClientConfig)`, so chain
+    # verification runs in rustls 0.23's own rustls-webpki, 0.103.16, which
+    # has all five fixes. rumqttc names its 0.102 copy only as the payload of
+    # an error variant it never creates, and calls rustls-pemfile only for
+    # `TlsConfiguration::Simple`, which we never construct. We load no CRLs.
+    # 0.102 has no patched release and 0.25.1 is the latest rumqttc; the
+    # upstream fixes are unmerged (bytebeamio/rumqtt#1037 and #1011).
+    # Tracked in #689.
     "RUSTSEC-2026-0049",
     "RUSTSEC-2026-0098",
     "RUSTSEC-2026-0099",
@@ -77,41 +85,12 @@ ignore = [
     "RUSTSEC-2026-0382",
     "RUSTSEC-2025-0134",
 
-    # zstd 0.13.3 / zstd-safe 7.2.4: RUSTSEC-2026-0391, 0398 and 0403 are
-    # vulnerabilities, the other ten are unsound. No native build compiles
-    # the 0.13 line: engine-zarr registers its own zstd codec on zstd 0.14.3
-    # and leaves zarrs' `zstd` feature off. 0.13 stays in Cargo.lock only
-    # through zarrs' `blosc` feature -> `blusc` 0.0.6, which zarrs depends
-    # on only for `cfg(target_arch = "wasm32")` and which requires
-    # `zstd ~0.13.3`. cargo audit reads the lockfile regardless of target;
-    # the server is never built for wasm32. Removed by a blusc release on
-    # zstd >= 0.14.3 plus a zarrs release that accepts it. Tracked in #1294.
-    "RUSTSEC-2026-0391",
-    "RUSTSEC-2026-0395",
-    "RUSTSEC-2026-0396",
-    "RUSTSEC-2026-0397",
-    "RUSTSEC-2026-0398",
-    "RUSTSEC-2026-0399",
-    "RUSTSEC-2026-0400",
-    "RUSTSEC-2026-0401",
-    "RUSTSEC-2026-0402",
-    "RUSTSEC-2026-0403",
-    "RUSTSEC-2026-0404",
-    "RUSTSEC-2026-0405",
-    "RUSTSEC-2026-0406",
-
     # RUSTSEC-2026-0543 — `chrono` is unmaintained (no vulnerability; all
-    # versions, 0.4.45 the latest). It is MeteoCore's date and time type
-    # throughout: ds-core's public domain types carry `DateTime<Utc>`, and
-    # some dependencies pull it in too, so no version bump removes it.
-    # Replacing it with jiff or time, as the advisory recommends, is a
-    # workspace-wide migration. Tracked in #1488.
+    # versions). Upstream still publishes maintenance releases, 0.4.46 the
+    # latest, but recommends jiff for new work. It is MeteoCore's date and
+    # time type throughout: ds-core's public domain types carry
+    # `DateTime<Utc>`, and object_store and icechunk depend on it too, so no
+    # version bump removes it. Replacing it with jiff or time, as the
+    # advisory recommends, is a workspace-wide migration. Tracked in #1488.
     "RUSTSEC-2026-0543",
-
-    # RUSTSEC-2026-0542 — `humantime` is unmaintained (no vulnerability),
-    # flagged because it wraps chrono. Not a direct dependency: it reaches
-    # Cargo.lock only through `object_store` 0.14.2, the latest release,
-    # under ds-storage. Removed by an object_store release without it.
-    # Tracked in #1489.
-    "RUSTSEC-2026-0542",
 ]
