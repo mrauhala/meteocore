@@ -45,7 +45,14 @@ curvilinear grids placed by 2-D latitude/longitude (#1174).
   Numeric types are read through the matching typed slice; CF
   `scale_factor`/`add_offset`, `_FillValue`, `missing_value` (compared in
   the stored type), netCDF's default float fill without a `_FillValue`,
-  and NaN apply. `valid_range` is not applied.
+  and NaN apply. `valid_range` is not applied. `_Unsigned = "true"` on a
+  `byte`, `short` or `int` (`ingest::reads_unsigned`; NetCDF Users Guide,
+  best practices) makes the values the unsigned integers of the same bits:
+  `FieldRead::stored` stays the file's type, which the typed slice needs,
+  `Reader::read_fields` turns the values over in their native width
+  (`Raw::unsigned`), `Reader::read_all` does so for coordinates, and
+  `fill_values` compares the fills as unsigned. It is the same for a file
+  read through OPeNDAP. Fixture: `testdata/netcdf-unsigned`.
 - **2-D latitude/longitude auxiliaries are read only for a curvilinear
   grid** (#1174, `ingest::placement`): when a field's `(y, x)` have no 1-D
   latitude/longitude, nor projected x/y with a `grid_mapping`. MEPS carries

@@ -95,7 +95,7 @@ impl MapRead {
                 // 400 is no map's answer.
                 windows: area::native_windows(geo_transform, &bbox).unwrap_or_default(),
                 col_period: (meets_a_copy && pixel.is_finite() && pixel > 0.0)
-                    .then(|| 360.0 / pixel),
+                    .then_some(360.0 / pixel),
                 nodes: Nodes::Shifted(shift),
             };
         }

@@ -16,6 +16,18 @@ separate S3 connector retains its existing redirect behavior. Call
 prefix. This policy does not claim to prevent DNS
 rebinding or validate arbitrary operator-configured source hosts.
 
+Those AWS and CloudFerro URLs may be path-style
+(`https://s3.<region>.amazonaws.com/<bucket>/<prefix>`) or virtual-hosted
+(`https://<bucket>.s3.<region>.amazonaws.com/<prefix>`), on AWS also with a
+legacy `s3-<region>`, `s3.dualstack.<region>`, `s3-fips.<region>` or global
+`s3.amazonaws.com` endpoint. They are read unsigned, a regional virtual host
+path-style. `https://<bucket>.s3.amazonaws.com` keeps its host, which AWS
+routes to the bucket's region; `https://s3.amazonaws.com/<bucket>` reaches
+buckets in us-east-1 only, and so does a global virtual host whose bucket
+name holds dots over `https`. A host of any other form (a website,
+acceleration or access point endpoint, or no S3 host) and a URL without a
+bucket are config errors.
+
 # Fetch budgets
 
 object_store gives each attempt of a request its own 30-second timeout (its
