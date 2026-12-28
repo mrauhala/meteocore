@@ -110,8 +110,9 @@ pub const DEADLINE_CHECK_FEATURES: usize = 32;
 ///
 /// The cost is linear in the features and their tags: mvt encodes each
 /// feature's geometry, and the layer's key and value tables are interned in
-/// hash maps here, since mvt's own tag and id calls search the whole layer
-/// on every call. The bytes are the ones those calls produce. The request
+/// hash maps here, borrowing the features' strings: mvt's own tag calls copy
+/// every key and value, and its id call searches the layer in debug builds.
+/// The bytes are the ones those calls produce. The request
 /// deadline is checked every [`DEADLINE_CHECK_FEATURES`] features.
 pub fn encode_tile(
     features: &[Feature],
@@ -168,13 +169,13 @@ struct FeatureTags {
 }
 
 /// A value as the layer's value table holds it, compared as mvt compares
-/// its `Value`s: by type, and a double by `==`, so `0.0` and `-0.0` share
-/// the entry of the one seen first and NaN, equal to nothing, gets an entry
-/// each time it occurs.
+/// its `Value`s since 0.14: by type, and a double by its bits, so equal NaNs
+/// share one entry, as MVT 2.1 §4.1 asks of byte-identical values. `0.0` and
+/// `-0.0` share the entry of the one seen first.
 #[derive(PartialEq, Eq, Hash)]
 enum TagValue<'a> {
     String(Cow<'a, str>),
-    /// The double's bits, `-0.0` as `0.0`; NaN never becomes a key.
+    /// The double's bits; as a key, `-0.0` is `0.0`.
     Double(u64),
     Sint(i64),
     Bool(bool),
@@ -234,17 +235,13 @@ impl<'a> TagTables<'a> {
 
     fn add_double(&mut self, key: &'a str, f: f64) {
         let k = self.key(key);
-        let v = if f.is_nan() {
-            self.push_value(&TagValue::Double(f.to_bits()))
-        } else {
-            let bits = if f == 0.0 { 0 } else { f.to_bits() };
-            match self.values.get(&TagValue::Double(bits)) {
-                Some(&v) => v,
-                None => {
-                    let v = self.push_value(&TagValue::Double(f.to_bits()));
-                    self.values.insert(TagValue::Double(bits), v);
-                    v
-                }
+        let bits = if f == 0.0 { 0 } else { f.to_bits() };
+        let v = match self.values.get(&TagValue::Double(bits)) {
+            Some(&v) => v,
+            None => {
+                let v = self.push_value(&TagValue::Double(f.to_bits()));
+                self.values.insert(TagValue::Double(bits), v);
+                v
             }
         };
         self.tags.extend([k, v]);
@@ -1553,9 +1550,8 @@ mod tests {
         );
     }
 
-    /// The encoder as it was, adding each id and tag through mvt's own
-    /// calls, which search the layer's tables: the reference the interned
-    /// tables must reproduce byte for byte.
+    /// The encoder adding each id and tag through mvt's own calls: the
+    /// reference the interned tables must reproduce byte for byte.
     fn encode_with_mvt_tags(
         features: &[Feature],
         tile_bbox: [f64; 4],
@@ -1689,6 +1685,18 @@ mod tests {
             empty,
             encode_with_mvt_tags(&[], web_mercator_tile_z0(), &opts)
         );
+    }
+
+    #[test]
+    fn equal_nans_share_one_value_entry() {
+        let nan = PropertyValue::Float(f64::NAN);
+        let other = PropertyValue::Float(f64::from_bits(f64::NAN.to_bits() | 1));
+        let mut tables = TagTables::default();
+        tables.add("a", &nan);
+        tables.add("b", &other);
+        tables.add("a", &nan);
+        assert_eq!(tables.tags, [0, 0, 1, 1, 0, 0]);
+        assert_eq!(tables.value_count, 2);
     }
 
     #[test]
