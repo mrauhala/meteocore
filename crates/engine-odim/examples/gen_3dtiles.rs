@@ -74,6 +74,8 @@ fn main() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
     };
     let engine = PolarVolumeEngine::new("3dtiles-demo", Some(data_dir), &config)
         .expect("build PolarVolumeEngine over the directory");
