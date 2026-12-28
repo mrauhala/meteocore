@@ -39,7 +39,8 @@ image and the Helm chart in `charts/meteocore`.
 How a deployment exposes the server is the operator's choice. For example:
 
 - The admin endpoints answer 403 unless `ADMIN_TOKEN` is set. With it set,
-  keep the token secret and the endpoints private.
+  keep the token secret and the endpoints private. Failed attempts are
+  limited to 60 a minute.
 - `/metrics` belongs behind a proxy or network policy that keeps it private.
 - Whoever can write `collections_dir` controls what the server serves: with
   `watch_collections_dir = true`, a written file is a reload.

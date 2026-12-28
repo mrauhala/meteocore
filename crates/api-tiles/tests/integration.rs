@@ -245,7 +245,7 @@ fn build_state_with_wms(wms: Option<ds_core::config::WmsConfig>) -> api_tiles::A
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }
@@ -327,7 +327,7 @@ fn build_state_with_engine(engine: Arc<dyn MapEngine>) -> api_tiles::AppState {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }
@@ -1331,7 +1331,7 @@ fn build_empty_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -1476,7 +1476,7 @@ fn build_multi_param_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -2019,7 +2019,7 @@ mod mvt {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }))
     }
 
@@ -2162,7 +2162,7 @@ mod mvt {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_tiles::router(state)
     }
@@ -2628,7 +2628,7 @@ mod temporal_grid_jitter {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         }));
         let app = api_tiles::router(state);
@@ -2812,7 +2812,7 @@ mod metadata_extras {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         }));
         api_tiles::router(state)
@@ -3295,7 +3295,7 @@ fn build_param_layer_router_with(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_tiles::router(state)
@@ -4490,7 +4490,7 @@ mod composites {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_tiles::router(state)
     }
@@ -5563,7 +5563,7 @@ mod vector_tile_time {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             vector_tile_cache: Arc::new(VectorTileCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }))
     }
 

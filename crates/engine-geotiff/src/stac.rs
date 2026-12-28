@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use url::Url;
 
 use crate::reader;
@@ -26,6 +27,12 @@ const STAC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Total timeout budget for the entire pagination loop.
 /// Generous for initial bootstrap; incremental polls finish quickly.
 const STAC_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a request's listing waits for its first page, before the
+/// request's deadline stops it, for the host to count as stalled
+/// ([`HostAnswer::Stalled`]). A request that queued for most of its deadline
+/// leaves a page less, which says nothing of the host.
+const STAC_STALLED_PAGE: Duration = Duration::from_secs(10);
 
 /// The most bytes one STAC collection document or `/items` page may hold.
 /// A page of [`STAC_PAGE_LIMIT`] items takes a few KiB per item, so this
@@ -68,6 +75,8 @@ pub struct StacItem {
 pub(crate) struct ListingLimits {
     pub(crate) max_pages: u32,
     pub(crate) total_timeout: Duration,
+    /// [`STAC_STALLED_PAGE`].
+    pub(crate) stalled_page: Duration,
 }
 
 impl Default for ListingLimits {
@@ -75,8 +84,60 @@ impl Default for ListingLimits {
         Self {
             max_pages: STAC_MAX_PAGES,
             total_timeout: STAC_TOTAL_TIMEOUT,
+            stalled_page: STAC_STALLED_PAGE,
         }
     }
+}
+
+/// How far a listing has read: where it starts, or where a request's
+/// deadline stopped it ([`StacListing::Paused`]) and a later request goes on
+/// (#1418). The page and time caps count over all of its requests.
+#[derive(Debug)]
+pub struct ListingProgress {
+    /// The items read so far, in the host's order.
+    items: Vec<StacItem>,
+    /// The page to read next.
+    next: Url,
+    /// The pages read so far.
+    pages: u32,
+    /// The time spent listing so far, not counting the time between requests.
+    spent: Duration,
+}
+
+impl ListingProgress {
+    /// The items read so far.
+    pub(crate) fn items(&self) -> &[StacItem] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(items: usize) -> Self {
+        let item = StacItem {
+            datetime: DateTime::UNIX_EPOCH,
+            asset_url: String::new(),
+            file_size: None,
+            item_id: String::new(),
+            bbox: None,
+        };
+        Self {
+            items: vec![item; items],
+            next: Url::parse("http://localhost/items").unwrap(),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+/// What a listing its request's deadline stopped learned of the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAnswer {
+    /// It answered at least one page of this request.
+    Answered,
+    /// It answered none, and the first was waited for `STAC_STALLED_PAGE`
+    /// or longer.
+    Stalled,
+    /// It answered none in the little time the request had left.
+    Unknown,
 }
 
 /// How a [`StacClient::fetch_items_until`] listing ended.
@@ -99,6 +160,10 @@ pub enum StacListing {
     /// request path counts no circuit-breaker failure for it: a client
     /// shapes the window. No items are returned.
     Refused,
+    /// The instant given to [`StacClient::list_within`] came with pages
+    /// still left. A page in flight then is dropped, for the listing that
+    /// goes on from the progress to ask for again.
+    Paused(ListingProgress, HostAnswer),
 }
 
 /// The error of a listing the host refused ([`StacListing::Refused`]): the
@@ -189,7 +254,11 @@ impl StacClient {
         asset_allowlist: Vec<String>,
     ) -> Result<Self, DataServerError> {
         let parsed_url = Url::parse(items_url).map_err(|e| {
-            DataServerError::Engine(format!("Invalid STAC URL '{}': {}", items_url, e))
+            DataServerError::Engine(format!(
+                "Invalid STAC URL '{}': {}",
+                redact::url(items_url),
+                e
+            ))
         })?;
 
         if parsed_url.scheme() != "https" && parsed_url.scheme() != "http" {
@@ -210,13 +279,17 @@ impl StacClient {
         let mut parsed_allowlist = Vec::with_capacity(asset_allowlist.len());
         for entry in &asset_allowlist {
             let parsed = Url::parse(entry).map_err(|e| {
-                DataServerError::Engine(format!("Invalid allowlist URL '{}': {}", entry, e))
+                DataServerError::Engine(format!(
+                    "Invalid allowlist URL '{}': {}",
+                    redact::url(entry),
+                    e
+                ))
             })?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(DataServerError::Engine(format!(
                     "Allowlist URL must use http or https scheme, got '{}' in '{}'",
                     parsed.scheme(),
-                    entry
+                    redact::url(entry)
                 )));
             }
             parsed_allowlist.push(parsed);
@@ -290,20 +363,25 @@ impl StacClient {
     /// Returns spatial bbox and temporal interval without fetching any items.
     /// This is used at startup to seed the catalog with extent information.
     pub fn fetch_extent(&self) -> Result<StacExtent, DataServerError> {
-        tracing::debug!("STAC collection fetch: {}", self.collection_url);
         let url = self.collection_url.as_str().to_string();
+        let shown = redact::url(&url);
+        tracing::debug!("STAC collection fetch: {shown}");
         let http = self.http.clone();
         let page_bytes = self.body_limits.page_bytes;
         let body: serde_json::Value = self.block_on(async {
             let response = http.get(&url).send().await.map_err(|e| {
-                tracing::warn!("STAC collection request to {} failed: {}", url, e);
+                tracing::warn!(
+                    "STAC collection request to {} failed: {}",
+                    shown,
+                    e.without_url()
+                );
                 DataServerError::Engine("STAC collection request failed".into())
             })?;
 
             if !response.status().is_success() {
                 tracing::warn!(
                     "STAC collection {} returned HTTP {}",
-                    url,
+                    shown,
                     response.status()
                 );
                 return Err(DataServerError::Engine(
@@ -312,7 +390,7 @@ impl StacClient {
             }
 
             read_json(response, page_bytes).await.map_err(|e| {
-                tracing::warn!("STAC collection response from {} invalid: {}", url, e);
+                tracing::warn!("STAC collection response from {} invalid: {}", shown, e);
                 DataServerError::Engine("STAC collection response invalid".into())
             })
         })?;
@@ -378,7 +456,9 @@ impl StacClient {
         match self.fetch_items_until(time_filter, max_items, |_| false)? {
             StacListing::Complete(items) | StacListing::Cut(items) => Ok(items),
             StacListing::Refused => Err(listing_refused()),
-            StacListing::Stopped => unreachable!("a listing that never has enough is not stopped"),
+            StacListing::Stopped | StacListing::Paused(..) => {
+                unreachable!("a listing with no end of its own is not stopped")
+            }
         }
     }
 
@@ -391,21 +471,57 @@ impl StacClient {
     /// it as [`StacListing::Cut`] (#1400). A page the host refuses with a
     /// 4xx other than 408 or 429 ends it as [`StacListing::Refused`].
     ///
-    /// On a request path, under its `ds_core::deadline` (#18), a listing does
-    /// not start once the deadline has passed: `DeadlineExceeded`. One that
-    /// started pages to its end within the limits above, as a load in flight
-    /// does, so the caller installs it for the retry: cut at the deadline,
-    /// every retry would list from the first page again and never get past
-    /// it. A poll has no deadline and lists as before.
+    /// For a render, whose listing does not start once its
+    /// `ds_core::deadline` has passed (#18, `DeadlineExceeded`) and otherwise
+    /// pages to its end within the limits above, so the render installs it
+    /// for the retry, and for a poll, which has no deadline. An EDR query,
+    /// which holds a query slot while it lists, takes
+    /// [`list_within`](Self::list_within).
     pub fn fetch_items_until(
         &self,
         time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
         max_items: Option<usize>,
+        enough: impl FnMut(&[StacItem]) -> bool,
+    ) -> Result<StacListing, DataServerError> {
+        let start = self.start_listing(time_filter, max_items);
+        self.list_within(start, max_items, None, enough)
+    }
+
+    /// A listing over `time_filter` with nothing read yet, for
+    /// [`list_within`](Self::list_within).
+    pub fn start_listing(
+        &self,
+        time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        max_items: Option<usize>,
+    ) -> ListingProgress {
+        ListingProgress {
+            items: Vec::new(),
+            next: self.build_initial_url(time_filter, max_items),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Go on with a listing until `stop`, the request's deadline: with a page
+    /// left then it is [`StacListing::Paused`], whose progress a later
+    /// request passes back in (#1418). Otherwise as
+    /// [`fetch_items_until`](Self::fetch_items_until), with the limits
+    /// counted over all of the listing's requests. `enough` is not called
+    /// for the items `progress` holds already.
+    pub fn list_within(
+        &self,
+        progress: ListingProgress,
+        max_items: Option<usize>,
+        stop: Option<Instant>,
         mut enough: impl FnMut(&[StacItem]) -> bool,
     ) -> Result<StacListing, DataServerError> {
-        let mut items: Vec<StacItem> = Vec::new();
-        let mut url = self.build_initial_url(time_filter, max_items);
-        let mut pages = 0;
+        let ListingProgress {
+            mut items,
+            next: mut url,
+            mut pages,
+            spent,
+        } = progress;
+        let pages_before = pages;
         let start_time = Instant::now();
         ds_core::deadline::check()?;
 
@@ -418,7 +534,7 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            if start_time.elapsed() > self.limits.total_timeout {
+            if spent + start_time.elapsed() > self.limits.total_timeout {
                 tracing::warn!(
                     "STAC total timeout reached ({:?}), stopping after {} pages",
                     self.limits.total_timeout,
@@ -428,11 +544,12 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            tracing::debug!("STAC fetch: {}", url);
             let url_str = url.as_str().to_string();
+            let shown = redact::url(&url_str);
+            tracing::debug!("STAC fetch: {shown}");
             let http = self.http.clone();
             let page_bytes = self.body_limits.page_bytes;
-            let body: Option<serde_json::Value> = self.block_on(async {
+            let page = async {
                 let retry_delays = [
                     Duration::from_millis(100),
                     Duration::from_millis(200),
@@ -451,7 +568,7 @@ impl StacClient {
                                     |e| {
                                         tracing::warn!(
                                             "STAC response from {} is invalid: {}",
-                                            url_str,
+                                            shown,
                                             e
                                         );
                                         DataServerError::Engine("STAC response invalid".into())
@@ -462,7 +579,7 @@ impl StacClient {
                             if status.is_client_error() {
                                 tracing::warn!(
                                     "STAC API {} returned HTTP {} (not retrying)",
-                                    url_str,
+                                    shown,
                                     status
                                 );
                                 // A timeout or throttle is the host's state.
@@ -480,7 +597,7 @@ impl StacClient {
                             // 5xx: retry
                             tracing::warn!(
                                 "STAC API {} returned HTTP {} (attempt {}/{})",
-                                url_str,
+                                shown,
                                 status,
                                 attempt + 1,
                                 max_attempts
@@ -492,8 +609,8 @@ impl StacClient {
                         Err(e) => {
                             tracing::warn!(
                                 "STAC request to {} failed: {} (attempt {}/{})",
-                                url_str,
-                                e,
+                                shown,
+                                e.without_url(),
                                 attempt + 1,
                                 max_attempts
                             );
@@ -512,9 +629,36 @@ impl StacClient {
                 Err(last_err.unwrap_or_else(|| {
                     DataServerError::Engine("STAC metadata request failed".into())
                 }))
+            };
+            // The outer `None`: `stop` came before the page's answer.
+            let answer: Option<Option<serde_json::Value>> = self.block_on(async {
+                match stop {
+                    None => page.await.map(Some),
+                    Some(stop) => match tokio::time::timeout_at(stop.into(), page).await {
+                        Ok(body) => body.map(Some),
+                        Err(_) => Ok(None),
+                    },
+                }
             })?;
-            let Some(body) = body else {
-                return Ok(StacListing::Refused);
+            let body = match answer {
+                Some(Some(body)) => body,
+                Some(None) => return Ok(StacListing::Refused),
+                None => {
+                    let host = if pages > pages_before {
+                        HostAnswer::Answered
+                    } else if start_time.elapsed() >= self.limits.stalled_page {
+                        HostAnswer::Stalled
+                    } else {
+                        HostAnswer::Unknown
+                    };
+                    let progress = ListingProgress {
+                        items,
+                        next: url,
+                        pages,
+                        spent: spent + start_time.elapsed(),
+                    };
+                    return Ok(StacListing::Paused(progress, host));
+                }
             };
 
             // Parse features array
@@ -671,7 +815,7 @@ impl StacClient {
                 if !self.is_same_origin(&next_url) {
                     tracing::warn!(
                         "STAC pagination: next link '{}' is cross-origin, stopping",
-                        href
+                        redact::url(href)
                     );
                     return None;
                 }
@@ -736,7 +880,11 @@ impl StacClient {
     /// failure: the origin does not serve HEAD.
     pub async fn head_asset_async(&self, url: &str) -> Result<AssetHead, DataServerError> {
         let resp = self.http.head(url).send().await.map_err(|e| {
-            tracing::warn!("HEAD failed for '{}': {}", url, e);
+            tracing::warn!(
+                "HEAD failed for '{}': {}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to fetch remote file metadata".into())
         })?;
         let status = resp.status();
@@ -746,11 +894,11 @@ impl StacClient {
         if ds_storage::is_unavailable_status(status.as_u16())
             || (status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED)
         {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
             return Err(reader::http_status_error("STAC asset HEAD", status));
         }
         if !status.is_success() {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
             return Ok(AssetHead::Size(0));
         }
         let size = resp
@@ -780,18 +928,30 @@ impl StacClient {
                 .send()
                 .await
                 .map_err(|e| {
-                    tracing::warn!("Range read failed for '{}': {}", url_owned, e);
+                    tracing::warn!(
+                        "Range read failed for '{}': {}",
+                        redact::url(&url_owned),
+                        e.without_url()
+                    );
                     DataServerError::Engine("Failed to read remote file".into())
                 })?;
             if !resp.status().is_success() {
-                tracing::warn!("Range read returned {} for '{}'", resp.status(), url_owned);
+                tracing::warn!(
+                    "Range read returned {} for '{}'",
+                    resp.status(),
+                    redact::url(&url_owned)
+                );
                 return Err(reader::http_status_error(
                     "STAC asset range read",
                     resp.status(),
                 ));
             }
             let data = resp.bytes().await.map_err(|e| {
-                tracing::warn!("Failed to read body from '{}': {}", url_owned, e);
+                tracing::warn!(
+                    "Failed to read body from '{}': {}",
+                    redact::url(&url_owned),
+                    e.without_url()
+                );
                 DataServerError::Engine("Failed to read remote file".into())
             })?;
             Ok(data)
@@ -816,11 +976,19 @@ impl StacClient {
     pub async fn get_asset_async(&self, url: &str) -> Result<bytes::Bytes, DataServerError> {
         let limit = self.body_limits.asset_bytes;
         let resp = self.http.get(url).send().await.map_err(|e| {
-            tracing::warn!("Download failed for '{}': {:?}", url, e);
+            tracing::warn!(
+                "Download failed for '{}': {:?}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to download remote file".into())
         })?;
         if !resp.status().is_success() {
-            tracing::warn!("Download returned {} for '{}'", resp.status(), url);
+            tracing::warn!(
+                "Download returned {} for '{}'",
+                resp.status(),
+                redact::url(url)
+            );
             return Err(reader::http_status_error(
                 "STAC asset download",
                 resp.status(),
@@ -832,7 +1000,7 @@ impl StacClient {
             Ok(None) => {
                 tracing::warn!(
                     "STAC asset '{}' holds more than {} bytes, not downloading it",
-                    url,
+                    redact::url(url),
                     limit
                 );
                 Err(DataServerError::Engine(format!(
@@ -840,7 +1008,11 @@ impl StacClient {
                 )))
             }
             Err(e) => {
-                tracing::warn!("Failed to read download body from '{}': {}", url, e);
+                tracing::warn!(
+                    "Failed to read download body from '{}': {}",
+                    redact::url(url),
+                    e
+                );
                 Err(DataServerError::Engine(
                     "Failed to download remote file".into(),
                 ))

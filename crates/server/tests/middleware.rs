@@ -147,7 +147,7 @@ fn build_wms_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -289,7 +289,7 @@ fn build_compressed_edr_router() -> axum::Router {
         collections: HashMap::new(),
         styles: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }));
     api_edr::router(state).layer(CompressionLayer::new())
@@ -588,7 +588,7 @@ mod load_shedding {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         let app = api_wms::router(state);
 

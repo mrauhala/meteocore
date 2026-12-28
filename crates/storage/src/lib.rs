@@ -1,9 +1,10 @@
 //! Shared storage abstraction for the data server.
 //!
 //! Provides a synchronous `DataStore` over the `object_store` crate,
-//! supporting local filesystem, S3, and HTTP backends.
+//! supporting local filesystem, S3, Azure Blob, and HTTP backends.
 
 mod admitted;
+mod azure;
 mod bucket;
 pub mod discovery;
 mod document;
@@ -30,6 +31,7 @@ use object_store::path::Path as ObjectPath;
 // They must be in scope even though we only ever hold an `Arc<dyn ObjectStore>`.
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
+pub use azure::build_azure_store;
 pub use bytes;
 pub use error::{is_unavailable_status, StorageError};
 pub use gauge::HostRequests;
@@ -1773,7 +1775,7 @@ fn s3_store_from_parts(
         .with_retry(retry);
     let source = traced::s3_label(Some(endpoint), None, bucket);
     let path = bucket::endpoint_path(Some(endpoint));
-    let store = bucket::s3_store(&source, bucket, &path, |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -1789,7 +1791,9 @@ fn s3_store_from_parts(
 }
 
 /// Detect S3-style HTTP URLs like https://s3-eu-west-1.amazonaws.com/bucket/...
-/// or https://bucket.s3.region.amazonaws.com/...
+/// or https://bucket.s3.region.amazonaws.com/... Every AWS or CloudFerro
+/// host is taken as one, and [`S3Url::parse`] rejects the forms it cannot
+/// place: never a plain HTTP store, nor a guessed endpoint.
 fn is_s3_http_url(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
         return false;
@@ -1840,7 +1844,7 @@ fn build_s3_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServer
         bucket,
     );
     let path = bucket::endpoint_path(endpoint.as_deref());
-    let store = bucket::s3_store(&source, bucket, &path, |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -1856,54 +1860,155 @@ fn build_s3_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServer
     Ok((store, prefix_path))
 }
 
-/// Parse an S3 HTTP URL into bucket + prefix and build an S3 store.
-/// Handles both path-style (s3-region.amazonaws.com/bucket/prefix)
-/// and virtual-hosted (bucket.s3.region.amazonaws.com/prefix) formats.
-fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), DataServerError> {
-    let url = url::Url::parse(data_path)
-        .map_err(|e| DataServerError::Storage(format!("Invalid URL {data_path}: {e}")))?;
+/// Where an S3 HTTP URL points: what [`build_s3_from_http_url`] gives the
+/// store builder.
+#[derive(Debug, PartialEq, Eq)]
+struct S3Url {
+    /// `scheme://host` the requests go to, holding the bucket when
+    /// `virtual_hosted`.
+    endpoint: String,
+    /// The bucket is named by the endpoint's host, else by the request path.
+    virtual_hosted: bool,
+    bucket: String,
+    prefix: String,
+    region: String,
+}
 
-    let host = url.host_str().unwrap_or("");
-    let path = url.path().trim_start_matches('/');
-
-    // Determine endpoint, bucket, prefix, and region
-    let (endpoint, bucket, prefix, region) =
-        if host.starts_with("s3") && host.contains(".amazonaws.com") {
-            // Path-style: s3-eu-west-1.amazonaws.com/bucket/prefix
-            // or s3.eu-west-1.amazonaws.com/bucket/prefix
-            let region = host
-                .trim_start_matches("s3-")
-                .trim_start_matches("s3.")
-                .trim_end_matches(".amazonaws.com")
-                .to_string();
-            let parts: Vec<&str> = path.splitn(2, '/').collect();
-            let bucket = parts[0].to_string();
-            let prefix = if parts.len() > 1 { parts[1] } else { "" };
-            let endpoint = format!("{}://{}", url.scheme(), host);
-            (endpoint, bucket, prefix.to_string(), region)
-        } else if host.contains(".s3.") && host.ends_with(".amazonaws.com") {
-            // Virtual-hosted: bucket.s3.region.amazonaws.com/prefix
-            let bucket = host.split(".s3.").next().unwrap_or("").to_string();
-            let region = host
-                .split(".s3.")
-                .nth(1)
-                .unwrap_or("")
-                .trim_end_matches(".amazonaws.com")
-                .to_string();
-            let endpoint = format!("{}://s3.{}.amazonaws.com", url.scheme(), region);
-            (endpoint, bucket, path.to_string(), region)
-        } else if host.contains(".cloudferro.com") {
-            // CloudFerro S3-compatible: s3.waw3-1.cloudferro.com/bucket/prefix
-            let parts: Vec<&str> = path.splitn(2, '/').collect();
-            let bucket = parts[0].to_string();
-            let prefix = if parts.len() > 1 { parts[1] } else { "" };
-            let endpoint = format!("{}://{}", url.scheme(), host);
-            (endpoint, bucket, prefix.to_string(), "auto".to_string())
-        } else {
-            return Err(DataServerError::Storage(format!(
-                "Cannot parse S3 URL: {data_path}"
-            )));
+impl S3Url {
+    /// Place an AWS or CloudFerro URL by its host, path-style
+    /// (`s3.region.amazonaws.com/bucket/prefix`) or virtual-hosted
+    /// (`bucket.s3.region.amazonaws.com/prefix`). A regional virtual host
+    /// is read path-style on its endpoint, whose certificate also covers a
+    /// bucket name with dots.
+    ///
+    /// A virtual host on AWS's global endpoint
+    /// (`bucket.s3.amazonaws.com`) stays one: the URL does not say where the
+    /// bucket is, and AWS routes that host to the bucket's region by DNS,
+    /// where `s3.amazonaws.com/bucket` answers a 301 for every region but
+    /// us-east-1. Only an `https` bucket name with dots, which AWS's
+    /// wildcard certificate does not match, goes path-style. The region
+    /// is only for signing, and these requests are unsigned.
+    ///
+    /// CloudFerro documents both forms, `s3.waw3-1.cloudferro.com` and
+    /// `%(bucket)s.s3.fra1-3.cloudferro.com`.
+    fn parse(data_path: &str) -> Result<Self, DataServerError> {
+        let url = url::Url::parse(data_path)
+            .map_err(|e| DataServerError::Config(format!("Invalid URL {data_path}: {e}")))?;
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or("");
+        let path = url.path().trim_start_matches('/');
+        let unplaced = |why: &str| {
+            DataServerError::Config(format!(
+                "Cannot read an S3 bucket from the URL host '{host}': {why}; use \
+                 https://s3.<region>.amazonaws.com/<bucket>/<prefix>, or the same \
+                 path-style form on another provider's endpoint"
+            ))
         };
+
+        // The bucket the host names, the host without it, and the region.
+        let (bucket, service, region) = if let Some(name) = host.strip_suffix(".amazonaws.com") {
+            let (bucket, service, region) = split_aws_host(name)
+                .ok_or_else(|| unplaced("not an S3 endpoint this server knows"))?;
+            (bucket, format!("{service}.amazonaws.com"), region)
+        } else if let Some(name) = host.strip_suffix(".cloudferro.com") {
+            // The last `.s3.`: a bucket name may hold one itself.
+            match name.rsplit_once(".s3.") {
+                Some((bucket, region)) => {
+                    (Some(bucket), format!("s3.{region}.cloudferro.com"), "auto")
+                }
+                None => (None, host.to_string(), "auto"),
+            }
+        } else {
+            return Err(unplaced("neither an AWS nor a CloudFerro host"));
+        };
+
+        let (bucket, prefix, from_host) = match bucket {
+            Some(bucket) => (bucket, path, true),
+            None => {
+                let (bucket, prefix) = path.split_once('/').unwrap_or((path, ""));
+                (bucket, prefix, false)
+            }
+        };
+        if bucket.is_empty() {
+            return Err(unplaced("neither the host nor the path names a bucket"));
+        }
+        let virtual_hosted = from_host
+            && service == "s3.amazonaws.com"
+            && !(scheme == "https" && bucket.contains('.'));
+        Ok(Self {
+            endpoint: if virtual_hosted {
+                format!("{scheme}://{bucket}.{service}")
+            } else {
+                format!("{scheme}://{service}")
+            },
+            virtual_hosted,
+            bucket: bucket.to_string(),
+            prefix: prefix.trim_end_matches('/').to_string(),
+            region: region.to_string(),
+        })
+    }
+}
+
+/// An AWS host without its `.amazonaws.com` as the bucket it names, if any,
+/// the S3 endpoint after it and that endpoint's region. The endpoint alone
+/// first: `s3.dualstack.eu-west-1` is one, while `s3-data.s3.eu-west-1` is
+/// a bucket on one. `None` when no S3 endpoint ends the host.
+fn split_aws_host(name: &str) -> Option<(Option<&str>, &str, &str)> {
+    if let Some(region) = aws_service_region(name) {
+        return Some((None, name, region));
+    }
+    name.match_indices('.').find_map(|(dot, _)| {
+        let service = &name[dot + 1..];
+        aws_service_region(service).map(|region| (Some(&name[..dot]), service, region))
+    })
+}
+
+/// The region of an S3 endpoint that takes path-style requests, without its
+/// `.amazonaws.com`: `s3` (global) and `s3-external-1`, both us-east-1's,
+/// `s3.region`, the legacy `s3-region`, dual-stack and FIPS. `None` for
+/// any other, S3's website, acceleration and access point hosts among them.
+fn aws_service_region(service: &str) -> Option<&str> {
+    if matches!(service, "s3" | "s3-external-1") {
+        return Some("us-east-1");
+    }
+    let region = [
+        "s3.dualstack.",
+        "s3-fips.dualstack.",
+        "s3-fips.",
+        "s3.",
+        "s3-",
+    ]
+    .into_iter()
+    .find_map(|prefix| service.strip_prefix(prefix))?;
+    is_aws_region(region).then_some(region)
+}
+
+/// Whether `name` is written as an AWS region code: `eu-west-1`,
+/// `us-gov-east-1`.
+fn is_aws_region(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('-').collect();
+    let [area, places @ .., number] = parts.as_slice() else {
+        return false;
+    };
+    let letters = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    area.len() == 2
+        && letters(area)
+        && !places.is_empty()
+        && places.iter().all(|place| letters(place))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Build the unsigned S3 store an S3 HTTP URL names ([`S3Url::parse`]), and
+/// its prefix.
+fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), DataServerError> {
+    let S3Url {
+        endpoint,
+        virtual_hosted,
+        bucket,
+        prefix,
+        region,
+    } = S3Url::parse(data_path)?;
 
     tracing::info!(
         "S3 store: endpoint={}, bucket={}, prefix={}, region={}",
@@ -1918,11 +2023,12 @@ fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), Da
         .with_bucket_name(&bucket)
         .with_region(&region)
         .with_endpoint(&endpoint)
-        .with_allow_http(url.scheme() == "http")
+        .with_virtual_hosted_style_request(virtual_hosted)
+        .with_allow_http(has_scheme(&endpoint, "http://"))
         .with_skip_signature(true)
         .with_retry(S3_RETRY);
     let source = traced::s3_label(Some(&endpoint), None, &bucket);
-    let store = bucket::s3_store(&source, &bucket, "", |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(&bucket, ""), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -1930,7 +2036,7 @@ fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), Da
         Ok(Arc::new(store))
     })?;
 
-    let prefix_path = ObjectPath::from(prefix.trim_end_matches('/'));
+    let prefix_path = ObjectPath::from(prefix);
     Ok((store, prefix_path))
 }
 
@@ -2170,10 +2276,16 @@ fn http_base(data_path: &str) -> Result<(url::Url, ObjectPath), DataServerError>
 /// A no-redirect HTTP object store on `base_url`, under its host's
 /// throttle.
 fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataServerError> {
+    throttled_http_store(base_url, no_redirect_client(base_url)?)
+}
+
+/// The client of every store whose requests must not follow a redirect,
+/// for the scheme of `base_url`: https only unless that is http.
+fn no_redirect_client(base_url: &url::Url) -> Result<reqwest::Client, DataServerError> {
     // Own all transport options here rather than using ClientOptions (whose
     // reqwest builder is private). Disable transparent decompression to keep
     // GRIB/COG byte ranges and Content-Length exact even with feature unification.
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(base_url.scheme() != "http")
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -2183,8 +2295,7 @@ fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataSe
         .no_zstd()
         .no_deflate()
         .build()
-        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))?;
-    throttled_http_store(base_url, client)
+        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))
 }
 
 /// An HTTP object store on `base_url` sending every request, object_store's
@@ -2235,6 +2346,273 @@ mod tests {
             "https://bucket.s3.eu-west-1.amazonaws.com/doc.xml?X-Amz-Signature=abc",
         ] {
             assert!(!is_s3_http_url(value), "{value}");
+        }
+    }
+
+    /// The store an S3 HTTP URL builds is on the bucket and prefix the URL
+    /// names, whatever form its host takes.
+    #[test]
+    fn s3_url_forms_build_a_store_on_their_bucket() {
+        let mut wrong = Vec::new();
+        for (url, label, prefix) in [
+            (
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs/",
+                "s3.us-east-1.amazonaws.com/noaa-gfs-bdp-pds",
+                "gfs",
+            ),
+            (
+                "https://s3-data.s3.eu-west-1.amazonaws.com/x",
+                "s3.eu-west-1.amazonaws.com/s3-data",
+                "x",
+            ),
+            (
+                "https://radar.s3.waw3-1.cloudferro.com/odim/2026",
+                "s3.waw3-1.cloudferro.com/radar",
+                "odim/2026",
+            ),
+        ] {
+            let (store, path) = build_store(url).unwrap();
+            let actual = store.remote.as_ref().unwrap().labels.store.to_string();
+            if (actual.as_str(), path.as_ref()) != (label, prefix) {
+                wrong.push(format!("{url}: {actual} at {path}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Every S3 URL form [`is_s3_http_url`] accepts, placed: the endpoint
+    /// the requests go to, whether its host holds the bucket, the bucket,
+    /// the prefix and the region.
+    #[test]
+    fn s3_urls_parse_by_their_host_form() {
+        for (url, endpoint, virtual_hosted, bucket, prefix, region) in [
+            // Path-style: dotted, legacy dashed, dual-stack, FIPS, global.
+            (
+                "https://s3.eu-west-1.amazonaws.com/b/a/c/",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a/c",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-eu-west-1.amazonaws.com/b/a",
+                "https://s3-eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://s3.dualstack.eu-west-1.amazonaws.com/b",
+                "https://s3.dualstack.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-fips.us-gov-west-1.amazonaws.com/b",
+                "https://s3-fips.us-gov-west-1.amazonaws.com",
+                false,
+                "b",
+                "",
+                "us-gov-west-1",
+            ),
+            (
+                "https://s3.amazonaws.com/b/a",
+                "https://s3.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "https://s3-external-1.amazonaws.com/b/a",
+                "https://s3-external-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "us-east-1",
+            ),
+            // Virtual-hosted on a regional endpoint: read path-style there.
+            (
+                "https://b.s3.eu-west-1.amazonaws.com/a/c",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a/c",
+                "eu-west-1",
+            ),
+            (
+                "http://b.s3.eu-west-1.amazonaws.com/a",
+                "http://s3.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://b.s3-eu-west-1.amazonaws.com/a",
+                "https://s3-eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            (
+                "https://b.s3.dualstack.eu-west-1.amazonaws.com/a",
+                "https://s3.dualstack.eu-west-1.amazonaws.com",
+                false,
+                "b",
+                "a",
+                "eu-west-1",
+            ),
+            // Virtual-hosted on the global endpoint: AWS's DNS knows the
+            // region, so the host stays, but for a name TLS cannot match.
+            (
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com/a",
+                "https://noaa-gfs-bdp-pds.s3.amazonaws.com",
+                true,
+                "noaa-gfs-bdp-pds",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "https://my.data.s3.amazonaws.com/a",
+                "https://s3.amazonaws.com",
+                false,
+                "my.data",
+                "a",
+                "us-east-1",
+            ),
+            (
+                "http://my.data.s3.amazonaws.com/a",
+                "http://my.data.s3.amazonaws.com",
+                true,
+                "my.data",
+                "a",
+                "us-east-1",
+            ),
+            // Bucket names that look like an endpoint, or hold dots.
+            (
+                "https://s3-data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "s3-data",
+                "x",
+                "eu-west-1",
+            ),
+            (
+                "https://s3-data.s3.amazonaws.com/x",
+                "https://s3-data.s3.amazonaws.com",
+                true,
+                "s3-data",
+                "x",
+                "us-east-1",
+            ),
+            (
+                "https://s3.data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "s3.data",
+                "x",
+                "eu-west-1",
+            ),
+            (
+                "https://my.s3.data.s3.eu-west-1.amazonaws.com/x",
+                "https://s3.eu-west-1.amazonaws.com",
+                false,
+                "my.s3.data",
+                "x",
+                "eu-west-1",
+            ),
+            // CloudFerro, both documented forms, and its other endpoints.
+            (
+                "https://s3.waw3-1.cloudferro.com/b/a/",
+                "https://s3.waw3-1.cloudferro.com",
+                false,
+                "b",
+                "a",
+                "auto",
+            ),
+            (
+                "https://b.s3.waw3-1.cloudferro.com/a/c",
+                "https://s3.waw3-1.cloudferro.com",
+                false,
+                "b",
+                "a/c",
+                "auto",
+            ),
+            (
+                "https://s3-data.s3.fra1-3.cloudferro.com/a",
+                "https://s3.fra1-3.cloudferro.com",
+                false,
+                "s3-data",
+                "a",
+                "auto",
+            ),
+            (
+                "https://eodata.cloudferro.com/b/a",
+                "https://eodata.cloudferro.com",
+                false,
+                "b",
+                "a",
+                "auto",
+            ),
+        ] {
+            assert!(is_s3_http_url(url), "{url}");
+            assert_eq!(
+                S3Url::parse(url).unwrap(),
+                S3Url {
+                    endpoint: endpoint.into(),
+                    virtual_hosted,
+                    bucket: bucket.into(),
+                    prefix: prefix.into(),
+                    region: region.into(),
+                },
+                "{url}"
+            );
+            build_store(url).unwrap();
+        }
+    }
+
+    /// An AWS or CloudFerro URL that names no bucket on a known S3 endpoint
+    /// is a config error naming its host, never a store on a wrong one.
+    #[test]
+    fn s3_urls_without_a_place_are_config_errors() {
+        for (url, host) in [
+            (
+                "https://b.s3-website-us-east-1.amazonaws.com/a",
+                "b.s3-website-us-east-1",
+            ),
+            (
+                "https://s3-website.eu-central-1.amazonaws.com/b",
+                "s3-website.eu-central-1",
+            ),
+            ("https://b.s3-accelerate.amazonaws.com/a", "b.s3-accelerate"),
+            (
+                "https://ap-1.s3-accesspoint.eu-west-1.amazonaws.com/a",
+                "s3-accesspoint",
+            ),
+            (
+                "https://x1.execute-api.eu-west-1.amazonaws.com/a",
+                "execute-api",
+            ),
+            ("https://s3.nowhere.amazonaws.com/b", "s3.nowhere"),
+            ("https://s3.eu-west-1.amazonaws.com/", "s3.eu-west-1"),
+            (
+                "https://s3.waw3-1.cloudferro.com",
+                "s3.waw3-1.cloudferro.com",
+            ),
+        ] {
+            assert!(is_s3_http_url(url), "{url}");
+            match build_store(url).map(|_| ()) {
+                Err(DataServerError::Config(message)) => {
+                    assert!(message.contains(host), "{url}: {message}");
+                }
+                other => panic!("{url}: {other:?}"),
+            }
         }
     }
 

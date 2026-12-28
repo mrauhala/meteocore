@@ -71,7 +71,7 @@ fn edr_router(id: &str, dir: &str, template: &str, variables: &[&str]) -> axum::
         discovery: Default::default(),
         styles: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_edr::router(state)
 }

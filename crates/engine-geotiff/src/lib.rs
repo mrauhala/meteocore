@@ -13,6 +13,7 @@ mod frames;
 mod gone;
 #[cfg(test)]
 mod gone_object_tests;
+mod listings;
 mod local_file;
 #[cfg(all(test, unix))]
 mod local_removal_tests;
@@ -224,7 +225,7 @@ enum StoreMode {
         time_window: Option<TimeWindow>,
     },
     /// STAC API catalog: items discovered on-demand via STAC, assets fetched as remote COGs.
-    RemoteStac { client: stac::StacClient },
+    RemoteStac { client: Box<stac::StacClient> },
 }
 
 pub struct GeoTiffEngine {
@@ -280,6 +281,9 @@ pub struct GeoTiffEngine {
     consecutive_empty_polls: AtomicU32,
     /// Tracks STAC entries currently being loaded to prevent concurrent loads.
     loading_in_flight: InFlightLoads,
+    /// The on-demand STAC listings of the EDR queries' windows: running,
+    /// stopped by a deadline, or cut by a cap (#1418).
+    listings: listings::WindowListings,
     /// Circuit breaker: consecutive STAC API failures.
     stac_consecutive_failures: AtomicU32,
     /// Circuit breaker: last STAC API attempt time.
@@ -520,10 +524,12 @@ struct PollScan {
 /// loaded frames and stubs are still served.
 ///
 /// A failure is the STAC API's: a 5xx or transport error through the
-/// retries, a 408 or 429, or a render's cut listing. A page the host
-/// refused with another 4xx ([`stac::StacListing::Refused`]) counts
-/// nothing: a client shapes the window, so a refusal says nothing of the
-/// host's health. Nor does a listing the deadline kept from starting (#18).
+/// retries, a 408 or 429, a render's cut listing, or a query's listing that
+/// its deadline stopped with no page answered in `STAC_STALLED_PAGE` or
+/// longer (#1418). A page the host refused with another 4xx
+/// ([`stac::StacListing::Refused`]) counts nothing: a client shapes the
+/// window, so a refusal says nothing of the host's health. Nor does a
+/// listing the deadline kept from starting (#18).
 const STAC_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 /// How long the circuit breaker stays open before allowing a retry.
 const STAC_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(300); // 5 minutes
@@ -1046,7 +1052,8 @@ impl GeoTiffEngine {
         let (store_mode, display) = if let Some(stac_url) = &config.stac_url {
             let allowlist = config.stac_asset_allowlist.clone().unwrap_or_default();
             let client = stac::StacClient::new(stac_url, &config.stac_asset_key, allowlist)?;
-            let display = format!("stac:{}", stac_url);
+            let display = format!("stac:{}", ds_core::redact::url(stac_url));
+            let client = Box::new(client);
             (StoreMode::RemoteStac { client }, display)
         } else if let (Some(endpoint), Some(bucket)) = (&config.endpoint, &config.bucket) {
             let store = ds_storage::build_s3_store_from_parts(endpoint, bucket)?
@@ -1078,7 +1085,10 @@ impl GeoTiffEngine {
             if is_remote {
                 let (store, prefix) = ds_storage::build_store(data_path)?;
                 let store = store.for_collection(collection_id);
-                (StoreMode::Remote { store, prefix }, data_path.to_string())
+                (
+                    StoreMode::Remote { store, prefix },
+                    ds_core::redact::url(data_path),
+                )
             } else {
                 let directory = PathBuf::from(data_path);
                 if !directory.is_dir() {
@@ -1172,6 +1182,7 @@ impl GeoTiffEngine {
             consecutive_poll_failures: AtomicU32::new(0),
             consecutive_empty_polls: AtomicU32::new(0),
             loading_in_flight: InFlightLoads::new(),
+            listings: listings::WindowListings::new(),
             stac_consecutive_failures: AtomicU32::new(0),
             stac_last_attempt: Mutex::new(None),
             catalog_updated_at: Mutex::new(Some(Utc::now())),
@@ -1984,36 +1995,18 @@ impl GeoTiffEngine {
             return Ok(());
         };
 
-        // The window to fetch on demand: the query's, when the catalog has no
-        // entry in it; for a query without one ("latest"), the last hour,
-        // when the catalog is empty.
-        let fetch = {
-            let catalog = self.catalog.load();
-            match datetime {
-                Some(range) => filter_by_datetime(&catalog.entries, Some(range))
-                    .is_empty()
-                    .then_some(range),
-                None => catalog.entries.is_empty().then(|| {
-                    let now = Utc::now();
-                    (now - chrono::Duration::hours(1), now)
-                }),
+        if self.window_to_list(datetime).is_some() {
+            let claimed = self
+                .listings
+                .claim(datetime, ds_core::deadline::current())?;
+            let listings::Claimed::List(claim) = claimed else {
+                return Err(stac_listing_cut(datetime.is_some()));
+            };
+            // Again: the listing the claim waited for may have installed the
+            // window. The claim is held until this one is installed.
+            if let Some(range) = self.window_to_list(datetime) {
+                self.list_and_install(client, range, datetime, claim)?;
             }
-        };
-        if let Some(range) = fetch {
-            // The breaker guards the listing: a query the catalog answers is
-            // served while it is open.
-            self.check_stac_circuit_breaker()?;
-            let current = self.catalog.load();
-            let mut updated = self.list_stac_window(client, &current, range, datetime)?;
-            // Count what the query would load from the catalog it would see,
-            // without the items whose asset is gone (#1074).
-            self.screen_gone(&mut updated, false);
-            self.trim_stac_catalog(&mut updated);
-            check_cold_stac_budget(
-                cold_stac_items(&updated, datetime).len(),
-                datetime.is_some(),
-            )?;
-            self.store_stac_catalog(updated);
         }
 
         if let Some(check) = check {
@@ -2022,9 +2015,59 @@ impl GeoTiffEngine {
         self.load_cold_stac_entries(datetime)
     }
 
+    /// The window a query over `datetime` lists on demand: its own, when the
+    /// catalog has no entry in it, or the last hour for a query without one
+    /// ("latest") on an empty catalog.
+    ///
+    /// None for a window older than all a full `max_files` catalog keeps
+    /// (#1418): the trim would drop every item its listing found, so the
+    /// query answers no data either way, and every query over the window
+    /// would list it again.
+    fn window_to_list(&self, datetime: listings::Window) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let catalog = self.catalog.load();
+        let Some(range) = datetime else {
+            let now = Utc::now();
+            let last_hour = (now - chrono::Duration::hours(1), now);
+            return catalog.entries.is_empty().then_some(last_hour);
+        };
+        let trimmed = |max| catalog.trims_all_until(range.1, max);
+        (filter_by_datetime(&catalog.entries, Some(range)).is_empty()
+            && !self.max_files.is_some_and(trimmed))
+        .then_some(range)
+    }
+
+    /// List `range` for a query over `datetime` and install its items, unless
+    /// the query would load too many of them.
+    fn list_and_install(
+        &self,
+        client: &stac::StacClient,
+        range: (DateTime<Utc>, DateTime<Utc>),
+        datetime: listings::Window,
+        claim: listings::ListingClaim<'_>,
+    ) -> Result<(), DataServerError> {
+        // The breaker guards the listing: a query the catalog answers is
+        // served while it is open.
+        self.check_stac_circuit_breaker()?;
+        let current = self.catalog.load();
+        // `_claim` ends once the catalog is stored: a query waiting on it
+        // then finds the window listed.
+        let (mut updated, _claim) =
+            self.list_stac_window(client, &current, range, datetime, claim)?;
+        // Count what the query would load from the catalog it would see,
+        // without the items whose asset is gone (#1074).
+        self.screen_gone(&mut updated, false);
+        self.trim_stac_catalog(&mut updated);
+        check_cold_stac_budget(
+            cold_stac_items(&updated, datetime).len(),
+            datetime.is_some(),
+        )?;
+        self.store_stac_catalog(updated);
+        Ok(())
+    }
+
     /// List the STAC items of `range` on demand for a query over `datetime`
     /// and merge them into `current` as stubs, for
-    /// [`ensure_entries_loaded`](Self::ensure_entries_loaded) to count and
+    /// [`list_and_install`](Self::list_and_install) to count and
     /// install. The listing stops paging once the query's window holds more
     /// than `STAC_REQUEST_MAX_COLD_ITEMS` cold items (#1075): the window's
     /// stubs already in `current` plus each new timestamp the listing
@@ -2038,33 +2081,54 @@ impl GeoTiffEngine {
     /// nothing (#1400). A window counts as listed once it holds an item, so
     /// any of the items read so far would keep the rest out for good, and a
     /// `max_files` trim would keep the newest of what was read, not of the
-    /// window.
-    fn list_stac_window(
+    /// window. `claim` remembers the cut, so the queries after it get the
+    /// 400 without a listing (#1418).
+    ///
+    /// The request's deadline stops the listing, `DeadlineExceeded`, since the
+    /// query holds an EDR query slot until this returns. `claim` keeps its
+    /// progress and the next query over the window goes on from there, so a
+    /// window longer than one deadline still ends. Started from the first
+    /// page each time, it never would.
+    fn list_stac_window<'c>(
         &self,
         client: &stac::StacClient,
         current: &Catalog,
         range: (DateTime<Utc>, DateTime<Utc>),
-        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Result<Catalog, DataServerError> {
+        datetime: listings::Window,
+        mut claim: listings::ListingClaim<'c>,
+    ) -> Result<(Catalog, listings::ListingClaim<'c>), DataServerError> {
         let stubs = cold_stac_items(current, datetime).len();
         let can_stop = self.max_files.is_none();
+        let deadline = ds_core::deadline::current();
         let mut listed = std::collections::HashSet::new();
-        let listing = client.fetch_items_until(Some(range), None, |page| {
-            listed.extend(page.iter().map(|item| item.datetime).filter(|t| {
-                datetime.is_none_or(|(start, end)| (start..=end).contains(t))
-                    && !current.entries.contains_key(t)
-            }));
-            can_stop && stubs + listed.len() > STAC_REQUEST_MAX_COLD_ITEMS
-        });
+        let mut list = |progress: stac::ListingProgress| {
+            listed.clear();
+            let mut count = |items: &[stac::StacItem]| {
+                listed.extend(items.iter().map(|item| item.datetime).filter(|t| {
+                    datetime.is_none_or(|(start, end)| (start..=end).contains(t))
+                        && !current.entries.contains_key(t)
+                }));
+                can_stop && stubs + listed.len() > STAC_REQUEST_MAX_COLD_ITEMS
+            };
+            count(progress.items());
+            client.list_within(progress, None, deadline, count)
+        };
+        let start = || client.start_listing(Some(range), None);
+        let listing = match claim.take_progress() {
+            None => list(start()),
+            Some(progress) => match list(progress) {
+                // The link kept is no longer good, such as a page token that
+                // ran out: list from the first page.
+                Ok(stac::StacListing::Refused) => list(start()),
+                listing => listing,
+            },
+        };
         match listing {
             Ok(stac::StacListing::Complete(items)) => {
                 self.record_stac_success();
-                Ok(catalog::merge_stac_range(
-                    current,
-                    &items,
-                    range,
-                    &self.collection_id,
-                ))
+                let updated =
+                    catalog::merge_stac_range(current, &items, range, &self.collection_id);
+                Ok((updated, claim))
             }
             Ok(stac::StacListing::Stopped) => {
                 self.record_stac_success();
@@ -2082,7 +2146,25 @@ impl GeoTiffEngine {
                 // Every page read answered, and a client can reach this with
                 // a window of its choosing: no failure of the STAC API.
                 self.record_stac_success();
+                claim.cut();
                 Err(stac_listing_cut(datetime.is_some()))
+            }
+            Ok(stac::StacListing::Paused(progress, host)) => {
+                match host {
+                    stac::HostAnswer::Answered => self.record_stac_success(),
+                    // The deadline comes before the page's own timeouts, so
+                    // a host that stopped answering shows only here.
+                    stac::HostAnswer::Stalled => self.record_stac_failure(),
+                    stac::HostAnswer::Unknown => {}
+                }
+                tracing::debug!(
+                    "[{}] STAC listing stopped at the query deadline after {} items; the next \
+                     query over the window goes on from there",
+                    self.collection_id,
+                    progress.items().len()
+                );
+                claim.pause(progress);
+                Err(DataServerError::DeadlineExceeded)
             }
             // The host refused a window a client shaped: no failure of the
             // STAC API either.
@@ -2198,6 +2280,7 @@ impl GeoTiffEngine {
     /// discovered (#1004). The preload is a no-op for other sources, whose
     /// scan already parses every header; the pre-warm for local ones.
     async fn poll_cycle(&self) {
+        self.listings.drop_expired();
         let previous = self.catalog.load_full();
         self.poll_once();
         self.preload_stac_metadata(&previous).await;
@@ -2459,6 +2542,24 @@ impl GeoTiffEngine {
                 consecutive
             );
         }
+    }
+}
+
+impl ds_poll::PollLoop for GeoTiffEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -3366,59 +3467,52 @@ fn resample_nearest<T: Copy>(
     (px_lo, px_hi, py_lo, py_hi): (u32, u32, u32, u32),
     out: &mut Vec<T>,
 ) {
-    if let ([window], None) = (windows, col_period) {
-        // The window's fields in locals, as the loop had them before.
-        let [col_start, row_start, col_end, row_end] = window.bounds;
-        let (first_col, first_row) = window.start;
-        let (pixels, columns) = (window.pixels, window.columns);
-        for oy in 0..height {
-            let in_y = oy >= py_lo && oy <= py_hi;
-            for ox in 0..width {
-                if !in_y || ox < px_lo || ox > px_hi {
-                    out.push(fill);
-                    continue;
-                }
-                let (col_f, row_f) = grid.sample(ox, oy);
-                if !col_f.is_finite() || !row_f.is_finite() {
-                    out.push(fill);
-                    continue;
-                }
-                let col = col_f.floor();
-                let row = row_f.floor();
-                if col >= col_start && col < col_end && row >= row_start && row < row_end {
-                    let idx = (row as usize - first_row) * columns + (col as usize - first_col);
-                    out.push(pixels.get(idx).copied().unwrap_or(fill));
-                } else {
-                    out.push(fill);
-                }
-            }
-        }
-        return;
-    }
+    let columns = width as usize;
+    // The columns of the footprint, empty when it lies off the image.
+    let lo = (px_lo as usize).min(columns);
+    let hi = (px_hi as usize).saturating_add(1).clamp(lo, columns);
+    let mut positions = vec![(0.0, 0.0); hi - lo];
     for oy in 0..height {
-        let in_y = oy >= py_lo && oy <= py_hi;
-        for ox in 0..width {
-            if !in_y || ox < px_lo || ox > px_hi {
-                out.push(fill);
-                continue;
+        let row_end = out.len() + columns;
+        if oy >= py_lo && oy <= py_hi {
+            out.resize(out.len() + lo, fill);
+            grid.sample_row(oy, lo as u32, &mut positions);
+            if let ([window], None) = (windows, col_period) {
+                // The window's fields in locals, as the loop had them before.
+                let [col_start, row_start, col_end, row_end] = window.bounds;
+                let (first_col, first_row) = window.start;
+                let (pixels, columns) = (window.pixels, window.columns);
+                out.extend(positions.iter().map(|&(col, row)| {
+                    // The bounds are whole numbers, so these compare as the
+                    // floored position does, and inside them truncating is
+                    // the floor. A non-finite position is in no window.
+                    if col >= col_start && col < col_end && row >= row_start && row < row_end {
+                        let idx = (row as usize - first_row) * columns + (col as usize - first_col);
+                        pixels.get(idx).copied().unwrap_or(fill)
+                    } else {
+                        fill
+                    }
+                }));
+            } else {
+                out.extend(positions.iter().map(|&(col_f, row_f)| {
+                    if !col_f.is_finite() || !row_f.is_finite() {
+                        return fill;
+                    }
+                    let row = row_f.floor();
+                    windows
+                        .iter()
+                        .find_map(|window| window.at(col_f.floor(), row, fill))
+                        .or_else(|| {
+                            let period = col_period?;
+                            windows.iter().find_map(|window| {
+                                window.at(window.turned(col_f, period).floor(), row, fill)
+                            })
+                        })
+                        .unwrap_or(fill)
+                }));
             }
-            let (col_f, row_f) = grid.sample(ox, oy);
-            if !col_f.is_finite() || !row_f.is_finite() {
-                out.push(fill);
-                continue;
-            }
-            let row = row_f.floor();
-            let value = windows
-                .iter()
-                .find_map(|window| window.at(col_f.floor(), row, fill))
-                .or_else(|| {
-                    let period = col_period?;
-                    windows.iter().find_map(|window| {
-                        window.at(window.turned(col_f, period).floor(), row, fill)
-                    })
-                });
-            out.push(value.unwrap_or(fill));
         }
+        out.resize(row_end, fill);
     }
 }
 

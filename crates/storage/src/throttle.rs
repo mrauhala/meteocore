@@ -130,7 +130,7 @@ pub(crate) fn background() -> bool {
 }
 
 /// At most one WARN per host per this long, however often it throttles.
-const WARN_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The back-off's times on one host: the constants, or shorter for other
 /// crates' tests (`test_util::quick_backoff`).
@@ -158,8 +158,13 @@ pub(crate) enum Kind {
     /// (`path`, the endpoint's own path and `/name`, as `/forecasts` or
     /// `/s3/forecasts`) or by host (`name.s3.…`), backed off by its
     /// [`BUCKET_TRIGGER`]th 503, S3's `SlowDown`, or 429 in
-    /// [`BUCKET_TRIGGER_WINDOW`].
-    Bucket { name: String, path: String },
+    /// [`BUCKET_TRIGGER_WINDOW`]. An Azure Blob container is one too
+    /// (#1560); `busy` is what the provider calls its 503.
+    Bucket {
+        name: String,
+        path: String,
+        busy: &'static str,
+    },
 }
 
 impl Kind {
@@ -169,12 +174,26 @@ impl Kind {
         Kind::Bucket {
             name: name.to_string(),
             path: format!("{}/{name}", endpoint_path.trim_end_matches('/')),
+            busy: "SlowDown",
+        }
+    }
+
+    /// The Azure Blob container `name` at a blob service whose URL path is
+    /// `endpoint_path` (#1560). Azure throttles with `503 ServerBusy`.
+    pub(crate) fn container(name: &str, endpoint_path: &str) -> Self {
+        match Self::bucket(name, endpoint_path) {
+            Kind::Bucket { name, path, .. } => Kind::Bucket {
+                name,
+                path,
+                busy: "ServerBusy",
+            },
+            http => http,
         }
     }
 
     /// Whether a request to `uri` goes through the throttle.
     fn governs(&self, uri: &http::Uri) -> bool {
-        let Kind::Bucket { name, path } = self else {
+        let Kind::Bucket { name, path, .. } = self else {
             return true;
         };
         let by_path = uri
@@ -198,7 +217,18 @@ impl Kind {
     pub(crate) fn quiet_name(&self) -> &'static str {
         match self {
             Kind::Http => "429",
-            Kind::Bucket { .. } => "SlowDown",
+            Kind::Bucket { busy, .. } => busy,
+        }
+    }
+
+    /// The answer `status` as the WARN names it: S3's 503 is its
+    /// `SlowDown`, Azure's its `ServerBusy`.
+    fn answer_name(&self, status: StatusCode) -> String {
+        match self {
+            Kind::Bucket { busy, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
+                format!("503 {busy}")
+            }
+            _ => "429 Too Many Requests".to_string(),
         }
     }
 }
@@ -217,15 +247,6 @@ fn request_key(request: &HttpRequest) -> u64 {
         .map(|range| range.as_bytes())
         .hash(&mut hasher);
     hasher.finish()
-}
-
-/// The answer `status` as the WARN names it: S3's 503 is its `SlowDown`.
-fn answer_name(status: StatusCode) -> &'static str {
-    if status == StatusCode::SERVICE_UNAVAILABLE {
-        "503 SlowDown"
-    } else {
-        "429 Too Many Requests"
-    }
 }
 
 /// What one host asked for with its 429s, shared by every HTTP store on
@@ -561,7 +582,7 @@ impl HostThrottle {
             retry_after_secs = wait.map(|wait| wait.as_secs_f64()),
             "{} answered {}: {}",
             self.host,
-            answer_name(status),
+            self.kind.answer_name(status),
             detail.join("; ")
         );
     }

@@ -16,6 +16,18 @@ separate S3 connector retains its existing redirect behavior. Call
 prefix. This policy does not claim to prevent DNS
 rebinding or validate arbitrary operator-configured source hosts.
 
+Those AWS and CloudFerro URLs may be path-style
+(`https://s3.<region>.amazonaws.com/<bucket>/<prefix>`) or virtual-hosted
+(`https://<bucket>.s3.<region>.amazonaws.com/<prefix>`), on AWS also with a
+legacy `s3-<region>`, `s3.dualstack.<region>`, `s3-fips.<region>` or global
+`s3.amazonaws.com` endpoint. They are read unsigned, a regional virtual host
+path-style. `https://<bucket>.s3.amazonaws.com` keeps its host, which AWS
+routes to the bucket's region; `https://s3.amazonaws.com/<bucket>` reaches
+buckets in us-east-1 only, and so does a global virtual host whose bucket
+name holds dots over `https`. A host of any other form (a website,
+acceleration or access point endpoint, or no S3 host) and a URL without a
+bucket are config errors.
+
 # Fetch budgets
 
 object_store gives each attempt of a request its own 30-second timeout (its
@@ -433,6 +445,38 @@ gauges.
 bucket, and `test_util::ThrottledBucket` a bucket's back-off a test drives,
 for an engine's test of what it does while its bucket backs off. A
 bucket's `SlowDown`s are also counted (Retryable answers, below).
+
+## Azure Blob containers
+
+`build_azure_store` reads an Azure Blob container that refuses anonymous
+requests but whose token endpoint issues a SAS token to anyone, valid for
+about 45 minutes, such as the Planetary Computer mirror of ECMWF's open data
+(`azure.rs`, #1560). It takes a `ds_core::config::AzureSourceConfig`: the
+account, the container, the token URL and, for a sovereign cloud or an
+emulator, the blob endpoint. Both URLs must be https without credentials or
+a query; http is taken to a loopback address only.
+
+- **The token** is shared by every store on the container. From 10 minutes
+  before it expires the next read starts a renewal and goes on with the
+  token there is, so no read waits for a renewal. A read waits only for the
+  first token, or when the one there is has under 2 minutes left, since
+  object_store resends it with every retry. A failed fetch leaves the
+  endpoint alone for 10 s. The endpoint is read with a document GET, under
+  its own host's back-off.
+- **A token that cannot be had, or that the container refuses** with a 401
+  or 403, makes the read `Unavailable`, as a source that throttles does, with
+  a WARN at most once a minute per container. A refused token is dropped
+  unless it is under 30 s old, so the next read fetches another.
+- **The token is kept out of logs and errors.** It travels in the URL's
+  query, which object_store leaves out of its errors for a SAS credential,
+  and the client follows no redirect.
+- **The container is a bucket** in every other way: one throttle, adaptive
+  limit and pair of gauges for all its stores, labelled
+  `host[:port]/container`, backed off by Azure's `503 ServerBusy` as an S3
+  bucket is by its `SlowDown`, with the same retries.
+
+`test_util::BlobServer` is such a container and its token endpoint on
+127.0.0.1, for tests.
 
 # The storage span
 

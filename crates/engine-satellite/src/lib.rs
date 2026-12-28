@@ -933,6 +933,24 @@ impl SatelliteEngine {
     }
 }
 
+impl ds_poll::PollLoop for SatelliteEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// An area's output cell size in degrees: the finest nadir pixel of
 /// `products`, from each product's grid in the catalog (its first scan's),
 /// never from which of them has a scan in the query's window. So every

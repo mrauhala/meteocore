@@ -335,7 +335,7 @@ fn app_with(engine: Fixed) -> axum::Router {
         collections: HashMap::from([("c".to_string(), config)]),
         styles: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }

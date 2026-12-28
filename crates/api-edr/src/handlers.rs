@@ -807,7 +807,7 @@ pub struct EdrState {
     /// Used as-is unless `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
 }
 
 pub type AppState = Arc<ArcSwap<EdrState>>;
@@ -1840,7 +1840,7 @@ pub async fn api_definition(
                     "schema": {"type": "string"},
                     "style": "form",
                     "explode": false,
-                    "description": "Either a date-time, an interval (open or closed), a list of date-times, or a repeating interval. Date and time expressions adhere to RFC 3339; open intervals use double dots. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z,2018-02-14T12:00:00Z; R4/2018-02-12T00:00:00Z/PT6H. A list names at most 16 instants, each matched exactly as a request for that instant alone would be; the answers merge into one response (a series gains every instant's steps) bounded to 1000000 values, and an instant with no data contributes nothing. A repeating interval Rn/date-time/duration is the list of its n instants, the start and then one ISO 8601 duration apart: R4/2018-02-12T00:00:00Z/PT6H is 00:00, 06:00, 12:00 and 18:00 on 2018-02-12. n is 1 to 16; the duration is positive and in weeks or days, hours, minutes and whole seconds, since calendar years and months have no fixed length."
+                    "description": "Either a date-time, an interval (open or closed), a list of date-times, or a repeating interval. Date and time expressions adhere to RFC 3339; open intervals use double dots, or leave the open side empty. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z,2018-02-14T12:00:00Z; R4/2018-02-12T00:00:00Z/PT6H. A list names at most 16 instants, each matched exactly as a request for that instant alone would be; the answers merge into one response (a series gains every instant's steps) bounded to 1000000 values, and an instant with no data contributes nothing. A repeating interval Rn/date-time/duration is the list of its n instants, the start and then one ISO 8601 duration apart: R4/2018-02-12T00:00:00Z/PT6H is 00:00, 06:00, 12:00 and 18:00 on 2018-02-12. n is 1 to 16; the duration is positive and in weeks or days, hours, minutes and whole seconds, since calendar years and months have no fixed length."
                 },
                 "parameter-name": {
                     "name": "parameter-name",
@@ -2051,7 +2051,7 @@ pub async fn api_definition(
                 "datetime-locations": {
                     "name": "datetime",
                     "in": "query",
-                    "description": "Either a date-time, an interval (open or closed), or a list of date-times, in the grammar of the data queries' datetime. Date and time expressions adhere to RFC 3339; open intervals use double dots. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z. Only locations with at least one observation in the interval are listed, each date-time of a list matched exactly; the list is filtered before it is paged, so numberMatched and the paging links count those locations, and the links repeat datetime. A malformed value, or an interval that ends before it starts, is a 400, and so is any datetime on a collection whose locations carry no per-location time.",
+                    "description": "Either a date-time, an interval (open or closed), or a list of date-times, in the grammar of the data queries' datetime. Date and time expressions adhere to RFC 3339; open intervals use double dots, or leave the open side empty. Examples: 2018-02-12T23:20:50Z; 2018-02-12T00:00:00Z/2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z/.. or ../2018-03-18T12:31:12Z; 2018-02-12T00:00:00Z,2018-02-12T01:00:00Z. Only locations with at least one observation in the interval are listed, each date-time of a list matched exactly; the list is filtered before it is paged, so numberMatched and the paging links count those locations, and the links repeat datetime. A malformed value, or an interval that ends before it starts, is a 400, and so is any datetime on a collection whose locations carry no per-location time.",
                     "required": false,
                     "schema": {"type": "string"},
                     "style": "form",
@@ -3541,16 +3541,19 @@ async fn run_area_query(
     // inventory to name the stations.
     let response = execute_query(false, move |budget| {
         let coords = params.coords;
-        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
-            engine.query_area(
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_area(
                 &coords,
                 datetime,
                 param_names.as_deref(),
                 z.as_deref(),
                 reference_time,
             )
-        })
-        .map_err(|e| map_query_error(&e, "Area"))?;
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Area"))?;
         render_coverage_response(
             limit_coverages(result, limit),
             None,
@@ -3650,8 +3653,9 @@ async fn run_radius_query(
     // location inventory to name the stations.
     let response = execute_query(false, move |budget| {
         let coords = params.coords;
-        let result = crate::datetime_list::run(datetime.as_ref(), &budget, move |datetime| {
-            engine.query_radius(
+        let queried = engine.clone();
+        let query = move |datetime| {
+            queried.query_radius(
                 &coords,
                 within_m,
                 datetime,
@@ -3659,8 +3663,10 @@ async fn run_radius_query(
                 z.as_deref(),
                 reference_time,
             )
-        })
-        .map_err(|e| map_query_error(&e, "Radius"))?;
+        };
+        let result =
+            crate::datetime_list::run_stations(engine.as_ref(), datetime.as_ref(), &budget, query)
+                .map_err(|e| map_query_error(&e, "Radius"))?;
         let matched = coverage_count(&result);
         render_coverage_response(
             limit_coverages(result, limit),
@@ -4569,11 +4575,29 @@ mod tests {
         }
     }
 
-    /// A data source that kept refusing the read (#1355) is logged at WARN,
-    /// not ERROR: the line holds the whole error, the upstream and its
-    /// status included, which the 503's body does not.
-    #[test]
-    fn an_unavailable_source_is_logged_at_warn_with_the_upstream_status() {
+    /// Installs a global subscriber that enables nothing, once.
+    ///
+    /// tracing decides whether an event is wanted once per callsite, when a
+    /// thread first reaches it. While the process has one subscriber it asks
+    /// only that thread's default, so a test with none reaching a callsite first
+    /// during a capture on another thread turns the callsite off for the
+    /// capture. With two it asks them all. This subscriber is that second one
+    /// for good (as `ds-storage`'s `JsonLog`, #1414).
+    fn install_second_subscriber() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                    .finish(),
+            )
+            .expect("nothing else sets a global subscriber in these tests");
+        });
+    }
+
+    /// The result of `run`, and what it logs, at any level.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        install_second_subscriber();
         let lines = Lines::default();
         let sink = lines.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -4581,18 +4605,39 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_writer(move || sink.clone())
             .finish();
+        let result = tracing::subscriber::with_default(subscriber, run);
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    /// A callsite another thread, with no subscriber, reaches first during a
+    /// capture is still captured.
+    #[test]
+    fn a_callsite_another_thread_reaches_first_is_captured() {
+        fn log() {
+            tracing::warn!("reached");
+        }
+        let ((), logged) = logged(|| {
+            std::thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+    }
+
+    /// A data source that kept refusing the read (#1355) is logged at WARN,
+    /// not ERROR: the line holds the whole error, the upstream and its
+    /// status included, which the 503's body does not.
+    #[test]
+    fn an_unavailable_source_is_logged_at_warn_with_the_upstream_status() {
         let error = DataServerError::Unavailable(
             "Failed to fetch GRIB message 10u/sfc: Error performing GET \
              https://bucket.example/10u.grib2 - Server returned non-2xx status code: \
              503 Service Unavailable: SlowDown"
                 .into(),
         );
-        let response = tracing::subscriber::with_default(subscriber, || {
-            map_query_error(&error, "Area").into_response()
-        });
+        let (response, logged) = logged(|| map_query_error(&error, "Area").into_response());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "10");
-        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert_eq!(logged.lines().count(), 1, "{logged}");
         assert!(logged.contains(" WARN "), "{logged}");
         assert!(

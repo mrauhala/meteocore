@@ -147,9 +147,12 @@ impl MapEngine for Source {
         if rows[0] == 0 {
             self.reads.fetch_add(1, Ordering::SeqCst);
         }
-        if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+        // A hook may panic, which poisons its lock.
+        let hook = self.hook.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hook) = hook.as_ref() {
             hook(t, rows[0]);
         }
+        drop(hook);
         self.strip_reads.fetch_add(1, Ordering::SeqCst);
         if let Some(&(_, from)) = self.broken.lock().unwrap().iter().find(|(b, _)| *b == t) {
             if rows[0] >= from {
@@ -538,6 +541,35 @@ fn coverage_gates_what_is_served() {
     assert_eq!(e.parameter_times("coverage_PT1H").unwrap()[..], [step(29)]);
     let want = direct(&source, &times(0..30), Duration::hours(1), "sum");
     assert!(max_relative(&served(&e, "precipitation_amount_PT1H"), &want) < 1e-6);
+}
+
+/// A poll that panics part way through a frame leaves that frame in some of
+/// a window's rows only. The next poll, which the restarted poll loop makes
+/// on the same engine, builds the windows again rather than add the frame
+/// to those rows twice.
+#[test]
+fn a_panic_part_way_through_a_frame_is_not_summed_twice() {
+    let source = Source::new(times(0..30), false);
+    let mut config = config("sum", &["PT1H"]);
+    config.read_strip_cells = NX as usize;
+    let e = engine(&source, &config);
+    settle(&e);
+    let parameter = "precipitation_amount_PT1H";
+    assert_eq!(e.parameter_times(parameter).unwrap()[..], [step(29)]);
+
+    // Frame 29 gets its successor at step 30, so this poll adds it.
+    source.set_times(times(0..31));
+    *source.hook.lock().unwrap() = Some(Box::new(|t, row| {
+        assert!(t != step(29) || row == 0, "a malformed frame");
+    }));
+    let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.poll_once()));
+    assert!(poll.is_err());
+    *source.hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+    settle(&e);
+    assert_eq!(e.parameter_times(parameter).unwrap()[..], [step(30)]);
+    let want = direct(&source, &times(0..31), Duration::hours(1), "sum");
+    assert!(max_relative(&served(&e, parameter), &want) < 1e-6);
 }
 
 /// A late frame inside a served window changes what it serves at the same

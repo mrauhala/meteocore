@@ -200,9 +200,10 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `data_path` | – | Local directory, or `s3://` / `http(s)://` URL, holding data files and sidecars. Excludes `endpoint`/`bucket`. An `s3://` URL uses AWS credentials from the environment. |
+| `data_path` | – | Local directory, or `s3://` / `http(s)://` URL, holding data files and sidecars. Excludes `endpoint`/`bucket` and `[grib.azure]`. An `s3://` URL uses AWS credentials from the environment. |
 | `endpoint`, `bucket` | – | Remote store, both required. Requests are unsigned, so the bucket must allow anonymous reads. An AWS or CloudFerro endpoint is read as S3, any other as plain HTTP. |
-| `prefix_pattern` | – | Required with `endpoint`: strftime date fields plus `{run}` (each run hour, two digits). `%H` and braces other than `{run}` are rejected. With `data_path`: optional literal sub-prefix. |
+| `[grib.azure]` | – | Azure Blob container read with a SAS token, in place of `endpoint`/`bucket`; see below. |
+| `prefix_pattern` | – | Required with `endpoint` or `[grib.azure]`: strftime date fields plus `{run}` (each run hour, two digits). `%H` and braces other than `{run}` are rejected. With `data_path`: optional literal sub-prefix. |
 | `run_hours` | `[0, 6, 12, 18]` | Hours substituted into `{run}`, each 0–23. |
 | `index_format` | `"ecmwf-json"` | `"ecmwf-json"` (JSON lines, `_offset`/`_length`) or `"wgrib2"` (colon-separated text). |
 | `index_suffix` | `".index"` | Suffix of index files. |
@@ -218,6 +219,34 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `point_index_cache_mb` | 25 % of `message_cache_mb`, at least `16` | Point-index cache per source, one shard, for CCSDS and template 5.3 fields; `0` decodes every position field in full. An index is 1–6 KB for CCSDS and 100–140 KB for GFS 0.25°, 13–23 % of its message. Unset, it follows the message cache, so the indexes of the messages it keeps stay resident: 256 MiB for `message_cache_mb = 1024`. A value set, `0` included, is the size; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `prewarm` | `true` | As the poll catalogues new steps of the newest run, fetch their messages of the parameters and levels EDR position queries read in the last 24 h into the message cache and index them. At most 25 % of `message_cache_mb` per run, earliest steps first, two GETs at a time; nothing without a message cache or a recent read, and nothing of a parameter level whose messages of the run the cache cannot hold. Reads are remembered in memory only. |
 | `read_ahead` | `3` | Steps a map animation reads ahead: when a WMS, Maps or Tiles view draws a step within a minute of the step before, fetch the messages it would draw at the run's next `read_ahead` steps carrying the parameter into the message cache, on the GRIB I/O runtime. Queued, in flight and unread within half the cache's cold ring and 25 % of `message_cache_mb`, a fill unread for two minutes no longer counted, two GETs at a time together with the pre-warm, nothing either cache holds. Fills are admitted undecoded and read once without promotion; one that does not decode is evicted when read. A request for a message being read ahead joins that GET for at most half its remaining time. At most `12`; `0` turns it off. |
+
+`[grib.azure]` (`[collections.grib.azure]` in `config.toml`) names an Azure
+Blob container whose token endpoint issues shared access signature (SAS)
+tokens without credentials:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `account` | required | Storage account. |
+| `container` | required | Blob container in it. |
+| `token_url` | required | URL that answers a token for the container as `{"token": "…", "msft:expiry": "…"}`. |
+| `endpoint` | `https://{account}.blob.core.windows.net` | Blob service URL, for a sovereign cloud or an emulator. |
+
+Both URLs must be https (http only to a loopback address), without
+credentials or a query. An unknown key is a load error. The token is fetched
+by the first read, renewed before it expires and shared by every collection
+on the container. While it cannot be had, or the container refuses it, reads
+answer 503 and a WARN names the container. ECMWF's open data is mirrored this
+way, with the keys of its AWS bucket:
+
+```toml
+[collections.grib]
+prefix_pattern = "%Y%m%d/{run}z/ifs/0p25/oper/"
+
+[collections.grib.azure]
+account = "ai4edataeuwest"
+container = "ecmwf"
+token_url = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
+```
 
 With `level_types`, the collection id names a source, and the server
 registers one view per enabled family once data for it is found:
@@ -288,13 +317,19 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   modification times, or move finished files into place by rename.
 - Soil, isentropic and fractional levels belong to no level view; model
   levels are not converted to height or pressure.
-- wgrib2 hour-window accumulations and averages are keyed by duration
-  (`APCP_acc_6h`, `DSWRF_avg_6h`) at the window end, not divided by its
-  length. A key repeated in one index serves its first record and logs one
+- wgrib2 accumulations and averages over a window of whole hours or days
+  are keyed by its duration in hours (`APCP_acc_6h`, `DSWRF_avg_6h`) at the
+  window end, not divided by its length. wgrib2 prints a window whose start
+  and length are both whole days in days, so GFS's run total `0-16 day acc
+  fcst` is `APCP_acc_384h`. Records over windows in other units (minutes,
+  months) or of no length are skipped. A key repeated in one index serves its first record and logs one
   summary warning per scan.
 - No EDR `locations` query. An area is answered at native resolution, up
-  to 1 000 000 values (steps × levels × cells × parameters), else a 400. A
-  cube bbox crossing the antimeridian (west > east) is a 400.
+  to 1 000 000 values (steps × levels × cells × parameters), else a 400. An
+  area or cube bbox crossing the antimeridian (west > east) is a 400: query
+  each side of 180° separately. A regional grid stored across it answers
+  both sides, east of 180° by western longitudes, and a trajectory reads
+  through it.
 
 ## Testing
 

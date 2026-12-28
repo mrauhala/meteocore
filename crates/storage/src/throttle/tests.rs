@@ -770,7 +770,8 @@ fn a_429_on_a_catalog_poll_backs_off_the_host() {
 fn s3(endpoint: &str, bucket: &str, host: &Scripted) -> DataStore {
     let url = format!("http://{endpoint}");
     let label = crate::traced::s3_label(Some(&url), None, bucket);
-    crate::bucket::s3_store(&label, bucket, "", |throttle: &Arc<super::HostThrottle>| {
+    let kind = super::Kind::bucket(bucket, "");
+    crate::bucket::store(&label, kind, |throttle: &Arc<super::HostThrottle>| {
         let transport = super::Throttled {
             inner: crate::retryable::Counted(host.clone()),
             host: throttle.clone(),
@@ -792,7 +793,9 @@ fn s3(endpoint: &str, bucket: &str, host: &Scripted) -> DataStore {
 
 /// The pace of the S3 bucket `name` labelled `label` now.
 fn bucket_pace(label: &str, name: &str) -> Duration {
-    crate::bucket::bucket(label, name, "").throttle.pace()
+    crate::bucket::bucket(label, super::Kind::bucket(name, ""))
+        .throttle
+        .pace()
 }
 
 /// S3's first back-off, [`crate::S3_RETRY`]'s `init_backoff`.

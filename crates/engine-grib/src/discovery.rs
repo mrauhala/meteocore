@@ -211,7 +211,11 @@ impl GribEngine {
     pub(super) fn refresh_discovery(&self) {
         // Serialize rebuilds before loading the catalog. A late query/header
         // completion cannot overwrite a newer poll's descriptors.
-        let mut discovery = self.source.discovery.write().unwrap();
+        let mut discovery = self
+            .source
+            .discovery
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let catalog = self.source.catalog.load_full();
         let wanted: HashSet<_> = catalogs(&catalog)
             .filter_map(|(_, c)| representative(c))
@@ -269,7 +273,11 @@ impl GribEngine {
         &self,
         catalog: &'a Catalog,
     ) -> Vec<(&'a StepFile, &'a MessageEntry)> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         catalogs(catalog)
             .filter_map(|(_, c)| representative(c))
             .filter(|(file, entry)| {
@@ -292,12 +300,16 @@ impl GribEngine {
             .source
             .discovery
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .needs_geometry(url, entry.offset, geometry)
         {
             return false;
         }
-        let mut discovery = self.source.discovery.write().unwrap();
+        let mut discovery = self
+            .source
+            .discovery
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !discovery.needs_geometry(url, entry.offset, geometry) {
             return false;
         }

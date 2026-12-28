@@ -103,6 +103,12 @@ around `ds-storage` calls (Critical Rules 6–7).
   `odim-volume` is not in `DATA_AGE_ENGINES` and takes no
   `expected_interval` (see `crates/server/CLAUDE.md`).
 
+- **`where/rstart` changes unit with the file version** (`pvol.rs`
+  `rstart_metres`): kilometres up to V2.3, metres from V2.4 (Table 4 of each
+  ODIM_H5 specification), and kilometres when the root `Conventions` is
+  missing or unrecognised. `Sweep::rstart` is always metres; `rscale` is
+  metres in every version. Tested on `testdata/pvol-rstart.h5`.
+
 ## Parameters & labels
 
 - **Parameter = bare ODIM quantity** (`DBZH`, `VRADH`, `ZDR`, `RHOHV`, …) —
@@ -136,7 +142,9 @@ around `ds-storage` calls (Critical Rules 6–7).
   single enclosing polar cell, preserving every gate's value.
   `resampling = "bilinear"` blends the four surrounding `(ray, bin)` cells
   (`bilinear_cell`), smoothing the radial wedge structure far from the radar
-  (#186) at the cost of softening peaks. The flag flows engine → every view.
+  (#186) at the cost of softening peaks. A cell's value sits at its centre,
+  so a pixel there draws what nearest draws. The flag flows engine → every
+  view.
   It does NOT affect: the COMP composite render (always nearest), EDR
   position/area queries (always nearest — a point query wants the
   measurement), or the 3D Tiles products (those sample nearest, then

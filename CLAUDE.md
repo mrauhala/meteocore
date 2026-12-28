@@ -5,7 +5,7 @@ OGC API - Maps, OGC API - Tiles, OGC WMS 1.3.0, and OGC 3D Tiles servers for
 weather data (radar, NWP models, observations, alerts).
 
 Crates: `ds-core` (traits + types + shared utilities, directory `crates/core`),
-`ds-storage` (S3/HTTP/local object store, directory `crates/storage`; its
+`ds-storage` (S3/Azure Blob/HTTP/local object store, directory `crates/storage`; its
 `discovery` module is the one home for time windows, strftime prefix
 expansion, the filename → timestamp (and `{lead}`) matcher, the catalog scan
 with bounded concurrent prefix LISTs (#816/#817), listing-free template
@@ -19,7 +19,10 @@ collection with `DataStore::for_collection(id)` where it builds the store,
 429: `Retry-After` and the adaptive host limit, #1235, and for an S3
 bucket's on `503 SlowDown` (`bucket.rs`, one throttle and limit per
 bucket for every store on it; `DataStore::back_off` tells an engine its
-source is backing off, #1530); THREDDS catalog
+source is backing off, #1530); `azure.rs` is the one home for Azure Blob
+containers read with a SAS token, fetched, renewed and shared per container,
+which back off as an S3 bucket does, #1560: never log or format a token;
+THREDDS catalog
 discovery is `discovery::thredds`, #1170, and a generated HTTP document
 without `Content-Length`, such as a THREDDS catalog, is read with
 `DataStore::get_documents`, never a second client: object_store's GET fails
@@ -35,7 +38,8 @@ query that GRIB and NetCDF share, and GeoTIFF and ODIM composites for their
 frames, #1495),
 `ds-poll` (shared poll-loop lifecycle: the `Shutdown` handle + `PollTicker`
 every engine's background poll loop uses — never hand-roll a
-`tokio::select!` shutdown signal, #481),
+`tokio::select!` shutdown signal, #481 — and `supervise`, which runs a
+`PollLoop` and starts it again after a panic; never spawn one bare),
 `ds-wis2` (WMO WIS2 consumer client: Global Broker MQTT subscription,
 notification parsing, dedup, payload download — shared by every engine
 with a `[….wis2]` source; see `crates/ds-wis2/CLAUDE.md`),
@@ -133,8 +137,12 @@ Violating these has caused production incidents. Never break them.
    vector geometry.
 6. **Engine poll/scan loops run on the dedicated background runtime**
    (`poll_runtime()` in `server/src/main.rs`), never on the request-serving
-   runtime (#221). Use explicit-runtime `ds-storage` APIs for blocking-pool
-   work (see rule 7).
+   runtime (#221), spawned by `poll_loops::spawn` in the server, which
+   restarts a loop that panicked on the same engine. So a poll must stand
+   being cut short anywhere: recover a poisoned lock
+   (`unwrap_or_else(|e| e.into_inner())`, never `unwrap()`), and record work
+   as done only once it is published, or undo it on unwind. Use
+   explicit-runtime `ds-storage` APIs for blocking-pool work (see rule 7).
 7. **`ds-storage` (`DataStore`) is a sync bridge over async object_store**
    (`block_in_place(|| handle.block_on(..))`). Keep its runtime context
    explicit:
@@ -1343,9 +1351,11 @@ one never implies the other.
 host = "0.0.0.0"
 port = 8000
 # base_url = "https://api.example.com"  # optional, static fallback for absolute links behind a proxy
-# trust_proxy_headers = true            # optional, per-request link base from proxy headers, incl. a
-                                        # stripped X-Forwarded-Prefix (default false). The proxy must
-                                        # set or remove every one of them, X-Forwarded-Prefix included
+# trust_proxy_headers = "x-forwarded"   # optional, per-request link base from the headers the proxy
+                                        # sets: "x-forwarded" (incl. a stripped X-Forwarded-Prefix) or
+                                        # "forwarded" (RFC 7239); the other family is ignored (default
+                                        # false; true = both, deprecated, #1609). The proxy must set or
+                                        # remove every header of the family, X-Forwarded-Prefix included
 # collections_dir = "collections.d"     # optional, directory of per-collection .toml files
 # watch_collections_dir = true          # optional, auto-reload on collections_dir + colormaps_dir changes (default false)
 # watch_debounce_ms = 500               # optional, coalesce-window for the watcher (default 500)
@@ -1394,7 +1404,8 @@ token_env = "MCP_TOKEN"     # env var holding the bearer token (never inline)
                             # base_url must be correct or nothing works.
 rate_limit_per_min = 60     # PER BUCKET — authenticated requests and failed
                             # auth attempts are budgeted separately, so the
-                            # endpoint total is up to 2x this. 0 disables both.
+                            # endpoint total is up to 2x this. 0 lifts only the
+                            # first: failed attempts keep 60 a minute.
 # A reload can turn MCP OFF (a disabled endpoint 404s) and back on again, but
 # cannot introduce it on a server that started without it — the route is built
 # at boot. Enabling for the first time, and changing token_env or
@@ -1831,7 +1842,10 @@ An experiment for the OGC MetOcean Common profile: a WIS2 topic as a
   minus the newest data a collection serves, never the time since its last
   poll (#1007); see
   `crates/server/CLAUDE.md`. A collection holding no data has no age and
-  `collection_has_data` 0 (#1055).
+  `collection_has_data` 0 (#1055). A collection whose poll loop panicked is
+  `degraded` until a restarted loop has run on
+  (`server/src/poll_loops.rs`); `poll_loop_panics_total` counts them and
+  `PollLoopPanicking` alerts.
 - **Metrics:** `GET /metrics` — Prometheus format. Path labels use route
   patterns, never raw URLs (cardinality explosion).
 - **Memory plan:** `GET /admin/cache-plan` (behind `ADMIN_TOKEN`) lists

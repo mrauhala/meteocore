@@ -20,6 +20,7 @@ use api_wms::{AppState, WmsState};
 use ds_core::config::CollectionConfig;
 use ds_core::error::DataServerError;
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
+use ds_core::proxy::TrustedProxyHeaders;
 use ds_render::{BuiltinColormap, LutColorMap, RenderedCache, StyleInfo};
 
 /// A radar whose time steps a test can extend, as a poll does, and which
@@ -115,7 +116,11 @@ fn style() -> HashMap<String, StyleInfo> {
 }
 
 /// A state serving `engines` under their ids, with links below `base_url`.
-fn wms_state(engines: &[(&str, Arc<Radar>)], base_url: &str, trust_proxy: bool) -> WmsState {
+fn wms_state(
+    engines: &[(&str, Arc<Radar>)],
+    base_url: &str,
+    trust_proxy_headers: TrustedProxyHeaders,
+) -> WmsState {
     WmsState {
         engines: engines
             .iter()
@@ -134,7 +139,7 @@ fn wms_state(engines: &[(&str, Arc<Radar>)], base_url: &str, trust_proxy: bool) 
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: base_url.to_string(),
-        trust_proxy_headers: trust_proxy,
+        trust_proxy_headers,
     }
 }
 
@@ -207,7 +212,11 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn repeated_requests_within_the_window_build_once() {
     let radar = Radar::new(&[T0, T1]);
-    let state = app_state(wms_state(&[("radar", radar.clone())], BASE, false));
+    let state = app_state(wms_state(
+        &[("radar", radar.clone())],
+        BASE,
+        TrustedProxyHeaders::Off,
+    ));
     let app = api_wms::router(state.clone());
 
     let first = get(&app, &[]).await;
@@ -235,7 +244,11 @@ async fn repeated_requests_within_the_window_build_once() {
 #[tokio::test]
 async fn documents_are_keyed_by_the_requests_base_url() {
     let radar = Radar::new(&[T0]);
-    let state = app_state(wms_state(&[("radar", radar.clone())], BASE, true));
+    let state = app_state(wms_state(
+        &[("radar", radar.clone())],
+        BASE,
+        TrustedProxyHeaders::Any,
+    ));
     let app = api_wms::router(state.clone());
     let host = |name: &'static str| [("x-forwarded-proto", "https"), ("x-forwarded-host", name)];
 
@@ -265,7 +278,11 @@ async fn documents_are_keyed_by_the_requests_base_url() {
 #[tokio::test]
 async fn a_reload_shows_at_once() {
     let radar = Radar::new(&[T0]);
-    let state = app_state(wms_state(&[("radar", radar.clone())], BASE, false));
+    let state = app_state(wms_state(
+        &[("radar", radar.clone())],
+        BASE,
+        TrustedProxyHeaders::Off,
+    ));
     let app = api_wms::router(state.clone());
     let before = get(&app, &[]).await.text();
     assert!(!before.contains("<Name>added</Name>"));
@@ -273,7 +290,7 @@ async fn a_reload_shows_at_once() {
     state.store(Arc::new(wms_state(
         &[("radar", radar), ("added", Radar::new(&[T0]))],
         BASE,
-        false,
+        TrustedProxyHeaders::Off,
     )));
     let after = get(&app, &[]).await;
     assert!(
@@ -290,7 +307,11 @@ async fn a_reload_shows_at_once() {
 #[tokio::test(start_paused = true)]
 async fn new_time_steps_show_within_the_window() {
     let radar = Radar::new(&[T0, T1]);
-    let state = app_state(wms_state(&[("radar", radar.clone())], BASE, false));
+    let state = app_state(wms_state(
+        &[("radar", radar.clone())],
+        BASE,
+        TrustedProxyHeaders::Off,
+    ));
     let app = api_wms::router(state.clone());
     let first = get(&app, &[]).await;
     assert!(first
@@ -322,7 +343,11 @@ fn rfc3339(t: &str) -> String {
 #[tokio::test]
 async fn the_document_is_gzipped_for_clients_that_take_it() {
     let radar = Radar::new(&[T0]);
-    let state = app_state(wms_state(&[("radar", radar)], BASE, false));
+    let state = app_state(wms_state(
+        &[("radar", radar)],
+        BASE,
+        TrustedProxyHeaders::Off,
+    ));
     let app = api_wms::router(state.clone());
     let plain = get(&app, &[]).await;
     assert_eq!(plain.header(header::CONTENT_ENCODING), None);
@@ -354,7 +379,11 @@ async fn the_document_is_gzipped_for_clients_that_take_it() {
 #[tokio::test]
 async fn if_none_match_is_answered_with_304_until_the_document_changes() {
     let radar = Radar::new(&[T0]);
-    let state = app_state(wms_state(&[("radar", radar.clone())], BASE, false));
+    let state = app_state(wms_state(
+        &[("radar", radar.clone())],
+        BASE,
+        TrustedProxyHeaders::Off,
+    ));
     let app = api_wms::router(state.clone());
     let first = get(&app, &[]).await;
     let etag = first.header(header::ETAG).unwrap().to_string();
@@ -384,7 +413,7 @@ async fn if_none_match_is_answered_with_304_until_the_document_changes() {
     state.store(Arc::new(wms_state(
         &[("radar", radar), ("added", Radar::new(&[T0]))],
         BASE,
-        false,
+        TrustedProxyHeaders::Off,
     )));
     let changed = get(&app, &[("if-none-match", etag.as_str())]).await;
     assert_eq!(changed.status, StatusCode::OK);

@@ -5,6 +5,7 @@ use serde::Deserialize;
 mod cache_size;
 mod period;
 mod station_grid;
+mod where_clause;
 pub use cache_size::{resolve as resolve_cache_size, CacheSize};
 pub use period::{PeriodConfig, RainRateConfig};
 pub use station_grid::{
@@ -224,7 +225,7 @@ pub struct UnitContour {
     pub width: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ServerSettings {
     pub host: String,
     pub port: u16,
@@ -232,7 +233,8 @@ pub struct ServerSettings {
     /// If not set, defaults to "http://{host}:{port}".
     pub base_url: Option<String>,
     /// Bearer token for admin endpoints (e.g. /admin/collections/reload).
-    /// Can also be set via `ADMIN_TOKEN` env var (takes priority).
+    /// Can also be set via `ADMIN_TOKEN` env var (takes priority), which
+    /// keeps it out of a file: a token set here is a WARN at load (#1609).
     /// If neither is set, admin endpoints are disabled (return 403). An
     /// empty or whitespace-only value counts as unset.
     pub admin_token: Option<String>,
@@ -279,15 +281,18 @@ pub struct ServerSettings {
     /// window coalesce into a single reload. Default: 500.
     #[serde(default = "default_watch_debounce_ms")]
     pub watch_debounce_ms: u64,
-    /// Trust reverse-proxy forwarding headers (`Forwarded`, `X-Forwarded-Proto`,
-    /// `X-Forwarded-Host`, `X-Forwarded-Port`, and `X-Forwarded-Prefix` for a
-    /// path prefix the proxy stripped, #1403) to derive each request's
-    /// absolute self-link base URL (#12; see `ds_core::proxy`). Default
-    /// `false`. Enable ONLY when the server sits behind a trusted proxy that
-    /// sets/overwrites these headers — otherwise a client could spoof them. When `false`, links use the static
-    /// base URL (`BASE_URL` env > `[server] base_url` > `http://{host}:{port}`).
+    /// The reverse-proxy forwarding headers each request's absolute
+    /// self-link base URL is derived from (#12; see `ds_core::proxy`):
+    /// `"x-forwarded"` (`X-Forwarded-Proto`, `-Host`, `-Port`, and `-Prefix`
+    /// for a path prefix the proxy stripped, #1403) or `"forwarded"` (RFC
+    /// 7239), the family the proxy manages; the other is ignored (#1609).
+    /// `true` honours both, `Forwarded` first: deprecated, a WARN at load.
+    /// Default `false`: links use the static base URL (`BASE_URL` env >
+    /// `[server] base_url` > `http://{host}:{port}`). Set it ONLY when the
+    /// server sits behind a trusted proxy that sets/overwrites these
+    /// headers, otherwise a client could spoof them.
     #[serde(default)]
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: crate::proxy::TrustedProxyHeaders,
     /// Render CPU slots shared by WMS, Maps, Tiles and 3D Tiles (#209).
     /// Default (`None`): 2× available CPUs, min 8. Lower it for CPU-bound
     /// deployments, raise it when renders mostly wait on remote reads.
@@ -320,6 +325,50 @@ pub struct ServerSettings {
     #[serde(default, deserialize_with = "de_trimmed_opt_string")]
     pub state_dir: Option<String>,
 }
+
+/// Prints no admin token, nor a credential in `base_url` (#1609).
+impl std::fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            host,
+            port,
+            base_url,
+            admin_token,
+            collections_dir,
+            colormaps_dir,
+            metatile_cache_mb,
+            rendered_cache_mb,
+            watch_collections_dir,
+            watch_debounce_ms,
+            trust_proxy_headers,
+            render_concurrency,
+            startup_concurrency,
+            startup_readiness_grace_secs,
+            state_dir,
+        } = self;
+        f.debug_struct("ServerSettings")
+            .field("host", host)
+            .field("port", port)
+            .field("base_url", &base_url.as_deref().map(crate::redact::url))
+            .field("admin_token", &admin_token.as_ref().map(|_| REDACTED))
+            .field("collections_dir", collections_dir)
+            .field("colormaps_dir", colormaps_dir)
+            .field("metatile_cache_mb", metatile_cache_mb)
+            .field("rendered_cache_mb", rendered_cache_mb)
+            .field("watch_collections_dir", watch_collections_dir)
+            .field("watch_debounce_ms", watch_debounce_ms)
+            .field("trust_proxy_headers", trust_proxy_headers)
+            .field("render_concurrency", render_concurrency)
+            .field("startup_concurrency", startup_concurrency)
+            .field("startup_readiness_grace_secs", startup_readiness_grace_secs)
+            .field("state_dir", state_dir)
+            .finish()
+    }
+}
+
+/// What a hand-written `Debug` prints for a secret.
+const REDACTED: &str = "<redacted>";
 
 /// Upper bound for `[server] startup_concurrency`: more loads at once than
 /// this multiply the boot's requests to one store and its memory peak
@@ -377,7 +426,7 @@ impl ServerConfig {
                 rendered_cache_mb: None,
                 watch_collections_dir: false,
                 watch_debounce_ms: default_watch_debounce_ms(),
-                trust_proxy_headers: false,
+                trust_proxy_headers: Default::default(),
                 render_concurrency: None,
                 startup_concurrency: default_startup_concurrency(),
                 startup_readiness_grace_secs: default_startup_readiness_grace_secs(),
@@ -390,6 +439,31 @@ impl ServerConfig {
             discovery: None,
             memory: None,
         }
+    }
+
+    /// `[server]` settings that load but weaken the server's security,
+    /// among the warnings [`Self::from_file`] returns (#1609).
+    fn security_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let token = self.server.admin_token.as_deref();
+        if token.is_some_and(|token| !token.trim().is_empty()) {
+            warnings.push(
+                "[server] admin_token is set in the config file, which is often readable by \
+                 others or committed: set the ADMIN_TOKEN environment variable instead. A \
+                 later release will refuse the key without an explicit opt-in"
+                    .to_string(),
+            );
+        }
+        if self.server.trust_proxy_headers == crate::proxy::TrustedProxyHeaders::Any {
+            warnings.push(
+                "[server] trust_proxy_headers = true is deprecated: it honours both \
+                 X-Forwarded-* and Forwarded, and a proxy that manages one usually passes a \
+                 client's own headers of the other through. Name the family your proxy sets: \
+                 \"x-forwarded\" or \"forwarded\""
+                    .to_string(),
+            );
+        }
+        warnings
     }
 
     /// What collection descriptions read beyond their collections' configs
@@ -741,8 +815,9 @@ pub struct McpConfig {
     /// Requests per minute, applied to authenticated requests and to failed
     /// auth attempts as two SEPARATE budgets — so the endpoint total is up to
     /// twice this. Separate on purpose: a shared bucket would let guessing
-    /// exhaust the legitimate caller's allowance. 0 disables both, which is
-    /// only sensible when the port is not publicly reachable.
+    /// exhaust the legitimate caller's allowance. 0 lifts the limit on
+    /// authenticated requests only: failed attempts then have a fixed 60 a
+    /// minute, so uncapping a client never uncaps guessing (#1609).
     #[serde(default = "default_mcp_rate_limit")]
     pub rate_limit_per_min: u64,
     /// Host headers the MCP transport accepts (DNS-rebinding protection).
@@ -2733,8 +2808,9 @@ pub fn validate_netcdf(id: &str, cfg: &NetcdfConfig) -> Result<(), crate::error:
     } else {
         if data_path.contains("://") {
             return Err(Config(format!(
-                "Collection '{id}': [netcdf].data_path '{data_path}' is neither a local \
-                 directory nor an http(s) URL"
+                "Collection '{id}': [netcdf].data_path '{}' is neither a local \
+                 directory nor an http(s) URL",
+                crate::redact::url(data_path)
             )));
         }
         let remote_only = [
@@ -2911,8 +2987,9 @@ fn validate_netcdf_remote(
         let data_path = cfg.data_path.as_deref().unwrap_or_default();
         if data_path.contains(['?', '#']) {
             return Err(Config(format!(
-                "Collection '{id}': [netcdf].data_path '{data_path}' must have no query or \
-                 fragment with access = \"opendap\": a read's query is its constraint"
+                "Collection '{id}': [netcdf].data_path '{}' must have no query or \
+                 fragment with access = \"opendap\": a read's query is its constraint",
+                crate::redact::url(data_path)
             )));
         }
     }
@@ -2944,7 +3021,8 @@ fn validate_netcdf_catalog_url(id: &str, url: &str) -> Result<(), crate::error::
 
     let invalid = |why: &str| {
         Config(format!(
-            "Collection '{id}': [netcdf].catalog_url '{url}' {why}"
+            "Collection '{id}': [netcdf].catalog_url '{}' {why}",
+            crate::redact::url(url)
         ))
     };
     let lower = url.to_ascii_lowercase();
@@ -3022,7 +3100,7 @@ fn default_wis2_degrade_after_secs() -> u64 {
 /// The Global Brokers are public: `everyone` / `everyone` is the documented
 /// read-only account, which is why a literal `password` is acceptable here
 /// (unlike database DSNs). `password_env` exists for private brokers.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct Wis2Config {
     /// Broker URL, `mqtts://host[:port]` (TLS, default) or `mqtt://host[:port]`.
     #[serde(default = "default_wis2_broker")]
@@ -3095,6 +3173,49 @@ pub struct Wis2Config {
     /// `degraded` for a week). An explicit value is used as given.
     #[serde(default, deserialize_with = "de_trimmed_opt_string")]
     pub warmup: Option<String>,
+}
+
+/// Prints no password but the public account's documented one (#1609).
+impl std::fmt::Debug for Wis2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            broker,
+            username,
+            password,
+            password_env,
+            topics,
+            client_id_prefix,
+            session_expiry_secs,
+            keep_alive_secs,
+            download_allowlist,
+            max_download_bytes,
+            dedup_window,
+            degrade_after_secs,
+            warmup,
+        } = self;
+        f.debug_struct("Wis2Config")
+            .field("broker", &crate::redact::url(broker))
+            .field("username", username)
+            .field(
+                "password",
+                match password {
+                    public if *public == default_wis2_password() => public,
+                    _ => &REDACTED,
+                },
+            )
+            .field("password_env", password_env)
+            .field("topics", topics)
+            .field("client_id_prefix", client_id_prefix)
+            .field("session_expiry_secs", session_expiry_secs)
+            .field("keep_alive_secs", keep_alive_secs)
+            .field("download_allowlist", download_allowlist)
+            .field("max_download_bytes", max_download_bytes)
+            .field("dedup_window", dedup_window)
+            .field("degrade_after_secs", degrade_after_secs)
+            .field("warmup", warmup)
+            .finish()
+    }
 }
 
 /// Default `[….wis2] warmup`: a day covers the daily republication cycle
@@ -3607,6 +3728,109 @@ impl GribLevelType {
     }
 }
 
+/// An Azure Blob container read with a shared access signature (SAS) token
+/// from a public token endpoint (#1560), such as the Planetary Computer
+/// mirror of ECMWF's open data. The endpoint issues short-lived tokens
+/// without credentials; ds-storage fetches and renews them, so no secret is
+/// ever configured here.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AzureSourceConfig {
+    /// Storage account, e.g. "ai4edataeuwest".
+    pub account: String,
+    /// Blob container in the account, e.g. "ecmwf".
+    pub container: String,
+    /// URL a GET of which answers a SAS token for the container, as
+    /// `{"token": "…", "msft:expiry": "…"}`, e.g.
+    /// "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf".
+    pub token_url: String,
+    /// Blob service URL. Default: `https://{account}.blob.core.windows.net`.
+    /// Set it for a sovereign cloud or an emulator.
+    pub endpoint: Option<String>,
+}
+
+impl AzureSourceConfig {
+    /// The blob service URL, without a trailing `/`.
+    pub fn blob_endpoint(&self) -> String {
+        match &self.endpoint {
+            Some(endpoint) => endpoint.trim_end_matches('/').to_string(),
+            None => format!("https://{}.blob.core.windows.net", self.account),
+        }
+    }
+
+    /// Why this source cannot be read, if so. The names are Azure's, so
+    /// they can stand in a URL. Both URLs must be https, since the token
+    /// travels in them; http is allowed to a loopback address only, for an
+    /// emulator. Neither may carry credentials or a query.
+    pub fn check(&self) -> Result<(), String> {
+        let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        if !(3..=24).contains(&self.account.len()) || !self.account.chars().all(lower_alnum) {
+            return Err(format!(
+                "account '{}' must be 3 to 24 lowercase letters and digits",
+                self.account
+            ));
+        }
+        let name = &self.container;
+        if !(3..=63).contains(&name.len())
+            || !name.chars().all(|c| lower_alnum(c) || c == '-')
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || name.contains("--")
+        {
+            return Err(format!(
+                "container '{name}' must be 3 to 63 lowercase letters, digits and single hyphens"
+            ));
+        }
+        check_secret_bearing_url("token_url", &self.token_url)?;
+        if let Some(endpoint) = &self.endpoint {
+            check_secret_bearing_url("endpoint", endpoint)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why `url`, the setting `key`, may not be sent or answer a secret: not
+/// https (http to a loopback address excepted), no host, or credentials, a
+/// query or a fragment in it. The message names the key only: a rejected
+/// URL may hold a secret.
+fn check_secret_bearing_url(key: &str, url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    let (rest, https) = match (
+        lower.strip_prefix("https://"),
+        lower.strip_prefix("http://"),
+    ) {
+        (Some(rest), _) => (rest, true),
+        (None, Some(rest)) => (rest, false),
+        (None, None) => return Err(format!("{key} must be an https:// URL")),
+    };
+    if url.contains(['?', '#', '\\']) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{key} must have no query, fragment, backslash or whitespace"
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(format!("{key} must carry no credentials"));
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return Err(format!("{key} must name a host"));
+    }
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if !https && !loopback {
+        return Err(format!(
+            "{key} must be an https:// URL (http:// only to a loopback address)"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct GribConfig {
     /// Expand this source into `{id}-single`, `{id}-pressure`, and/or
@@ -3624,8 +3848,12 @@ pub struct GribConfig {
     pub endpoint: Option<String>,
     /// S3 bucket name. Required when endpoint is set.
     pub bucket: Option<String>,
+    /// Azure Blob container, `[grib.azure]` (#1560), in place of
+    /// `endpoint`+`bucket`: the same keys below the same `prefix_pattern`.
+    #[serde(default)]
+    pub azure: Option<AzureSourceConfig>,
     /// Prefix pattern with strftime templates, e.g. "%Y%m%d/00z/ifs/0p25/oper/".
-    /// Required for the remote (`endpoint`+`bucket`) source. Optional for a
+    /// Required for a remote (`endpoint`+`bucket`, `azure`) source. Optional for a
     /// local `data_path`, where it is used (if present) as a *literal*
     /// sub-prefix under the directory — no strftime/date templating; default
     /// "" = the directory root.
@@ -3711,6 +3939,7 @@ impl GribConfig {
             data_path: Some(data_path),
             endpoint: None,
             bucket: None,
+            azure: None,
             prefix_pattern: None,
             index_suffix: Some(index_suffix),
             data_suffix: Some(data_suffix),
@@ -3907,7 +4136,7 @@ pub struct IcechunkConfig {
 /// - `wide` — one row per (station, time), each parameter mapped to its own
 ///   column via `[[columns]]`.
 /// - `per_parameter` — one table per parameter, listed under `[[tables]]`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct PostgisConfig {
     /// Either the name of an env var holding the DSN, or — when
     /// `MC_ALLOW_INLINE_DB_URL=1` is set at config-load — a literal
@@ -3942,6 +4171,42 @@ pub struct PostgisConfig {
     /// with the defaults [`StationMapConfig`] documents.
     #[serde(default)]
     pub map: Option<StationMapConfig>,
+}
+
+/// Prints `dsn_env` only when it names a variable, never a literal DSN
+/// (#1609).
+impl std::fmt::Debug for PostgisConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Exhaustive, so a new field is shown or redacted on purpose.
+        let Self {
+            dsn_env,
+            pool_size,
+            pool_label,
+            metadata_refresh_secs,
+            max_locations,
+            stations,
+            observations,
+            parameters,
+            map,
+        } = self;
+        f.debug_struct("PostgisConfig")
+            .field(
+                "dsn_env",
+                &match is_valid_env_var_name(dsn_env) {
+                    true => dsn_env.as_str(),
+                    false => REDACTED,
+                },
+            )
+            .field("pool_size", pool_size)
+            .field("pool_label", pool_label)
+            .field("metadata_refresh_secs", metadata_refresh_secs)
+            .field("max_locations", max_locations)
+            .field("stations", stations)
+            .field("observations", observations)
+            .field("parameters", parameters)
+            .field("map", map)
+            .finish()
+    }
 }
 
 /// `[postgis.map]`, `[bufr.map]` and `[csv.map]` (#1063, #1204): how a
@@ -4073,7 +4338,8 @@ pub struct PostgisStationsConfig {
     pub geom_col: String,
     #[serde(default)]
     pub property_cols: Vec<String>,
-    /// Config-time-constant WHERE fragment. Not re-parsed from requests.
+    /// Config-time-constant filter on the stations table, in the small
+    /// grammar `validate_stations_where_clause` accepts. Never from requests.
     #[serde(default, rename = "where")]
     pub where_clause: Option<String>,
 }
@@ -4323,8 +4589,8 @@ fn validate_postgis(id: &str, cfg: &PostgisConfig) -> Result<(), crate::error::D
     }
     if !looks_like_db_url(&cfg.dsn_env) && !is_valid_env_var_name(&cfg.dsn_env) {
         return Err(Config(format!(
-            "Collection '{id}': [postgis].dsn_env '{}' is not a valid env var name",
-            cfg.dsn_env
+            "Collection '{id}': [postgis].dsn_env is not a valid env var name (its value is \
+             not shown: it may be a connection string)"
         )));
     }
 
@@ -4644,59 +4910,17 @@ fn validate_observations_events(
     Ok(())
 }
 
-/// Reject obviously-dangerous `stations.where_clause` contents before the
-/// engine inlines the string into SQL. Not a cryptographic guarantee —
-/// an operator with config-file write access can always break things —
-/// but blocks the common footgun of a typo (semicolons, comments, DML
-/// verbs) turning into a destructive query. Anything richer than a
-/// simple `col = value AND col < value` filter should live in a SQL
-/// `VIEW`, which is the documented exit strategy.
+/// Accept a `stations.where` filter only in the grammar of
+/// [`where_clause`]: the engine inlines it into its SQL. Anything richer
+/// belongs in a SQL `VIEW`, the documented exit strategy.
 fn validate_stations_where_clause(id: &str, w: &str) -> Result<(), crate::error::DataServerError> {
-    use crate::error::DataServerError::Config;
-
-    const MAX_LEN: usize = 512;
-    if w.len() > MAX_LEN {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause exceeds {MAX_LEN}-byte cap"
-        )));
-    }
-    if w.contains(';') {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause must not contain ';' (statement chaining)"
-        )));
-    }
-    if w.contains("--") || w.contains("/*") || w.contains("*/") {
-        return Err(Config(format!(
-            "Collection '{id}': stations.where_clause must not contain SQL comment markers"
-        )));
-    }
-    // Whole-word check for write/DDL verbs. Case-insensitive; we collapse
-    // all whitespace to single spaces first so that tab/newline-separated
-    // verbs (`active\nunion\nselect 1`) are caught the same as space-
-    // separated ones. Postgres treats any whitespace as a token separator,
-    // so the check must match.
-    let lower = w.to_ascii_lowercase();
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let padded = format!(" {normalized} ");
-    for verb in [
-        // DML / DDL
-        "drop", "delete", "update", "insert", "truncate", "alter", "create", "grant", "revoke",
-        "copy",
-        // Data-exfil / dynamic-execution vectors flagged in PR review:
-        // UNION SELECT is the common SQLi exfil pattern; EXECUTE runs
-        // dynamic SQL; CALL / PERFORM invoke stored functions; SELECT /
-        // FROM catch correlated subqueries like
-        // `territory = (SELECT x FROM y)`.
-        "union", "execute", "call", "perform", "select", "from",
-    ] {
-        let needle = format!(" {verb} ");
-        if padded.contains(&needle) {
-            return Err(Config(format!(
-                "Collection '{id}': stations.where_clause must not contain '{verb}' — put filter logic in a SQL VIEW instead"
-            )));
-        }
-    }
-    Ok(())
+    where_clause::check(w).map_err(|e| {
+        crate::error::DataServerError::Config(format!(
+            "Collection '{id}': stations.where {e}. It takes `column OP literal`, \
+             `column IN (literal, ...)` and `column IS [NOT] NULL`, joined by AND, OR and \
+             parentheses; for any other filter, point stations.table at a SQL VIEW"
+        ))
+    })
 }
 
 fn is_valid_env_var_name(s: &str) -> bool {
@@ -4982,7 +5206,7 @@ impl ServerConfig {
             crate::error::DataServerError::Config(format!("Failed to parse config: {e}"))
         })?;
 
-        let mut warnings = Vec::new();
+        let mut warnings = config.security_warnings();
 
         // Load per-file collection configs from collections_dir
         if let Some(ref dir) = config.server.collections_dir {
@@ -5512,12 +5736,26 @@ impl ServerConfig {
                     )));
                 }
 
-                // Data source: exactly one of local `data_path` or S3
-                // `endpoint`+`bucket`. The remote source needs *both* S3 fields
-                // plus `prefix_pattern` (date/run templating); local needs none
-                // of those.
+                // Data source: exactly one of local `data_path`, S3
+                // `endpoint`+`bucket` or `[grib.azure]`. The S3 source needs
+                // *both* its fields, and a remote one `prefix_pattern`
+                // (date/run templating); local needs none of those.
                 let has_local = grib.data_path.is_some();
-                let has_any_remote = grib.endpoint.is_some() || grib.bucket.is_some();
+                let has_s3 = grib.endpoint.is_some() || grib.bucket.is_some();
+                if let Some(azure) = &grib.azure {
+                    if has_local || has_s3 {
+                        return Err(crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [grib.azure] is mutually exclusive with \
+                             'data_path' and 'endpoint'/'bucket'"
+                        )));
+                    }
+                    azure.check().map_err(|why| {
+                        crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [grib.azure] {why}"
+                        ))
+                    })?;
+                }
+                let has_any_remote = has_s3 || grib.azure.is_some();
                 if has_local && has_any_remote {
                     return Err(crate::error::DataServerError::Config(format!(
                         "Collection '{id}': grib 'data_path' (local) is mutually exclusive \
@@ -5526,20 +5764,20 @@ impl ServerConfig {
                 }
                 if !has_local && !has_any_remote {
                     return Err(crate::error::DataServerError::Config(format!(
-                        "Collection '{id}': grib requires either 'data_path' (local) or \
-                         'endpoint'+'bucket' (S3)"
+                        "Collection '{id}': grib requires 'data_path' (local), \
+                         'endpoint'+'bucket' (S3) or [grib.azure]"
                     )));
                 }
                 if has_any_remote {
                     // Partial remote config (one of endpoint/bucket) is invalid.
-                    if grib.endpoint.is_none() || grib.bucket.is_none() {
+                    if has_s3 && (grib.endpoint.is_none() || grib.bucket.is_none()) {
                         return Err(crate::error::DataServerError::Config(format!(
                             "Collection '{id}': remote grib requires both 'endpoint' and 'bucket'"
                         )));
                     }
                     if grib.prefix_pattern.is_none() {
                         return Err(crate::error::DataServerError::Config(format!(
-                            "Collection '{id}': remote grib (endpoint+bucket) requires 'prefix_pattern'"
+                            "Collection '{id}': remote grib requires 'prefix_pattern'"
                         )));
                     }
                 }
@@ -6827,6 +7065,101 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         // Mutual exclusivity: local + S3 in one config is an error.
         let cfg = grib_collection("data_path = \"x\"\nendpoint = \"https://s3\"\nbucket = \"b\"\n");
         assert!(cfg.validate().is_err());
+    }
+
+    /// A `[grib.azure]` body naming the ECMWF mirror, with `line` added.
+    fn azure_grib(line: &str) -> ServerConfig {
+        grib_collection(&format!(
+            "prefix_pattern = \"%Y%m%d/\"\n[collections.grib.azure]\n\
+             account = \"ai4edataeuwest\"\ncontainer = \"ecmwf\"\n{line}\n"
+        ))
+    }
+
+    #[test]
+    fn grib_azure_source_validates_and_changes_reload_identity() {
+        let cfg = azure_grib("token_url = \"https://tokens.example/ai4edataeuwest/ecmwf\"");
+        cfg.validate().unwrap();
+        let azure = cfg.collections[0].grib.as_ref().unwrap();
+        assert_eq!(
+            azure.azure.as_ref().unwrap().blob_endpoint(),
+            "https://ai4edataeuwest.blob.core.windows.net"
+        );
+        let other = azure_grib("token_url = \"https://tokens.example/other\"");
+        assert_ne!(Some(azure), other.collections[0].grib.as_ref());
+
+        let emulator = azure_grib(
+            "token_url = \"http://127.0.0.1:1/t\"\nendpoint = \"http://localhost:10000/dev/\"",
+        );
+        emulator.validate().unwrap();
+        let emulator = emulator.collections[0].grib.as_ref().unwrap();
+        assert_eq!(
+            emulator.azure.as_ref().unwrap().blob_endpoint(),
+            "http://localhost:10000/dev"
+        );
+    }
+
+    /// The token must not travel in the clear, and a rejected URL, which
+    /// may hold a secret, is not repeated in the error.
+    #[test]
+    fn grib_azure_source_rejects_unsafe_urls() {
+        for url in [
+            "http://tokens.example/t",
+            "http://127.0.0.1.example/t",
+            "http://localhost@tokens.example/t",
+            "https://user:hunter2@tokens.example/t",
+            "https://tokens.example/t?key=hunter2",
+            "https://tokens.example/t#hunter2",
+            "https:///t",
+            "https://",
+            "s3://tokens/t",
+            "tokens.example/t",
+            "",
+        ] {
+            for body in [
+                format!("token_url = \"{url}\""),
+                format!("token_url = \"https://ok.example/t\"\nendpoint = \"{url}\""),
+            ] {
+                let error = azure_grib(&body).validate().unwrap_err().to_string();
+                assert!(error.contains("[grib.azure]"), "{url}: {error}");
+                assert!(!error.contains("hunter2"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn grib_azure_source_rejects_bad_names_and_a_second_source() {
+        let body = |account: &str, container: &str, source: &str| {
+            grib_collection(&format!(
+                "{source}\nprefix_pattern = \"%Y/\"\n[collections.grib.azure]\n\
+                 account = \"{account}\"\ncontainer = \"{container}\"\n\
+                 token_url = \"https://t.example/t\"\n"
+            ))
+        };
+        body("acc", "con-tainer", "").validate().unwrap();
+        for (account, container) in [
+            ("a", "ecmwf"),
+            ("Upper", "ecmwf"),
+            ("evil.example/x", "ecmwf"),
+            ("acc", "ec"),
+            ("acc", "-ecmwf"),
+            ("acc", "ec--mwf"),
+            ("acc", "ecmwf/x"),
+        ] {
+            assert!(body(account, container, "").validate().is_err());
+        }
+        for source in [
+            "data_path = \"x\"",
+            "endpoint = \"https://s3\"\nbucket = \"b\"",
+            "bucket = \"b\"",
+        ] {
+            let error = body("acc", "ecmwf", source).validate().unwrap_err();
+            assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        }
+        let no_prefix = grib_collection(
+            "[collections.grib.azure]\naccount = \"acc\"\ncontainer = \"ecmwf\"\n\
+             token_url = \"https://t.example/t\"\n",
+        );
+        assert!(no_prefix.validate().is_err());
     }
 
     #[test]
@@ -10106,6 +10439,107 @@ value_col = "value"
             .unwrap_err()
             .to_string();
         assert!(err.contains("at least one [[parameters]]"), "got: {err}");
+    }
+
+    /// The whole config's `Debug` output has no admin token, broker password
+    /// or literal DSN (#1609); what is no secret is still there.
+    #[test]
+    fn debug_output_has_no_secrets() {
+        let config: ServerConfig = toml::from_str(
+            r#"
+[server]
+host = "127.0.0.1"
+port = 8000
+base_url = "https://user:hunter2@api.example.com"
+admin_token = "hunter2"
+
+[[collections]]
+id = "alerts"
+title = "t"
+description = "d"
+engine_type = "cap"
+[collections.cap.wis2]
+broker = "mqtts://user:hunter2@broker.example"
+password = "hunter2"
+topics = ["cache/a"]
+
+[[collections]]
+id = "obs"
+title = "t"
+description = "d"
+engine_type = "postgis"
+[collections.postgis]
+dsn_env = "postgres://user:hunter2@db.example/obs"
+[collections.postgis.observations]
+shape = "long"
+table = "public.obs"
+time_col = "time"
+"#,
+        )
+        .unwrap();
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            for kept in [
+                "admin_token: Some(",
+                "https://api.example.com",
+                "mqtts://broker.example",
+                "public.obs",
+            ] {
+                assert!(shown.contains(kept), "{kept}: {shown}");
+            }
+        }
+
+        let mut postgis = config.collections[1].postgis.clone().unwrap();
+        postgis.dsn_env = "OBS_DSN".into();
+        assert!(format!("{postgis:?}").contains("dsn_env: \"OBS_DSN\""));
+        let public = format!("{:?}", Wis2Config::default());
+        assert!(public.contains("password: \"everyone\""), "{public}");
+        let unset = format!("{:?}", ServerConfig::default_for_auto());
+        assert!(unset.contains("admin_token: None"), "{unset}");
+    }
+
+    /// A `dsn_env` holding a connection string is refused without echoing it.
+    #[test]
+    fn a_rejected_dsn_env_is_not_in_the_error() {
+        let config: PostgisConfig = toml::from_str(
+            "dsn_env = \"host=db password=hunter2\"\n\
+             [observations]\nshape = \"long\"\ntable = \"obs\"\ntime_col = \"time\"\n",
+        )
+        .unwrap();
+        let error = validate_postgis("obs", &config).unwrap_err().to_string();
+        assert!(
+            error.contains("dsn_env is not a valid env var name"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    /// An inline admin token and `trust_proxy_headers = true` load, each with
+    /// a warning that never holds the token (#1609).
+    #[test]
+    fn weak_server_settings_are_warned_about() {
+        let tmp = TempDir::new().unwrap();
+        let warnings = |settings: &str| {
+            let toml = format!("[server]\nhost = \"127.0.0.1\"\nport = 8000\n{settings}");
+            let path = write_config(tmp.path(), "config.toml", &toml);
+            ServerConfig::from_file(path.to_str().unwrap()).unwrap().1
+        };
+        let token = warnings("admin_token = \"hunter2\"");
+        assert_eq!(token.len(), 1, "{token:?}");
+        assert!(token[0].contains("ADMIN_TOKEN environment variable"));
+        assert!(!token[0].contains("hunter2"));
+        let proxy = warnings("trust_proxy_headers = true");
+        assert_eq!(proxy.len(), 1, "{proxy:?}");
+        assert!(proxy[0].contains("deprecated") && proxy[0].contains("\"x-forwarded\""));
+        for fine in [
+            "",
+            "admin_token = \" \"",
+            "trust_proxy_headers = false",
+            "trust_proxy_headers = \"x-forwarded\"",
+            "trust_proxy_headers = \"forwarded\"",
+        ] {
+            assert_eq!(warnings(fine), Vec::<String>::new(), "{fine}");
+        }
     }
 
     /// Combines both MC_ALLOW_INLINE_DB_URL paths (reject without opt-in,

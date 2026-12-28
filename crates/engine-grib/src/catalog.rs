@@ -17,7 +17,7 @@ pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
 
 /// When the forecast `step` hours into the run of `reference_time` is
 /// valid. A step past chrono's last date is valid at that date: adding it
-/// with `+` panics, which ends a poll loop for good.
+/// with `+` panics, and the scan would again at every restart of its poll loop.
 pub(crate) fn step_time(reference_time: DateTime<Utc>, step: u32) -> DateTime<Utc> {
     reference_time
         .checked_add_signed(chrono::Duration::hours(i64::from(step)))

@@ -275,7 +275,7 @@ fn build_state() -> api_edr::handlers::AppState {
         collections,
         styles: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     }))
 }

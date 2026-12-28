@@ -1145,6 +1145,24 @@ impl OdimEngine {
     }
 }
 
+impl ds_poll::PollLoop for OdimEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Have a template probe HEAD a withdrawn file again on its next poll,
 /// which then drops it (#1506), whichever path's read found it withdrawn.
 /// The probe never re-HEADs a file it found (`immutable`), so a file gone
@@ -1373,8 +1391,9 @@ fn build_source(
             };
             validate_prefix_pattern(&prefix_pattern, time_window.as_ref())?;
             tracing::info!(
-                "[{}] ODIM S3 source: endpoint={endpoint} bucket={bucket} prefix='{prefix_pattern}'",
-                collection_id
+                "[{}] ODIM S3 source: endpoint={} bucket={bucket} prefix='{prefix_pattern}'",
+                collection_id,
+                ds_core::redact::url(endpoint)
             );
             Ok(Source::Remote {
                 store,
@@ -1424,9 +1443,10 @@ fn build_source(
                             .filter(|c| *c > 0)
                             .ok_or(EngineError::TemplateNeedsCadence)?;
                         tracing::info!(
-                            "[{}] ODIM HTTP template source: url={data_path} prefix='{base_prefix}' \
+                            "[{}] ODIM HTTP template source: url={} prefix='{base_prefix}' \
                              cadence={cadence_secs}s",
-                            collection_id
+                            collection_id,
+                            ds_core::redact::url(data_path)
                         );
                         let prober = template_prober(
                             collection_id,
@@ -1448,8 +1468,9 @@ fn build_source(
                     DiscoveryMode::List => {
                         validate_prefix_pattern(&base_prefix, time_window.as_ref())?;
                         tracing::info!(
-                            "[{}] ODIM HTTP source: url={data_path} prefix='{base_prefix}'",
-                            collection_id
+                            "[{}] ODIM HTTP source: url={} prefix='{base_prefix}'",
+                            collection_id,
+                            ds_core::redact::url(data_path)
                         );
                         Ok(Source::Remote {
                             store,
@@ -1531,9 +1552,11 @@ fn source_label(source: &Source) -> String {
             ..
         } => match origin {
             RemoteOrigin::S3 { endpoint, bucket } => {
+                let endpoint = ds_core::redact::url(endpoint);
                 format!("s3 {endpoint}/{bucket}/{prefix_pattern}")
             }
             RemoteOrigin::Http { base_url } => {
+                let base_url = ds_core::redact::url(base_url);
                 format!("http {base_url} (prefix '{prefix_pattern}')")
             }
         },
@@ -1541,6 +1564,7 @@ fn source_label(source: &Source) -> String {
             base_url, prober, ..
         } => {
             let prober = prober.lock().unwrap_or_else(PoisonError::into_inner);
+            let base_url = ds_core::redact::url(base_url);
             format!(
                 "http {base_url} (template-probe, prefix '{}')",
                 prober.spec().base
@@ -1642,34 +1666,34 @@ impl MapEngine for OdimEngine {
         // The grid interpolates only the output→source coordinate map; the data
         // values are still sampled nearest-neighbour (radar dBZ must not be
         // blended across nodata/undetect edges).
-        let mut values = Vec::with_capacity((width * height) as usize);
+        let total = width as usize * height as usize;
+        let mut values: Vec<Option<f64>> = Vec::with_capacity(total);
+        // The columns of the footprint, empty when it lies off the image.
+        let lo = px_lo.min(width);
+        let hi = px_hi.saturating_add(1).clamp(lo, width);
+        let mut positions = vec![(0.0, 0.0); (hi - lo) as usize];
         for oy in 0..height {
-            let in_y = oy >= py_lo && oy <= py_hi;
-            for ox in 0..width {
-                if !in_y || ox < px_lo || ox > px_hi {
-                    values.push(None);
-                    continue;
-                }
-                let (col_f, row_f) = grid.sample(ox, oy);
-                if !col_f.is_finite() || !row_f.is_finite() {
-                    values.push(None);
-                    continue;
-                }
-                let col = col_f.floor() as i64;
-                let row = row_f.floor() as i64;
-                if col < 0 || col >= cols as i64 || row < 0 || row >= rows as i64 {
-                    values.push(None);
-                    continue;
-                }
-                values.push(composite.pixels.sample(
-                    row as usize,
-                    col as usize,
-                    gain,
-                    offset,
-                    nodata,
-                    undetect,
-                ));
+            let row_end = values.len() + width as usize;
+            if oy >= py_lo && oy <= py_hi {
+                values.resize(values.len() + lo as usize, None);
+                grid.sample_row(oy, lo, &mut positions);
+                values.extend(positions.iter().map(|&(col, row)| {
+                    // A non-finite position compares inside no grid; inside
+                    // it, truncating is the floor.
+                    if !(col >= 0.0 && col < cols as f64 && row >= 0.0 && row < rows as f64) {
+                        return None;
+                    }
+                    composite.pixels.sample(
+                        row as usize,
+                        col as usize,
+                        gain,
+                        offset,
+                        nodata,
+                        undetect,
+                    )
+                }));
             }
+            values.resize(row_end, None);
         }
 
         Ok(RasterTile {
