@@ -338,6 +338,30 @@ before the change it should judge. Judge a render change by this table, not by
 an arm64 laptop: #1645 was faster on one and slower in production. Locally:
 `python3 scripts/compare_benches.py --base <checkout> --head .`
 
+What covers which part of `render_phase_seconds{api="wms"}`, in
+`crates/render/benches/`:
+
+| Phase | Work | Bench |
+|---|---|---|
+| `encode` | colourising a tile or a direct view, per `RasterValues` variant and colormap | `colorize/*` (`encode.rs`) |
+| `encode` | writing an RGBA image: direct views, several layers, JPEG, WebP | `encode_png/*`, `encode_jpeg/*`, `encode_webp_*/*` (`encode.rs`) |
+| `encode` | a meta-tiled PNG's line-wise palette scan and writing | `metatile_view_png_warm/encode/*` (`metatile_view.rs`) |
+| `assemble` + `encode` | a meta-tiled PNG from cached tiles, also with a background and past 256 colours | `metatile_view_png_warm/total*` |
+| `assemble` | the whole RGBA view for several layers, JPEG and WebP | `metatile_assembly_warm_jemalloc/*`; `metatile_assembly_warm/*` (`metatile.rs`) on the system allocator |
+| all but `engine` and `queue` | a view with no tile cached | `metatile_view_png_cold/*` |
+
+- Not covered: contour drawing, RGB composites, and drawing one layer over
+  another (`draw_over`). `engine` is the engines' own.
+- A PR that adds a render path adds its bench here, on synthetic data
+  (`benches/support/mod.rs`).
+- The allocator is the process's, so it is chosen per bench target: jemalloc,
+  the server's, except in `metatile.rs`. A buffer of a few MiB is fresh pages
+  on every render there, which can cost more than the work on it. Never move a
+  bench to a target with the other allocator under its old name.
+- Add a bench at the end of its target: what ran before it decides which pages
+  the allocator still holds.
+- Each bench adds about 11 s to the job, which should stay under 10 minutes.
+
 ## Project Tracking
 
 Backlog is in GitHub Issues: https://github.com/mrauhala/meteocore/issues
