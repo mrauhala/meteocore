@@ -920,24 +920,29 @@ impl GribEngine {
         // older prefixes that would immediately be evicted. We iterate
         // prefixes newest-first and stop after collecting hits from exactly
         // that many runs, one more while the newest is still publishing, or
-        // on a restart, which cannot tell whether it is: it is kept on top of
-        // them (#1562), so a restart while a run publishes lists the run it is
-        // about to replace too. A settled run prefix the scan skips counts
-        // as one of them, as when it was listed (#1567): otherwise each poll
-        // after a restart would list, read and evict the run below the
-        // runs it settled, walking back through the scan window.
+        // on a cold start, which cannot tell whether it is: it is kept on top
+        // of them (#1562), so a start while a run publishes lists the run it is
+        // about to replace too. A restart whose snapshot says the newest run
+        // has finished lists no more than `max_runs`, once the newest prefix
+        // with files shows it still is the newest (#1603). A settled run
+        // prefix the scan skips counts as one of them, as when it was listed
+        // (#1567): otherwise each poll after a restart would list, read and
+        // evict the run below the runs it settled, walking back through the
+        // scan window.
         //
         // Without `max_runs` set, we fall back to listing every prefix.
-        let scan_budget = self.source.config.max_runs.map(|max_runs| {
-            let extra = self.source.catalog.load().runs.is_empty()
-                || self
-                    .source
-                    .publication
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .publishing(now);
-            max_runs.saturating_add(usize::from(extra))
-        });
+        let empty = self.source.catalog.load().runs.is_empty();
+        let (publishing, finished_run) = {
+            let publication = self
+                .source
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (publication.publishing(now), publication.finished_run())
+        };
+        let max_runs = self.source.config.max_runs;
+        let mut scan_budget =
+            max_runs.map(|max_runs| max_runs.saturating_add(usize::from(empty || publishing)));
 
         // Collect all index files across all prefixes, iterating newest-first
         // and stopping once we have collected enough runs to satisfy
@@ -1050,6 +1055,15 @@ impl GribEngine {
             if hits_in_this_prefix > 0 {
                 // The newest run is the first listed with files (#1562).
                 if listed_with_hits.is_empty() {
+                    let still_newest = |run| {
+                        let restored = self.source.restored.lock();
+                        restored
+                            .unwrap_or_else(|e| e.into_inner())
+                            .holds_run(run, &versions)
+                    };
+                    if empty && finished_run.is_some_and(still_newest) {
+                        scan_budget = max_runs;
+                    }
                     newest_listed = Some(versions);
                 }
                 runs_with_hits += 1;
