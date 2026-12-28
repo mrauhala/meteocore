@@ -35,6 +35,8 @@ apply here.
   (`endpoint` + `bucket` + `prefix_pattern`), or STAC (`stac_url` +
   `stac_asset_allowlist`).
 - **STAC security:** `stac_asset_allowlist` is mandatory (SSRF protection).
+  Each entry's path must end in `/` (a bare host's is `/`), else a load
+  error: `https://host/data` would admit `https://host/data-staging/` (#1613).
   HTTP redirects disabled. Pagination origin-checked.
 - **Filename → timestamp:** the shared `ds_storage::discovery::FilenameMatcher`
   (#817), built once by `resolve_filename_config` (none in STAC mode) and

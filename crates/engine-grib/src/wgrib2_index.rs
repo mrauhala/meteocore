@@ -15,11 +15,7 @@ use std::borrow::Cow;
 
 use chrono::{DateTime, TimeZone, Utc};
 
-use crate::catalog::MAX_STEP_HOURS;
-
-/// Maximum plausible GRIB2 message length. Anything larger indicates a
-/// corrupted index or overflowing offsets, so we reject the whole file.
-const MAX_MESSAGE_LEN: u64 = 1 << 30; // 1 GiB
+use crate::catalog::{MAX_MESSAGE_LEN, MAX_STEP_HOURS};
 
 /// Forecast statistic and its source window in hours after reference time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

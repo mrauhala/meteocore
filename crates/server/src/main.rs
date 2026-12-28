@@ -530,6 +530,10 @@ async fn serve(cli: CliArgs) {
     for warning in config.style_key_warnings() {
         tracing::warn!("{warning}");
     }
+    // As are CAP and STAC upstreams read over plain http (#1613).
+    for warning in config.plain_http_warnings() {
+        tracing::warn!("{warning}");
+    }
 
     // The WCMP2 records WIS2-fed collections learn (#1356): one registry
     // for the process, which every load and engine shares.

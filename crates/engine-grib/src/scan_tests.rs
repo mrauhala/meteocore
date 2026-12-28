@@ -574,3 +574,127 @@ fn an_implausible_step_is_skipped_and_the_scan_goes_on() {
         assert_eq!(catalogued(&engine), [(24, vec!["TMP".into()])]);
     }
 }
+
+/// An index file as large as the limit is read; one a byte larger is never
+/// asked for, and logged once however often it is listed, until it is listed
+/// with another size; one the listing understates is cut off by its GET's
+/// own size, and is no index of the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_file_over_the_size_limit_is_skipped_with_one_warning() {
+    let limit = usize::try_from(MAX_INDEX_BYTES).unwrap();
+    let padded = |file: usize, size: usize| {
+        let mut body = index_body("ecmwf-json", file).into_bytes();
+        body.resize(size, b'\n');
+        body
+    };
+    let (_source, mut engine, mut store) =
+        engine_with_indexes(1, "ecmwf-json", Duration::ZERO).await;
+    for (file, size) in [(1, limit), (2, limit + 1), (3, limit + 1)] {
+        let path = Path::from(format!("f{file:03}.idx"));
+        store
+            .inner
+            .put(&path, padded(file, size).into())
+            .await
+            .unwrap();
+    }
+    // Read once: the `parameters` filter drops its one message.
+    let filtered = index_body("ecmwf-json", 4).replace("TMP", "RH");
+    let path = Path::from("f004.idx");
+    store.inner.put(&path, filtered.into()).await.unwrap();
+    // Only this test and the engine hold the store.
+    Arc::get_mut(&mut engine.source).unwrap().store =
+        ds_storage::DataStore::new(Arc::new(ScanStore::default()));
+    Arc::get_mut(&mut store)
+        .unwrap()
+        .stated_sizes
+        .insert("f003.idx".into(), 200);
+    Arc::get_mut(&mut engine.source).unwrap().store = ds_storage::DataStore::new(store.clone());
+
+    let scan = || {
+        let ((), lines) = test_support::log::capture(tracing::Level::WARN, || {
+            engine.scan_once().unwrap();
+        });
+        lines
+            .iter()
+            .map(|line| line["message"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let naming =
+        |lines: &[String], file: &str| lines.iter().filter(|line| line.contains(file)).count();
+    let first = scan();
+    assert_eq!(naming(&first, "f002.idx"), 1, "{first:?}");
+    assert!(first
+        .iter()
+        .any(|line| line.contains("skipping 1 index file(s)")));
+    assert_eq!(naming(&first, "f003.idx"), 1, "{first:?}");
+    assert!(first
+        .iter()
+        .any(|line| line.contains("exceeds the 16777216-byte limit")));
+    let read: Vec<_> = origins(&engine).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(read, ["f000.grib2", "f001.grib2"]);
+
+    // A quiet poll asks only for the one whose read failed: the oversized
+    // file is not among those read and passed over, and is not asked for.
+    test_support::store::poll_reads(&store);
+    let again = scan();
+    let (_, gets) = test_support::store::poll_reads(&store);
+    assert_eq!(gets, ["f003.idx"]);
+    {
+        let passed_over = engine.source.passed_over.lock().unwrap();
+        assert!(passed_over.contains("f004.idx") && !passed_over.contains("f002.idx"));
+    }
+    assert_eq!(naming(&again, "f002.idx"), 0, "{again:?}");
+    let attempts = store.reads.lock().unwrap().attempts.clone();
+    assert!(!attempts.contains_key("f002.idx"), "{attempts:?}");
+    assert_eq!(attempts["f001.idx"], 1);
+
+    // Replaced by one within the limit, it is read.
+    store
+        .inner
+        .put(&Path::from("f002.idx"), padded(2, limit).into())
+        .await
+        .unwrap();
+    scan();
+    assert_eq!(origins(&engine).len(), 3);
+}
+
+/// A wgrib2 index's last record gets its length from a HEAD of the data
+/// file: one at the limit is asked for, a longer one is an error before
+/// any GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_record_over_the_length_limit_is_never_read() {
+    let offset = 100;
+    for (length, gets) in [
+        (catalog::MAX_MESSAGE_LEN, 1),
+        (catalog::MAX_MESSAGE_LEN + 1, 0),
+    ] {
+        let store = Arc::new(ScanStore {
+            allow_heads: true,
+            suffix: ".grib2",
+            stated_sizes: [("f000.grib2".to_string(), offset + length)].into(),
+            ..Default::default()
+        });
+        let path = Path::from("f000.grib2");
+        store.inner.put(&path, vec![0; 200].into()).await.unwrap();
+        let entry = catalog::MessageEntry {
+            source_url: None,
+            param: "TAIL".into(),
+            step_kind: wgrib2_index::StepKind::Instant,
+            levtype: "sfc".into(),
+            level: None,
+            offset,
+            length: None,
+        };
+        let error =
+            reader::fetch_message_bytes(&ds_storage::DataStore::new(store.clone()), &path, &entry)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(store.heads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.reads.lock().unwrap().ranges.len(), gets, "{error}");
+        assert_eq!(
+            error.contains("over the 1073741824-byte limit"),
+            gets == 0,
+            "{error}"
+        );
+    }
+}

@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -19,7 +20,7 @@ use ds_core::error::DataServerError;
 use ds_core::temp_files;
 use ds_storage::bytes::Bytes;
 use ds_storage::object_store::path::Path as ObjectPath;
-use ds_storage::{build_http_store, build_store, DataStore};
+use ds_storage::{build_http_store, build_store, DataStore, DocumentRequest, FetchBudget};
 
 use crate::parser::{parse_document, CapAlert};
 use crate::wis2::Wis2CapSource;
@@ -38,9 +39,14 @@ const FETCH_CHUNK: usize = FETCH_CONCURRENCY;
 const MAX_LOCAL_FILES: usize = 50_000;
 /// Cap on entry links followed from a feed index per fetch.
 const MAX_FEED_ENTRIES: usize = 2_000;
-/// Cap on query-bearing entry links (each needs its own HTTP client — object
-/// store paths can't carry a query string, so these can't share a store).
+/// Cap on query-bearing entry links, tighter than [`MAX_FEED_ENTRIES`]: each
+/// is a request a server computes, not a file it serves.
 const MAX_QUERY_ENTRIES: usize = 64;
+/// How long one poll goes on starting chunks of query-bearing links (#1613).
+/// A chunk takes up to 30 s, [`FetchBudget::Request`], when its host hangs,
+/// so they hold a poll for at most this and 30 s more. Links not started by
+/// then keep their last good copy, as failed ones do.
+const QUERY_LINKS_BUDGET: Duration = Duration::from_secs(120);
 
 /// A resolved CAP data source. Constructed without any network I/O; the actual
 /// scan/fetch happens in [`Source::load_at`].
@@ -270,31 +276,35 @@ fn load_feed(
             .update(Vec::new()));
     }
 
-    // Group query-less URLs by origin so each origin's docs fetch via one
-    // bounded `get_many`. URLs carrying a query string can't be expressed as an
-    // object-store path, so they fall back to individual fetches (one HTTP client
-    // each) — capped tighter than the overall entry cap so a feed of thousands of
-    // query-bearing links can't open thousands of connections per poll.
+    // Group URLs by origin so each origin's docs fetch via one bounded batch
+    // per chunk. An object-store path can't carry a query string, so URLs with
+    // one are fetched as documents (`get_query_documents`), capped tighter
+    // than the overall entry cap.
     let mut by_origin: BTreeMap<String, Vec<ObjectPath>> = BTreeMap::new();
-    let mut with_query: Vec<Url> = Vec::new();
+    let mut with_query: BTreeMap<String, Vec<QueryLink>> = BTreeMap::new();
+    let mut query_total = 0usize;
     for u in &resolved {
-        if u.query().is_some() {
-            if with_query.len() < MAX_QUERY_ENTRIES {
-                with_query.push(u.clone());
+        let origin = origin_of(u);
+        let path = ObjectPath::from(u.path().trim_start_matches('/'));
+        if let Some(query) = u.query() {
+            query_total += 1;
+            if query_total <= MAX_QUERY_ENTRIES {
+                with_query.entry(origin).or_default().push(QueryLink {
+                    url: u.to_string(),
+                    request: DocumentRequest {
+                        path,
+                        query: Some(query.to_string()),
+                    },
+                });
             }
         } else {
-            let origin = origin_of(u);
-            by_origin
-                .entry(origin)
-                .or_default()
-                .push(ObjectPath::from(u.path().trim_start_matches('/')));
+            by_origin.entry(origin).or_default().push(path);
         }
     }
-    let query_total = resolved.iter().filter(|u| u.query().is_some()).count();
     if query_total > MAX_QUERY_ENTRIES {
         tracing::warn!(
             "cap feed '{shown}': {query_total} query-bearing entry links — only the first \
-             {MAX_QUERY_ENTRIES} are fetched (each needs its own connection)"
+             {MAX_QUERY_ENTRIES} are fetched"
         );
     }
 
@@ -315,29 +325,18 @@ fn load_feed(
             }
         }
     }
-    // Rare query-bearing links: fetch individually through the size-guarded
-    // `get_many` (caps the GET at MAX_DOC_BYTES before buffering its body),
-    // still bounded by the entry count cap.
-    for u in with_query {
-        let fetched = build_http_store(u.as_str()).and_then(|(store, path)| {
-            store
-                .for_collection(collection)
-                .get_many(std::slice::from_ref(&path), 1, Some(MAX_DOC_BYTES))?
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| Err(DataServerError::Engine("empty fetch result".into())))
-        });
-        let parsed = match fetched {
-            Ok(bytes) => parse_bytes(&bytes, &ds_core::redact::url(u.as_str())),
-            Err(e) => {
-                tracing::warn!(
-                    "cap feed doc '{}' fetch failed: {e}",
-                    ds_core::redact::url(u.as_str())
-                );
-                None
+    let until = Instant::now() + QUERY_LINKS_BUDGET;
+    for (origin, links) in with_query {
+        match build_http_store(&origin) {
+            Ok((store, _)) => {
+                let store = store.for_collection(collection);
+                documents.extend(fetch_query_links(&store, &links, until));
             }
-        };
-        documents.push((u.to_string(), parsed));
+            Err(e) => {
+                tracing::warn!("cap feed: cannot build store for origin '{origin}': {e}");
+                documents.extend(links.into_iter().map(|link| (link.url, None)));
+            }
+        }
     }
 
     Ok(cache
@@ -399,24 +398,79 @@ type FetchedChunk = Result<Vec<Result<Bytes, DataServerError>>, DataServerError>
 fn fetch_and_parse_with(
     paths: &[ObjectPath],
     origin: &str,
-    mut fetch: impl FnMut(&[ObjectPath]) -> FetchedChunk,
+    fetch: impl FnMut(&[ObjectPath]) -> FetchedChunk,
 ) -> Vec<DocumentResult> {
-    let mut documents = Vec::with_capacity(paths.len());
-    for chunk in paths.chunks(FETCH_CHUNK) {
+    fetch_in_chunks(
+        paths,
+        |path| format!("{origin}/{path}"),
+        |path| path.to_string(),
+        fetch,
+    )
+}
+
+/// A feed link with a query string: its whole URL, which names it in the
+/// cache and may hold a token, and its request on its origin's store.
+struct QueryLink {
+    url: String,
+    request: DocumentRequest,
+}
+
+/// Fetch and parse one origin's query-bearing links, [`FETCH_CHUNK`] at a
+/// time and at once, starting no chunk after `until`.
+fn fetch_query_links(
+    store: &DataStore,
+    links: &[QueryLink],
+    until: Instant,
+) -> Vec<DocumentResult> {
+    fetch_in_chunks(
+        links,
+        |link| link.url.clone(),
+        |link| ds_core::redact::url(&link.url),
+        |chunk| {
+            if Instant::now() >= until {
+                return Err(DataServerError::Storage(format!(
+                    "{} query-bearing links not fetched: this poll's {} s for them are over",
+                    chunk.len(),
+                    QUERY_LINKS_BUDGET.as_secs()
+                )));
+            }
+            let requests: Vec<_> = chunk.iter().map(|link| link.request.clone()).collect();
+            store.get_query_documents(
+                &requests,
+                FETCH_CONCURRENCY,
+                MAX_DOC_BYTES,
+                FetchBudget::Request,
+            )
+        },
+    )
+}
+
+/// The one chunked fetch: `fetch` is called with at most [`FETCH_CHUNK`]
+/// items at a time, whose bodies are parsed and dropped before the next
+/// call. `key` names an item's document in the cache, `label` in the log.
+fn fetch_in_chunks<T>(
+    items: &[T],
+    key: impl Fn(&T) -> String,
+    label: impl Fn(&T) -> String,
+    mut fetch: impl FnMut(&[T]) -> FetchedChunk,
+) -> Vec<DocumentResult> {
+    let mut documents = Vec::with_capacity(items.len());
+    for chunk in items.chunks(FETCH_CHUNK) {
         match fetch(chunk) {
-            Ok(results) => documents.extend(chunk.iter().zip(results).map(|(path, result)| {
+            Ok(results) => documents.extend(chunk.iter().zip(results).map(|(item, result)| {
+                let label = label(item);
                 let parsed = match result {
-                    Ok(bytes) => parse_bytes(&bytes, path.as_ref()),
+                    Ok(bytes) => parse_bytes(&bytes, &label),
                     Err(e) => {
-                        tracing::warn!("cap: fetch of '{path}' failed: {e}");
+                        tracing::warn!("cap: fetch of '{label}' failed: {e}");
                         None
                     }
                 };
-                (format!("{origin}/{path}"), parsed)
+                (key(item), parsed)
             })),
             Err(e) => {
                 tracing::warn!("cap: batch fetch failed: {e}");
-                documents.extend(chunk.iter().map(|p| (format!("{origin}/{p}"), None)))
+                documents.extend(chunk.iter().map(|item| (key(item), None)))
             }
         }
     }
@@ -867,5 +921,106 @@ mod tests {
           <entry><link type="application/cap+xml" href="b.xml"/></entry>
         </feed>"#;
         assert_eq!(extract_feed_links(atom), vec!["a.xml", "b.xml"]);
+    }
+
+    /// A feed server that answers each connection on a thread of its own:
+    /// `/feed` links `links` query-bearing documents, and `/cap?id=N` holds
+    /// its answer for `delay`, then sends the document chunked, without a
+    /// `Content-Length`; `id=1` is over the document cap instead. Returns
+    /// the feed's URL and the most documents asked for at once.
+    fn slow_query_feed(links: usize, delay: Duration) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let items: String = (0..links)
+            .map(|i| format!("<item><link>{origin}/cap?id={i}&amp;token=s3cret</link></item>"))
+            .collect();
+        let feed = format!("<rss><channel>{items}</channel></rss>");
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (active, seen) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&peak));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (feed, active, seen) = (feed.clone(), Arc::clone(&active), Arc::clone(&seen));
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let request = lines.next().unwrap().unwrap();
+                    while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                    let target = request.split(' ').nth(1).unwrap();
+                    if target == "/feed" {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
+                            feed.len()
+                        );
+                        return;
+                    }
+                    seen.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(delay);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    if target.starts_with("/cap?id=1&token=") {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_DOC_BYTES + 1
+                        );
+                        return;
+                    }
+                    assert!(target.starts_with("/cap?id=") && target.ends_with("&token=s3cret"));
+                    let doc = flood_document();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        doc.len()
+                    );
+                    let _ = stream.write_all(&doc);
+                    let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                });
+            }
+        });
+        (format!("{origin}/feed"), peak)
+    }
+
+    /// Links with a query string are fetched a chunk at once, so a poll
+    /// waits for the slowest of each chunk, not for every link in turn; one
+    /// over the document cap fails alone (#1613).
+    #[test]
+    fn query_bearing_links_are_fetched_a_chunk_at_once() {
+        let delay = Duration::from_millis(400);
+        let links = FETCH_CHUNK * 2;
+        let (url, peak) = slow_query_feed(links, delay);
+        let source = Source::build("feed", None, Some(&url), &[]).unwrap();
+        let start = Instant::now();
+        let load = source.load_at(chrono::Utc::now()).unwrap();
+        let took = start.elapsed();
+        assert_eq!(load.failed_documents, 1, "the oversized one");
+        assert_eq!(load.alerts.len(), links - 1);
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=FETCH_CHUNK).contains(&peak), "{peak} at once");
+        assert!(
+            took < delay * u32::try_from(links / 2).unwrap(),
+            "{took:?} for {links} links of {delay:?} each"
+        );
+    }
+
+    /// Past the poll's time for them no chunk of query-bearing links is
+    /// started; each is a failed document, which keeps its last good copy.
+    #[test]
+    fn query_bearing_links_past_the_budget_are_not_fetched() {
+        let (url, peak) = slow_query_feed(1, Duration::ZERO);
+        let (store, _) = build_http_store(&url).unwrap();
+        let link = |id: usize| QueryLink {
+            url: format!("https://feed.example/cap?id={id}"),
+            request: DocumentRequest {
+                path: ObjectPath::from("cap"),
+                query: Some(format!("id={id}&token=s3cret")),
+            },
+        };
+        let links: Vec<_> = (0..FETCH_CHUNK + 1).map(link).collect();
+        let documents = fetch_query_links(&store, &links, Instant::now());
+        assert_eq!(peak.load(Ordering::SeqCst), 0);
+        assert_eq!(documents.len(), links.len());
+        assert!(documents.iter().all(|(_, parsed)| parsed.is_none()));
+        assert_eq!(documents[0].0, links[0].url);
     }
 }

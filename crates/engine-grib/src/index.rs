@@ -6,7 +6,7 @@
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 
-use crate::catalog::{MessageEntry, MAX_STEP_HOURS};
+use crate::catalog::{MessageEntry, MAX_MESSAGE_LEN, MAX_STEP_HOURS};
 
 /// Index file format.
 ///
@@ -65,19 +65,25 @@ pub struct IndexResult {
 /// read, or steps that differ. ECMWF's ensemble probabilities and means
 /// (`…-240h-enfo-ep.index`) hold every step of the forecast in one file, and
 /// a file is catalogued at one step.
+///
+/// A message longer than [`MAX_MESSAGE_LEN`] is left out, with one WARN per
+/// file; a file with no other message is `None`.
 pub fn parse_ecmwf_json(path: &str, content: &str) -> Option<IndexResult> {
-    parse_lines(content).unwrap_or_else(|reason| {
+    parse_lines(path, content).unwrap_or_else(|reason| {
         tracing::warn!("Skipping index {path}: {reason}");
         None
     })
 }
 
 /// [`parse_ecmwf_json`], with why a file is refused.
-fn parse_lines(content: &str) -> Result<Option<IndexResult>, String> {
+fn parse_lines(path: &str, content: &str) -> Result<Option<IndexResult>, String> {
     let mut date = String::new();
     let mut time = String::new();
     let mut step: Option<u32> = None;
     let mut messages = Vec::new();
+    // Messages left out for a length past MAX_MESSAGE_LEN, with the first's
+    // name and length: one warning per file, not one per message.
+    let mut oversized: Option<(usize, String, u64)> = None;
 
     for line in content.lines() {
         let line = line.trim();
@@ -120,6 +126,11 @@ fn parse_lines(content: &str) -> Result<Option<IndexResult>, String> {
             Some(_) => {}
         }
 
+        if entry.length > MAX_MESSAGE_LEN {
+            oversized.get_or_insert((0, entry.param, entry.length)).0 += 1;
+            continue;
+        }
+
         let level = entry.levelist.and_then(|l| l.parse::<u32>().ok());
 
         messages.push(MessageEntry {
@@ -131,6 +142,16 @@ fn parse_lines(content: &str) -> Result<Option<IndexResult>, String> {
             offset: entry.offset,
             length: Some(entry.length),
         });
+    }
+
+    if let Some((count, param, length)) = oversized {
+        tracing::warn!(
+            "Index {path}: skipping {count} message(s) longer than the {MAX_MESSAGE_LEN}-byte \
+             limit, first '{param}' of {length} bytes"
+        );
+        if messages.is_empty() {
+            return Ok(None);
+        }
     }
 
     // Set by the first message.
@@ -196,6 +217,42 @@ mod tests {
         assert_eq!(result.messages[1].level, None);
     }
 
+    /// A message of exactly the limit is kept; one byte more, or a length
+    /// no file can have, is left out, and a file of only such messages is
+    /// refused.
+    #[test]
+    fn a_message_over_the_length_limit_is_left_out() {
+        let line = |param: &str, length: u64| {
+            serde_json::json!({
+                "date": "20260405", "time": "0000", "step": "6", "param": param,
+                "levtype": "sfc", "_offset": 0, "_length": length
+            })
+            .to_string()
+        };
+        let content = [
+            line("2t", MAX_MESSAGE_LEN),
+            line("over", MAX_MESSAGE_LEN + 1),
+            line("max", u64::MAX),
+        ]
+        .join("\n");
+        let (parsed, lines) = crate::test_support::log::capture(tracing::Level::WARN, || {
+            parse_ecmwf_json("run/a.index", &content)
+        });
+        let kept = parsed.unwrap().messages;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].param.as_str(), kept[0].length),
+            ("2t", Some(MAX_MESSAGE_LEN))
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let message = lines[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("run/a.index") && message.contains("skipping 2 message(s)"),
+            "{message}"
+        );
+        assert!(parse_ecmwf_json("b.index", &line("over", MAX_MESSAGE_LEN + 1)).is_none());
+    }
+
     #[test]
     fn parse_empty_index() {
         assert!(parse_ecmwf_json("test.index", "").is_none());
@@ -221,7 +278,7 @@ mod tests {
     /// Not through `parse_ecmwf_json`: its warning, first raised on a thread
     /// without a subscriber, would stay off for the test that captures it.
     fn parsed_step(lines: &[(&str, &str)]) -> Option<u32> {
-        let parsed = parse_lines(&index(lines)).ok()?;
+        let parsed = parse_lines("test.index", &index(lines)).ok()?;
         Some(parsed.expect("neither refused nor parsed").step)
     }
 
