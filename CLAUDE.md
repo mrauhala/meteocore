@@ -1015,6 +1015,9 @@ one never implies the other.
   `ds_core::cf`, engine-odim projdefs and engine-geotiff GeoKeys pass the
   figure their source states, an unknown or unrepresentable one an error;
   engine-querydata the one newbase master computes on, #1243),
+  `ascending_longitudes` (#1679: the one rule for an EDR grid's `x`, which
+  ascends on past 180° across the antimeridian; `crates/api-edr/CLAUDE.md`)
+  and `crs84_lon` (such a value within ±180°),
   `GeoTransform`, `geometry_to_pixels`, `destination_point`,
   `geodetic_to_ecef`, `OutputCrs::footprint_pixel_window` (low-zoom ghost
   guard, #453). `Crs::WebMercator`'s northing is unbounded at the poles.

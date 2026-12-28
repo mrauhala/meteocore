@@ -198,6 +198,33 @@ fn the_seam_box_is_continuous_on_a_global_grid() {
     }
 }
 
+/// An EDR area over the seam box has one ascending longitude axis, on past
+/// 180° (#1679), each cell holding the field there.
+#[test]
+fn the_seam_area_holds_the_field_at_its_ascending_longitudes() {
+    let (engine, _dir) = global_engine();
+    let response = engine
+        .query_area("170,10,-170,20", None, None, None, None)
+        .unwrap();
+    let CoverageResponse::Single(result) = response else {
+        panic!("not a single coverage");
+    };
+    let DomainDescription::Grid { x, y, .. } = &result.domain else {
+        panic!("not a grid");
+    };
+    assert!(170.0 < x[0] && x[0] < 170.25, "{}", x[0]);
+    assert!(189.75 < x[x.len() - 1] && x[x.len() - 1] < 190.0);
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    for (i, got) in result.ranges[PARAM].values.iter().enumerate() {
+        let (lon, lat) = (x[i % x.len()], y[i / x.len()]);
+        let (got, want) = (got.unwrap(), field(lon, lat));
+        assert!(
+            (got - want).abs() < 0.05,
+            "({lon}, {lat}) is {got}, the field {want}"
+        );
+    }
+}
+
 /// An EDR position between the last column and the antimeridian samples
 /// as the map does: interpolated with the first column, not the nearest.
 #[test]

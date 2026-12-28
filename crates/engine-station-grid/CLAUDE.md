@@ -222,8 +222,9 @@ the root `CLAUDE.md` first — Critical Rules 5–7 and 9–10 apply.
 - No `datetime` = the latest analysis time; an instant must be an analysis
   time (404 otherwise); an interval = every analysis time in it.
 - Area: `QueryPolygon::fit_grid` at the analysis resolution (evenly coarser past the 1 M-value budget, #1436),
-  masked; cube: native cells in the bbox ordered west to east from the
-  bbox's west edge (across the seam), or `resolution-x/-y` positions; both
+  masked; cube: native cells in the bbox, a regional grid's in its own
+  order while side by side, else from the bbox's west edge, on past 180°
+  across the seam (`ds_core::geo::ascending_longitudes`, #1679), or `resolution-x/-y` positions; both
   `[t, y, x]` with the `t` axis always present. No `z`.
 
 ## Leave-one-out residuals and Features (#1206)

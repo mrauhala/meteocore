@@ -199,7 +199,9 @@ absent is native; at most 1 000 000). A NetCDF grid is rarely aligned with
 CRS84, so its native cells are those of its area query, at the source's
 mean cell size but never coarsened, and every cell or position is sampled
 bilinearly, as its position query samples a point; its `resolution-z` too
-takes the nearest level. `resolution-z` on a collection without levels is
+takes the nearest level. A cube's `x` runs on past 180 across the
+antimeridian, as an area's does (see
+[Responses and limits](#responses-and-limits)). `resolution-z` on a collection without levels is
 a 400. A `datetime` list joins one cube per instant along `t`. The response
 is capped at 1 million values.
 
@@ -357,6 +359,22 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   chunk is read. On most gridded engines, masking a polygon that is not a
   rectangle is also capped at 20 million cell × vertex tests. Over a cap
   is a 400 that says how to narrow the query.
+- **Grid longitudes.** The `x` axis of every `area`, `radius` and `cube`
+  answer ascends, as CoverageJSON requires of an axis whose reference
+  system orders its values. It starts at the west side of the box asked
+  for. An answer across the antimeridian runs on past 180 and is evenly
+  spaced: `170,10,-170,20` is `172.5, 177.5, 182.5, 187.5` at 5°, and a
+  whole-world box on a GRIB, GeoTIFF or native station-grid cube over
+  160°E to 160°W is `160 … 200`. A value above 180 is that longitude less
+  360. An answer that fits within ±180 is reported there, so
+  `-180,10,-170,20` is negative on a source stored from 0 to 360 too.
+  Requests take longitudes within ±180 only. A box that meets both ends of
+  a grid across the antimeridian but leaves out its middle, such as
+  `-160.2,62,162,64` on 160°E to 160°W: GRIB and a native station-grid cube
+  return the cells at both ends in two runs with a gap, `-160, 160, 161,
+  162` for the cube, which a valid axis allows; GeoTIFF returns the
+  grid's own longitudes with the middle null; the engines that lay a new
+  grid over the box return that box's cells, null off the source.
 - **Area resolution.** An `area` or `radius` answer of QueryData, Zarr,
   ODIM composites, Satellite, NetCDF, station grids and period products is
   a CRS84 grid at

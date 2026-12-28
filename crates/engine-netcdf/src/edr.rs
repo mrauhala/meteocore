@@ -54,6 +54,7 @@ use ds_core::error::DataServerError;
 use ds_core::feature::{
     check_area_budget, parse_area_coords, parse_point_coords, Bbox, MAX_EXACT_AREA_CELLS,
 };
+use ds_core::geo::crs84_lon;
 use ds_core::instances::RunInfo;
 use ds_core::map_engine::OutputCrs;
 use ds_core::model::{
@@ -167,9 +168,10 @@ type Positions = Arc<Vec<Option<(f64, f64)>>>;
 
 /// The fractional source position of WGS84 `(lon, lat)`, projected once,
 /// or `None` off the grid, where every field samples null
-/// ([`SourceGrid::covers`]).
+/// ([`SourceGrid::covers`]). A cell past 180° (#1679) is placed at its
+/// longitude within ±180°, so it reads a position there to the last bit.
 fn on_grid(source: &SourceGrid, lon: f64, lat: f64) -> Option<(f64, f64)> {
-    let position = source.position(lon, lat);
+    let position = source.position(crs84_lon(lon), lat);
     source.covers(position).then_some(position)
 }
 

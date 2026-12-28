@@ -40,6 +40,7 @@ use chrono::{DateTime, Utc};
 use ds_core::cube::{axis_positions, check_cube_budget, nearest_indices, CubeResolution};
 use ds_core::error::DataServerError;
 use ds_core::feature::Bbox;
+use ds_core::geo::ascending_longitudes;
 use ds_core::model::{CoverageResponse, DomainDescription, NdArray, QueryResult, VerticalCoord};
 
 use super::{on_grid, Limits, Positions, Sampling, Window};
@@ -133,16 +134,14 @@ impl NetcdfEngine {
             ));
         }
 
-        // From the west edge eastwards (across the antimeridian when the
-        // bbox crosses it), and from the north edge southwards, as an area's
-        // rows run.
-        let x: Vec<f64> = match resolution.x {
+        // From the west edge eastwards, on past 180° when the bbox crosses
+        // the antimeridian (#1679), and from the north edge southwards, as
+        // an area's rows run.
+        let x = match resolution.x {
             Some(n) => axis_positions(bbox.west, bbox.west + width, n),
             None => centres(bbox.west, width, nx),
-        }
-        .into_iter()
-        .map(|lon| if lon > 180.0 { lon - 360.0 } else { lon })
-        .collect();
+        };
+        let x = ascending_longitudes(x, bbox.west, 0.0);
         let y: Vec<f64> = match resolution.y {
             Some(n) => axis_positions(bbox.north, bbox.south, n),
             None => centres(bbox.north, -height, ny),

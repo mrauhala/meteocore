@@ -210,12 +210,13 @@ fn the_seam_box_reads_both_sides() {
     let DomainDescription::Grid { x, .. } = &result.domain else {
         panic!("expected a grid");
     };
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "ascending");
     let values = &result.ranges["ir_10_5"].values;
     let (mut east, mut west) = (0, 0);
     for (i, value) in values.iter().enumerate() {
         if let Some(v) = value {
             assert!(in_range(*v), "{v}");
-            if x[i % x.len()] > 0.0 {
+            if x[i % x.len()] < 180.0 {
                 east += 1;
             } else {
                 west += 1;
@@ -281,7 +282,7 @@ fn the_seam_area_reads_the_pixels_a_position_reads() {
         if i % 23 != 0 && !warmest {
             continue;
         }
-        let (lon, lat) = (x[i % x.len()], y[i / x.len()]);
+        let (lon, lat) = (ds_core::geo::crs84_lon(x[i % x.len()]), y[i / x.len()]);
         let Some(read) = position(lon, lat) else {
             off_window += 1;
             continue;

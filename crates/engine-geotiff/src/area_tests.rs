@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{Bbox, MAX_AREA_VALUES};
-use ds_core::geo::{Crs, Ellipsoid, GeoTransform};
+use ds_core::geo::{crs84_lon, Crs, Ellipsoid, GeoTransform};
 use ds_core::model::{CoverageResponse, DomainDescription, QueryResult};
 
 use crate::area::{lon_arc, AreaGrid, AreaPlan};
@@ -637,7 +637,7 @@ fn assert_cells_are_where_the_axes_say(fixture: &Fixture, result: &QueryResult, 
         (2 * nx / 3, 3 * ny / 4),
     ];
     for (i, j) in cells {
-        let (lon, lat) = (x[i], y[j]);
+        let (lon, lat) = (crs84_lon(x[i]), y[j]);
         let area = values[j * nx + i];
         let position = fixture.position(lon, lat);
         assert!(position.is_some(), "{what}: ({lon}, {lat}) on the raster");
@@ -956,26 +956,21 @@ fn a_bbox_across_the_antimeridian_answers_one_grid_through_the_seam() {
     let fixture = Fixture::new("seam", tm_at(180.0), [170.0, 10.0, 190.0, 20.0], 10_000.0);
     let result = fixture.area("170,10,-170,20").unwrap();
     let (x, y) = axes(&result);
-    let unwrapped: Vec<f64> = x
-        .iter()
-        .map(|&lon| if lon < 0.0 { lon + 360.0 } else { lon })
-        .collect();
-    let dx = assert_regular(&unwrapped, "x through the seam");
+    // One ascending axis, on past 180° (#1679).
+    let dx = assert_regular(x, "x through the seam");
     assert_regular(y, "y");
     assert!((x[0] - dx / 2.0 - 170.0).abs() < 1e-9, "{}", x[0]);
     assert!(
-        (x[x.len() - 1] + dx / 2.0 + 170.0).abs() < 1e-9,
+        (x[x.len() - 1] + dx / 2.0 - 190.0).abs() < 1e-9,
         "{}",
         x[x.len() - 1]
     );
-    assert!(x.iter().all(|lon| (-180.0..=180.0).contains(lon)));
-    assert!(x.iter().any(|&lon| lon > 175.0) && x.iter().any(|&lon| lon < -175.0));
     assert_cells_are_where_the_axes_say(&fixture, &result, "seam");
     // Either side of the seam.
     let values = values(&result);
-    let east_of = x.iter().position(|&lon| lon < 0.0).unwrap();
+    let east_of = x.iter().position(|&lon| lon > 180.0).unwrap();
     for i in [east_of - 1, east_of] {
-        let (lon, lat) = (x[i], y[y.len() / 2]);
+        let (lon, lat) = (crs84_lon(x[i]), y[y.len() / 2]);
         let area = values[(y.len() / 2) * x.len() + i];
         assert!(
             area == fixture.position(lon, lat) || fixture.pixel_values(lon, lat).len() > 1,
@@ -1151,16 +1146,13 @@ fn two_pieces_join_on_the_envelope_side() {
         let result = seam.area(coords).unwrap();
         let (x, y) = axes(&result);
         // About 21° of 0.09° cells, not the bbox's 350° or more.
-        let unrolled = |lon: f64| if lon < 0.0 { lon + 360.0 } else { lon };
         assert!(x.len() < 300, "{coords}: {} cells wide", x.len());
-        assert!(
-            unrolled(x[0]) >= w && unrolled(x[x.len() - 1]) <= e,
-            "{coords}"
-        );
+        assert_regular(x, coords);
+        assert!(x[0] >= w && x[x.len() - 1] <= e, "{coords}");
         let values = values(&result);
         let half = (x[1] - x[0]) / 2.0;
         for (i, &lon) in x.iter().enumerate() {
-            if unrolled(lon) - half > gap.0 && unrolled(lon) + half < gap.1 {
+            if lon - half > gap.0 && lon + half < gap.1 {
                 assert!(
                     (0..y.len()).all(|j| values[j * x.len() + i].is_none()),
                     "{coords}: cells at {lon} lie in the bbox's gap"
@@ -1213,16 +1205,6 @@ fn geographic_pixel(gt: &GeoTransform, lon: f64, lat: f64) -> Option<f64> {
         .then(|| row * f64::from(gt.width) + col)
 }
 
-/// A longitude east of the antimeridian a turn on: an axis through the
-/// seam unrolled.
-fn unrolled(lon: f64) -> f64 {
-    if lon < 0.0 {
-        lon + 360.0
-    } else {
-        lon
-    }
-}
-
 /// #1442: a global geographic raster, in the CRS84 frame (from 180°W) and
 /// in the 0–360° one, answers the seam bbox 170,10,-170,20 with the columns
 /// either side of the antimeridian whose footprints meet it, 30 of them,
@@ -1249,13 +1231,11 @@ fn a_global_geographic_area_answers_the_seam_bbox_on_both_sides() {
         let result = fixture.area("170,10,-170,20").unwrap();
         let (x, y) = axes(&result);
         assert_eq!(x.len(), 30, "{what}: columns {x:?}");
-        let through: Vec<f64> = x.iter().copied().map(unrolled).collect();
-        let dx = assert_regular(&through, &what);
+        let dx = assert_regular(x, &what);
         assert!((dx - pixel).abs() < 1e-9, "{what}: step {dx}");
-        assert!(x.iter().all(|lon| (-180.0..=180.0).contains(lon)), "{what}");
         // The first and last footprints hold the bbox's edges.
-        assert!((through[0] - 170.0).abs() < pixel / 2.0, "{what}");
-        assert!((through[29] - 190.0).abs() < pixel / 2.0, "{what}");
+        assert!((x[0] - 170.0).abs() < pixel / 2.0, "{what}");
+        assert!((x[29] - 190.0).abs() < pixel / 2.0, "{what}");
         let dy = assert_regular(y, &what);
         assert!(dy < 0.0 && (y[0] - 20.0).abs() < pixel / 2.0, "{what}");
         assert!((y[y.len() - 1] - 10.0).abs() < pixel / 2.0, "{what}");
@@ -1265,7 +1245,7 @@ fn a_global_geographic_area_answers_the_seam_bbox_on_both_sides() {
         for (j, &lat) in y.iter().enumerate() {
             for (i, &lon) in x.iter().enumerate() {
                 let value = values[j * x.len() + i];
-                if seam.contains(lon, lat) {
+                if seam.contains(crs84_lon(lon), lat) {
                     assert_eq!(
                         value,
                         geographic_pixel(&gt, lon, lat),
@@ -1283,10 +1263,10 @@ fn a_global_geographic_area_answers_the_seam_bbox_on_both_sides() {
         assert_eq!(filled, 28 * rows_in, "{what}");
 
         // The position query agrees on either side of the seam.
-        let east_of = x.iter().position(|&lon| lon < 0.0).unwrap();
+        let east_of = x.iter().position(|&lon| lon > 180.0).unwrap();
         let (j, lat) = (y.len() / 2, y[y.len() / 2]);
         for i in [east_of - 1, east_of] {
-            let lon = x[i];
+            let lon = crs84_lon(x[i]);
             assert_eq!(
                 fixture.position(lon, lat),
                 values[j * x.len() + i],
@@ -1311,22 +1291,23 @@ fn a_regional_geographic_area_answers_the_side_of_the_seam_it_holds() {
     for (what, west, columns, cells) in [
         ("170–202°E", 170.0, 128, (170.0, 190.0)),
         ("160–176°E", 160.0, 64, (170.0, 176.0)),
-        ("176–160°W", -176.0, 64, (184.0, 190.0)),
+        // Wholly past the seam: within ±180°.
+        ("176–160°W", -176.0, 64, (-176.0, -170.0)),
+        ("184–200°E", 184.0, 64, (-176.0, -170.0)),
     ] {
         let fixture = raster(what, west, columns);
         let gt = fixture.geo_transform();
         let result = fixture.area("170,10,-170,20").unwrap();
         let (x, y) = axes(&result);
-        let through: Vec<f64> = x.iter().copied().map(unrolled).collect();
-        assert_regular(&through, what);
+        assert_regular(x, what);
         assert_eq!(
             x.len(),
             ((cells.1 - cells.0) / pixel) as usize,
-            "{what}: {through:?}"
+            "{what}: {x:?}"
         );
-        assert!((through[0] - pixel / 2.0 - cells.0).abs() < 1e-9, "{what}");
+        assert!((x[0] - pixel / 2.0 - cells.0).abs() < 1e-9, "{what}");
         assert!(
-            (through[x.len() - 1] + pixel / 2.0 - cells.1).abs() < 1e-9,
+            (x[x.len() - 1] + pixel / 2.0 - cells.1).abs() < 1e-9,
             "{what}"
         );
         assert_eq!(y.len(), 40, "{what}: 10–20°N");
@@ -1419,14 +1400,10 @@ fn the_seam_bbox_of_a_global_geographic_raster_counts_its_own_columns() {
             .collect();
         assert_eq!(planned.windows(), &expected[..], "{what}");
         assert_eq!(planned.window_dims(), (1280, 640), "{what}");
-        let through: Vec<f64> = planned
-            .x
-            .iter()
-            .map(|&lon| if lon < coords.west { lon + 360.0 } else { lon })
-            .collect();
-        assert_regular(&through, &what);
+        assert_regular(&planned.x, &what);
         assert_eq!(planned.x[0], coords.west + pixel / 2.0, "{what}");
-        assert_eq!(planned.x[1279], coords.east - pixel / 2.0, "{what}");
+        let east = coords.west + 20.0;
+        assert_eq!(planned.x[1279], east - pixel / 2.0, "{what}");
 
         // Two timesteps of it are past the budget, counted on those cells.
         match AreaGrid::new(&gt, &coords).unwrap().plan(None, 2, "test") {
@@ -1494,8 +1471,70 @@ fn a_position_near_the_antimeridian_on_a_lambert_cone_reads_its_own_pixel() {
     // query agreeing at its corners and inside, east of 180° too.
     let result = fixture.area("178,42,-178,48").unwrap();
     let (x, _) = axes(&result);
-    assert!(x.iter().any(|&lon| lon > 179.0) && x.iter().any(|&lon| lon < -179.0));
+    assert!(x.iter().any(|&lon| lon < 180.0) && x.iter().any(|&lon| lon > 180.0));
     assert_cells_are_where_the_axes_say(&fixture, &result, "LCC seam");
+}
+
+/// #1679: a box round the world on a regional raster across the
+/// antimeridian answers the raster whole, one evenly spaced axis on past
+/// 180°. A box meeting both its ends but not its middle answers the same
+/// axis, the columns it leaves out null. On a raster from 0° to 360° a box
+/// round the world has an axis within ±180°.
+#[test]
+fn a_box_round_the_world_answers_one_ascending_axis() {
+    let fixture = Fixture::at("round", geographic(), (164.0, 24.0), 0.25, (128, 64));
+    for (coords, gap) in [
+        ("-180,10,180,20", None),
+        ("-171,10,171,20", Some((171.0, 189.0))),
+    ] {
+        let result = fixture.area(coords).unwrap();
+        let (x, y) = axes(&result);
+        assert_regular(x, coords);
+        assert_eq!((x[0], x[127]), (164.125, 195.875), "{coords}");
+        assert_eq!((x.len(), y.len()), (128, 40), "{coords}");
+        let gt = fixture.geo_transform();
+        for (i, &value) in values(&result).iter().enumerate() {
+            let (lon, lat) = (x[i % 128], y[i / 128]);
+            let left_out = gap.is_some_and(|(from, to)| from < lon && lon < to);
+            let expected = geographic_pixel(&gt, lon, lat).filter(|_| !left_out);
+            assert_eq!(value, expected, "{coords}: ({lon}, {lat})");
+        }
+    }
+
+    let global = Fixture::at("round-0", geographic(), (0.0, 90.0), 0.703125, (512, 256));
+    let result = global.area("-180,10,180,20").unwrap();
+    let (x, _) = axes(&result);
+    assert_eq!(x.len(), 512);
+    assert_regular(x, "from 0°");
+    assert!(x[0] > -180.0 && x[511] < 180.0, "{}..{}", x[0], x[511]);
+
+    // Its seam half a pixel off ±180°, asked for from just east of -180°
+    // (#1542): the pixel on ±180° starts the axis as -180, and keeps its
+    // value, since the box ends on that meridian.
+    let pixel = 360.0 / 512.0;
+    let origin = (-180.0 - pixel / 2.0, 90.0);
+    let half = Fixture::at("round-half", geographic(), origin, pixel, (512, 256));
+    let result = half.area("-179.9,-10,180,10").unwrap();
+    let (x, _) = axes(&result);
+    assert_eq!((x.len(), x[0]), (512, -180.0));
+    assert_regular(x, "from -179.9°");
+    let middle = 512 * (values(&result).len() / 1024);
+    assert!(values(&result)[middle].is_some(), "the pixel on ±180°");
+
+    // A quarter degree short of the whole turn, from 0° (#1542): the
+    // raster's own columns, which reach round past 180°.
+    let near = GeoTransform {
+        origin_x: 0.0,
+        origin_y: 90.0,
+        pixel_width: 0.25,
+        pixel_height: 0.25,
+        width: 1439,
+        height: 720,
+        crs: Crs::Wgs84,
+    };
+    let x = plan(&near, [-180.0, -10.0, 180.0, 10.0]).x;
+    assert_regular(&x, "near-global from 0°");
+    assert_eq!((x[0], x[x.len() - 1]), (0.125, 359.625));
 }
 
 /// The windows, axis and cell count of an area over `bbox` on geographic
@@ -1522,19 +1561,8 @@ fn checked_geographic_plan(gt: &GeoTransform, bbox: [f64; 4], what: &str) -> Are
     );
     assert_eq!(planned.x.len(), columns.len(), "{what}");
     let [west, south, east, north] = bbox;
-    let through: Vec<f64> = planned
-        .x
-        .iter()
-        .map(|&lon| {
-            if lon < west - gt.pixel_width {
-                lon + 360.0
-            } else {
-                lon
-            }
-        })
-        .collect();
-    if through.len() > 2 {
-        let step = assert_regular(&through, what);
+    if planned.x.len() > 2 {
+        let step = assert_regular(&planned.x, what);
         assert!((step - gt.pixel_width).abs() < 1e-9, "{what}: step {step}");
     }
     let area = Bbox {
@@ -1544,10 +1572,8 @@ fn checked_geographic_plan(gt: &GeoTransform, bbox: [f64; 4], what: &str) -> Are
         north,
     };
     let lat = planned.y[planned.y.len() / 2];
-    for &lon in [planned.x[0], planned.x[planned.x.len() - 1]].iter() {
-        let on_edge = [west, east].iter().any(|&edge| {
-            (unrolled(lon) - unrolled(edge)).abs() < 1e-9 || (lon - edge).abs() < 1e-9
-        });
+    for lon in [planned.x[0], planned.x[planned.x.len() - 1]].map(crs84_lon) {
+        let on_edge = [west, east].iter().any(|&edge| (lon - edge).abs() < 1e-9);
         if on_edge {
             assert!(
                 area.contains(lon, lat),
@@ -1563,7 +1589,7 @@ fn checked_geographic_plan(gt: &GeoTransform, bbox: [f64; 4], what: &str) -> Are
 /// mirror (-179.5..180.5). The pixel centred on ±180° meets both ends of a
 /// whole-world arc: it is read once, and no answer has more columns than
 /// the raster. A bbox with an edge on ±180° takes that pixel as the bbox
-/// names it, 180° from the west, -180° from the east, so the axis steps on
+/// reaches it, 180° from the west, -180° from the east, so the axis steps on
 /// and the mask keeps it, never a column of nulls after 179°.
 #[test]
 fn a_global_raster_half_a_pixel_off_the_antimeridian_reads_each_column_once() {
@@ -1582,11 +1608,11 @@ fn a_global_raster_half_a_pixel_off_the_antimeridian_reads_each_column_once() {
         (-180.5, [0.0, -10.0, 180.0, 10.0], 181, 0.0, 180.0),
         (-180.5, [-180.0, -10.0, 0.0, 10.0], 181, -180.0, 0.0),
         (-180.5, [170.0, 10.0, 180.0, 20.0], 11, 170.0, 180.0),
-        (-180.5, [170.0, 10.0, -170.0, 20.0], 21, 170.0, -170.0),
+        (-180.5, [170.0, 10.0, -170.0, 20.0], 21, 170.0, 190.0),
         (-179.5, [-180.0, -90.0, 180.0, 90.0], 360, -180.0, 179.0),
         (-179.5, [0.0, -10.0, 180.0, 10.0], 181, 0.0, 180.0),
         (-179.5, [-180.0, -10.0, 0.0, 10.0], 181, -180.0, 0.0),
-        (-179.5, [170.0, 10.0, -170.0, 20.0], 21, 170.0, -170.0),
+        (-179.5, [170.0, 10.0, -170.0, 20.0], 21, 170.0, 190.0),
     ] {
         let what = format!("{bbox:?} on a 1° raster from {origin}°");
         let planned = checked_geographic_plan(&raster(origin), bbox, &what);
@@ -1701,8 +1727,8 @@ fn a_near_global_raster_answers_both_sides_of_the_seam_bbox() {
     assert_eq!(planned.x.len(), 79);
     assert_eq!(planned.x[0], 170.125);
     assert_eq!(planned.x[38], 179.625);
-    assert_eq!(planned.x[39], -179.875);
-    assert_eq!(planned.x[78], -170.125);
+    assert_eq!(planned.x[39], 180.125);
+    assert_eq!(planned.x[78], 189.875);
     // Every longitude: the raster once, as it is.
     let whole = plan(&gt, [-180.0, -10.0, 180.0, 10.0]);
     assert_eq!(whole.windows(), &[(0, 320, 1439, 400)][..]);
