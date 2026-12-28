@@ -1094,11 +1094,15 @@ impl GeoTiffEngine {
                 let directory = PathBuf::from(data_path);
                 if !directory.is_dir() {
                     return Err(DataServerError::Engine(format!(
-                        "{data_path} is not a directory"
+                        "{} is not a directory",
+                        ds_core::redact::url(data_path)
                     )));
                 }
                 let directory = directory.canonicalize().map_err(|e| {
-                    DataServerError::Engine(format!("Cannot resolve directory {data_path}: {e}"))
+                    DataServerError::Engine(format!(
+                        "Cannot resolve directory {}: {e}",
+                        ds_core::redact::url(data_path)
+                    ))
                 })?;
                 // Local files are read by position through a handle the
                 // scan opens once (#204), never memory-mapped

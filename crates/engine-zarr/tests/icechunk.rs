@@ -348,7 +348,7 @@ async fn reads_local_icechunk_repo() {
     // and bridges to async via block_in_place — valid here on the multi-thread
     // test runtime.
     let config = ZarrConfig {
-        data_path: Some(dir.path().to_string_lossy().into_owned()),
+        data_path: Some(dir.path().to_string_lossy().into_owned().into()),
         endpoint: None,
         bucket: None,
         path: None,
