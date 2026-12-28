@@ -1,0 +1,78 @@
+# Render benchmarks on x86-64, the architecture production runs on: a change
+# measured only on an arm64 laptop can be slower there. A PNG8 encoder change
+# (#1645) was faster on one and made the WMS encode phase slower in production.
+#
+# Hosted runners differ and are noisy, so no absolute time means anything
+# here. scripts/compare_benches.py builds the pull request and its base, runs
+# both in turn on this one runner, writes the table to the job summary and
+# fails on a clear slowdown (its MAX_SLOWDOWN).
+#
+# Not a required check: a path-filtered workflow that does not run would
+# leave its required check pending forever.
+
+name: render benchmarks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/render-bench.yml
+      - scripts/compare_benches.py
+      - crates/render/**
+      - crates/api-wms/**
+      # Projection, resampling and the raster types.
+      - crates/core/benches/**
+      - crates/core/src/geo.rs
+      - crates/core/src/geo/**
+      - crates/core/src/map_engine.rs
+      - crates/core/src/raster_paint.rs
+      - crates/core/src/resample.rs
+      - crates/core/src/resample/**
+      - crates/core/src/web_mercator.rs
+      # The PNG, deflate and WebP crates, and the release profile.
+      - Cargo.lock
+      - Cargo.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: Base against head (x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+    # The merge of the pull request into main. Its first parent is the main
+    # it was merged with, so the two differ by the pull request alone.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+
+    # Outside the head's checkout, whose .cargo/config.toml cargo would
+    # otherwise apply to the base too.
+    - name: Check out the base
+      run: git worktree add --detach ../bench-base HEAD^1
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: |
+          .
+          ../bench-base
+
+    # `cargo bench` builds with the release profile and no target-cpu, as the
+    # Dockerfile's `cargo build --release` does.
+    - name: Compare the benchmarks
+      run: python3 scripts/compare_benches.py --base ../bench-base --head .
