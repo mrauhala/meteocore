@@ -307,11 +307,12 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
     };
     for sources in handlers::tile_collections(state) {
         let id = &sources.config.id;
+        let collection = api_common::collection_url(m, id);
         if sources.raster_info.is_some() {
             tileset_paths(
                 &mut paths,
                 id,
-                format!("{m}/collections/{id}/map/tiles"),
+                format!("{collection}/map/tiles"),
                 &format!("Map_{id}_"),
                 &format!("{} map", sources.config.title),
                 &[],
@@ -321,7 +322,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
             tileset_paths(
                 &mut paths,
                 id,
-                format!("{m}/collections/{id}/styles/{{styleId}}/map/tiles"),
+                format!("{collection}/styles/{{styleId}}/map/tiles"),
                 &format!("StyledMap_{id}_"),
                 &format!("{} styled map", sources.config.title),
                 &[style_parameter()],
@@ -330,7 +331,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
             );
             // The styled list and tileset take the `parameter-name` whose
             // layer offers a style the collection's own layer has not.
-            let styled = format!("{m}/collections/{id}/styles/{{styleId}}/map/tiles");
+            let styled = format!("{collection}/styles/{{styleId}}/map/tiles");
             for path in [styled.clone(), format!("{styled}/{{tileMatrixSetId}}")] {
                 if let Some(parameters) = paths[&path]["get"]["parameters"].as_array_mut() {
                     parameters.push(json!({"$ref": "#/components/parameters/parameter-name"}));
@@ -341,13 +342,13 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
             // does not serve it. Where Maps does, the composer keeps the
             // Maps block's path item, the first for a path.
             paths.insert(
-                format!("{m}/collections/{id}/styles/{{styleId}}/legend"),
+                format!("{collection}/styles/{{styleId}}/legend"),
                 handlers::legend_openapi_path(sources.config),
             );
             // A time selection with no time step is an empty map tile.
             for list in [
-                format!("{m}/collections/{id}/map/tiles"),
-                format!("{m}/collections/{id}/styles/{{styleId}}/map/tiles"),
+                format!("{collection}/map/tiles"),
+                format!("{collection}/styles/{{styleId}}/map/tiles"),
             ] {
                 let tile =
                     format!("{list}/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}");
@@ -358,7 +359,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
             tileset_paths(
                 &mut paths,
                 id,
-                format!("{m}/collections/{id}/tiles"),
+                format!("{collection}/tiles"),
                 &format!("Vector_{id}_"),
                 &format!("{} vector", sources.config.title),
                 &[],
@@ -372,7 +373,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
                 binary(&[MVT_CONTENT_TYPE]),
             );
             let tile = format!(
-                "{m}/collections/{id}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+                "{collection}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
             );
             paths[&tile]["get"]["responses"]["204"] = json!({"description":
                 "Empty tile: a time subset lies outside the collection's temporal extent"});
