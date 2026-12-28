@@ -164,6 +164,54 @@ impl DapFile {
         Ok(file)
     }
 
+    /// The file as the state snapshot holds it ([`crate::catalog_state`]):
+    /// opened without a request, with `metadata` of its served variables
+    /// alone, in dataset order, and no coordinates, which only ingest
+    /// reads. `served` is the `.dds` reply's `Last-Modified`.
+    #[allow(clippy::too_many_arguments)] // what `open` takes and what it reads
+    pub(crate) fn restored(
+        host: Arc<Host>,
+        origin: &str,
+        key: &str,
+        version: ObjectVersion,
+        ingest: u64,
+        changes: Arc<Changes>,
+        budget: Arc<Budget>,
+        metadata: Metadata,
+        served: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            host,
+            key: key.to_string(),
+            id: Arc::new(FileId {
+                url: format!("{origin}/{key}"),
+                version,
+            }),
+            ingest,
+            changes,
+            metadata,
+            coordinates: HashMap::new(),
+            budget,
+            served,
+            replaced: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Every variable's projection, by its name, in dataset order.
+    pub(crate) fn projections(&self) -> impl Iterator<Item = (&str, &dap::Projection)> {
+        self.metadata
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .zip(&self.metadata.projections)
+    }
+
+    /// The `.dds` reply's `Last-Modified`, where the server sent one.
+    pub(crate) fn served(&self) -> Option<DateTime<Utc>> {
+        self.served
+    }
+
     /// Every numeric scalar and 1-D coordinate variable, in one `.dods`:
     /// at most [`MAX_COORDINATE_BYTES`] together, checked before the
     /// request, its transient peak reserved from the budget.

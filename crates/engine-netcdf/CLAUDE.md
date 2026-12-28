@@ -292,6 +292,57 @@ Every catalog is built by a scan and swapped through `ArcSwap`.
   (`FirstTick::Immediate`), and `netcdf_registration_changed` registers the
   layers if `new()` found none.
 
+## Across a restart (`catalog_state.rs`)
+
+With `[server] state_dir` a remote collection keeps what serving its
+catalogued files needs in the state store, key `<collection id>.netcdf`
+(`ds_core::state`: store, write policy; `VERSION` in the module). Without
+it a source answering 429 at boot left the collection empty.
+
+- **Kept:** the layout (variables, regular grid), and per open file its key,
+  `ObjectVersion`, the THREDDS catalog's version where that is another
+  (range access), run, valid times, `FieldRead`s (each distinct list once)
+  and through OPeNDAP each served variable's `Projection`, dataset order and
+  the `.dds`'s `Last-Modified`. 67 leads of eight variables: about 2 KB
+  gzipped, four runs 7 KB (`a_meps_run_is_a_few_kilobytes`). The grid
+  round-trips to the bit (`float_roundtrip`): `FileGrid::same` compares
+  the CRS with `==`. `GeoTransform`, `Crs` and `ObjectVersion` are written
+  in their serde form: changing one bumps `VERSION`, as does ingest reading
+  an unchanged file another way.
+- **Not kept:** local directories, `Skipped` and `Closed` files, field
+  values, HDF5 metadata, and curvilinear grids (12 B a node): such a
+  collection writes no snapshot.
+- **Restore** (`NetcdfEngine::new_with_state`): the prober starts from the
+  files (`TemplateProber::restore`, `CatalogProber::restore`; those outside
+  the window or of other leads are dropped), the engine publishes them as
+  its catalog and makes **no first scan**, so building it sends no request.
+  Refused whole, for a cold start, under other source settings
+  (`SourceRepr`), another version, or when it contradicts itself. Titles,
+  `max_runs` and `derive_per_step` are the current config's.
+- **What a restart still reads:** OPeNDAP: only fields; a restored `DapFile`
+  is never opened again. By range the reader needs the file's metadata, so a
+  restored file is `Reader::Restored`: opened by its first field read
+  (about 4 GETs, 1.24 MB for a MEPS file) or by the first poll that finds it
+  listed at the same version, which puts an `Nc` reader in its place **under
+  the same ingest id** (`Listed::ingest`), so cached fields and
+  `content_version` stay.
+- **Change detection is the poll's:** the first poll checks each restored
+  slot (template: sentinel and missing leads, asked again next poll until
+  answered; catalog: every file, no request each), and runs up to
+  `RESTORED_PROBE_ROUNDS` so a run published meanwhile opens at once. Before
+  it, a range read is conditional on the restored version (replaced: 503,
+  never old metadata over new bytes); an OPeNDAP reply without
+  `Last-Modified` cannot tell, as between any two polls.
+- **Health:** a restore counts as a poll, so the collection is `ready` with
+  its usual data age; polls that keep failing degrade it after
+  max(5 polls, 10 min), as ever. Its log line says it was restored.
+- **Writes:** `write_state(false)` after each poll, forced by `shutdown()`
+  (the server's `flush_state!`), from the published catalog, never waiting
+  for a scan. An empty catalog writes nothing and leaves the last snapshot.
+- Tests: `catalog_state/tests.rs`, `opendap/tests/restart.rs`,
+  `remote/tests/restart.rs`, the server's
+  `state_dir_reaches_the_engines_that_snapshot`.
+
 ## Open files and metadata — measured
 
 Each catalogued file keeps its reader (`catalog::OpenFile::reader`, a

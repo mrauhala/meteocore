@@ -4,7 +4,7 @@
 //! [`Reader`] alone, so both sources build the same `Variable`, `Layout`
 //! and decoded fields.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ds_core::error::DataServerError;
 use netcdf_reader::{DynStorage, NcFile, NcFormat, NcSliceInfo, NcSliceInfoElem, NcVariable};
@@ -79,8 +79,47 @@ pub(crate) enum Reader {
         storage: DynStorage,
         remote: Option<Arc<RemoteFile>>,
     },
+    /// A remote file read by HTTP range, restored from the state snapshot
+    /// ([`crate::catalog_state`]): opened by the first read of a field, or
+    /// replaced by an `Nc` once a poll has opened the file whole.
+    Restored(RestoredNc),
     /// A remote file read through OPeNDAP (DAP2).
     Dap(DapFile),
+}
+
+/// [`Reader::Restored`]: what reading a field needs beyond the file's
+/// metadata the snapshot holds, fetched only when a field is read.
+pub(crate) struct RestoredNc {
+    remote: Arc<RemoteFile>,
+    nc: OnceLock<NcFile>,
+}
+
+impl RestoredNc {
+    pub(crate) fn new(remote: Arc<RemoteFile>) -> Self {
+        Self {
+            remote,
+            nc: OnceLock::new(),
+        }
+    }
+
+    /// The file, opened if it is not: its first read, then what blocks the
+    /// open needs beyond it, conditional on the version the snapshot holds
+    /// as every read is. Readers that arrive together each parse it and
+    /// share the block cache's GETs; none waits on a lock.
+    fn open(&self) -> Result<&NcFile, DataServerError> {
+        if let Some(nc) = self.nc.get() {
+            return Ok(nc);
+        }
+        self.remote.prefetch().map_err(|e| e.to_error())?;
+        let nc =
+            crate::ingest::open_nc(self.remote.clone()).map_err(|e| {
+                match ReadFailure::find(&e) {
+                    Some(failure) => failure.to_error(),
+                    None => DataServerError::Storage(format!("{}: {e}", self.remote.url())),
+                }
+            })?;
+        Ok(self.nc.get_or_init(|| nc))
+    }
 }
 
 impl Reader {
@@ -89,6 +128,7 @@ impl Reader {
     pub(crate) fn url(&self) -> Option<&str> {
         match self {
             Reader::Nc { remote, .. } => remote.as_deref().map(RemoteFile::url),
+            Reader::Restored(file) => Some(file.remote.url()),
             Reader::Dap(dap) => Some(dap.url()),
         }
     }
@@ -97,6 +137,10 @@ impl Reader {
     pub(crate) fn variables(&self) -> Result<&[NcVariable], String> {
         match self {
             Reader::Nc { nc, .. } => nc.variables().map_err(|e| format!("metadata: {e}")),
+            Reader::Restored(file) => {
+                let nc = file.open().map_err(|e| e.to_string())?;
+                nc.variables().map_err(|e| format!("metadata: {e}"))
+            }
             Reader::Dap(dap) => Ok(dap.variables()),
         }
     }
@@ -111,7 +155,8 @@ impl Reader {
                     .then(|| hdf5_reader::Hdf5File::from_storage(storage.clone()).ok())
                     .flatten()
             }
-            Reader::Dap(_) => None,
+            // Its chunk shapes were read by the ingest the snapshot holds.
+            Reader::Restored(_) | Reader::Dap(_) => None,
         }
     }
 
@@ -121,25 +166,26 @@ impl Reader {
     /// `read_variable_as_f64` (a few bytes).
     pub(crate) fn read_all(&self, var: &NcVariable) -> Result<Vec<f64>, String> {
         let read = |e: &dyn std::fmt::Display| format!("coordinate '{}': {e}", var.name);
+        let whole = |nc: &NcFile| {
+            let array = if var.dimensions.is_empty() {
+                nc.read_variable_as_f64(&var.name)
+            } else {
+                let selections = var
+                    .dimensions
+                    .iter()
+                    .map(|d| NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: d.size,
+                        step: 1,
+                    })
+                    .collect();
+                nc.read_variable_slice_as_f64(&var.name, &NcSliceInfo { selections })
+            };
+            array.map(into_vec).map_err(|e| read(&e))
+        };
         let mut values = match self {
-            Reader::Nc { nc, .. } => {
-                let array = if var.dimensions.is_empty() {
-                    nc.read_variable_as_f64(&var.name)
-                } else {
-                    let selections = var
-                        .dimensions
-                        .iter()
-                        .map(|d| NcSliceInfoElem::Slice {
-                            start: 0,
-                            end: d.size,
-                            step: 1,
-                        })
-                        .collect();
-                    nc.read_variable_slice_as_f64(&var.name, &NcSliceInfo { selections })
-                }
-                .map_err(|e| read(&e))?;
-                into_vec(array)
-            }
+            Reader::Nc { nc, .. } => whole(nc)?,
+            Reader::Restored(file) => whole(file.open().map_err(|e| read(&e))?)?,
             Reader::Dap(dap) => dap.read_all(var).map_err(|e| read(&e))?,
         };
         if let Some(stored) = Stored::of(var.dtype()).filter(|_| reads_unsigned(var)) {
@@ -184,6 +230,13 @@ impl Reader {
                 .iter()
                 .map(|&(read, span, selection)| read_slice(nc, read, time, span, selection))
                 .collect::<Result<_, _>>()?,
+            Reader::Restored(file) => {
+                let nc = file.open()?;
+                reads
+                    .iter()
+                    .map(|&(read, span, selection)| read_slice(nc, read, time, span, selection))
+                    .collect::<Result<_, _>>()?
+            }
             Reader::Dap(dap) => {
                 let slabs: Vec<(&FieldRead, &NcSliceInfo)> = reads
                     .iter()
@@ -216,7 +269,7 @@ impl Reader {
     /// which reads no windows.
     pub(crate) fn holds_field(&self, read: &FieldRead, time: u32, level: usize) -> bool {
         match self {
-            Reader::Nc { .. } => false,
+            Reader::Nc { .. } | Reader::Restored(_) => false,
             Reader::Dap(dap) => dap.holds(read, &read.selection(time, level)),
         }
     }
@@ -230,8 +283,14 @@ impl Reader {
                 .iter_variable_chunks(name)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            Reader::Dap(_) => Ok(()),
+            Reader::Restored(_) | Reader::Dap(_) => Ok(()),
         }
+    }
+
+    /// Whether the file was restored from the state snapshot and still
+    /// waits for a poll to open it whole.
+    pub(crate) fn awaits_open(&self) -> bool {
+        matches!(self, Reader::Restored(_))
     }
 
     /// Whether the file is remote: its cold fields are filled detached
@@ -242,7 +301,8 @@ impl Reader {
             Reader::Nc {
                 remote: Some(_),
                 ..
-            } | Reader::Dap(_)
+            } | Reader::Restored(_)
+                | Reader::Dap(_)
         )
     }
 
@@ -273,6 +333,8 @@ impl Reader {
                     + CHUNK_ENTRY_BYTES * chunk_entries
                     + COORDINATE_BYTES * coordinates as u64
             }
+            // Nothing parsed until it is opened, by a poll soon after.
+            Reader::Restored(_) => 0,
             Reader::Dap(dap) => dap.heap_bytes() as u64,
         }
     }
@@ -282,6 +344,7 @@ impl Reader {
     pub(crate) fn read_failed(&self) -> bool {
         match self {
             Reader::Nc { remote, .. } => remote.as_ref().is_some_and(|r| r.read_failed()),
+            Reader::Restored(file) => file.remote.read_failed(),
             Reader::Dap(dap) => dap.read_failed(),
         }
     }

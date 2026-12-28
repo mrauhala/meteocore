@@ -1383,7 +1383,10 @@ port = 8000
                                  # (gzip JSON, ~8 MB global), across restarts; a GRIB collection
                                  # its catalog in <id>.grib.state (gzip JSON, ~1.2 MB for three
                                  # IFS runs, flushed at shutdown too), so a restart fetches no
-                                 # index file it lists unchanged.
+                                 # index file it lists unchanged; a remote NetCDF
+                                 # collection its open files in <id>.netcdf.state
+                                 # (gzip JSON, a few KB per MEPS run), so a restart
+                                 # serves them before the source answers a request.
                                  # Other file-fed sources re-read their files instead. Relative =
                                  # to the config file's dir;
                                  # created at boot; needs a WRITABLE mount (a failed write is
