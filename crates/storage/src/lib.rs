@@ -4,6 +4,7 @@
 //! supporting local filesystem, S3, Azure Blob, and HTTP backends.
 
 mod admitted;
+pub use admitted::Capped;
 mod azure;
 mod bucket;
 pub mod discovery;
@@ -501,12 +502,22 @@ impl DataStore {
         path: &ObjectPath,
         max_bytes: Option<u64>,
     ) -> Result<Bytes, DataServerError> {
+        self.whole_capped(path, max_bytes).await?.into_bytes(path)
+    }
+
+    /// [`Self::whole`], an object over `max_bytes` told apart from a failed
+    /// read.
+    async fn whole_capped(
+        &self,
+        path: &ObjectPath,
+        max_bytes: Option<u64>,
+    ) -> Result<Capped, DataServerError> {
         let result = self
             .inner
             .get(path)
             .await
             .map_err(|e| DataServerError::from(StorageError::from(e)))?;
-        admitted::collect_whole(path, result, max_bytes).await
+        admitted::collect_capped(path, result, max_bytes).await
     }
 
     /// Get a byte range from an object, under [`FetchBudget::Request`].
@@ -1074,6 +1085,26 @@ impl DataStore {
         max_bytes: Option<u64>,
         budget: FetchBudget,
     ) -> Result<Vec<Result<Bytes, DataServerError>>, DataServerError> {
+        let results = self.get_many_capped(paths, concurrency, max_bytes, budget)?;
+        Ok(paths
+            .iter()
+            .zip(results)
+            .map(|(path, result)| result?.into_bytes(path))
+            .collect())
+    }
+
+    /// [`Self::get_many_with_budget`], with an object over `max_bytes`
+    /// answered as [`Capped::Over`] instead of an `Err`: a caller that
+    /// remembers such a file tells it from a read worth another try without
+    /// matching error strings.
+    #[allow(clippy::type_complexity)]
+    pub fn get_many_capped(
+        &self,
+        paths: &[ObjectPath],
+        concurrency: usize,
+        max_bytes: Option<u64>,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<Capped, DataServerError>>, DataServerError> {
         // Drive the batch with NO overall timeout — the budget applies PER
         // object. A whole-batch cap would fail the entire chunk once the
         // combined transfer exceeds it (e.g. a dozen multi-MB volumes on a
@@ -1083,14 +1114,16 @@ impl DataStore {
             self.block_on_untimed(self.fetch_many(paths, concurrency, max_bytes, budget))?;
         let total: u64 = results
             .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .map(|b| b.len() as u64)
+            .map(|r| match r {
+                Ok(Capped::Read(bytes)) => bytes.len() as u64,
+                _ => 0,
+            })
             .sum();
         self.bytes_read.fetch_add(total, Ordering::Relaxed);
         Ok(results)
     }
 
-    /// The batch [`Self::get_many_with_budget`] drives: one result per
+    /// The batch [`Self::get_many_capped`] drives: one result per
     /// path, in input order, each object limited to `budget`.
     async fn fetch_many(
         &self,
@@ -1098,14 +1131,14 @@ impl DataStore {
         concurrency: usize,
         max_bytes: Option<u64>,
         budget: FetchBudget,
-    ) -> Vec<Result<Bytes, DataServerError>> {
+    ) -> Vec<Result<Capped, DataServerError>> {
         use futures::StreamExt;
 
         let conc = concurrency.max(1);
         let apart = self.queues_apart(ds_core::deadline::current());
-        let mut results: Vec<(usize, Result<Bytes, DataServerError>)> =
+        let mut results: Vec<(usize, Result<Capped, DataServerError>)> =
             futures::stream::iter(paths.iter().enumerate().map(|(i, p)| async move {
-                let fetch = self.whole(p, max_bytes);
+                let fetch = self.whole_capped(p, max_bytes);
                 let r = match timed(budget.timeout(), apart, fetch).await {
                     Ok(r) => r,
                     Err(Expired::Unsent) => Err(unsent(Some(p))),

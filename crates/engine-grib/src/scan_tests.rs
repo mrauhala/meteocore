@@ -53,7 +53,7 @@ async fn engine_with_indexes(
 
 fn origins(engine: &GribEngine) -> Vec<(String, u64)> {
     let catalog = engine.catalog();
-    catalog.latest_run().unwrap().steps[&0]
+    catalog.latest_run().unwrap().steps[&Step::ZERO]
         .messages
         .iter()
         .map(|entry| (entry.source_url.as_ref().unwrap().to_string(), entry.offset))
@@ -527,7 +527,7 @@ async fn a_scans_index_reads_are_background_work() {
 }
 
 /// The newest run's steps with their parameters.
-fn catalogued(engine: &GribEngine) -> Vec<(u32, Vec<String>)> {
+fn catalogued(engine: &GribEngine) -> Vec<(Step, Vec<String>)> {
     let catalog = engine.catalog();
     let run = catalog.latest_run().unwrap();
     run.steps
@@ -559,7 +559,10 @@ fn an_implausible_step_is_skipped_and_the_scan_goes_on() {
         let mut config = source.config();
         config.time_window = time_window.map(str::to_owned);
         let engine = GribEngine::new("steps", &config).unwrap();
-        assert_eq!(catalogued(&engine), [(24, vec!["TMP".into(), "RH".into()])]);
+        assert_eq!(
+            catalogued(&engine),
+            [(Step::hours(24), vec!["TMP".into(), "RH".into()])]
+        );
 
         let source = test_support::TestSource::new();
         for (name, step) in [("a", "4000000000"), ("b", "0-4000000000"), ("c", "24")] {
@@ -571,14 +574,14 @@ fn an_implausible_step_is_skipped_and_the_scan_goes_on() {
         config.index_format = Some("ecmwf-json".into());
         config.time_window = time_window.map(str::to_owned);
         let engine = GribEngine::new("steps", &config).unwrap();
-        assert_eq!(catalogued(&engine), [(24, vec!["TMP".into()])]);
+        assert_eq!(catalogued(&engine), [(Step::hours(24), vec!["TMP".into()])]);
     }
 }
 
 /// An index file as large as the limit is read; one a byte larger is never
 /// asked for, and logged once however often it is listed, until it is listed
 /// with another size; one the listing understates is cut off by its GET's
-/// own size, and is no index of the catalog.
+/// own size, warned of once and left alone, and is no index of the catalog.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_file_over_the_size_limit_is_skipped_with_one_warning() {
     let limit = usize::try_from(MAX_INDEX_BYTES).unwrap();
@@ -633,15 +636,17 @@ async fn an_index_file_over_the_size_limit_is_skipped_with_one_warning() {
     let read: Vec<_> = origins(&engine).into_iter().map(|(path, _)| path).collect();
     assert_eq!(read, ["f000.grib2", "f001.grib2"]);
 
-    // A quiet poll asks only for the one whose read failed: the oversized
-    // file is not among those read and passed over, and is not asked for.
+    // A quiet poll asks for none: neither oversized file, nor the one
+    // whose listing understates it, which is not among those read either.
     test_support::store::poll_reads(&store);
     let again = scan();
     let (_, gets) = test_support::store::poll_reads(&store);
-    assert_eq!(gets, ["f003.idx"]);
+    assert_eq!(gets, [""; 0]);
+    assert_eq!(naming(&again, "f003.idx"), 0, "{again:?}");
     {
         let passed_over = engine.source.passed_over.lock().unwrap();
         assert!(passed_over.contains("f004.idx") && !passed_over.contains("f002.idx"));
+        assert!(!passed_over.contains("f003.idx"));
     }
     assert_eq!(naming(&again, "f002.idx"), 0, "{again:?}");
     let attempts = store.reads.lock().unwrap().attempts.clone();

@@ -112,6 +112,9 @@ A caller passes the limit its listings already apply: the ODIM engines
 64 MiB, GeoTIFF's whole downloads 50 MiB, CAP documents 8 MiB, BUFR files
 16 MiB, GRIB index files 16 MiB. `get_opt_admitted` collects the same way, after its caller admits
 the advertised size.
+`get_many_capped` is `get_many_with_budget` answering an object over the cap
+as `Capped::Over` instead of an `Err`, for a caller that must tell it from a
+read worth another try, such as the GRIB index scan.
 
 # Catalog discovery
 

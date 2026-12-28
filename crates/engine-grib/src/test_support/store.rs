@@ -17,6 +17,9 @@ pub struct Reads {
     /// Paths whose every GET fails as a bucket that kept answering
     /// `503 SlowDown` through object_store's retries does (#1355).
     pub throttled: HashSet<String>,
+    /// Paths whose GETs answer the object at another path, listed as they
+    /// were: a body cut short under an unchanged listing.
+    pub instead: BTreeMap<String, String>,
     pub ranges: Vec<(String, Option<object_store::GetRange>)>,
     /// The thread each instrumented GET ran on, in `ranges` order.
     pub threads: Vec<String>,
@@ -143,7 +146,15 @@ impl ObjectStore for TestStore {
                     .into(),
             })
         } else {
-            self.inner.get_opts(path, options).await
+            let instead = self
+                .reads
+                .lock()
+                .unwrap()
+                .instead
+                .get(path.as_ref())
+                .cloned();
+            let path = instead.map_or_else(|| path.clone(), Path::from);
+            self.inner.get_opts(&path, options).await
         };
         self.reads.lock().unwrap().completed.push(path.to_string());
         result

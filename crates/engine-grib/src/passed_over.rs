@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use ds_storage::object_store::path::Path;
 
-use crate::catalog::step_time;
 use crate::publication::Version;
+use crate::refused::still_listed;
+use crate::step::Step;
 
 /// Why nothing of an index file was kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +33,7 @@ struct Entry {
     /// As listed when it was read.
     version: Version,
     run: DateTime<Utc>,
-    step: u32,
+    step: Step,
     why: Why,
     /// When a scan last listed it.
     listed: DateTime<Utc>,
@@ -53,7 +54,7 @@ impl PassedOver {
         &mut self,
         path: String,
         version: Version,
-        (run, step): (DateTime<Utc>, u32),
+        (run, step): (DateTime<Utc>, Step),
         why: Why,
         now: DateTime<Utc>,
     ) {
@@ -81,7 +82,7 @@ impl PassedOver {
         let Some(entry) = self.files.get_mut(path) else {
             return false;
         };
-        let entered = entry.why == Why::Window && in_window(step_time(entry.run, entry.step));
+        let entered = entry.why == Why::Window && in_window(entry.step.valid_time(entry.run));
         if entry.version == version && !entered {
             entry.listed = now;
             return true;
@@ -106,11 +107,7 @@ impl PassedOver {
         let listed: HashSet<&str> = listed.collect();
         let mut emptied = 0;
         self.files.retain(|path, entry| {
-            let keep = listed.contains(path.as_str())
-                || (now - entry.listed < crate::EVICTED_MEMORY && {
-                    let path = Path::from(path.as_str());
-                    !prefixes.iter().any(|prefix| path.prefix_matches(prefix))
-                });
+            let keep = still_listed(path, entry.listed, prefixes, &listed, now);
             emptied += u64::from(!keep && entry.why == Why::Filter);
             keep
         });
@@ -130,7 +127,7 @@ impl PassedOver {
     /// step.
     pub(crate) fn filtered(
         &self,
-    ) -> impl Iterator<Item = (&str, Version, DateTime<Utc>, u32)> + '_ {
+    ) -> impl Iterator<Item = (&str, Version, DateTime<Utc>, Step)> + '_ {
         self.files
             .iter()
             .filter(|(_, entry)| entry.why == Why::Filter)

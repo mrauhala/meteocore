@@ -89,6 +89,7 @@ use ds_storage::FetchBudget;
 use crate::catalog::{CarriedSteps, Catalog, ForecastRun, MessageEntry, StepFile};
 use crate::message_cache::{message_weight, MessageCache, MessageKey};
 use crate::prewarm::{message_range, CONCURRENCY, SHARE_PERCENT};
+use crate::step::Step;
 use crate::{runtime, GribEngine, MapField};
 
 /// How recently a view must have drawn the step before a frame for that
@@ -123,7 +124,7 @@ pub(crate) struct ReadAhead {
     depth: usize,
     /// When each view last drew each step, by [`GribEngine::view_id`] and
     /// step: the animation gate.
-    drawn: Mutex<HashMap<(u64, u32), Instant>>,
+    drawn: Mutex<HashMap<(u64, Step), Instant>>,
     /// When each frame planned, by [`GribEngine::frame_id`].
     planned: Mutex<HashMap<u64, Instant>>,
     state: Mutex<State>,
@@ -187,7 +188,7 @@ impl ReadAhead {
 
     /// `view` draws `step`: whether it drew `previous`, the step before it,
     /// within [`ANIMATION_WINDOW`].
-    fn animating(&self, view: u64, step: u32, previous: Option<u32>) -> bool {
+    fn animating(&self, view: u64, step: Step, previous: Option<Step>) -> bool {
         let now = Instant::now();
         let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
         remember(&mut drawn, (view, step), now, ANIMATION_WINDOW);
@@ -392,7 +393,7 @@ impl GribEngine {
 
     /// Frame `step` of `run` for `parameters` (none: the default layer) at
     /// `z`, in this view: one id per frame, whatever its tiles.
-    fn frame_id(&self, run: DateTime<Utc>, step: u32, parameters: &[&str], z: Option<f64>) -> u64 {
+    fn frame_id(&self, run: DateTime<Utc>, step: Step, parameters: &[&str], z: Option<f64>) -> u64 {
         let mut hasher = DefaultHasher::new();
         (self.family, run, step, parameters, z.map(f64::to_bits)).hash(&mut hasher);
         hasher.finish()
@@ -407,7 +408,7 @@ impl GribEngine {
         &self,
         catalog: &Catalog,
         run: &ForecastRun,
-        step: u32,
+        step: Step,
         parameters: &[&str],
         field: &MapField<'_>,
     ) {

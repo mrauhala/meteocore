@@ -256,7 +256,7 @@ fn key_of(view: &GribEngine, step: u32, parameter: &str) -> MessageKey {
         .map_message(
             &catalog,
             run,
-            &run.steps[&step],
+            &run.steps[&Step::hours(step)],
             Some(parameter),
             Some(150.0),
         )
@@ -711,7 +711,13 @@ fn a_frame_reads_ahead_only_later_steps_that_neither_cache_holds() {
     let run = catalog.latest_run().unwrap();
     for step in [2, 3] {
         let drawn = view
-            .map_message(&catalog, run, &run.steps[&step], Some("q"), Some(150.0))
+            .map_message(
+                &catalog,
+                run,
+                &run.steps[&Step::hours(step)],
+                Some("q"),
+                Some(150.0),
+            )
             .unwrap();
         let path = ObjectPath::from(drawn.url);
         let grid = crate::reader::read_message(&owner.source.store, &path, drawn.entry).unwrap();

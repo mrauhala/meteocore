@@ -29,7 +29,10 @@ fn at(time: &str) -> DateTime<Utc> {
 fn parse(format: IndexFormat, file: &str) -> (Option<IndexResult>, Vec<serde_json::Value>) {
     let name = file.rsplit('/').next().unwrap();
     capture(tracing::Level::INFO, || {
-        GribEngine::parse_index(format, name, &read(file))
+        let parsed = GribEngine::parse_index(format, name, &read(file));
+        parsed
+            .map_err(|reason| tracing::warn!("{name}: {reason}"))
+            .ok()
     })
 }
 
@@ -56,7 +59,7 @@ fn steps(engine: &GribEngine, run: &str) -> Vec<u32> {
     let catalog = engine.catalog();
     let latest = catalog.latest_run().unwrap();
     assert_eq!(latest.reference_time, at(run));
-    let steps: Vec<u32> = latest.steps.keys().copied().collect();
+    let steps: Vec<u32> = latest.steps.keys().map(|s| s.as_minutes() / 60).collect();
     let times: Vec<_> = steps
         .iter()
         .map(|&step| at(run) + chrono::Duration::hours(step.into()))
@@ -72,7 +75,7 @@ fn steps_with(engine: &GribEngine, param: &str) -> Vec<u32> {
     steps
         .iter()
         .filter(|(_, file)| file.messages.iter().any(|m| m.param == param))
-        .map(|(&step, _)| step)
+        .map(|(step, _)| step.as_minutes() / 60)
         .collect()
 }
 
@@ -146,7 +149,7 @@ fn ecmwf_files_are_catalogued_at_their_step_with_every_line_of_it() {
         let file = case.file;
         let (parsed, log) = parse(IndexFormat::EcmwfJson, file);
         let parsed = parsed.unwrap_or_else(|| panic!("{file} is refused: {log:?}"));
-        assert_eq!(parsed.step, case.step, "{file}");
+        assert_eq!(parsed.step, Step::hours(case.step), "{file}");
         assert_eq!(parsed.reference_time, at(case.run), "{file}");
 
         let raw = read(file);
@@ -363,7 +366,7 @@ fn a_scanned_ifs_run_has_each_window_at_the_steps_that_publish_it() {
 
     // The 3 h maximum is the 3 h file's field, not the 0 h placeholder.
     let catalog = engine.catalog();
-    let three = &catalog.latest_run().unwrap().steps[&3];
+    let three = &catalog.latest_run().unwrap().steps[&Step::hours(3)];
     let maximum = three.find_message("mx2t3", None).unwrap();
     assert_eq!(maximum.length, Some(303_252));
     let url = three.message_url(maximum);
@@ -388,7 +391,7 @@ fn a_scan_joins_the_surface_and_pressure_files_of_an_0p1_step() {
     assert_eq!(steps(&engine, RUN), [0, 3]);
     let catalog = engine.catalog();
     for step in [0, 3] {
-        let file = &catalog.latest_run().unwrap().steps[&step];
+        let file = &catalog.latest_run().unwrap().steps[&Step::hours(step)];
         let messages: Vec<_> = file
             .messages
             .iter()
@@ -603,7 +606,7 @@ fn noaa_files_keep_the_supported_records_and_their_windows() {
         let (parsed, log) = parse(IndexFormat::Wgrib2, file);
         let parsed = parsed.unwrap_or_else(|| panic!("{file} is refused: {log:?}"));
         assert!(log.is_empty(), "{file}: {log:?}");
-        assert_eq!(parsed.step, case.step, "{file}");
+        assert_eq!(parsed.step, Step::hours(case.step), "{file}");
         assert_eq!(parsed.reference_time, at(case.run), "{file}");
         assert_eq!(parsed.messages.len(), case.kept, "{file}");
 
@@ -668,14 +671,22 @@ fn noaa_files_keep_the_supported_records_and_their_windows() {
         for message in &parsed.messages {
             match message.step_kind {
                 StepKind::Instant => {}
-                StepKind::Accumulation { start, end } => {
-                    accumulations.push((message.param.as_str(), start, end))
-                }
-                StepKind::Average { start, end } => {
-                    averages.push((message.param.as_str(), start, end))
-                }
+                StepKind::Accumulation { start, end } => accumulations.push((
+                    message.param.as_str(),
+                    start.as_minutes() / 60,
+                    end.as_minutes() / 60,
+                )),
+                StepKind::Average { start, end } => averages.push((
+                    message.param.as_str(),
+                    start.as_minutes() / 60,
+                    end.as_minutes() / 60,
+                )),
                 StepKind::MaxOverWindow { start, end } | StepKind::MinOverWindow { start, end } => {
-                    extrema.push((message.param.as_str(), start, end))
+                    extrema.push((
+                        message.param.as_str(),
+                        start.as_minutes() / 60,
+                        end.as_minutes() / 60,
+                    ))
                 }
             }
         }
