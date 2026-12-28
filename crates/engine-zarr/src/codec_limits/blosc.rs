@@ -14,6 +14,13 @@ use zarrs::array::codec::api::AsyncBytesPartialDecoderTraits;
 mod partial;
 pub(super) use partial::PartialDecoder;
 
+/// The largest block a frame's header may state. c-blosc allocates two or
+/// three blocks of scratch and writes through the result unchecked, so a frame
+/// that could make that allocation fail is refused here. c-blosc 1 chooses at
+/// most 1 MiB by itself, a few MiB before 1.11; a store written with an
+/// explicit `blocksize` above this is not read.
+pub(super) const MAX_BLOCK: u64 = 64 * 1024 * 1024;
+
 pub(super) struct Frame {
     length: u64,
     typesize: u64,
@@ -24,13 +31,20 @@ impl Frame {
     // c-blosc 1 getitem returns before freeing scratch on out-of-bounds
     // regions. Resolve every range against the checked frame before getitem.
     fn bounds(&self, range: ByteRange) -> Option<(usize, usize)> {
-        let (start, end) = match range {
-            ByteRange::FromStart(start, Some(length)) => (start, start.checked_add(length)?),
-            ByteRange::FromStart(start, None) => (start, self.length),
-            ByteRange::Suffix(length) => (self.length.checked_sub(length)?, self.length),
-        };
         // Checked frame lengths fit c-blosc's 32-bit buffer sizes.
-        (start <= end && end <= self.length).then_some((start as usize, end as usize))
+        crate::store::range_within(range, self.length)
+            .map(|(start, end)| (start as usize, end as usize))
+    }
+
+    /// `output`, if it is the whole frame its header states. The codec
+    /// representation may only bound it, so nothing else checks that.
+    pub(super) fn exactly(&self, output: Vec<u8>) -> Result<Vec<u8>, CodecError> {
+        if output.len() as u64 != self.length {
+            return Err(CodecError::Other(
+                "Blosc output does not match its frame".into(),
+            ));
+        }
+        Ok(output)
     }
 }
 
@@ -59,8 +73,6 @@ pub(super) fn validate_and_admit(
     // Bound it before getitem/full decoding can allocate native scratch.
     let block = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as u64;
     let typesize = u64::from(bytes[3]);
-    // c-blosc's BLOSC_MAX_BLOCKSIZE ensures 3*block + 4*typesize fits int32.
-    const MAX_BLOCK: u64 = (i32::MAX as u64 - 4 * 255) / 3;
     if block == 0 || block > length as u64 || block > MAX_BLOCK || typesize == 0 {
         return Err(CodecError::Other("invalid Blosc block/type size".into()));
     }

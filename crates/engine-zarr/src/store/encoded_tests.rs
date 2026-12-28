@@ -129,3 +129,47 @@ fn body_timeout_releases_admission() {
     });
     assert_eq!(budget.metrics().0, 0);
 }
+
+/// A range past the object's end, which only an inconsistent shard index
+/// asks for, is an error, never a shorter slice.
+#[test]
+fn ranges_past_the_objects_end_are_errors() {
+    use zarrs::storage::byte_range::ByteRange;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("chunk"), b"abcdef").unwrap();
+    let config = ds_core::config::ZarrConfig::auto_local(dir.path().to_string_lossy().into_owned());
+    let store = crate::build_store("ranges", &config).unwrap();
+    let read = |range: ByteRange| {
+        store
+            .get_partial_many(
+                &StoreKey::new("chunk").unwrap(),
+                Box::new(std::iter::once(range)),
+            )
+            .unwrap()
+            .unwrap()
+            .next()
+            .unwrap()
+    };
+    for (range, bytes) in [
+        (ByteRange::FromStart(0, None), &b"abcdef"[..]),
+        (ByteRange::FromStart(2, Some(4)), b"cdef"),
+        (ByteRange::FromStart(6, None), b""),
+        (ByteRange::Suffix(6), b"abcdef"),
+        (ByteRange::Suffix(0), b""),
+    ] {
+        assert_eq!(read(range).unwrap(), bytes, "{range:?}");
+    }
+    for range in [
+        ByteRange::FromStart(2, Some(5)),
+        ByteRange::FromStart(7, None),
+        ByteRange::FromStart(7, Some(1)),
+        ByteRange::FromStart(4, Some(u64::MAX)),
+        ByteRange::Suffix(7),
+    ] {
+        let error = read(range).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid byte range"),
+            "{range:?}: {error}"
+        );
+    }
+}

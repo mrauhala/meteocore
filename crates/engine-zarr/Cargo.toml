@@ -32,7 +32,9 @@ futures = { version = "0.3", optional = true }
 # NEVER enable zarrs' `zstd` feature: it would register a second, unbounded
 # `zstd` codec, on a second zstd line (0.13). engine-zarr registers its own
 # (`codec_limits/zstd_codec.rs`).
-zarrs = { version = "0.23", default-features = false, features = [
+# 0.23.15 is the first release that checks a shard index's `offset + size` for
+# overflow (#1615).
+zarrs = { version = "0.23.15", default-features = false, features = [
     "filesystem",
     "ndarray",
     "blosc",
