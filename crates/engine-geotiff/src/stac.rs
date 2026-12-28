@@ -28,6 +28,12 @@ const STAC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Generous for initial bootstrap; incremental polls finish quickly.
 const STAC_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long a request's listing waits for its first page, before the
+/// request's deadline stops it, for the host to count as stalled
+/// ([`HostAnswer::Stalled`]). A request that queued for most of its deadline
+/// leaves a page less, which says nothing of the host.
+const STAC_STALLED_PAGE: Duration = Duration::from_secs(10);
+
 /// The most bytes one STAC collection document or `/items` page may hold.
 /// A page of [`STAC_PAGE_LIMIT`] items takes a few KiB per item, so this
 /// leaves room for items with many assets and links while keeping what one
@@ -69,6 +75,8 @@ pub struct StacItem {
 pub(crate) struct ListingLimits {
     pub(crate) max_pages: u32,
     pub(crate) total_timeout: Duration,
+    /// [`STAC_STALLED_PAGE`].
+    pub(crate) stalled_page: Duration,
 }
 
 impl Default for ListingLimits {
@@ -76,8 +84,60 @@ impl Default for ListingLimits {
         Self {
             max_pages: STAC_MAX_PAGES,
             total_timeout: STAC_TOTAL_TIMEOUT,
+            stalled_page: STAC_STALLED_PAGE,
         }
     }
+}
+
+/// How far a listing has read: where it starts, or where a request's
+/// deadline stopped it ([`StacListing::Paused`]) and a later request goes on
+/// (#1418). The page and time caps count over all of its requests.
+#[derive(Debug)]
+pub struct ListingProgress {
+    /// The items read so far, in the host's order.
+    items: Vec<StacItem>,
+    /// The page to read next.
+    next: Url,
+    /// The pages read so far.
+    pages: u32,
+    /// The time spent listing so far, not counting the time between requests.
+    spent: Duration,
+}
+
+impl ListingProgress {
+    /// The items read so far.
+    pub(crate) fn items(&self) -> &[StacItem] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(items: usize) -> Self {
+        let item = StacItem {
+            datetime: DateTime::UNIX_EPOCH,
+            asset_url: String::new(),
+            file_size: None,
+            item_id: String::new(),
+            bbox: None,
+        };
+        Self {
+            items: vec![item; items],
+            next: Url::parse("http://localhost/items").unwrap(),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+/// What a listing its request's deadline stopped learned of the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAnswer {
+    /// It answered at least one page of this request.
+    Answered,
+    /// It answered none, and the first was waited for `STAC_STALLED_PAGE`
+    /// or longer.
+    Stalled,
+    /// It answered none in the little time the request had left.
+    Unknown,
 }
 
 /// How a [`StacClient::fetch_items_until`] listing ended.
@@ -100,6 +160,10 @@ pub enum StacListing {
     /// request path counts no circuit-breaker failure for it: a client
     /// shapes the window. No items are returned.
     Refused,
+    /// The instant given to [`StacClient::list_within`] came with pages
+    /// still left. A page in flight then is dropped, for the listing that
+    /// goes on from the progress to ask for again.
+    Paused(ListingProgress, HostAnswer),
 }
 
 /// The error of a listing the host refused ([`StacListing::Refused`]): the
@@ -392,7 +456,9 @@ impl StacClient {
         match self.fetch_items_until(time_filter, max_items, |_| false)? {
             StacListing::Complete(items) | StacListing::Cut(items) => Ok(items),
             StacListing::Refused => Err(listing_refused()),
-            StacListing::Stopped => unreachable!("a listing that never has enough is not stopped"),
+            StacListing::Stopped | StacListing::Paused(..) => {
+                unreachable!("a listing with no end of its own is not stopped")
+            }
         }
     }
 
@@ -405,21 +471,57 @@ impl StacClient {
     /// it as [`StacListing::Cut`] (#1400). A page the host refuses with a
     /// 4xx other than 408 or 429 ends it as [`StacListing::Refused`].
     ///
-    /// On a request path, under its `ds_core::deadline` (#18), a listing does
-    /// not start once the deadline has passed: `DeadlineExceeded`. One that
-    /// started pages to its end within the limits above, as a load in flight
-    /// does, so the caller installs it for the retry: cut at the deadline,
-    /// every retry would list from the first page again and never get past
-    /// it. A poll has no deadline and lists as before.
+    /// For a render, whose listing does not start once its
+    /// `ds_core::deadline` has passed (#18, `DeadlineExceeded`) and otherwise
+    /// pages to its end within the limits above, so the render installs it
+    /// for the retry, and for a poll, which has no deadline. An EDR query,
+    /// which holds a query slot while it lists, takes
+    /// [`list_within`](Self::list_within).
     pub fn fetch_items_until(
         &self,
         time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
         max_items: Option<usize>,
+        enough: impl FnMut(&[StacItem]) -> bool,
+    ) -> Result<StacListing, DataServerError> {
+        let start = self.start_listing(time_filter, max_items);
+        self.list_within(start, max_items, None, enough)
+    }
+
+    /// A listing over `time_filter` with nothing read yet, for
+    /// [`list_within`](Self::list_within).
+    pub fn start_listing(
+        &self,
+        time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        max_items: Option<usize>,
+    ) -> ListingProgress {
+        ListingProgress {
+            items: Vec::new(),
+            next: self.build_initial_url(time_filter, max_items),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Go on with a listing until `stop`, the request's deadline: with a page
+    /// left then it is [`StacListing::Paused`], whose progress a later
+    /// request passes back in (#1418). Otherwise as
+    /// [`fetch_items_until`](Self::fetch_items_until), with the limits
+    /// counted over all of the listing's requests. `enough` is not called
+    /// for the items `progress` holds already.
+    pub fn list_within(
+        &self,
+        progress: ListingProgress,
+        max_items: Option<usize>,
+        stop: Option<Instant>,
         mut enough: impl FnMut(&[StacItem]) -> bool,
     ) -> Result<StacListing, DataServerError> {
-        let mut items: Vec<StacItem> = Vec::new();
-        let mut url = self.build_initial_url(time_filter, max_items);
-        let mut pages = 0;
+        let ListingProgress {
+            mut items,
+            next: mut url,
+            mut pages,
+            spent,
+        } = progress;
+        let pages_before = pages;
         let start_time = Instant::now();
         ds_core::deadline::check()?;
 
@@ -432,7 +534,7 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            if start_time.elapsed() > self.limits.total_timeout {
+            if spent + start_time.elapsed() > self.limits.total_timeout {
                 tracing::warn!(
                     "STAC total timeout reached ({:?}), stopping after {} pages",
                     self.limits.total_timeout,
@@ -447,7 +549,7 @@ impl StacClient {
             tracing::debug!("STAC fetch: {shown}");
             let http = self.http.clone();
             let page_bytes = self.body_limits.page_bytes;
-            let body: Option<serde_json::Value> = self.block_on(async {
+            let page = async {
                 let retry_delays = [
                     Duration::from_millis(100),
                     Duration::from_millis(200),
@@ -527,9 +629,36 @@ impl StacClient {
                 Err(last_err.unwrap_or_else(|| {
                     DataServerError::Engine("STAC metadata request failed".into())
                 }))
+            };
+            // The outer `None`: `stop` came before the page's answer.
+            let answer: Option<Option<serde_json::Value>> = self.block_on(async {
+                match stop {
+                    None => page.await.map(Some),
+                    Some(stop) => match tokio::time::timeout_at(stop.into(), page).await {
+                        Ok(body) => body.map(Some),
+                        Err(_) => Ok(None),
+                    },
+                }
             })?;
-            let Some(body) = body else {
-                return Ok(StacListing::Refused);
+            let body = match answer {
+                Some(Some(body)) => body,
+                Some(None) => return Ok(StacListing::Refused),
+                None => {
+                    let host = if pages > pages_before {
+                        HostAnswer::Answered
+                    } else if start_time.elapsed() >= self.limits.stalled_page {
+                        HostAnswer::Stalled
+                    } else {
+                        HostAnswer::Unknown
+                    };
+                    let progress = ListingProgress {
+                        items,
+                        next: url,
+                        pages,
+                        spent: spent + start_time.elapsed(),
+                    };
+                    return Ok(StacListing::Paused(progress, host));
+                }
             };
 
             // Parse features array

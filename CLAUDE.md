@@ -35,7 +35,8 @@ query that GRIB and NetCDF share, and GeoTIFF and ODIM composites for their
 frames, #1495),
 `ds-poll` (shared poll-loop lifecycle: the `Shutdown` handle + `PollTicker`
 every engine's background poll loop uses — never hand-roll a
-`tokio::select!` shutdown signal, #481),
+`tokio::select!` shutdown signal, #481 — and `supervise`, which runs a
+`PollLoop` and starts it again after a panic; never spawn one bare),
 `ds-wis2` (WMO WIS2 consumer client: Global Broker MQTT subscription,
 notification parsing, dedup, payload download — shared by every engine
 with a `[….wis2]` source; see `crates/ds-wis2/CLAUDE.md`),
@@ -133,8 +134,12 @@ Violating these has caused production incidents. Never break them.
    vector geometry.
 6. **Engine poll/scan loops run on the dedicated background runtime**
    (`poll_runtime()` in `server/src/main.rs`), never on the request-serving
-   runtime (#221). Use explicit-runtime `ds-storage` APIs for blocking-pool
-   work (see rule 7).
+   runtime (#221), spawned by `poll_loops::spawn` in the server, which
+   restarts a loop that panicked on the same engine. So a poll must stand
+   being cut short anywhere: recover a poisoned lock
+   (`unwrap_or_else(|e| e.into_inner())`, never `unwrap()`), and record work
+   as done only once it is published, or undo it on unwind. Use
+   explicit-runtime `ds-storage` APIs for blocking-pool work (see rule 7).
 7. **`ds-storage` (`DataStore`) is a sync bridge over async object_store**
    (`block_in_place(|| handle.block_on(..))`). Keep its runtime context
    explicit:
@@ -1834,7 +1839,10 @@ An experiment for the OGC MetOcean Common profile: a WIS2 topic as a
   minus the newest data a collection serves, never the time since its last
   poll (#1007); see
   `crates/server/CLAUDE.md`. A collection holding no data has no age and
-  `collection_has_data` 0 (#1055).
+  `collection_has_data` 0 (#1055). A collection whose poll loop panicked is
+  `degraded` until a restarted loop has run on
+  (`server/src/poll_loops.rs`); `poll_loop_panics_total` counts them and
+  `PollLoopPanicking` alerts.
 - **Metrics:** `GET /metrics` — Prometheus format. Path labels use route
   patterns, never raw URLs (cardinality explosion).
 - **Memory plan:** `GET /admin/cache-plan` (behind `ADMIN_TOKEN`) lists

@@ -944,16 +944,34 @@ its own header, idle and response timeouts.
 - Right after a deploy a collection still loading answers 404, and
   `/health` lists it `loading` (#317): each is served once built. Not a code
   bug (#247).
-- Engine poll loops are spawned on `poll_runtime()` at boot (`main.rs`) and
-  on reload (`admin.rs`), with `shutdown()` called on the old engines at
-  reload. When adding an engine with a poll loop, wire ALL THREE places:
+- Engine poll loops are spawned on `poll_runtime()` at boot and on reload
+  (`admin.rs`), with `shutdown()` called on the old engines at reload.
+  `poll_loops::spawn` is the one way to spawn one: it takes an engine that
+  implements `ds_poll::PollLoop` and runs it under `ds_poll::supervise`.
+  When adding an engine with a poll loop, wire ALL FOUR places:
   `publish_engines!` in `admin::publish_load` (boot), `rotate_poll_loops!` in `admin.rs`,
+  `collect!` in `poll_loops::degrade_panicking` (`/health`),
   and the graceful-shutdown lists at the end of `main` (`signal_shutdown!`, or `flush_state!` for an engine whose `shutdown()` flushes state) (bug #442 was a
   missing boot-path spawn for `cap_engines`; the shutdown block had also
   silently skipped cap, postgis and nowcast). An engine whose push-fed
   state must survive its collection's rebuild implements
   `take_over(&self, predecessor: &Self)` and is rotated with
   `rotate_poll_loops!(<field>, take_over)`, as CAP and BUFR are (#1036).
+- A panic in a poll loop ends that run of it only: `ds_poll::supervise` logs
+  it at ERROR with the collection and the panic's message, counts it in
+  `poll_loop_panics_total{collection}` and starts the loop again on the same
+  engine after 5 s, doubling with each panic in a row up to 5 minutes.
+  A bare spawn ended the collection's polling for good, as a reload reuses
+  the engine of an unchanged collection. The count of panics in a row lives
+  in the engine's `Shutdown` (`consecutive_panics`) and goes back to 0 once
+  a restarted loop has run for two poll intervals and ten minutes; while it
+  is above 0, `effective_health` lists every collection the engine serves,
+  level collections and radar sites included, `degraded`. The load snapshot
+  never holds it, so no reload guard or recovery pass counts it. `/health`
+  is public: its reason names the count, never the message. The catch needs
+  `panic = "unwind"`, the default: set no other in a profile. Panics in a
+  `spawn_blocking` or pool task a poll starts reach the engine as errors,
+  not the supervisor.
 
 - Raster memory admission uses the process-wide `ds_executor::budget::RENDER_MEMORY`,
   configured by `[memory.caches] render_budget` (default 1024 MiB; a reload resizes it in place).

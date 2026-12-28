@@ -17,6 +17,9 @@ mod breaker;
 #[path = "stac_body_cap_tests.rs"]
 mod body_cap;
 
+#[path = "stac_relisting_tests.rs"]
+mod relisting;
+
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/radar-tm35fin/radar_tm35_20260406T0640Z.tif"
@@ -65,6 +68,9 @@ struct MockOptions {
     /// While set, answer `/items` with 400, as a host refuses a request it
     /// cannot serve.
     refusing: Option<Arc<AtomicBool>>,
+    /// Once set, answer the next request for a page after the first with
+    /// 400, as a host does whose page token ran out.
+    stale_link: Option<Arc<AtomicBool>>,
     /// List only this many of the items, oldest first, so a later poll
     /// discovers the rest once it is raised.
     listed: Option<Arc<AtomicUsize>>,
@@ -189,6 +195,7 @@ async fn mock_stac_with(count: usize, options: MockOptions) -> MockStac {
         items_gate,
         host_down,
         refusing,
+        stale_link,
         listed,
         unsized_assets,
     } = options;
@@ -241,7 +248,11 @@ async fn mock_stac_with(count: usize, options: MockOptions) -> MockStac {
         let down = items_down();
         let refuse = refusing
             .as_ref()
-            .is_some_and(|refusing| refusing.load(Ordering::SeqCst));
+            .is_some_and(|refusing| refusing.load(Ordering::SeqCst))
+            || query.contains_key("offset")
+                && stale_link
+                    .as_ref()
+                    .is_some_and(|stale| stale.swap(false, Ordering::SeqCst));
         let shown = listed
             .as_ref()
             .map_or(usize::MAX, |listed| listed.load(Ordering::SeqCst));
@@ -1594,55 +1605,6 @@ async fn cold_loads_in_flight_at_the_deadline_finish_for_the_retry() {
         "none started past the deadline"
     );
     assert!(engine.loading_in_flight.paths.lock().unwrap().is_empty());
-}
-
-/// #18: an on-demand listing that started within the query's deadline
-/// pages to its end past it, as a load in flight does, and is installed for
-/// the retry. The query is past its deadline then and loads nothing; the
-/// retry finds every item listed and answers without listing again. Cut at
-/// the deadline, every retry of a long listing would start from the first
-/// page and never get past it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_listing_past_the_deadline_is_installed_for_the_retry() {
-    let items_gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let count = 2 * stac::STAC_PAGE_LIMIT as usize + 1;
-    let options = MockOptions {
-        filter_datetime: true,
-        paged: true,
-        items_gate: Some(Arc::clone(&items_gate)),
-        ..MockOptions::default()
-    };
-    let mock = mock_stac_with(count, options).await;
-    let times = mock.times.clone();
-    let engine = Arc::new(stac_engine(mock.items_url.clone(), mock.allowlist.clone()));
-    let window = Some((times[0], times[count - 1]));
-
-    // The first page is held at the gate until the deadline has passed.
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let query = tokio::spawn({
-        let engine = Arc::clone(&engine);
-        async move { query_position_at(&engine, window, Some(deadline)).await }
-    });
-    until_requests(&mock, 1, pages).await;
-    tokio::time::sleep_until(deadline.into()).await;
-    items_gate.close();
-
-    let err = failure(query.await.unwrap());
-    assert!(matches!(err, DataServerError::DeadlineExceeded), "{err:?}");
-    assert_eq!(pages(&mock), 3, "the listing pages to its end");
-    assert_eq!(engine.catalog.load().entries.len(), count, "installed");
-    assert_eq!(asset_requests(&mock), 0, "no load past the deadline");
-    assert_eq!(
-        engine.stac_consecutive_failures.load(Ordering::SeqCst),
-        0,
-        "the STAC API did not fail"
-    );
-
-    let response = query_position_at(&engine, window, None)
-        .await
-        .expect("the retry loads what the listing installed");
-    assert_eq!(series_times(response), times);
-    assert_eq!(pages(&mock), 3, "without listing again");
 }
 
 /// #18: past its deadline, a failed load in flight is logged and ends none

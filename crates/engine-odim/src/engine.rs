@@ -1145,6 +1145,24 @@ impl OdimEngine {
     }
 }
 
+impl ds_poll::PollLoop for OdimEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Have a template probe HEAD a withdrawn file again on its next poll,
 /// which then drops it (#1506), whichever path's read found it withdrawn.
 /// The probe never re-HEADs a file it found (`immutable`), so a file gone

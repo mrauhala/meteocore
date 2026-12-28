@@ -705,7 +705,7 @@ async fn a_datetime_list_keeps_stations_at_one_place_apart() {
             styles: HashMap::new(),
             feature_engines: HashMap::new(),
             base_url: "https://example.org".into(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             discovery: Default::default(),
         },
     )));

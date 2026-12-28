@@ -58,7 +58,7 @@ impl PrivilegeAudit {
     }
 
     fn log_warnings(&self, collection: &str, report: &Report) {
-        let mut seen = self.warnings.lock().expect("privilege warning lock");
+        let mut seen = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         if report.superuser && seen.insert(Warning::Superuser(report.role_oid)) {
             tracing::warn!(
                 collection = %collection, role = %report.role,
@@ -95,7 +95,7 @@ fn warnings_for_pool(pool: &Arc<Pool>) -> Arc<Mutex<HashSet<Warning>>> {
     let mut registry = REGISTRY
         .get_or_init(Mutex::default)
         .lock()
-        .expect("privilege registry lock");
+        .unwrap_or_else(|e| e.into_inner());
     registry.retain(|_, (pool, warnings)| pool.strong_count() != 0 && warnings.strong_count() != 0);
     let key = Arc::as_ptr(pool) as usize;
     if let Some(warnings) = registry

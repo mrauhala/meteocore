@@ -10,6 +10,7 @@ mod jemalloc;
 mod listener;
 mod memory_caches;
 mod memory_plan;
+mod poll_loops;
 mod preview;
 mod robots;
 mod sld;

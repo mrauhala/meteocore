@@ -50,7 +50,7 @@ static DECODER_RUNS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
 pub(crate) fn decoder_runs(param: &str) -> usize {
     DECODER_RUNS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(param)
         .copied()
         .unwrap_or(0)
@@ -90,7 +90,12 @@ impl Undecodable {
     /// failed within [`UNDECODABLE_RETRY_AFTER`].
     pub(crate) fn check(&self, key: &MessageKey) -> Result<(), DataServerError> {
         let now = self.now();
-        match self.failed.lock().unwrap().get(key) {
+        match self
+            .failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
             Some(failure)
                 if now.saturating_duration_since(failure.at) < UNDECODABLE_RETRY_AFTER =>
             {
@@ -128,7 +133,7 @@ impl Undecodable {
             other => other.to_string().into(),
         };
         let at = self.now();
-        let mut failed = self.failed.lock().unwrap();
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(failure) = failed.get_mut(key) {
             *failure = Failure { reason, at };
             drop(failed);
@@ -160,7 +165,7 @@ impl Undecodable {
     /// ([`crate::message_cache::MessageCache::decoded`]) so that the next
     /// read fetches the message itself.
     pub(crate) fn forget(&self, key: &MessageKey) {
-        let mut failed = self.failed.lock().unwrap();
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         if !failed.is_empty() {
             failed.remove(key);
         }
@@ -177,19 +182,19 @@ impl Undecodable {
 
     #[cfg(test)]
     fn skew(&self) -> Duration {
-        *self.skew.lock().unwrap()
+        *self.skew.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Move this set's clock on by `by`, for tests of the retry time.
     #[cfg(test)]
     pub(crate) fn advance(&self, by: Duration) {
-        *self.skew.lock().unwrap() += by;
+        *self.skew.lock().unwrap_or_else(|e| e.into_inner()) += by;
     }
 
     /// How many messages are remembered.
     #[cfg(test)]
     pub(crate) fn remembered(&self) -> usize {
-        self.failed.lock().unwrap().len()
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -337,7 +342,7 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     {
         *DECODER_RUNS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(param.to_owned())
             .or_default() += 1;
     }

@@ -57,6 +57,34 @@ tests:
               summary: "2 collection(s) failed on a:8000"
               description: "Collections failed to load or lost their source. /health names them and their errors."
 
+  # A panic at minute 10: fires while it is within the hour, for that
+  # collection only.
+  - name: PollLoopPanicking
+    interval: 1m
+    input_series:
+      - series: 'poll_loop_panics_total{job="meteocore", instance="a:8000", collection="radar"}'
+        values: '0x9 1x90'
+      - series: 'poll_loop_panics_total{job="meteocore", instance="a:8000", collection="model"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: PollLoopPanicking
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: PollLoopPanicking
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: meteocore
+              instance: a:8000
+              collection: radar
+            exp_annotations:
+              summary: "Polling of radar panicked on a:8000"
+              description: "The background poll loop of radar panicked within the last hour. It is started again each time, and the collection serves the data it had meanwhile. The server log has the panic's message at ERROR; an input file it cannot read is the usual cause."
+      - eval_time: 80m
+        alertname: PollLoopPanicking
+        exp_alerts: []
+
   # Loading for 15 minutes: a boot that settles in 10 stays quiet.
   - name: CollectionsLoading
     interval: 1m

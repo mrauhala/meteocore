@@ -142,7 +142,9 @@ around `ds-storage` calls (Critical Rules 6–7).
   single enclosing polar cell, preserving every gate's value.
   `resampling = "bilinear"` blends the four surrounding `(ray, bin)` cells
   (`bilinear_cell`), smoothing the radial wedge structure far from the radar
-  (#186) at the cost of softening peaks. The flag flows engine → every view.
+  (#186) at the cost of softening peaks. A cell's value sits at its centre,
+  so a pixel there draws what nearest draws. The flag flows engine → every
+  view.
   It does NOT affect: the COMP composite render (always nearest), EDR
   position/area queries (always nearest — a point query wants the
   measurement), or the 3D Tiles products (those sample nearest, then

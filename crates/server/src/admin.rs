@@ -8768,10 +8768,7 @@ fn apply_load(
                         engine.$take_over(replaced);
                     }
                 )?
-                let poller = engine.clone();
-                crate::poll_runtime().spawn(async move {
-                    poller.poll_loop().await;
-                });
+                crate::poll_loops::spawn(engine);
             }
         }};
     }
@@ -9271,10 +9268,7 @@ pub(crate) fn publish_load(
     macro_rules! publish_engines {
         ($($field:ident),* $(,)?) => {$(
             for engine in &part.$field {
-                let poller = engine.clone();
-                crate::poll_runtime().spawn(async move {
-                    poller.poll_loop().await;
-                });
+                crate::poll_loops::spawn(engine);
             }
             state
                 .$field
@@ -9629,6 +9623,8 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
         }
     }
 
+    // Last, over any engine's own verdict: a poll loop that keeps panicking.
+    crate::poll_loops::degrade_panicking(state, &mut health);
     health
 }
 

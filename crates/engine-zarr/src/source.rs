@@ -193,7 +193,11 @@ impl Source {
         match self {
             Self::Plain(source) => {
                 if let Some(generation) = &store.generation {
-                    let previous = source.published.lock().unwrap().replace(generation.clone());
+                    let previous = source
+                        .published
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(generation.clone());
                     if let Some(previous) = previous {
                         if !Arc::ptr_eq(&previous, generation) {
                             previous.retire();
