@@ -4,11 +4,15 @@
 //! columns, and answers there as it does west of it: positions through the
 //! point indexes and the full decode bit for bit, trajectories, areas and
 //! cubes.
+//!
+//! Maps draw both sides of 180° too, in every output CRS and world copy,
+//! each pixel checked against the field at the meridian it shows.
 
 use super::*;
 use crate::test_support::{message, Ccsds, Complex, TestSource, Value};
 use ds_core::cube::CubeResolution;
 use ds_core::feature::Bbox;
+use ds_core::geo::{projected_output_crs, wgs84_envelope};
 
 const NI: u32 = 41;
 const NJ: u32 = 11;
@@ -213,11 +217,10 @@ fn an_area_answers_the_columns_east_of_the_antimeridian() {
             "POLYGON((-175.5 61.5,-169.5 61.5,-169.5 64.5,-175.5 64.5,-175.5 61.5))",
             degrees(-176..=-169),
         ),
-        // A box around the world meets both sides: every column once.
-        (
-            "-180,62,180,64",
-            [degrees(-179..=-160), degrees(160..=180)].concat(),
-        ),
+        // A box around the world takes the grid whole: every column once,
+        // evenly spaced in the grid's own order.
+        ("-180,62,180,64", degrees(160..=200)),
+        ("-179.9,62,179.9,64", degrees(160..=200)),
         // The east side is its last node alone, a gap from the west side.
         (
             "-160.2,62,162,64",
@@ -267,7 +270,23 @@ fn a_cube_answers_the_columns_east_of_the_antimeridian() {
             None,
         )
     };
-    let world = [degrees(-179..=-160), degrees(160..=180)].concat();
+    // Resampled, the axis is the request's own even positions.
+    let resampled = single(cube([-180.0, 62.0, 180.0, 64.0], Some(37)).unwrap());
+    let DomainDescription::Grid { x, .. } = &resampled.domain else {
+        panic!("expected a grid")
+    };
+    assert_eq!(
+        *x,
+        (-18..=18).map(|i| f64::from(i) * 10.0).collect::<Vec<_>>()
+    );
+    for (&lon, &value) in x.iter().zip(&resampled.ranges["TMP"].values) {
+        if (lon + 360.0) % 360.0 >= 160.0 && (lon + 360.0) % 360.0 <= 200.0 {
+            assert_close(value, lon, 62.0);
+        } else {
+            assert_eq!(value, None, "{lon}");
+        }
+    }
+    let world = degrees(160..=200);
     for (bbox, resolution, x) in [
         ([-175.0, 62.0, -170.0, 64.0], None, degrees(-175..=-170)),
         (
@@ -285,4 +304,174 @@ fn a_cube_answers_the_columns_east_of_the_antimeridian() {
         cube([-150.0, 62.0, -140.0, 64.0], None),
         Err(DataServerError::LocationNotFound(_))
     ));
+}
+
+/// A field on 1° nodes from `first`°E, `ni` columns, 70°N to 60°N, with
+/// [`raw`]'s values.
+fn map_engine(first: u32, ni: u32) -> (TestSource, GribEngine) {
+    let packing = Ccsds {
+        ni,
+        nj: NJ,
+        lon_first: first * 1_000_000,
+        lat_first: 70_000_000,
+        ..Ccsds::global()
+    };
+    let nodes: Vec<u32> = (0..NJ)
+        .flat_map(|row| (0..ni).map(move |col| raw(col.into(), row.into()) as u32))
+        .collect();
+    engine(at_500_hpa(packing.message(&nodes)), 0)
+}
+
+/// Draws the view and checks every pixel against the field at the position
+/// `project_node` gives its centre: the value there, whichever turn names
+/// the meridian, or nothing off the grid. As in every view of a regional
+/// grid, the last column and row reach one cell east and south, and the
+/// first ones no further west or north. Returns how many pixels were drawn
+/// west and east of 180°.
+fn assert_map(
+    engine: &GribEngine,
+    (first, ni): (u32, u32),
+    bbox: [f64; 4],
+    (width, height): (u32, u32),
+    crs: &OutputCrs,
+) -> (usize, usize) {
+    let tile = engine
+        .get_raster_tile(bbox, width, height, None, crs, Some("TMP"), None, None)
+        .unwrap();
+    let (first, ni) = (f64::from(first), f64::from(ni));
+    // Nearer an edge than the projection grid's error, either answer is right.
+    let edge = 0.05;
+    let (mut west, mut east) = (0, 0);
+    for oy in 0..height {
+        for ox in 0..width {
+            let fx = (f64::from(ox) + 0.5) / f64::from(width);
+            let fy = (f64::from(oy) + 0.5) / f64::from(height);
+            let (lon, lat) = crs.project_node(bbox, fx, fy);
+            let actual = tile.values.value_at((oy * width + ox) as usize);
+            let (col, row) = ((lon - first).rem_euclid(360.0), 70.0 - lat);
+            let from_edge = [col, (col - ni).abs(), 360.0 - col, row, f64::from(NJ) - row];
+            if from_edge.iter().any(|d| d.abs() < edge) {
+                continue;
+            }
+            // NaN off the projection's domain is off the grid as well.
+            if !(col < ni && (0.0..f64::from(NJ)).contains(&row)) {
+                assert_eq!(
+                    actual, None,
+                    "{crs:?} {bbox:?} ({ox}, {oy}): ({lon}, {lat})"
+                );
+                continue;
+            }
+            let on_grid = raw(col.min(ni - 1.0), row.min(f64::from(NJ - 1)));
+            let want = 250.0 + on_grid / 64.0 - 273.15;
+            assert!(
+                actual.is_some_and(|v| (v - want).abs() < 0.5),
+                "{crs:?} {bbox:?} ({ox}, {oy}): {actual:?} at ({lon}, {lat}), expected {want}"
+            );
+            if first + col < 180.0 {
+                west += 1;
+            } else {
+                east += 1;
+            }
+        }
+    }
+    (west, east)
+}
+
+/// The projected view around a longitude/latitude box, `east` past 180° for
+/// one across the antimeridian, and the WGS84 envelope the APIs pass.
+fn projected_view(epsg: &str, [w, s, e, n]: [f64; 4]) -> ([f64; 4], OutputCrs) {
+    let crs = projected_output_crs(epsg).unwrap();
+    let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for i in 0..=20 {
+        let lon = w + (e - w) * f64::from(i) / 20.0;
+        for lat in [s, n] {
+            let (x, y) = crs.forward(ds_core::geo::wrap_lon(lon), lat);
+            bbox = [
+                bbox[0].min(x),
+                bbox[1].min(y),
+                bbox[2].max(x),
+                bbox[3].max(y),
+            ];
+        }
+    }
+    let envelope = wgs84_envelope(&crs, bbox).unwrap();
+    (envelope, OutputCrs::Projected { crs, bbox })
+}
+
+#[test]
+fn maps_draw_both_sides_of_the_antimeridian() {
+    let grid = (160, NI);
+    let (_source, engine) = map_engine(grid.0, grid.1);
+    let draw = |bbox, size, crs: &OutputCrs| assert_map(&engine, grid, bbox, size, crs);
+    for crs in [OutputCrs::Wgs84, OutputCrs::WebMercator] {
+        let (west, east) = draw([162.0, 58.0, 178.0, 72.0], (128, 128), &crs);
+        assert!(west > 9_000 && east == 0, "{crs:?} {west} {east}");
+        // East of it, by western longitudes and a turn on.
+        for turn in [0.0, 360.0] {
+            let view = [-178.0 + turn, 58.0, -162.0 + turn, 72.0];
+            let (west, east) = draw(view, (128, 128), &crs);
+            assert!(west == 0 && east > 9_000, "{crs:?} {west} {east}");
+        }
+        // Across it, in either turn.
+        for view in [[170.0, 58.0, 190.0, 72.0], [-190.0, 58.0, -170.0, 72.0]] {
+            let (west, east) = draw(view, (128, 128), &crs);
+            assert!(west > 4_000 && east > 4_000, "{crs:?} {west} {east}");
+        }
+        // The world, whose edges are the seam, and world copies: each
+        // column once a turn.
+        for view in [
+            [-180.0, 50.0, 180.0, 80.0],
+            [180.0, 50.0, 540.0, 80.0],
+            [0.0, 50.0, 360.0, 80.0],
+            [-540.0, 50.0, -180.0, 80.0],
+        ] {
+            let (west, east) = draw(view, (720, 120), &crs);
+            assert!(west > 1_000 && east > 1_000, "{crs:?} {west} {east}");
+        }
+        let (west, east) = draw([-180.0, 50.0, 540.0, 80.0], (1440, 120), &crs);
+        assert!(west > 2_000 && east > 2_000, "{crs:?} {west} {east}");
+    }
+}
+
+/// EPSG:3035's inverse gives longitudes within half a turn of 10°E: 180° on
+/// is −180° on, and 190° itself is where they jump a turn, inside the grid.
+#[test]
+fn a_projected_map_draws_both_sides_of_the_antimeridian() {
+    let grid = (160, NI);
+    let (_source, engine) = map_engine(grid.0, grid.1);
+    for (view, sides) in [
+        ([162.0, 61.0, 175.0, 69.0], (true, false)),
+        ([183.0, 61.0, 199.0, 69.0], (false, true)),
+        ([165.0, 61.0, 199.0, 69.0], (true, true)),
+        // The Arctic, the pole inside.
+        ([-180.0, 55.0, 180.0, 56.0], (true, true)),
+    ] {
+        let (bbox, crs) = projected_view("EPSG:3035", view);
+        let (west, east) = assert_map(&engine, grid, bbox, (256, 256), &crs);
+        for (drawn, expected) in [(west, sides.0), (east, sides.1)] {
+            assert!(!expected || drawn > 1_000, "{view:?} {west} {east}");
+        }
+    }
+}
+
+/// EPSG:3067 reaches 90° either side of 27°E, so it shows a grid across the
+/// antimeridian only where the grid's far ends are: 100°E on the one side,
+/// 60°W to 40°W, columns 200 on, on the other.
+#[test]
+fn a_transverse_mercator_map_draws_the_far_side_of_a_wide_grid() {
+    let grid = (100, 221);
+    let (_source, engine) = map_engine(grid.0, grid.1);
+    let (bbox, crs) = projected_view("EPSG:3067", [-58.0, 61.0, 112.0, 69.0]);
+    let (west, east) = assert_map(&engine, grid, bbox, (256, 256), &crs);
+    assert!(west > 200 && east > 200, "{west} {east}");
+}
+
+/// A grid across the antimeridian advertises `west > east`, its nodes'
+/// bounds.
+#[test]
+fn the_extent_crosses_the_antimeridian() {
+    let (_source, engine) = map_engine(160, NI);
+    let extent = Some([160.0, 60.0, -160.0, 70.0]);
+    assert_eq!(engine.raster_info().spatial_extent, extent);
+    assert_eq!(engine.get_spatial_extent(), extent);
 }

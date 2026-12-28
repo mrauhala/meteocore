@@ -88,7 +88,7 @@ impl FetchBudget {
 /// its size, its `Last-Modified` and its ETag where the store sends one.
 /// With the key it is a file's identity (#1067): a file replaced under the
 /// same key has another version.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ObjectVersion {
     pub size: u64,
     /// `None` when the store sent no `Last-Modified`, which object_store

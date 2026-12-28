@@ -5190,7 +5190,11 @@ fn load_collections_scoped(
                         );
                         e
                     }
-                    None => match engine_netcdf::NetcdfEngine::new(&collection.id, netcdf_config) {
+                    None => match engine_netcdf::NetcdfEngine::new_with_state(
+                        &collection.id,
+                        netcdf_config,
+                        state_store(),
+                    ) {
                         Ok(e) => Arc::new(e),
                         Err(e) => {
                             tracing::error!(
@@ -17313,9 +17317,10 @@ colormap = "no_such_map"
         assert!(super::init_render_concurrency(Some(4)).is_err());
     }
 
-    /// #1000, #1002, #1559: `[server] state_dir` reaches the CAP, BUFR and
-    /// GRIB engines `load_collections` builds — a WIS2 collection and a
-    /// GRIB catalog snapshot into it. Runs in a child process: the state
+    /// #1000, #1002, #1559: `[server] state_dir` reaches the CAP, BUFR,
+    /// GRIB and NetCDF engines `load_collections` builds — a WIS2
+    /// collection, a GRIB catalog and a remote NetCDF collection snapshot
+    /// into it. Runs in a child process: the state
     /// directory is process-global and fixed at boot.
     #[test]
     fn state_dir_reaches_the_engines_that_snapshot() {
@@ -17347,13 +17352,60 @@ colormap = "no_such_map"
                  topics = [\"cache/a/wis2/test/data/core/weather/surface-based-observations/synop\"]\n\
                  [[collections]]\nid = \"nwp\"\ntitle = \"t\"\ndescription = \"d\"\n\
                  engine_type = \"grib\"\napis = [\"edr\"]\n\
-                 [collections.grib]\ndata_path = \"{grib_local}\"\n",
+                 [collections.grib]\ndata_path = \"{grib_local}\"\n\
+                 [[collections]]\nid = \"nc\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"netcdf\"\napis = [\"wms\"]\n\
+                 [collections.netcdf]\ndata_path = \"http://127.0.0.1:9/nc/\"\n\
+                 filename_template = \"f_{{lead}}_%Y%m%dT{{run}}Z.nc\"\n\
+                 run_hours = [0]\nleads = [0]\ntime_window = \"-PT48H\"\n",
             ),
         )
         .unwrap();
         let (config, _) =
             ds_core::config::ServerConfig::from_file(config_path.to_str().unwrap()).unwrap();
         let dir = tmp.path().join("var/state");
+        // What an earlier process left for the NetCDF collection, whose
+        // server (nothing listens there) no longer answers.
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = chrono::Utc::now()
+            .date_naive()
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc();
+        let left = serde_json::json!({
+            "format": "meteocore/netcdf-catalog", "version": 1, "collection": "nc",
+            "written_at": run,
+            "source": {
+                "data_path": "http://127.0.0.1:9/nc/", "opendap": false, "catalog_url": null,
+                "prefix_pattern": null, "filename_template": "f_{lead}_%Y%m%dT{run}Z.nc",
+                "variables": null, "member": 0,
+            },
+            "transform": {
+                "origin_x": 20.0, "origin_y": 70.0, "pixel_width": 1.0, "pixel_height": 1.0,
+                "width": 4, "height": 3, "crs": "Wgs84",
+            },
+            "flipped": false,
+            "variables": [{
+                "name": "t2m", "title": "T", "units": "K", "standard_name": "air_temperature",
+                "levels": [], "pressure": null,
+            }],
+            "reads": [[{
+                "dims": ["Time", {"Whole": 3}, {"Whole": 4}], "stored": "Float",
+                "unsigned": false, "scale": 1.0_f64.to_bits(), "offset": 0, "fill": [],
+                "chunk_bytes": 48, "field_bytes": 48, "levels": [], "dap": null,
+            }]],
+            "files": [{
+                "key": format!("nc/f_00_{}T00Z.nc", run.format("%Y%m%d")),
+                "version": {"size": 1000, "last_modified": run, "e_tag": null},
+                "run": run, "times": [run], "reads": 0,
+            }],
+        });
+        let nc_file = dir.join("nc.netcdf.state");
+        let mut gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(&nc_file).unwrap(),
+            flate2::Compression::fast(),
+        );
+        serde_json::to_writer(&mut gz, &left).unwrap();
+        gz.finish().unwrap();
         super::init_state_store(config.server.state_dir_path(&config_path));
         assert!(dir.is_dir(), "state_dir is created at boot");
         assert_eq!(super::state_dir(), Some(dir.as_path()));
@@ -17431,6 +17483,18 @@ colormap = "no_such_map"
             extent(&again.grib_engines[0]),
             extent(&result.grib_engines[0])
         );
+
+        // A remote NetCDF collection's files, under
+        // `<state_dir>/nc.netcdf.state`: listed with its server out of
+        // reach, layers included, and flushed at shutdown.
+        assert_eq!(result.netcdf_engines.len(), 1);
+        let nc = &result.netcdf_engines[0];
+        assert_eq!(nc.times(), [run]);
+        assert_eq!(nc.newest_time(), Some(run));
+        assert!(result.wms_state.engines.contains_key("nc"));
+        std::fs::remove_file(&nc_file).unwrap();
+        nc.shutdown();
+        assert!(std::fs::read(&nc_file).unwrap().starts_with(&[0x1f, 0x8b]));
     }
 
     /// #1036: a reload that rebuilds a WIS2 CAP or BUFR collection hands

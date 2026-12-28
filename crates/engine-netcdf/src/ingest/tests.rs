@@ -57,7 +57,7 @@ fn open_fixture(path: &str) -> Reader {
 fn nc(reader: &Reader) -> &NcFile {
     match reader {
         Reader::Nc { nc, .. } => nc,
-        Reader::Dap(_) => unreachable!("a local file"),
+        Reader::Restored(_) | Reader::Dap(_) => unreachable!("a local file"),
     }
 }
 

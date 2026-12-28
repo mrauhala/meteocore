@@ -12,7 +12,8 @@ colormaps_dir = "colormaps.d"
 # trust_proxy_headers = "x-forwarded"
 # Keep engine state across restarts (the WIS2 CAP alert set, #1000, and the
 # WIS2 BUFR report store, #1002): snapshots go to
-# <state_dir>/<collection id>.cap.state / .bufr.state. Needs a writable directory.
+# <state_dir>/<collection id>.cap.state / .bufr.state (also
+# .grib.state and .netcdf.state for those collections). Needs a writable directory.
 # state_dir = "state"
 
 # The WIS2 Global Discovery Catalogue that collections' WCMP2 records

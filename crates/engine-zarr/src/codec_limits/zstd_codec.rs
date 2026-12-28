@@ -1,9 +1,9 @@
 //! engine-zarr's `zstd` bytes-to-bytes codec, registered for Zarr V3
 //! (`"name": "zstd"`) and V2 (`"id": "zstd"`).
 //!
-//! zarrs' own codec is behind its `zstd` feature, which pins the zstd 0.13
-//! line (RUSTSEC-2026-0391 and RUSTSEC-2026-0395 to 0406, none patched in
-//! 0.13). That feature stays off and this plugin takes the name. Metadata,
+//! zarrs' own codec is behind its `zstd` feature, whose decoder has no
+//! output bound and which pins the zstd 0.13 line. That feature stays off and
+//! this plugin takes the name. Metadata,
 //! the encoder, the encoded-size bound and the partial capabilities match
 //! zarrs 0.23's codec, so stores and fixtures round-trip unchanged.
 //!

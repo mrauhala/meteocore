@@ -127,9 +127,9 @@ pub struct DecodedGrid {
 pub(crate) struct GridSubset {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
-    /// `x` split where the axis may step past a grid's gap: the columns a
-    /// regional grid stores a turn past the bbox, then the rest. Either may
-    /// be empty.
+    /// `x` split where the axis may step past columns the bbox leaves out:
+    /// the ones a regional grid stores a turn past the bbox, then the rest.
+    /// Either may be empty.
     x_runs: [std::ops::Range<usize>; 2],
     cols: Vec<usize>,
     rows: std::ops::Range<usize>,
@@ -137,7 +137,8 @@ pub(crate) struct GridSubset {
 
 impl GridSubset {
     /// The runs of evenly spaced nodes along `x`: one, or two for a bbox
-    /// around the world on a regional grid across the antimeridian.
+    /// that meets both ends of a regional grid across the antimeridian and
+    /// not its middle.
     pub(crate) fn x_runs(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.x_runs.iter().filter(|run| !run.is_empty()).cloned()
     }
@@ -250,6 +251,30 @@ impl Lattice {
             return self.lon_first;
         }
         self.lon_first + offset
+    }
+
+    /// [`Self::lon_in_frame`] for a source column: moved by whole turns into
+    /// `[0, one turn)` on a regional grid. A projected map's columns come
+    /// from a periodic projection grid, in whichever turn the output
+    /// inverse's longitudes put them.
+    fn col_in_frame(&self, col_f: f64) -> f64 {
+        let period = self.turn_columns();
+        if (0.0..period).contains(&col_f) || self.wrap_modulus().is_some() {
+            return col_f;
+        }
+        let col = col_f.rem_euclid(period);
+        // As in `lon_in_frame`: a hair less than a turn is the first node,
+        // named from another turn.
+        if col_f.abs() > period / 2.0 && period - col <= NODE_TOLERANCE {
+            return 0.0;
+        }
+        col
+    }
+
+    /// The columns in one full turn at this grid's spacing, whether or not
+    /// it has that many.
+    fn turn_columns(&self) -> f64 {
+        snap_to_node(360.0 / self.lon_inc)
     }
 
     /// The bilinear neighbours of (lon, lat), `lon` in any turn:
@@ -434,8 +459,12 @@ impl DecodedGrid {
     /// The nodes enclosing `bbox`, longitudes ascending in the requester's
     /// frame. On a regional grid stored across the antimeridian they are
     /// the bbox's own turn and the one after it, each column once: a bbox
-    /// wholly east of 180° finds its cells, and one around the world both
-    /// sides, with a step in the axis between them
+    /// wholly east of 180° finds its cells. One around the world takes the
+    /// grid whole, in its own order and longitudes (160…200), so the axis
+    /// ascends by the grid's spacing: in the requester's, −179…−160 and then
+    /// 160…180, it would step over the part of the world the grid lacks. A
+    /// bbox that meets both ends of the grid and not its middle has two
+    /// sides in any order and keeps the requester's longitudes
     /// ([`GridSubset::x_runs`]).
     pub(crate) fn bbox_subset(&self, bbox: [f64; 4]) -> Option<GridSubset> {
         let [west, south, east, north] = bbox;
@@ -502,15 +531,20 @@ impl DecodedGrid {
                 let end = (c1 + 1.0).max(0.0).min(self.ni as f64) as usize;
                 start..end
             };
-            let own = clamped(c0, c1);
+            let mut own = clamped(c0, c1);
             // The columns from 180° on hold the western longitudes a bbox
             // names them by (its edges are within ±180°), a turn away.
             let column = |lon: f64| snap_to_node((lon - self.lon_first) / self.lon_inc);
-            let east = if column(180.0) <= (self.ni - 1) as f64 {
+            let mut east = if column(180.0) <= (self.ni - 1) as f64 {
                 clamped(column(west + 360.0).floor(), column(east + 360.0).ceil())
             } else {
                 0..0
             };
+            // Both sides, and no column missing between them: one run.
+            if !own.is_empty() && east.start <= own.end && east.end > own.end {
+                own.end = east.end;
+                east = 0..0;
+            }
             let cols: Vec<usize> = east.filter(|c| !own.contains(c)).collect();
             turned = cols.len();
             cols.into_iter().chain(own).map(|c| (c, c as f64)).unzip()
@@ -635,10 +669,12 @@ impl DecodedGrid {
     /// - `Projected` (EPSG:3067/3035): `project_node` runs `Crs::inverse` per
     ///   node — so map output→source through a [`ProjectionGrid`] (coarse
     ///   grid + bilinear) rather than per pixel, per the CLAUDE.md "never project
-    ///   per output pixel" rule (matches engine-geotiff/odim-COMP). A global
-    ///   grid passes its column period, so cells across the output inverse's
-    ///   longitude cut or around a pole — both inside any projected view of
-    ///   the Arctic — stay registered (#323).
+    ///   per output pixel" rule (matches engine-geotiff/odim-COMP). It takes
+    ///   the column period of any grid, global or not, so cells across the
+    ///   output inverse's longitude cut or around a pole — both inside any
+    ///   projected view of the Arctic — stay registered (#323), and a
+    ///   regional grid's columns are found in whichever turn the inverse's
+    ///   longitudes put them ([`Lattice::col_in_frame`]).
     ///
     /// This is not the shared [`SourceGrid`] sampler, which would change
     /// pixels (#1172): it maps EPSG:3857 through a projection grid, not
@@ -699,19 +735,20 @@ impl DecodedGrid {
 
         match output_crs {
             OutputCrs::Projected { .. } => {
+                let lattice = self.lattice();
                 let grid = ds_core::resample::ProjectionGrid::build_2d_periodic(
                     width,
                     height,
                     self.ni as u32,
                     self.nj as u32,
-                    self.wrap_modulus(),
+                    Some(lattice.turn_columns()),
                     |fx, fy| output_crs.project_node(bbox, fx, fy),
                     |lon, lat| self.lonlat_to_src_px(lon, lat),
                 );
                 for oy in 0..height {
                     for ox in 0..width {
                         let (col_f, row_f) = grid.sample(ox, oy);
-                        emit(self.bilinear_at(col_f, row_f));
+                        emit(self.bilinear_at(lattice.col_in_frame(col_f), row_f));
                     }
                 }
             }

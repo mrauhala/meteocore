@@ -1057,14 +1057,18 @@ report store; see `crates/engine-bufr/CLAUDE.md`). A GRIB source keeps its
 catalog's index files under `<collection id>.grib` (#1559, ~1.2 MB for
 three IFS runs), written by its poll loop and flushed at shutdown, so a
 restart fetches no index file it lists unchanged (see
-`crates/engine-grib/CLAUDE.md`). Other file-fed collections re-read their
+`crates/engine-grib/CLAUDE.md`). A remote NetCDF collection keeps its
+layout and open files under `<collection id>.netcdf` (a few KB per MEPS
+run), written and flushed the same way, and serves them at build without a
+request (see "Across a restart" in `crates/engine-netcdf/CLAUDE.md`). Other
+file-fed collections re-read their
 source and ignore the store. The plumbing is `ds_core::state` (std only):
 
 - `StateStore`, the object-safe backend trait: `load(key)`, `save(key,
   bytes)` (an atomic whole-blob replace), `describe(key)` for log lines.
   Engines receive an `Option<Arc<dyn StateStore>>` and form their key with
   `state::collection_key(id, kind)` = `<collection id>.<kind>` (`cap`,
-  `bufr`, `grib`); they never see a path. **Snapshots are whole blobs per
+  `bufr`, `grib`, `netcdf`); they never see a path. **Snapshots are whole blobs per
   collection key**: loaded once at build, rewritten whole, never appended
   to or patched — a backend needs nothing beyond get/set of one value.
 - `FileStateStore`, the only backend: `<state_dir>/<escaped key>.state`
@@ -1118,7 +1122,7 @@ Wiring:
   published between the shutdown and its subscription is missed, as on a
   restart. No state store is needed for any of this.
 - Graceful shutdown: at the end of `main`, `flush_state!` runs each CAP,
-  BUFR and GRIB engine's `shutdown()` concurrently on the blocking pool (each
+  BUFR, GRIB and NetCDF engine's `shutdown()` concurrently on the blocking pool (each
   flushes its own key, so the slowest flush, not the sum, sets the stop
   time) while `signal_shutdown!` stops the other engines; then it waits
   for every flush, bounded only by the container's stop timeout. Each
@@ -1139,8 +1143,8 @@ Wiring:
   hand. Never point two replicas at one `state_dir`.
 - In the server's unit tests the state store is process-global: a test
   that needs it runs in a child process
-  (`state_dir_reaches_the_engines_that_snapshot`, which covers CAP, BUFR
-  and GRIB).
+  (`state_dir_reaches_the_engines_that_snapshot`, which covers CAP, BUFR,
+  GRIB and NetCDF).
 
 ## Remote radar startup recovery (#190)
 
