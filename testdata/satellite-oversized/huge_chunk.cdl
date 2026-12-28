@@ -1,0 +1,13 @@
+netcdf huge_chunk {
+// A 5000 x 5000 grid in one chunk of 25 million pixels (#1614).
+dimensions:
+	y = 5000 ;
+	x = 5000 ;
+variables:
+	short CMI(y, x) ;
+		CMI:units = "K" ;
+		CMI:grid_mapping = "goes_imager_projection" ;
+		CMI:_Storage = "chunked" ;
+		CMI:_ChunkSizes = 5000, 5000 ;
+	int goes_imager_projection ;
+}

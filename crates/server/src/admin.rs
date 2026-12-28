@@ -1868,6 +1868,30 @@ static PVOL_READ_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
         "PVOL EDR reads rejected by memory admission",
     )
 });
+static SATELLITE_READ_USED: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_reserved_bytes",
+        "Reserved satellite scan read memory: scans being downloaded and decoded",
+    )
+});
+static SATELLITE_READ_PEAK: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_reserved_peak_bytes",
+        "Most satellite scan read memory reserved at once since the previous scrape",
+    )
+});
+static SATELLITE_READ_LIMIT: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_capacity_bytes",
+        "Satellite scan read memory capacity",
+    )
+});
+static SATELLITE_READ_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
+    DeltaCounter::new(
+        "satellite_read_rejected_total",
+        "Downloads of evicted satellite scans rejected by memory admission",
+    )
+});
 
 // 3D Tiles encoded-content cache — global, the final `.pnts`/`.glb` bytes per
 // (collection, product, quantity, time, params, data-version), so repeats and
@@ -3058,6 +3082,7 @@ fn budget_peak_gauge(id: &str) -> Option<&'static IntGauge> {
         "zarr_read" => &ZARR_READ_PEAK,
         "netcdf_read" => &NETCDF_READ_PEAK,
         "pvol_read" => &PVOL_READ_PEAK,
+        "satellite_read" => &SATELLITE_READ_PEAK,
         "station_grid_compute" => &STATION_GRID_COMPUTE_PEAK,
         _ => return None,
     };
@@ -10737,6 +10762,10 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
         SATELLITE_FRAME_CACHE_METRICS.update(engine_satellite::frame_metrics(), None);
         SATELLITE_STRIP_CACHE_METRICS.update(engine_satellite::strip_metrics(), None);
         SATELLITE_FRAME_REINGESTS.feed(engine_satellite::frame_reingests());
+        let (used, limit, rejected) = engine_satellite::read_budget::metrics();
+        SATELLITE_READ_USED.set(used.min(i64::MAX as u64) as i64);
+        SATELLITE_READ_LIMIT.set(limit.min(i64::MAX as u64) as i64);
+        SATELLITE_READ_REJECTED.feed(rejected);
         for engine in &satellite_engines {
             let window = engine.frame_window();
             let collection = [engine.collection_id()];

@@ -727,6 +727,46 @@ fn a_read_past_the_cap_is_refused_before_any_get() {
     assert!(!file.read_failed());
 }
 
+/// A coordinate the file states over `MAX_COORDINATE_BYTES` is refused
+/// from its metadata on the range path too, before any GET (#1614).
+#[test]
+fn an_oversized_coordinate_is_refused_before_any_get() {
+    let path = format!(
+        "{}/../../testdata/netcdf-oversized/oversized_axis.nc",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let body = std::fs::read(path).unwrap();
+    let version = ObjectVersion::sized(body.len() as u64);
+    let server = TestServer::new();
+    server.put("nc/oversized.nc", body, old());
+    let (host, _) = host("remote-oversized", &format!("{}/nc/", server.url)).unwrap();
+    let remote = Arc::new(RemoteFile::new(
+        host,
+        origin(&server.url),
+        "nc/oversized.nc",
+        version,
+        0,
+        TUNING,
+        Arc::default(),
+    ));
+    let reader = crate::source::Reader::Nc {
+        nc: crate::ingest::open_nc(remote.clone()).unwrap(),
+        storage: remote.clone(),
+        remote: Some(remote.clone()),
+    };
+    let x = reader
+        .variables()
+        .unwrap()
+        .iter()
+        .find(|v| v.name == "x")
+        .unwrap();
+    server.take();
+    let refused = reader.read_all(x).unwrap_err();
+    assert!(refused.contains("24000000 bytes"), "{refused}");
+    assert!(gets(&server.take()).is_empty(), "read before refusing");
+    assert!(!remote.read_failed(), "skipped until the file changes");
+}
+
 /// The failure behind a reader's error is found through netcdf-reader's
 /// and hdf5-reader's wrapping, and keeps its meaning for a request.
 #[test]

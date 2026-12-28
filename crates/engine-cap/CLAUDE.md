@@ -64,6 +64,8 @@ as a property.
   so the estimate charges them once per area, against max(8 MiB, 32 × the
   document's parsed size), and each alert of a multi-alert document against
   its own. Areas, shapes and vertices stop the read as soon as one is over.
+  So does an element nested deeper than `MAX_DEPTH` (64, #1614), before
+  its name joins the path every deeper element is matched by.
   A restored snapshot's alerts pass the same check one by one, so a restart
   keeps whatever the parser accepted. A new field `build_properties` copies
   goes into `per_area_copy_bytes`, a new parsed one into `parsed_bytes`.

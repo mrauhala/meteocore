@@ -3357,6 +3357,7 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                     &windows,
                     read.col_period(),
                     nodata,
+                    |byte| byte,
                     footprint,
                     &mut data,
                 );
@@ -3412,6 +3413,7 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                     &windows,
                     read.col_period(),
                     None,
+                    |value: f64| (!value.is_nan()).then_some(value),
                     footprint,
                     &mut values,
                 );
@@ -3483,8 +3485,8 @@ impl Drop for HealthNote<'_> {
 /// generic over the sample representation (`Option<f64>` boxed path, raw
 /// `u8` native path — #206). Byte-for-byte the same mapping in both: out-of
 /// -footprint, non-finite-grid, and out-of-window pixels get `fill` (the
-/// nodata representation of `T`), everything else copies the enclosing
-/// source sample of the window holding it. With `col_period`, a
+/// nodata representation of `U`), everything else copies the enclosing
+/// source sample of the window holding it, as `value` gives it. With `col_period`, a
 /// geographic level's columns per turn, a column no window holds as the
 /// grid gives it takes the one a whole number of turns on that a window
 /// holds (`map_read`, #1540): the raster's own frame.
@@ -3493,15 +3495,16 @@ impl Drop for HealthNote<'_> {
 /// takes the loop it took before #1540: a lookup through the windows and a
 /// turn per pixel cost the byte path 5–12 %.
 #[allow(clippy::too_many_arguments)]
-fn resample_nearest<T: Copy>(
+fn resample_nearest<T: Copy, U: Copy>(
     grid: &ds_core::resample::ProjectionGrid,
     width: u32,
     height: u32,
     windows: &[map_read::ReadWindow<'_, T>],
     col_period: Option<f64>,
-    fill: T,
+    fill: U,
+    value: impl Fn(T) -> U,
     (px_lo, px_hi, py_lo, py_hi): (u32, u32, u32, u32),
-    out: &mut Vec<T>,
+    out: &mut Vec<U>,
 ) {
     let columns = width as usize;
     // The columns of the footprint, empty when it lies off the image.
@@ -3524,7 +3527,7 @@ fn resample_nearest<T: Copy>(
                     // the floor. A non-finite position is in no window.
                     if col >= col_start && col < col_end && row >= row_start && row < row_end {
                         let idx = (row as usize - first_row) * columns + (col as usize - first_col);
-                        pixels.get(idx).copied().unwrap_or(fill)
+                        pixels.get(idx).map_or(fill, |&pixel| value(pixel))
                     } else {
                         fill
                     }
@@ -3537,14 +3540,15 @@ fn resample_nearest<T: Copy>(
                     let row = row_f.floor();
                     windows
                         .iter()
-                        .find_map(|window| window.at(col_f.floor(), row, fill))
+                        .find_map(|window| window.at(col_f.floor(), row))
                         .or_else(|| {
                             let period = col_period?;
                             windows.iter().find_map(|window| {
-                                window.at(window.turned(col_f, period).floor(), row, fill)
+                                window.at(window.turned(col_f, period).floor(), row)
                             })
                         })
-                        .unwrap_or(fill)
+                        .flatten()
+                        .map_or(fill, &value)
                 }));
             }
         }

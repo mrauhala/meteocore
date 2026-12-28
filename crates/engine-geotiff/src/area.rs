@@ -35,6 +35,8 @@ use ds_core::geo::{
 };
 use ds_core::resample::ProjectionGrid;
 
+use crate::reader::WindowPixels;
+
 /// A native pixel window `(col_start, row_start, col_end, row_end)`, ends
 /// exclusive.
 pub(crate) type Window = (u32, u32, u32, u32);
@@ -224,12 +226,13 @@ impl AreaPlan {
     /// geographic source's cells are the windows' pixels side by side; a
     /// projected source's each the pixel holding its centre, nearest and
     /// never interpolated, so radar classes stay the file's values.
-    pub(crate) fn cells(&self, reads: Vec<Vec<Option<f64>>>) -> Vec<Option<f64>> {
+    pub(crate) fn cells(&self, reads: Vec<WindowPixels<Option<f64>>>) -> Vec<Option<f64>> {
         let (nx, ny) = (self.x.len(), self.y.len());
         match &self.read {
-            AreaRead::Native(windows) if windows.len() == 1 => {
-                reads.into_iter().next().unwrap_or_default()
-            }
+            AreaRead::Native(windows) if windows.len() == 1 => reads
+                .into_iter()
+                .next()
+                .map_or_else(Vec::new, WindowPixels::into_pixels),
             AreaRead::Native(windows) => {
                 let mut cells = Vec::with_capacity(nx * ny);
                 for row in 0..ny {
@@ -244,7 +247,7 @@ impl AreaPlan {
                 let mut cells = Vec::with_capacity(nx * ny);
                 let read = crate::map_read::ReadWindow::new(
                     *window,
-                    reads.first().map_or(&[][..], Vec::as_slice),
+                    reads.first().map_or(&[][..], |read| read),
                 );
                 crate::resample_nearest(
                     projection,
@@ -253,6 +256,7 @@ impl AreaPlan {
                     &[read],
                     None,
                     None,
+                    |value| value,
                     (0, nx as u32 - 1, 0, ny as u32 - 1),
                     &mut cells,
                 );

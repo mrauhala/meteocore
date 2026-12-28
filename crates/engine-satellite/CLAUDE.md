@@ -33,6 +33,13 @@ Read the root CLAUDE.md. Epic #819 holds the plan, the provider survey
   GMGSI's is 793 × 1322, a quarter of the width; GK2A's 1375 × 1375. The
   reader's own chunk cache is off because decoded blocks are cached in
   `cache::STRIPS`, which keeps its phase-2 name, env var and metric family.
+- **Sizes a file states are checked before they are allocated (#1614).**
+  `frame::block_shape` runs before the coordinates are read: a chunk as
+  stated (leading dimensions included), a tile or an axis over
+  `MAX_BLOCK_PIXELS` (16 Mi), or a grid over `MAX_GRID_PIXELS` (1 Gi),
+  fails the scan; an unchunked field's strips take fewer rows where 24
+  would not fit. GMGSI's 15 M-value lat/lon chunks are the largest read.
+  Fixtures: `testdata/satellite-oversized/`.
 - **No request-time S3 in the steady state: the window stays in memory.**
   The poll loop downloads each new scan whole into `cache::FRAMES`, which
   every satellite collection shares (`[memory.caches] satellite_frame`).
@@ -88,6 +95,17 @@ Read the root CLAUDE.md. Epic #819 holds the plan, the provider survey
     the request-time fetches.
     - `src/budget_tests.rs` pins each fetch budget and the ingest bound over
     `ds_storage::test_util::StalledBody` on a paused clock (#1055).
+  - **Read budget (#1614, `src/read_budget.rs`).** Every download of a
+    scan reserves twice its listed size (`Held::read_bytes`, plus
+    `mercator::GMGSI_ARRAY_BYTES` for GMGSI) from
+    `[memory.caches] satellite_read` until it is decoded. A request's
+    refetch reserves inside the single-flight fill, before the fetch, and
+    is `ResourceExhausted` (503) without room. The polls take the
+    background half: `ingest` waits up to 10 s for it (`background_wait`,
+    which hands the worker over) and then leaves the scan to the next poll;
+    `reingest` never waits, and asks before it claims the fill. A scan
+    larger than that half reserves all of it, never more: refused for its
+    size, it would never be served.
   - `tests/refetch.rs` runs both call sites with zero-size caches (`0` also
     turns re-downloading off). `tests/window_capacity.rs`, on a 1 MB cache,
     pins the thrash guard, its single demand WARN, none on later polls, and

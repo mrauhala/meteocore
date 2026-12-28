@@ -229,15 +229,15 @@ impl<'a, T: Copy> ReadWindow<'a, T> {
     }
 
     /// The pixel at the floored source position `(col, row)`, `None` when
-    /// the window does not hold it; `fill` for a pixel the window holds but
-    /// its buffer does not.
+    /// the window does not hold it; `Some(None)` for a pixel the window
+    /// holds but its buffer does not.
     #[inline]
-    pub(crate) fn at(&self, col: f64, row: f64, fill: T) -> Option<T> {
+    pub(crate) fn at(&self, col: f64, row: f64) -> Option<Option<T>> {
         let [col_start, row_start, col_end, row_end] = self.bounds;
         if col >= col_start && col < col_end && row >= row_start && row < row_end {
             let index =
                 (row as usize - self.start.1) * self.columns + (col as usize - self.start.0);
-            Some(self.pixels.get(index).copied().unwrap_or(fill))
+            Some(self.pixels.get(index).copied())
         } else {
             None
         }

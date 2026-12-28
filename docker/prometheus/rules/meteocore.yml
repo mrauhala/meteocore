@@ -264,6 +264,8 @@ groups:
             or
               label_replace(rate(pvol_read_rejected_total{job="meteocore"}[5m]), "counter", "pvol_read", "", "")
             or
+              label_replace(rate(satellite_read_rejected_total{job="meteocore"}[5m]), "counter", "satellite_read", "", "")
+            or
               label_replace(rate(zarr_read_rejected_total{job="meteocore"}[5m]), "counter", "zarr_read", "", "")
             or
               label_replace(rate(station_grid_compute_rejected_total{job="meteocore"}[5m]), "counter", "station_grid_compute", "", "")

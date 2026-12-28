@@ -105,6 +105,7 @@ pub const KEYS: &[Key] = &[
     key!(Budget "netcdf_read" => "netcdf_read", env "MC_NETCDF_READ_MEMORY_MB"),
     key!(Budget "pvol_read" => "pvol_read", env "MC_PVOL_READ_MEMORY_MB"),
     key!(Budget "render_budget" => "render_budget", env "MC_RENDER_MEMORY_MB"),
+    key!(Budget "satellite_read" => "satellite_read", env "MC_SATELLITE_READ_MEMORY_MB"),
     key!(Budget "station_grid_compute" => "station_grid_compute",
         env "MC_STATION_GRID_MEMORY_MB"),
     key!(Budget "zarr_read" => "zarr_read", env "MC_ZARR_READ_MEMORY_MB"),

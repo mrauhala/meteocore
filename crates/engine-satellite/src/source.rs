@@ -35,6 +35,8 @@ pub(crate) type Listings = HashMap<String, Arc<[ObjectMeta]>>;
 pub(crate) struct Found {
     pub time: DateTime<Utc>,
     pub paths: Arc<[ObjectPath]>,
+    /// The files' listed sizes, together.
+    pub bytes: u64,
 }
 
 /// Who waits on a fetch of a scan's files ([`Source::fetch`]).
@@ -97,7 +99,7 @@ impl Source {
         // Scan start → tile (0 for a single-file scan) → file. A file
         // re-published under a new creation stamp keeps its scan start and
         // tile; keep the lexicographically greatest name.
-        let mut scans: BTreeMap<DateTime<Utc>, BTreeMap<u32, ObjectPath>> = BTreeMap::new();
+        let mut scans: BTreeMap<DateTime<Utc>, BTreeMap<u32, ObjectMeta>> = BTreeMap::new();
         for meta in listed {
             let Some(name) = meta.location.filename() else {
                 continue;
@@ -119,16 +121,17 @@ impl Source {
             let files = scans.entry(time).or_default();
             if files
                 .get(&tile)
-                .is_none_or(|kept| kept.as_ref() < meta.location.as_ref())
+                .is_none_or(|kept| kept.location.as_ref() < meta.location.as_ref())
             {
-                files.insert(tile, meta.location);
+                files.insert(tile, meta);
             }
         }
         Ok(scans
             .into_iter()
             .map(|(time, files)| Found {
                 time,
-                paths: files.into_values().collect(),
+                bytes: files.values().map(|file| file.size).sum(),
+                paths: files.into_values().map(|file| file.location).collect(),
             })
             .collect())
     }

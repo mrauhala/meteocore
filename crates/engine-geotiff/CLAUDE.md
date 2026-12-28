@@ -280,15 +280,22 @@ apply here.
 
 ## Decode admission
 
-`[memory.caches] geotiff_decode` (default 1024; 0 rejects cold decodes) bounds
+`[memory.caches] geotiff_decode` (default 1024; 0 rejects every read) bounds
 transient local/remote GeoTIFF decoding across collections and APIs.
-Decoded-chunk cache hits bypass it; cache retention has its own budget. Local
+Decoded-chunk cache hits reserve no tile; cache retention has its own budget. Local
 misses reserve native output plus the decoder’s capped 64 MiB intermediate
 buffer. Remote reservations include the encoded input, bounded raw output and
 the one-band native tile, and stay owned until parallel tile assembly releases
-them. Exhaustion propagates as HTTP 503, never
+them. The source window the tiles are copied into is reserved too, before
+the first tile is read, and held with its pixels (`reader::WindowPixels`,
+#1614): a map's holds `f64` with NaN for nodata (8 B a pixel), an EDR
+area's `Option<f64>` (16 B), the u8 path's bytes. `resample_nearest` turns
+a map's pixel into the output's `Option<f64>`. Never allocate a window
+beside it. Pinned by
+`source_windows_are_reserved_from_the_decode_budget`.
+Exhaustion propagates as HTTP 503, never
 as transparent pixels or an error image. This is separate from render output
-admission and does not cover other engines or the final source-window buffer.
+admission and does not cover other engines.
 A full-resolution map window has its own source-pixel cap,
 `reader::MAX_MAP_PIXELS`; the root CLAUDE.md "Pixel budgets" lists each
 budget and its client-visible failure. `decode_budget` owns the static and
