@@ -1333,7 +1333,9 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   across it. Only a bbox that leaves out the grid's middle has two runs, in
   the requester's longitudes (`GridSubset::x_runs`; a rectangle masks each
   run alone, since footprints reach halfway to a neighbour). The cube's axis
-  test therefore also looks one turn back. A bbox that itself crosses
+  test therefore also looks one turn back. Both are the axes
+  `ds_core::geo::ascending_longitudes` gives every engine (#1679), which
+  `seam_tests.rs` asserts. A bbox that itself crosses
   (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always

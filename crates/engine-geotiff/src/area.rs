@@ -30,7 +30,8 @@
 use ds_core::error::DataServerError;
 use ds_core::feature::{check_area_budget, check_mask_budget, Bbox, QueryPolygon, MAX_AREA_VALUES};
 use ds_core::geo::{
-    great_circle_distance_m, lon_within_half_turn, wrap_lon, Crs, GeoTransform, EARTH_RADIUS_M,
+    ascending_longitudes, great_circle_distance_m, lon_within_half_turn, Crs, GeoTransform,
+    EARTH_RADIUS_M,
 };
 use ds_core::resample::ProjectionGrid;
 
@@ -48,12 +49,9 @@ pub(crate) struct AreaGrid {
 enum Kind {
     /// A geographic source: its native pixel windows ([`native_windows`]),
     /// on the same rows, side by side west to east, are the answer.
-    /// `antimeridian` is the CRS84 longitude a pixel centred on ±180° takes
-    /// ([`crs84_lon`]).
-    Native {
-        windows: Vec<Window>,
-        antimeridian: f64,
-    },
+    /// `west` is the bbox's west edge, which names the turn their
+    /// longitudes start in ([`ascending_longitudes`]).
+    Native { windows: Vec<Window>, west: f64 },
     /// A projected source: a regular CRS84 grid.
     Regular(RegularGrid),
 }
@@ -75,9 +73,9 @@ struct RegularGrid {
 
 /// What an area query reads and answers, once its budgets have passed.
 pub(crate) struct AreaPlan {
-    /// The answer's cell-centre axes: `x` eastward in CRS84 (from 180° on
-    /// to -180° across the antimeridian, as `QueryPolygon::grid_axes`
-    /// steps), `y` descending.
+    /// The answer's cell-centre axes: `x` ascending in CRS84, on past 180°
+    /// across the antimeridian ([`ascending_longitudes`], as
+    /// `QueryPolygon::grid_axes`), `y` descending.
     pub(crate) x: Vec<f64>,
     pub(crate) y: Vec<f64>,
     /// What each timestep reads, and how its pixels become the cells.
@@ -106,7 +104,7 @@ impl AreaGrid {
         let kind = if matches!(geo_transform.crs, Crs::Wgs84) {
             Kind::Native {
                 windows: native_windows(geo_transform, bbox)?,
-                antimeridian: antimeridian_name(bbox),
+                west: bbox.west,
             }
         } else {
             Kind::Regular(RegularGrid::new(geo_transform, bbox)?)
@@ -145,25 +143,23 @@ impl AreaGrid {
         check_area_budget(timesteps, ny, nx, 1)?;
         let geo_transform = self.geo_transform;
         match self.kind {
-            Kind::Native {
-                windows,
-                antimeridian,
-            } => {
+            Kind::Native { windows, west } => {
                 let (col_start, row_start, col_end, row_end) = windows[0];
                 let mid_row = (row_start + row_end) / 2;
                 let mid_col = (col_start + col_end) / 2;
-                // The pixel centres' longitudes in CRS84, as the bbox names
-                // them: a raster stored past 180° (0–360°, or across the
-                // antimeridian), and a pixel centred on ±180°.
+                // The pixel centres' longitudes in CRS84, ascending from
+                // the bbox's west: a raster may be stored past 180° (0–360°,
+                // or across the antimeridian), or be cut by its own seam.
                 let pixel = geo_transform.pixel_width;
                 let x = windows
                     .iter()
                     .flat_map(|&(col_start, _, col_end, _)| col_start..col_end)
                     .map(|c| {
                         let lon = geo_transform.pixel_to_world(c, mid_row).0;
-                        crs84_lon(lon, antimeridian, pixel)
+                        on_antimeridian(lon, pixel)
                     })
                     .collect();
+                let x = ascending_longitudes(x, west, pixel);
                 let y = (row_start..row_end)
                     .map(|r| geo_transform.pixel_to_world(mid_col, r).1)
                     .collect();
@@ -368,31 +364,12 @@ fn bbox_arc(bbox: &Bbox) -> (f64, f64) {
     (bbox.west, span)
 }
 
-/// The CRS84 longitude the bbox names the antimeridian by: 180° in a bbox
-/// whose middle lies east of the prime meridian, so reaching it from the
-/// west (170,10,180,20, 0,-10,180,10, or across it), else -180°
-/// (-180,-10,0,10, the whole world). Its pixel's centre then lies inside
-/// the bbox, which the centre-in mask keeps, and the `x` axis steps on.
-fn antimeridian_name(bbox: &Bbox) -> f64 {
-    let (west, span) = bbox_arc(bbox);
-    if west + span / 2.0 > 0.0 {
-        180.0
-    } else {
-        -180.0
-    }
-}
-
-/// A pixel centre's longitude in CRS84: as is within ±180°, else wrapped
-/// there; on the antimeridian, within a millionth of a `pixel`, the name
-/// `antimeridian` the bbox gives it ([`antimeridian_name`]).
-fn crs84_lon(lon: f64, antimeridian: f64, pixel: f64) -> f64 {
-    let lon = if (-180.0..=180.0).contains(&lon) {
-        lon
-    } else {
-        wrap_lon(lon)
-    };
-    if 180.0 - lon.abs() <= pixel * 1e-6 {
-        antimeridian
+/// A pixel centre's longitude, exactly ±180° when within a millionth of a
+/// `pixel` of it: rounding must not put the centre past the edge of a bbox
+/// ending there, which the centre-in mask would then drop.
+fn on_antimeridian(lon: f64, pixel: f64) -> f64 {
+    if (180.0 - lon.abs()).abs() <= pixel * 1e-6 {
+        180f64.copysign(lon)
     } else {
         lon
     }

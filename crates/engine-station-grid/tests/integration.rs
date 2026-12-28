@@ -559,35 +559,54 @@ fn seam_across_the_antimeridian() {
         panic!("Grid");
     };
     assert_eq!(x.len(), 40);
-    assert!(x.contains(&179.75) && x.contains(&-179.75));
+    assert!(x.contains(&179.75) && x.contains(&180.25));
     let values = &area.ranges["t2m"].values;
     let row = 9 * 40;
     let at = |lon: f64| values[row + x.iter().position(|v| *v == lon).unwrap()];
     assert_eq!(at(179.75).map(|v| v as f32), Some(west));
-    assert_eq!(at(-179.75).map(|v| v as f32), Some(east));
+    assert_eq!(at(180.25).map(|v| v as f32), Some(east));
     assert_eq!(
         position(&engine, -179.75, 15.25, t).map(|v| v as f32),
         Some(east)
     );
 
-    // Cube across the seam keeps west-to-east order through 180°.
-    let bbox = Bbox::new(179.0, 15.0, -179.0, 16.0).unwrap();
-    let cube = single(
-        engine
-            .query_cube(
-                &bbox,
-                instant(t),
-                None,
-                None,
-                CubeResolution::default(),
-                None,
-            )
-            .unwrap(),
-    );
-    let DomainDescription::Grid { x, .. } = &cube.domain else {
-        panic!("Grid");
+    // A cube across the seam runs on past 180° too.
+    let cube = |west: f64, east: f64| {
+        let cube = single(
+            engine
+                .query_cube(
+                    &Bbox::new(west, 15.0, east, 16.0).unwrap(),
+                    instant(t),
+                    None,
+                    None,
+                    CubeResolution::default(),
+                    None,
+                )
+                .unwrap(),
+        );
+        let DomainDescription::Grid { x, y, .. } = &cube.domain else {
+            panic!("Grid");
+        };
+        // Each column holds the value a position there reads.
+        for (i, &lon) in x.iter().enumerate() {
+            assert_eq!(
+                cube.ranges["t2m"].values[i],
+                position(&engine, ds_core::geo::crs84_lon(lon), y[0], t),
+                "{lon}"
+            );
+        }
+        x.clone()
     };
-    assert_eq!(x, &vec![179.25, 179.75, -179.75, -179.25]);
+    assert_eq!(cube(179.0, -179.0), [179.25, 179.75, 180.25, 180.75]);
+    // Wholly past the seam: within ±180°.
+    assert_eq!(cube(-180.0, -179.0), [-179.75, -179.25]);
+    // A box round the world takes the grid whole, evenly spaced.
+    let world = cube(-180.0, 180.0);
+    assert_eq!((world.len(), world[0], world[39]), (40, 170.25, 189.75));
+    assert!(world.windows(2).all(|pair| pair[1] - pair[0] == 0.5));
+    // Both ends without the middle: two runs with a gap, ascending within
+    // ±180°.
+    assert_eq!(cube(-171.0, 171.0), [-170.75, -170.25, 170.25, 170.75]);
 }
 
 /// A global grid around the North Pole, drawn in a polar view of EPSG:3035:

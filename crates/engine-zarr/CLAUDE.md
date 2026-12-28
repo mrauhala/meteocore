@@ -10,7 +10,7 @@ practice native, since the native read below has the same budget — ONE
 per variable for the whole timestep span — two across the antimeridian —
 cells outside the polygon masked to null — `QueryPolygon::fit_grid`,
 #671; the NATIVE read is budgeted too via `Catalog::window_dims`, and at
-most 8 variables per request since each is a sequential blocking read — up to 16 subsets across the antimeridian, each potentially many network reads; across the seam the two windows do not
+most 8 variables per request since each is a sequential blocking read — up to 16 subsets across the antimeridian, each potentially many network reads; across the seam the answer's axis runs on past 180° (#1679), each window read at `crs84_lon` of it, and the two windows do not
 bracket each other, so cells within half a native cell of ±180° on a
 periodic store are nearest-only or null, and a native 0..360 longitude
 axis is not normalised — position and area alike only answer requests in

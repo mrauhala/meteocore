@@ -1437,7 +1437,8 @@ fn edr_instances_are_the_runs() {
     let DomainDescription::Grid { x, .. } = &seam.domain else {
         unreachable!()
     };
-    assert!(x.iter().any(|&lon| lon > 170.0) && x.iter().any(|&lon| lon < -170.0));
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    assert!(x.iter().any(|&lon| lon < 180.0) && x.iter().any(|&lon| lon > 180.0));
     assert!(seam
         .ranges
         .values()

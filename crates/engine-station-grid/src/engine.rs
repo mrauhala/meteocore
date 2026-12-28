@@ -47,6 +47,7 @@ use ds_core::datetime::parse_iso8601_duration;
 use ds_core::edr_engine::{select_parameters, EdrEngine};
 use ds_core::error::DataServerError;
 use ds_core::feature::{parse_area_coords, parse_point_coords, Bbox};
+use ds_core::geo::ascending_longitudes;
 use ds_core::map_engine::{
     select_common_time, MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile, RasterValues,
 };
@@ -61,7 +62,7 @@ use tracing::{debug, info, warn};
 
 use crate::compute::{self, AnalysisGrid, GridKey, Queued, Start, CACHE};
 use crate::correction::{Auxiliary, Corrections};
-use crate::geometry::{wrap_lon, GridGeom};
+use crate::geometry::GridGeom;
 use crate::interpolate::{interpolate_grid, Method, Settings, Stations};
 use crate::residuals::{self, Summary};
 use crate::source::{self, Slice};
@@ -1745,17 +1746,26 @@ impl EdrEngine for StationGridEngine {
         } else {
             bbox.east - bbox.west
         };
-        // From the bbox's west edge eastwards, across the antimeridian when
-        // the bbox crosses it.
-        let x: Vec<f64> = match resolution.x {
+        // From the bbox's west edge eastwards, on past 180° when the answer
+        // crosses the antimeridian (#1679).
+        let x = match resolution.x {
             Some(n) => axis_positions(bbox.west, bbox.west + span, n),
             None => {
-                let mut cols: Vec<(f64, f64)> = (0..geom.nx)
-                    .map(|c| geom.lon(c))
-                    .filter(|&lon| bbox.contains(lon, bbox.south))
-                    .map(|lon| ((lon - bbox.west).rem_euclid(360.0), lon))
+                let mut cols: Vec<(u32, f64)> = (0..geom.nx)
+                    .map(|c| (c, geom.lon(c)))
+                    .filter(|&(_, lon)| bbox.contains(lon, bbox.south))
                     .collect();
-                cols.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // A regional grid's columns side by side stay in its own
+                // order, so a box round the world answers a grid across the
+                // antimeridian without a step over the rest of the world.
+                // Otherwise the box orders them: a global grid from its
+                // west edge, and a box leaving out a grid's middle in two
+                // runs with a gap.
+                let side_by_side = cols.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1);
+                if geom.is_global() || !side_by_side {
+                    let offset = |lon: f64| (lon - bbox.west).rem_euclid(360.0);
+                    cols.sort_by(|a, b| offset(a.1).total_cmp(&offset(b.1)));
+                }
                 cols.into_iter().map(|(_, lon)| lon).collect()
             }
         };
@@ -1771,7 +1781,7 @@ impl EdrEngine for StationGridEngine {
                 (lo..=hi).map(|r| geom.lat(r as u32)).collect()
             }
         };
-        let x: Vec<f64> = x.into_iter().map(wrap_lon).collect();
+        let x = ascending_longitudes(x, bbox.west, 0.0);
         check_cube_budget(times.len(), 1, y.len(), x.len(), params.len())?;
         let mut cells = Vec::with_capacity(x.len() * y.len());
         for &lat in &y {

@@ -10,6 +10,7 @@ use ds_poll::{FirstTick, Shutdown};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{parse_area_coords, MAX_EXACT_AREA_CELLS};
+use ds_core::geo::crs84_lon;
 use ds_core::instances::{self, RunInfo};
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{
@@ -567,7 +568,7 @@ impl EdrEngine for QueryDataEngine {
                 .flat_map(|(iy, &y)| {
                     let (gt, axes, mask) = (gt, &axes, &mask);
                     axes.x.iter().enumerate().map(move |(ix, &x)| {
-                        mask[axes.index(ix, iy)].then(|| world_to_grid_px(gt, x, y))
+                        mask[axes.index(ix, iy)].then(|| world_to_grid_px(gt, crs84_lon(x), y))
                     })
                 })
                 .collect()
