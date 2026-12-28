@@ -1229,8 +1229,8 @@ impl GribEngine {
                 };
 
                 // Parse the sidecar; a wgrib2 tail length is resolved on fetch.
-                let Some(mut parsed) = Self::parse_and_resolve(self.source.index_format, content)
-                else {
+                let format = self.source.index_format;
+                let Some(mut parsed) = Self::parse_index(format, path.as_ref(), content) else {
                     continue;
                 };
 
@@ -1639,9 +1639,15 @@ impl GribEngine {
     /// per index file during scan (hundreds of serial round-trips) for a
     /// record that users typically never query. Instead, the length is
     /// resolved lazily on the first actual fetch of the tail message.
-    fn parse_and_resolve(format: index::IndexFormat, content: &str) -> Option<index::IndexResult> {
+    ///
+    /// `path` names the file in the warnings of an index that is refused.
+    fn parse_index(
+        format: index::IndexFormat,
+        path: &str,
+        content: &str,
+    ) -> Option<index::IndexResult> {
         match format {
-            index::IndexFormat::EcmwfJson => index::parse_ecmwf_json(content),
+            index::IndexFormat::EcmwfJson => index::parse_ecmwf_json(path, content),
             index::IndexFormat::Wgrib2 => {
                 let parsed = wgrib2_index::parse_wgrib2(content)?;
 
@@ -1655,7 +1661,7 @@ impl GribEngine {
                     .any(|m| m.nominal_step != nominal_step)
                 {
                     tracing::warn!(
-                        "wgrib2 index contains mixed valid times; refusing to mislabel aggregates"
+                        "wgrib2 index {path} contains mixed valid times; refusing to mislabel aggregates"
                     );
                     return None;
                 }
@@ -1688,6 +1694,12 @@ impl GribEngine {
                 })
             }
         }
+    }
+
+    /// [`Self::parse_index`] of a file whose name does not matter.
+    #[cfg(test)]
+    fn parse_and_resolve(format: index::IndexFormat, content: &str) -> Option<index::IndexResult> {
+        Self::parse_index(format, "test.idx", content)
     }
 
     /// Resolve the run's canonical level exactly; never substitute another

@@ -41,6 +41,13 @@ unlike GeoTIFF's one band per collection.
 - **Index formats** via `index_format`: `"ecmwf-json"` (default, JSON-lines
   as shipped by ECMWF open data) and `"wgrib2"` (colon-separated text as
   shipped by NOAA GFS).
+- An index is one forecast step (`IndexResult::step`). An ECMWF range step
+  (`"0-24"`) is its end; lines that disagree, or a step that cannot be read,
+  refuse the file with a WARN naming it, never step 0. The `enfo-ep` and
+  `waef-ep` files hold every step in one file and are refused: read by their
+  first line, 1480 fields of the 240 h one were served at 75 h.
+  A parser change that gives an index other entries must bump
+  `catalog_state::VERSION`, or restored files keep the old ones.
 - Wgrib2 indexes carry only byte offsets. A message ends where the next
   record of the index starts, a record the parser skips (fractional-mb
   levels, PV surfaces) included: measured to the next record kept, GFS
