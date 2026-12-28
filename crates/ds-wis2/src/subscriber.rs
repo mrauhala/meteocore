@@ -13,6 +13,7 @@
 //! two replicas of the same collection never evict each other.
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -28,6 +29,7 @@ use rumqttc::{TlsConfiguration, Transport};
 use tokio::sync::mpsc;
 
 use crate::dedup::{Dedup, Verdict};
+use crate::notification::centre_id_of;
 use crate::status::{DropReason, Status};
 use crate::{parse_notification, Notification, Wis2Error};
 
@@ -41,6 +43,9 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 const MAX_PACKET_SIZE: u32 = 1024 * 1024;
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
 const RECEIVE_MAXIMUM: u16 = 64;
+/// Most centres an unreadable checksum is logged for: a topic's centre level
+/// is whatever the broker sends.
+const MAX_WARNED_CENTRES: usize = 1000;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
@@ -209,6 +214,117 @@ impl Subscriber {
     }
 }
 
+/// What happens to a received `PUBLISH` before the consumer sees it: the
+/// topic check, parsing and duplicate suppression, each drop counted.
+struct Intake {
+    label: String,
+    filters: Vec<String>,
+    dedup: Dedup,
+    status: Arc<Status>,
+    /// An off-filter topic was logged at WARN; later ones are counted only.
+    warned_topic: bool,
+    /// Centres whose unreadable `integrity` block was logged at WARN, at
+    /// most [`MAX_WARNED_CENTRES`].
+    warned_integrity: HashSet<String>,
+}
+
+impl Intake {
+    fn new(
+        label: String,
+        filters: Vec<String>,
+        window: ChronoDuration,
+        status: Arc<Status>,
+    ) -> Self {
+        Intake {
+            label,
+            filters,
+            dedup: Dedup::new(window),
+            status,
+            warned_topic: false,
+            warned_integrity: HashSet::new(),
+        }
+    }
+
+    /// The notification of one received message, unless it is dropped.
+    fn accept(&mut self, topic: &str, payload: &[u8]) -> Option<Notification> {
+        let (label, status) = (&self.label, &self.status);
+        status.record_received();
+        // Every decision downstream is bound to the topic's centre, so a
+        // topic nobody subscribed to must not reach one.
+        if !self.filters.iter().any(|f| topic_matches(f, topic)) {
+            status.record_dropped(DropReason::Topic);
+            if !std::mem::replace(&mut self.warned_topic, true) {
+                tracing::warn!(
+                    "[{label}] wis2: broker sent a message on {topic:?}, which no topic filter \
+                     matches; dropped, and further ones are counted only"
+                );
+            }
+            return None;
+        }
+        let n = match parse_notification(topic, payload) {
+            Ok(n) => n,
+            Err(e @ Wis2Error::Integrity(_)) => {
+                status.record_dropped(DropReason::Integrity);
+                let centre = centre_id_of(topic).unwrap_or_default();
+                if self.warned_integrity.len() < MAX_WARNED_CENTRES
+                    && self.warned_integrity.insert(centre.clone())
+                {
+                    tracing::warn!(
+                        "[{label}] wis2: dropped message on '{topic}': {e}; further ones from \
+                         '{centre}' are counted only"
+                    );
+                }
+                return None;
+            }
+            Err(e) => {
+                status.record_dropped(DropReason::Parse);
+                tracing::debug!("[{label}] wis2: dropped message on '{topic}': {e}");
+                return None;
+            }
+        };
+        let verdict = self.dedup.accept(&n);
+        // Accepting records, and every call may expire entries.
+        status.record_dedup(self.dedup.len() as u64, self.dedup.heap_bytes());
+        match verdict {
+            Verdict::Accept => {}
+            Verdict::DuplicateId | Verdict::DuplicateData => {
+                status.record_dropped(DropReason::Duplicate);
+                return None;
+            }
+            Verdict::FuturePubtime => {
+                status.record_dropped(DropReason::Pubtime);
+                tracing::debug!(
+                    "[{label}] wis2: dropped {} on '{topic}': pubtime {} is more than {} min ahead",
+                    n.data_id,
+                    n.pubtime,
+                    crate::notification::MAX_PUBTIME_SKEW.num_minutes()
+                );
+                return None;
+            }
+        }
+        status.record_accepted(n.pubtime.timestamp_millis().max(0) as u64);
+        Some(n)
+    }
+}
+
+/// Whether MQTT topic `filter` matches `topic` (MQTT 5.0 section 4.7): `+`
+/// is any one level, a final `#` the level before it and everything below.
+/// rumqttc's own `matches` slices the topic's first byte, which panics on a
+/// topic that begins with a multi-byte character.
+fn topic_matches(filter: &str, topic: &str) -> bool {
+    let mut levels = topic.split('/');
+    for f in filter.split('/') {
+        if f == "#" {
+            return true;
+        }
+        match levels.next() {
+            Some(level) if f == "+" || f == level => {}
+            _ => return false,
+        }
+    }
+    levels.next().is_none()
+}
+
 async fn run(
     opts: SubscriberOptions,
     label: String,
@@ -216,7 +332,12 @@ async fn run(
     status: Arc<Status>,
     tx: mpsc::Sender<Notification>,
 ) {
-    let mut dedup = Dedup::new(opts.dedup_window);
+    let mut intake = Intake::new(
+        label.clone(),
+        opts.topics.clone(),
+        opts.dedup_window,
+        status.clone(),
+    );
     let mut backoff = BACKOFF_MIN;
     let filters: Vec<Filter> = opts
         .topics
@@ -311,38 +432,10 @@ async fn run(
                     }
                 }
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    status.record_received();
-                    let topic = String::from_utf8_lossy(&publish.topic).into_owned();
-                    let n = match parse_notification(&topic, &publish.payload) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            status.record_dropped(DropReason::Parse);
-                            tracing::debug!("[{label}] wis2: dropped message on '{topic}': {e}");
-                            continue;
-                        }
+                    let topic = String::from_utf8_lossy(&publish.topic);
+                    let Some(n) = intake.accept(&topic, &publish.payload) else {
+                        continue;
                     };
-                    let verdict = dedup.accept(&n);
-                    // Accepting records, and every call may expire entries.
-                    status.record_dedup(dedup.len() as u64, dedup.heap_bytes());
-                    match verdict {
-                        Verdict::Accept => {}
-                        Verdict::DuplicateId | Verdict::DuplicateData => {
-                            status.record_dropped(DropReason::Duplicate);
-                            continue;
-                        }
-                        Verdict::FuturePubtime => {
-                            status.record_dropped(DropReason::Pubtime);
-                            tracing::debug!(
-                                "[{label}] wis2: dropped {} on '{topic}': pubtime {} is more \
-                                 than {} min ahead",
-                                n.data_id,
-                                n.pubtime,
-                                crate::notification::MAX_PUBTIME_SKEW.num_minutes()
-                            );
-                            continue;
-                        }
-                    }
-                    status.record_accepted(n.pubtime.timestamp_millis().max(0) as u64);
                     if tx.send(n).await.is_err() {
                         // Consumer gone (engine dropped) — nothing left to do.
                         let _ = client.try_disconnect();
@@ -446,6 +539,106 @@ mod tests {
             SubscriberOptions::from_config(&c, "x"),
             Err(Wis2Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn topic_filters_match_by_the_mqtt_rules() {
+        for (filter, topic, expected) in [
+            (
+                "cache/a/wis2/se-smhi/data",
+                "cache/a/wis2/se-smhi/data",
+                true,
+            ),
+            (
+                "cache/a/wis2/se-smhi/data",
+                "cache/a/wis2/se-smhi/data/core",
+                false,
+            ),
+            ("cache/a/wis2/se-smhi/data", "cache/a/wis2/se-smhi", false),
+            (
+                "cache/a/wis2/se-smhi/data",
+                "cache/a/wis2/SE-SMHI/data",
+                false,
+            ),
+            ("cache/a/wis2/+/data", "cache/a/wis2/se-smhi/data", true),
+            ("cache/a/wis2/+/data", "cache/a/wis2//data", true),
+            ("cache/a/wis2/+/data", "cache/a/wis2/x/y/data", false),
+            ("cache/a/wis2/+", "cache/a/wis2", false),
+            ("cache/a/#", "cache/a/wis2/se-smhi", true),
+            ("cache/a/#", "cache/a", true),
+            ("cache/a/#", "cache/ab", false),
+            ("cache/a/#", "origin/a/wis2", false),
+            ("cache/#", "äö/x", false),
+            ("cache/#", "", false),
+            ("cache/#", "$SYS/broker", false),
+        ] {
+            assert_eq!(topic_matches(filter, topic), expected, "{filter} {topic}");
+        }
+    }
+
+    fn message(id: &str, integrity: &str) -> Vec<u8> {
+        format!(
+            r#"{{"id":"{id}","type":"Feature","version":"v04","properties":{{"data_id":"{id}","pubtime":"2026-01-01T00:00:00Z"{integrity}}},
+            "links":[{{"rel":"canonical","href":"https://gc.example/x"}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    /// Only subscribed topics are taken, whatever the broker sends; the rest
+    /// are counted and leave nothing in the duplicate filter.
+    #[test]
+    fn a_message_on_an_unsubscribed_topic_is_dropped_and_counted() {
+        let status = Arc::new(Status::new());
+        let filters = vec![
+            "cache/a/wis2/se-smhi/#".to_string(),
+            "origin/a/wis2/+/data".to_string(),
+        ];
+        let mut intake = Intake::new(
+            "t".into(),
+            filters,
+            ChronoDuration::hours(1),
+            status.clone(),
+        );
+        for topic in ["cache/a/wis2/fi-fmi/data", "origin/a/wis2/fi-fmi", "é"] {
+            assert!(intake.accept(topic, &message("m", "")).is_none(), "{topic}");
+        }
+        assert_eq!(status.snapshot().dropped(DropReason::Topic), 3);
+        assert_eq!(status.snapshot().last_message_age_secs, None);
+        assert!(intake.dedup.is_empty());
+        for topic in ["cache/a/wis2/se-smhi/data", "origin/a/wis2/fi-fmi/data"] {
+            assert!(intake.accept(topic, &message("m", "")).is_some(), "{topic}");
+        }
+        let snap = status.snapshot();
+        assert_eq!(
+            (
+                snap.messages_received_total,
+                snap.dropped_total.iter().sum::<u64>()
+            ),
+            (5, 3)
+        );
+    }
+
+    /// An unreadable checksum is an integrity drop that the duplicate filter
+    /// does not record, so another cache's sound copy still passes.
+    #[test]
+    fn an_unreadable_checksum_is_an_integrity_drop() {
+        let status = Arc::new(Status::new());
+        let filters = vec!["cache/#".to_string()];
+        let mut intake = Intake::new(
+            "t".into(),
+            filters,
+            ChronoDuration::hours(1),
+            status.clone(),
+        );
+        let bad = message("m", r#","integrity":{"method":"sha512","value":"%%"}"#);
+        for _ in 0..2 {
+            assert!(intake.accept("cache/a/wis2/se-smhi/data", &bad).is_none());
+        }
+        assert_eq!(status.snapshot().dropped(DropReason::Integrity), 2);
+        assert_eq!(intake.warned_integrity.len(), 1);
+        assert!(intake
+            .accept("cache/a/wis2/se-smhi/data", &message("m", ""))
+            .is_some());
     }
 
     #[test]

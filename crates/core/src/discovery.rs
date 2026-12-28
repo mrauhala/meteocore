@@ -338,6 +338,11 @@ impl RecordId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The centre-id the record belongs to: `urn:wmo:md:<centre-id>:…`.
+    pub fn centre(&self) -> &str {
+        self.0.split(':').nth(3).unwrap_or_default()
+    }
 }
 
 impl TryFrom<String> for RecordId {

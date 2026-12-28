@@ -1277,7 +1277,8 @@ wcmp2_record = "urn:wmo:md:int-ecmwf:aifs:oper:forecast"
   rebuilds no engine.
 - A WIS2-fed collection without `wcmp2_record` links the records its
   notifications name instead: each valid `properties.metadata_id`, sorted
-  by id, at most 64 per collection. They are kept in memory: a reload keeps
+  by id, at most 64 per collection. Only a record of the centre that
+  published the notification counts: `<centre-id>` is the one in its topic. They are kept in memory: a reload keeps
   them, removing the collection drops them, and after a restart they return
   with the next notifications.
 - `/collections?q=` and `query=` also match the topic: `/` separates words,
@@ -3615,7 +3616,7 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `bufr_store_bytes` | gauge | collection | Estimated heap of the BUFR report store: stations and report rows |
 | `bufr_snapshot_bytes` | gauge | collection | Estimated heap of the BUFR store's metadata snapshot |
 | `bufr_deletion_index_entries` | gauge | collection | WIS2 mode: data_ids whose rows the BUFR deletion index remembers, at most 200 000 |
-| `bufr_deletion_index_bytes` | gauge | collection | WIS2 mode: estimated heap of the deletion index |
+| `bufr_deletion_index_bytes` | gauge | collection | WIS2 mode: estimated heap of the deletion index and of the deletions remembered to keep a late document out |
 | `wis2_dedup_entries` | gauge | collection | data_ids a WIS2 subscription's duplicate filter remembers, at most 200 000 |
 | `wis2_dedup_bytes` | gauge | collection | Estimated heap of the duplicate filter |
 | `cap_alert_bytes` | gauge | collection, part | Estimated heap of a CAP collection: `accumulator` (WIS2 mode), `catalog`, `geocode` (with `geocode_geometry`) |

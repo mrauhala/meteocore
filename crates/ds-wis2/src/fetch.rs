@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::payload::{decode_inline, verify_integrity, Payload, PayloadSource, Verification};
+use crate::policy::{CheckedResolver, ResolveError};
 use crate::status::{DropReason, Status};
 use crate::{DownloadPolicy, Notification, Wis2Error};
 
@@ -128,9 +129,23 @@ impl Fetcher {
         max_bytes: u64,
         status: Arc<Status>,
     ) -> Result<Self, Wis2Error> {
+        Self::with_resolver(policy, max_bytes, status, CheckedResolver::system())
+    }
+
+    fn with_resolver(
+        policy: DownloadPolicy,
+        max_bytes: u64,
+        status: Arc<Status>,
+        resolver: CheckedResolver,
+    ) -> Result<Self, Wis2Error> {
+        // The address check is the resolver's, so nothing may connect past
+        // it: no redirect to an IP literal, and no proxy (reqwest would take
+        // one from the environment), which resolves names on its own.
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(resolver))
             .user_agent(concat!("MeteoCore/", env!("CARGO_PKG_VERSION"), " (wis2)"))
             .build()
             .map_err(|e| Wis2Error::Config(format!("http client: {e}")))?;
@@ -221,20 +236,17 @@ impl Fetcher {
             return Ok(b);
         }
         let url = self.policy.check_static(href)?;
-        // Blocking getaddrinfo — bounded by the OS resolver timeout; the
-        // pipeline runs on the background runtime so a stall here parks no
-        // request worker.
-        let url2 = url.clone();
-        tokio::task::spawn_blocking(move || DownloadPolicy::check_resolved(&url2))
-            .await
-            .map_err(|e| Wis2Error::Download(format!("dns task: {e}")))??;
         let _permit = self
             .limiter
             .acquire()
             .await
             .map_err(|_| Wis2Error::Download("fetcher closed".into()))?;
         let result = self.get_bounded(&url).await;
-        self.status.record_download(result.is_ok());
+        // A host refused for its addresses was never asked for anything: it
+        // is counted as a policy drop, not as a failed download.
+        if !matches!(result, Err(Wis2Error::Policy(_))) {
+            self.status.record_download(result.is_ok());
+        }
         let bytes = result?;
         self.remember(href, bytes.clone());
         Ok(bytes)
@@ -248,7 +260,7 @@ impl Fetcher {
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| Wis2Error::Download(format!("'{shown}': {}", e.without_url())))?;
+            .map_err(|e| send_error(&shown, e))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(Wis2Error::Download(format!("'{shown}': HTTP {status}")));
@@ -299,11 +311,31 @@ impl Fetcher {
     }
 }
 
+/// A request that got no answer, for the link `shown`: a policy rejection
+/// when its host has no address a download may connect to.
+fn send_error(shown: &str, error: reqwest::Error) -> Wis2Error {
+    let error = error.without_url();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        match cause.downcast_ref::<ResolveError>() {
+            Some(e @ ResolveError::NotPublic(_)) => {
+                return Wis2Error::Policy(format!("'{shown}': {e}"))
+            }
+            Some(e @ ResolveError::Dns(_)) => {
+                return Wis2Error::Download(format!("'{shown}': {e}"))
+            }
+            None => source = cause.source(),
+        }
+    }
+    Wis2Error::Download(format!("'{shown}': {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notification::parse_notification;
     use crate::test_util::fixture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fetcher() -> Fetcher {
         Fetcher::new(
@@ -348,6 +380,133 @@ mod tests {
                 "{answer:?}: {error}"
             );
         }
+    }
+
+    /// A listener on loopback answering every connection with `answer`, and
+    /// how many it has had.
+    async fn answering(answer: &'static str) -> (u16, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, connections)
+    }
+
+    fn resolving(resolver: CheckedResolver) -> Fetcher {
+        let policy = DownloadPolicy::new(vec![]);
+        Fetcher::with_resolver(policy, 1 << 20, Arc::new(Status::new()), resolver).unwrap()
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nBUFR";
+
+    /// The connection goes to the address the check passed, from the one
+    /// lookup it makes: a second answer is never asked for, and an address
+    /// refused beside it is never tried.
+    #[tokio::test]
+    async fn a_download_connects_to_the_address_that_was_checked() {
+        let (port, connections) = answering(OK).await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let count = lookups.clone();
+        let lookup = move |host: &str| {
+            assert_eq!(host, "gc.example.org");
+            Ok(match count.fetch_add(1, Ordering::SeqCst) {
+                0 => vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+                _ => vec!["127.0.0.2".parse().unwrap()],
+            })
+        };
+        // Stands in for `is_public`: a test can listen only on loopback.
+        let f = resolving(CheckedResolver::new(lookup, |ip| {
+            ip.to_string() == "127.0.0.1"
+        }));
+        let url = Url::parse(&format!("http://gc.example.org:{port}/x.bufr")).unwrap();
+        assert_eq!(&f.get_bounded(&url).await.unwrap()[..], b"BUFR");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // The name now answers the other address: refused, not connected to.
+        let error = f.get_bounded(&url).await.unwrap_err();
+        assert!(matches!(error, Wis2Error::Policy(_)), "{error}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// DNS rebinding: a name that answered a public address answers a
+    /// private one when the download connects. Nothing reaches it, and the
+    /// notification is a policy drop, not a failed download.
+    #[tokio::test]
+    async fn a_name_rebound_to_a_private_address_is_refused() {
+        let (port, connections) = answering(OK).await;
+        let answers = Arc::new(Mutex::new(vec!["127.0.0.1", "8.8.8.8"]));
+        let lookup = move |_: &str| {
+            let answer = answers.lock().unwrap().pop().unwrap();
+            Ok(vec![answer.parse().unwrap()])
+        };
+        let resolver = CheckedResolver::new(lookup, crate::policy::is_public);
+        let name = || "gc.example.org".parse().unwrap();
+        let first = reqwest::dns::Resolve::resolve(&resolver, name()).await;
+        assert_eq!(first.unwrap().count(), 1);
+
+        let f = resolving(resolver);
+        let raw = format!(
+            r#"{{"id":"a","type":"Feature","version":"v04","properties":{{"data_id":"d","pubtime":"2026-01-01T00:00:00Z"}},
+            "links":[{{"rel":"canonical","href":"https://gc.example.org:{port}/x?sig=s3cret"}}]}}"#
+        );
+        let n = parse_notification("cache/a/wis2/x/y", raw.as_bytes()).unwrap();
+        let error = f.resolve(&n).await.unwrap_err();
+        assert!(matches!(error, Wis2Error::Policy(_)), "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("gc.example.org") && error.contains("127.0.0.1"),
+            "{error}"
+        );
+        assert!(!error.contains("s3cret"), "{error}");
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        let status = f.status.snapshot();
+        assert_eq!(status.dropped(DropReason::Policy), 1);
+        assert_eq!(
+            (status.downloads_total, status.download_failures_total),
+            (0, 0)
+        );
+    }
+
+    /// A name that does not resolve is a failed download.
+    #[tokio::test]
+    async fn a_failed_lookup_is_a_failed_download() {
+        let lookup = |_: &str| Err(std::io::Error::other("no such host"));
+        let f = resolving(CheckedResolver::new(lookup, crate::policy::is_public));
+        let error = f
+            .download("https://gc.example.org/x?sig=s3cret")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Wis2Error::Download(_)), "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("no such host") && !error.contains("s3cret"),
+            "{error}"
+        );
+        assert_eq!(f.status.snapshot().download_failures_total, 1);
+    }
+
+    /// A redirect is an answer without data, never followed: its target,
+    /// an IP literal included, would pass by the checks.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let (target, reached) = answering(OK).await;
+        let to_target =
+            format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{target}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let (port, _) = answering(to_target.leak()).await;
+        let lookup = |_: &str| Ok(vec!["127.0.0.1".parse().unwrap()]);
+        let f = resolving(CheckedResolver::new(lookup, |_| true));
+        let url = Url::parse(&format!("http://gc.example.org:{port}/x")).unwrap();
+        let error = f.get_bounded(&url).await.unwrap_err().to_string();
+        assert!(error.contains("302"), "{error}");
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

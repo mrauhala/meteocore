@@ -4,11 +4,12 @@
 //! of the dataset it belongs to. A WIS2-fed collection learns those ids into
 //! the server's [`LearnedRecords`], which its collection descriptions link
 //! as `describedby`. Brokers are public: the registry accepts only ids that
-//! parse as a record id, and at most `MAX_LEARNED_RECORDS` per collection.
+//! parse as a record id, and at most `MAX_LEARNED_RECORDS` per collection,
+//! and [`learn_record`] only passes it those of the notification's own centre.
 
 use std::sync::{Arc, OnceLock};
 
-use ds_core::discovery::{Learned, LearnedRecords, MAX_LEARNED_RECORDS};
+use ds_core::discovery::{Learned, LearnedRecords, RecordId, MAX_LEARNED_RECORDS};
 
 use crate::Notification;
 
@@ -34,15 +35,28 @@ impl RecordLearner {
 
 /// Learn the WCMP2 record `n` names (`properties.metadata_id`) for
 /// `collection`. A new record is logged at INFO, the first one turned away
-/// by a full collection at WARN, an id that is not one at DEBUG.
+/// by a full collection at WARN, an id that is not one at DEBUG. So is a
+/// record of another centre than the topic's ([`Notification::centre`]):
+/// `metadata_id` is the producer's own statement, and one centre's
+/// notifications neither link another's records nor use up the room for them.
 pub fn learn_record(records: &LearnedRecords, collection: &str, n: &Notification) {
     let Some(id) = n.metadata_id.as_deref() else {
         return;
     };
+    let id = id.trim();
+    if let Ok(record) = RecordId::parse(id) {
+        if n.centre().is_empty() || record.centre() != n.centre() {
+            tracing::debug!(
+                "[{collection}] wis2: ignoring WCMP2 record {id} named on '{}': not that centre's",
+                n.topic
+            );
+            return;
+        }
+    }
     match records.learn(collection, id) {
         Learned::Known | Learned::Full { first: false } => {}
         Learned::New => {
-            tracing::info!("[{collection}] wis2: learned WCMP2 record {}", id.trim());
+            tracing::info!("[{collection}] wis2: learned WCMP2 record {id}");
         }
         Learned::Invalid => {
             let shown: String = id.chars().take(80).collect();
@@ -54,8 +68,7 @@ pub fn learn_record(records: &LearnedRecords, collection: &str, n: &Notification
         Learned::Full { first: true } => {
             tracing::warn!(
                 "[{collection}] wis2: {MAX_LEARNED_RECORDS} WCMP2 records learned; \
-                 ignoring {} and every further new one",
-                id.trim()
+                 ignoring {id} and every further new one"
             );
         }
     }
@@ -65,10 +78,11 @@ pub fn learn_record(records: &LearnedRecords, collection: &str, n: &Notification
 mod tests {
     use super::*;
 
-    fn notification(metadata_id: Option<&str>) -> Notification {
+    /// A notification on `centre`'s topic.
+    fn notification(centre: &str, metadata_id: Option<&str>) -> Notification {
         Notification {
-            topic: "cache/a/wis2/c/data/core/weather".into(),
-            centre_id: None,
+            topic: format!("cache/a/wis2/{centre}/data/core/weather"),
+            centre_id: Some(centre.into()),
             id: "id".into(),
             data_id: "d".into(),
             pubtime: chrono::Utc::now(),
@@ -158,7 +172,10 @@ mod tests {
     fn records_are_learned_from_notifications() {
         let records = Arc::new(LearnedRecords::default());
         let learner = RecordLearner::default();
-        learner.learn("obs", &notification(Some("urn:wmo:md:se-smhi:synop")));
+        learner.learn(
+            "obs",
+            &notification("se-smhi", Some("urn:wmo:md:se-smhi:synop")),
+        );
         assert!(records.get("obs").is_none());
         learner.connect(records.clone());
         let lines = logged(|| {
@@ -168,11 +185,33 @@ mod tests {
                 None,
                 Some("<script>"),
             ] {
-                learner.learn("obs", &notification(id));
+                learner.learn("obs", &notification("se-smhi", id));
             }
         });
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("[obs] wis2: learned WCMP2 record urn:wmo:md:se-smhi:synop"));
+        let learned = records.get("obs").unwrap();
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].as_str(), "urn:wmo:md:se-smhi:synop");
+    }
+
+    /// A record belongs to the centre its id names: only that centre's
+    /// notifications teach it, and others take none of the collection's
+    /// room.
+    #[test]
+    fn a_record_is_learned_only_from_its_own_centre() {
+        let records = LearnedRecords::default();
+        let learn = |centre: &str, id: &str| {
+            learn_record(&records, "obs", &notification(centre, Some(id)));
+        };
+        for i in 0..MAX_LEARNED_RECORDS + 1 {
+            learn("xx-other", &format!("urn:wmo:md:se-smhi:r{i}"));
+        }
+        learn("se-smhi", "urn:wmo:md:se-smhi2:synop");
+        learn("se-smhi2", "urn:wmo:md:se-smhi:synop");
+        learn("", "urn:wmo:md:se-smhi:synop");
+        assert!(records.get("obs").is_none());
+        learn("se-smhi", " urn:wmo:md:se-smhi:synop ");
         let learned = records.get("obs").unwrap();
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].as_str(), "urn:wmo:md:se-smhi:synop");
@@ -189,7 +228,7 @@ mod tests {
         }
         let lines = logged(|| {
             for i in MAX_LEARNED_RECORDS..MAX_LEARNED_RECORDS + 5 {
-                learn_record(&records, "cap", &notification(Some(&id(i))));
+                learn_record(&records, "cap", &notification("c", Some(&id(i))));
             }
         });
         assert_eq!(lines.len(), 1, "{lines:?}");

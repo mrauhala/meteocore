@@ -232,7 +232,9 @@ const TYPED_PROPS: &[&str] = &[
 /// Accepts both the current `conformsTo` form and the legacy `version: "v04"`
 /// form (still emitted by some wis2box 1.x nodes). Malformed timestamps in
 /// optional fields are ignored; a malformed `pubtime` is an error because the
-/// dedup ring orders on it.
+/// dedup ring orders on it. An `integrity` block that is there but cannot be
+/// read is [`Wis2Error::Integrity`], except on a deletion, which has no
+/// object to verify.
 pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, Wis2Error> {
     if payload.len() > MAX_NOTIFICATION_BYTES {
         return Err(Wis2Error::Parse(format!(
@@ -291,12 +293,6 @@ pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, W
             .map(str::to_string)
     };
 
-    let integrity = props.get("integrity").and_then(|v| {
-        let method = v.get("method")?.as_str()?.trim().to_ascii_lowercase();
-        let value = v.get("value")?.as_str()?;
-        let digest = decode_base64(value)?;
-        Some(Integrity { method, digest })
-    });
     let content = props.get("content").and_then(|v| {
         let encoding = v.get("encoding")?.as_str()?.trim().to_ascii_lowercase();
         let value = v.get("value")?.as_str()?.to_string();
@@ -311,7 +307,7 @@ pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, W
         })
     });
 
-    let links = wire
+    let links: Vec<Link> = wire
         .links
         .into_iter()
         .filter_map(|l| {
@@ -331,6 +327,20 @@ pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, W
             })
         })
         .collect();
+
+    // A checksum that is stated but unreadable is not the same as none: the
+    // object could never be verified. A deletion has no object.
+    let integrity = match props.get("integrity") {
+        None | Some(Value::Null) => None,
+        Some(stated) => match parse_integrity(stated) {
+            None if !links.iter().any(|l| l.rel == "deletion") => {
+                return Err(Wis2Error::Integrity(
+                    "properties.integrity has no method with a base64 value".into(),
+                ))
+            }
+            integrity => integrity,
+        },
+    };
 
     let mut extra = serde_json::Map::new();
     for (k, v) in props.iter() {
@@ -357,6 +367,15 @@ pub fn parse_notification(topic: &str, payload: &[u8]) -> Result<Notification, W
         global_cache: opt_str("global-cache"),
         extra,
     })
+}
+
+/// The `integrity` block, if it names a method and a base64 digest (either
+/// alphabet).
+fn parse_integrity(stated: &Value) -> Option<Integrity> {
+    let method = stated.get("method")?.as_str()?.trim().to_ascii_lowercase();
+    let value = stated.get("value")?.as_str()?;
+    let digest = decode_base64(&value.replace('-', "+").replace('_', "/"))?;
+    Some(Integrity { method, digest })
 }
 
 /// `cache/a/wis2/<centre-id>/…` → `<centre-id>`.
@@ -517,6 +536,43 @@ mod tests {
             r#"{"type":"Feature","version":"v04","properties":{"data_id":"d","pubtime":"2026-01-01T00:00:00Z"},"links":[]}"#
         ));
         assert!(bad("not json"));
+    }
+
+    /// A checksum that is stated but cannot be read is refused, never taken
+    /// for a notification that states none.
+    #[test]
+    fn an_unreadable_integrity_block_is_refused() {
+        let with = |integrity: &str, rel: &str| {
+            let raw = format!(
+                r#"{{"id":"a","type":"Feature","version":"v04","properties":{{"data_id":"d","pubtime":"2026-01-01T00:00:00Z"{integrity}}},
+                "links":[{{"rel":"{rel}","href":"https://gc.example/x"}}]}}"#
+            );
+            parse_notification("cache/a/wis2/x/y", raw.as_bytes())
+        };
+        for block in [
+            r#"{"method":"sha512","value":"!!not base64!!"}"#,
+            r#"{"method":"sha512","value":7}"#,
+            r#"{"method":"sha512"}"#,
+            r#"{"value":"AAECAw=="}"#,
+            r#""AAECAw==""#,
+        ] {
+            let stated = format!(r#","integrity":{block}"#);
+            assert!(
+                matches!(with(&stated, "canonical"), Err(Wis2Error::Integrity(_))),
+                "{block}"
+            );
+            // A deletion has no object to verify.
+            assert!(with(&stated, "deletion").unwrap().is_deletion(), "{block}");
+        }
+        for none in ["", r#","integrity":null"#] {
+            assert_eq!(with(none, "canonical").unwrap().integrity, None);
+        }
+        // Either base64 alphabet, padded or not, is the same digest.
+        for value in ["-_8=", "-_8", "+/8=", "+/8"] {
+            let stated = format!(r#","integrity":{{"method":"sha256","value":"{value}"}}"#);
+            let integrity = with(&stated, "canonical").unwrap().integrity.unwrap();
+            assert_eq!(integrity.digest, [0xfb, 0xff], "{value}");
+        }
     }
 
     #[test]
