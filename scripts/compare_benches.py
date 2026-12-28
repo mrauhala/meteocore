@@ -38,12 +38,18 @@ PACKAGES = ("ds-core", "ds-render", "api-wms")
 
 # Base and head alternate, so a runner that slows down or speeds up for a
 # while affects both. Many short rounds resist that better than few long ones.
+#
+# A bench costs some 0.8 s a run, so ROUNDS x 2 sides x 0.8 s = 11 s of the job,
+# more when one iteration takes over 30 ms. The job should stay under 10
+# minutes, 1.5 to 4.5 of them building. Only the median is read, so the
+# resampling behind Criterion's confidence intervals is cut to its minimum.
 ROUNDS = 7
 CRITERION_ARGS = (
     "--bench", "--noplot",
-    "--sample-size", "30",
-    "--warm-up-time", "0.5",
-    "--measurement-time", "1.5",
+    "--sample-size", "15",
+    "--warm-up-time", "0.1",
+    "--measurement-time", "0.5",
+    "--nresamples", "1000",
 )
 
 
