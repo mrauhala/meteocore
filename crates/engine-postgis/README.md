@@ -73,10 +73,12 @@ canceled too. Area queries and these reads together use at most the pool
 size minus two connections (at most 16), so map requests leave connections
 free for the other queries on the same database. No request waits for a
 free pooled connection longer than 30 seconds; past that it is answered
-503 with `Retry-After: 1`. The role's `statement_timeout` stays the
-backstop, for a cancel that cannot reach the server and for the reads no
-request deadline ends: the metadata refresh and a station grid's analysis
-reads.
+503 with `Retry-After: 1`. Connecting to a host that does not answer fails
+after 5 seconds, or the DSN's own `connect_timeout=<seconds>`, and a server
+that accepts the connection has 5 more to complete the login. The role's
+`statement_timeout` stays the backstop, for a cancel that cannot reach the
+server and for the reads no request deadline ends: the metadata refresh and
+a station grid's analysis reads.
 Until a metadata refresh has checked the tables, queries answer 503 with
 `Retry-After: 1` too. Any other database error is a 500 whose body names
 nothing internal.
@@ -107,7 +109,7 @@ id_col = "station_id"
 label_col = "name"
 geom_col = "geom"
 property_cols = ["country"]  # Features properties and filters
-# where = "active = true"    # fixed filter: no ';', comments, subqueries
+# where = "active = true"    # fixed filter, see below
 
 [postgis.observations]
 shape = "long"
@@ -147,6 +149,14 @@ geometry advertises the stations reporting within `locations_window`, with
 the ID as label; with a registry too, registered reporters take its label,
 properties and geometry, and `where` filters only that metadata. For
 `per_parameter`, observation geometry counts only when every table has one.
+
+`where` is a fixed filter on the registry of at most 512 bytes:
+`column OP literal` (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`),
+`column IN (literal, …)` and `column IS [NOT] NULL`, joined by `AND`, `OR`
+and parentheses. A literal is a number, a `'string'`, `TRUE` or `FALSE`; a
+column may be qualified (`stations.active`) or double-quoted. Config load
+refuses anything else, `NOT`, `LIKE`, `BETWEEN`, casts, function calls and
+subqueries included: put such a filter in a view and name it as `table`.
 
 ### Missing values and valid ranges
 

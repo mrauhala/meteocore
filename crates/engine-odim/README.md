@@ -262,6 +262,9 @@ discovery), `radar-fi-volume-s3-h5` (polar volumes on public S3). The
   next.
 - `max_files` counts files per radar, so a radar that splits a volume over
   several files keeps fewer volumes than `max_files`.
+- A sweep's `rstart` is read in kilometres from files up to ODIM_H5 V2.3 and
+  in metres from V2.4 on, as each version defines it. A file without a
+  recognisable `Conventions` attribute is read as kilometres.
 - The polar map render and EDR point samples treat range as ground range,
   with no slant-range correction. Rays are assumed evenly spaced from
   north, so sector scans are not supported.
@@ -284,7 +287,9 @@ cargo test -p engine-odim
 ```
 
 - Unit tests use synthetic volumes, `testdata/pvol-cold-batch.h5` (a small
-  two-sweep volume from `testdata/make_pvol_cold_batch.py`) and
+  two-sweep volume from `testdata/make_pvol_cold_batch.py`),
+  `testdata/pvol-rstart.h5` (a V2.3 volume with a nonzero `rstart`, from
+  `testdata/make_pvol_rstart.py`) and
   `testdata/odim-dmi-fixture.h5` (a DMI composite, whose chunked dataset
   the byte-range tests read). The byte-range tests also decode every
   moment of the uncommitted FMI, SMHI and DMI volumes from its ranges when

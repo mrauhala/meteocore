@@ -2813,7 +2813,7 @@ missing_values = [-32766]           # optional, ≤ 16 sentinels stored instead 
 | `bbox` | `west,south,east,north` or 6-value 3D | Bounding box filter. Supports antimeridian-crossing. |
 | `limit` | integer | Page size. Default 100, max 1000. |
 | `offset` | integer | Pagination offset. Default 0. |
-| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`). |
+| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`, or `/end`, `start/`). |
 
 ### Response Details
 
