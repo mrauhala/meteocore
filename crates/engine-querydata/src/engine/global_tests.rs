@@ -17,7 +17,7 @@ use ds_core::resample::ProjectionGrid;
 /// poles.
 const NX: u32 = 1440;
 const NY: u32 = 721;
-const PARAM: &str = "2 Metre Temperature (2t)";
+pub(super) const PARAM: &str = "2 Metre Temperature (2t)";
 
 /// A field smooth on the sphere (linear in its 3-D coordinates), so
 /// continuous across the antimeridian and at the poles, steep enough that
@@ -27,39 +27,54 @@ fn field(lon: f64, lat: f64) -> f64 {
     1000.0 * (lat.sin() + lat.cos() * (0.6 * lon.cos() + 0.8 * lon.sin()))
 }
 
-/// The engine over a global grid written to a fresh directory, kept alive
-/// with it.
+/// The engine over a global grid, kept alive with its directory.
 fn global_engine() -> (QueryDataEngine, tempfile::TempDir) {
+    latlon_engine((-180.0, -90.0), (179.75, 90.0), (NX, NY), |col, row| {
+        field(
+            -180.0 + 0.25 * f64::from(col),
+            -90.0 + 0.25 * f64::from(row),
+        ) as f32
+    })
+}
+
+/// An engine over a lat/lon grid of `nx` × `ny` points between two stored
+/// corners, written to a fresh directory kept alive with it: one parameter,
+/// [`PARAM`], at one step, holding `value(column, row)`, rows from the
+/// first corner.
+pub(super) fn latlon_engine(
+    first: (f64, f64),
+    last: (f64, f64),
+    (nx, ny): (u32, u32),
+    value: impl Fn(u32, u32) -> f32,
+) -> (QueryDataEngine, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     // The magic, the little-endian mark and the magic again, then the text
     // header: the Kenya fixture's, cut to one parameter, one level and one
-    // step, with a global lat/lon area. Locations run from the south-west
-    // corner, a row of NX per latitude.
+    // step. Locations run a row of `nx` at a time from the first corner.
     let mut sqd = vec![0x40, 0x24, 0xb0, 0xa3, 0x51];
     sqd.extend_from_slice(b"INFO");
     sqd.extend_from_slice(&[0x40, 0x24, 0xb0, 0xa3, b' ']);
-    let pool = NX as usize * NY as usize * 4;
+    let pool = nx as usize * ny as usize * 4;
+    let ((x0, y0), (x1, y1)) = (first, last);
     sqd.extend_from_slice(
         format!(
             "VER 7\n21 NFmiQueryInfo\n0 0 0 0 \n0\n0\n34 NFmiParamDescriptor\n\
              0 0 0 0 \n1\n4\n24 {PARAM}\n32700 32700 1 32700 32700 4 %.1f\n240\n\
              13 ECMWF Surface\n1 1 1 1 1 0 0 0 \n0\n1 \n4 0 0 0\n0 NFmiLocationBag\n\
-             0 NFmiArea\n41 NFmiGrid\n10 NFmiLatLonArea\n0 0\n1 1\n-180 -90\n179.75 90\n\
-             0 0\n0 0\n1 1\n1\n33\n{NX} {NY}\n6\n0\n0\n1\n1\n1 0\n0\n0\n\
+             0 NFmiArea\n41 NFmiGrid\n10 NFmiLatLonArea\n0 0\n1 1\n{x0} {y0}\n{x1} {y1}\n\
+             0 0\n0 0\n1 1\n1\n33\n{nx} {ny}\n6\n0\n0\n1\n1\n1 0\n0\n0\n\
              1 NFmiTimeDescriptor\n1\n2026 4 4 6 0 0\n2026 4 4 6 0 0\n2026 4 4 6 0 0\n\
              0 0 0 0 0 0 0\n0 0 0 1 0 0 0\n1 \n6\n1\n{pool}\n"
         )
         .as_bytes(),
     );
-    for row in 0..NY {
-        let lat = -90.0 + 0.25 * f64::from(row);
-        for col in 0..NX {
-            let lon = -180.0 + 0.25 * f64::from(col);
-            sqd.extend_from_slice(&(field(lon, lat) as f32).to_le_bytes());
+    for row in 0..ny {
+        for col in 0..nx {
+            sqd.extend_from_slice(&value(col, row).to_le_bytes());
         }
     }
-    std::fs::write(dir.path().join("202604040600_global_surface.sqd"), sqd).unwrap();
-    let engine = QueryDataEngine::new(dir.path(), "global", None, 30, 1).unwrap();
+    std::fs::write(dir.path().join("202604040600_latlon_surface.sqd"), sqd).unwrap();
+    let engine = QueryDataEngine::new(dir.path(), "latlon", None, 30, 1).unwrap();
     (engine, dir)
 }
 
@@ -223,6 +238,25 @@ fn the_seam_area_holds_the_field_at_its_ascending_longitudes() {
             "({lon}, {lat}) is {got}, the field {want}"
         );
     }
+}
+
+/// A global grid's extent is every longitude, not its corner points: a
+/// small area between its last column, 179.75°E, and the antimeridian lies
+/// on it, as a position there does.
+#[test]
+fn an_area_past_the_last_column_lies_on_the_grid() {
+    let (engine, _dir) = global_engine();
+    assert_eq!(
+        engine.get_spatial_extent(),
+        Some([-180.0, -90.0, 180.0, 90.0])
+    );
+    let response = engine
+        .query_area("179.8,10,179.95,10.2", None, None, None, None)
+        .unwrap();
+    let CoverageResponse::Single(result) = response else {
+        panic!("not a single coverage");
+    };
+    assert!(result.ranges[PARAM].values.iter().all(Option::is_some));
 }
 
 /// An EDR position between the last column and the antimeridian samples

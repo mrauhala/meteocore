@@ -84,7 +84,8 @@ without reading code.
   `ds_core::web_mercator` / `ds_core::geo` (Critical Rule 4); this crate only
   picks the transform and the EPSG axis order (EPSG:4326 lat/lon, EPSG:3035
   northing/easting). Output is per vertex (Critical Rule 5); a projected
-  `bbox-crs` becomes the envelope of densely sampled edges, never two corners.
+  `bbox-crs` becomes the envelope of densely sampled edges,
+  `ds_core::geo::crs84_envelope` (#871), never two corners.
   HTML is CRS84 only.
 - **`api_definition()` is hand-written `serde_json::json!`** and validated
   against `schemas/openapi-3.0.json` in tests. New route or parameter ⇒

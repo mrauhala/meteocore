@@ -481,12 +481,15 @@ impl SourceGrid {
         )
     }
 
-    /// [`Self::sample`] over cells read by `cell(column, row)`, each on the
-    /// grid and among [`Self::corners`] (the same `floor` and
-    /// [`Self::column`]): the whole field's for a map or [`Self::value_at`],
-    /// a window's for [`Self::value_in`].
+    /// The value at fractional source position `(col, row)`
+    /// ([`Self::position`], [`OutputMap::position`]) over cells read by
+    /// `cell(column, row)`, `None` for nodata, each on the grid and among
+    /// the four around the position, row 0 north: what [`Self::value_at`]
+    /// reads from a decoded field. For an engine that samples its own
+    /// storage (engine-querydata's memory map), so its rules cannot drift
+    /// from the map's.
     #[inline]
-    fn sample_cells(
+    pub fn sample_cells(
         &self,
         col: f64,
         row: f64,

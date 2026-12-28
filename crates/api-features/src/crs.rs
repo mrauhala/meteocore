@@ -45,11 +45,6 @@ pub enum FeatureCrs {
     Epsg3035,
 }
 
-/// Edge samples per side when a projected `bbox` becomes a CRS84 box. The
-/// edges of a projected rectangle curve in longitude/latitude, so its extremes
-/// can lie between the corners.
-const BBOX_EDGE_SAMPLES: usize = 64;
-
 impl FeatureCrs {
     /// The CRS URI advertised in `crs` and sent in `Content-Crs`.
     pub fn uri(self) -> &'static str {
@@ -124,15 +119,14 @@ impl FeatureCrs {
     /// - EPSG:3857 is separable, so its edges map exactly; longitude wraps, so
     ///   a box past ±180° or with `minx > maxx` crosses the antimeridian.
     /// - EPSG:3067 and EPSG:3035 edges curve in longitude/latitude: the result
-    ///   is the envelope of densely sampled edge points, widened to a pole the
-    ///   box contains, and crossing the antimeridian when that is narrower.
-    ///   The envelope can hold features just outside the projected rectangle
-    ///   near its corners. EPSG:3067 has places only up to the poles'
-    ///   northings and eastings k₀ times a quarter meridian from its
-    ///   meridian (#1113, #1130); where that edge crosses the box, the
-    ///   envelope reaches it. Only where the LAEA disk's rim crosses a
-    ///   box edge between two edge points can it stop short, by up to their
-    ///   spacing.
+    ///   is `geo::crs84_envelope`, the envelope of densely sampled edge
+    ///   points, widened to a pole the box contains, and crossing the
+    ///   antimeridian where the box does. The envelope can hold features
+    ///   just outside the projected rectangle near its corners. EPSG:3067
+    ///   has places only up to the poles' northings and eastings k₀ times a
+    ///   quarter meridian from its meridian (#1113, #1130), and EPSG:3035
+    ///   only in the LAEA disk; where that edge crosses the box, the
+    ///   envelope reaches it.
     pub fn bbox_to_crs84(self, values: [f64; 4]) -> Result<Bbox, DataServerError> {
         let invalid = |msg: String| DataServerError::InvalidBbox(msg);
         if !values.iter().all(|v| v.is_finite()) {
@@ -173,12 +167,16 @@ impl FeatureCrs {
                 let projection = self.projection().ok_or_else(|| {
                     invalid(format!("{} has no projection definition", self.uri()))
                 })?;
-                projected_envelope(&projection, [min_e, min_n, max_e, max_n]).ok_or_else(|| {
-                    invalid(format!(
-                        "bbox lies outside the area {} can represent",
-                        self.uri()
-                    ))
-                })
+                let [west, south, east, north] =
+                    geo::crs84_envelope(&projection, [min_e, min_n, max_e, max_n]).ok_or_else(
+                        || {
+                            invalid(format!(
+                                "bbox lies outside the area {} can represent",
+                                self.uri()
+                            ))
+                        },
+                    )?;
+                Bbox::new(west, south, east, north).map_err(invalid)
             }
         }
     }
@@ -261,100 +259,6 @@ fn wrap_west(lon: f64) -> f64 {
         -180.0
     } else {
         w
-    }
-}
-
-/// Longitude/latitude of a projected point, when it has one.
-///
-/// LAEA's Newton inverse can settle on a latitude past ±90° with the same
-/// sine, which its forward projection treats as that latitude folded back
-/// into range. The folded point must then project back onto `(x, y)`: that
-/// rejects the unconverged answers for points outside the projection's
-/// domain.
-fn inverse_point(projection: &Crs, x: f64, y: f64) -> Option<(f64, f64)> {
-    let (lon, lat) = projection.inverse(x, y)?;
-    let lat = if lat.abs() > 90.0 {
-        lat.to_radians().sin().asin().to_degrees()
-    } else {
-        lat
-    };
-    let (rx, ry) = projection.forward(lon, lat);
-    if !((rx - x).abs() <= 1.0 && (ry - y).abs() <= 1.0) {
-        return None;
-    }
-    Some((geo::wrap_lon(lon), lat))
-}
-
-/// CRS84 envelope of the projected box `[min_e, min_n, max_e, max_n]`, or
-/// `None` when it holds no place: no edge point inverse-projects, and no
-/// edge of EPSG:3067's area runs inside it.
-///
-/// EPSG:3067's area ends at the poles' northings and at eastings k₀ times
-/// a quarter meridian either side of its meridian (#1113, #1130). Where
-/// that edge crosses the box, the edge points stop short of it, and a box
-/// around the whole area has none at all, so `geo::area_edge_points` adds
-/// where it runs inside the box.
-fn projected_envelope(projection: &Crs, bbox: [f64; 4]) -> Option<Bbox> {
-    let [min_e, min_n, max_e, max_n] = bbox;
-    let mut points = Vec::with_capacity(4 * (BBOX_EDGE_SAMPLES + 1));
-    for i in 0..=BBOX_EDGE_SAMPLES {
-        let t = i as f64 / BBOX_EDGE_SAMPLES as f64;
-        let e = min_e + t * (max_e - min_e);
-        let n = min_n + t * (max_n - min_n);
-        for (x, y) in [(e, min_n), (e, max_n), (min_e, n), (max_e, n)] {
-            points.extend(inverse_point(projection, x, y));
-        }
-    }
-    points.extend(
-        geo::area_edge_points(projection, bbox)
-            .into_iter()
-            .map(|(lon, lat)| (geo::wrap_lon(lon), lat)),
-    );
-    if points.is_empty() {
-        return None;
-    }
-    // A pole inside the box is its latitude extreme and spans every
-    // longitude, but no edge point reaches it.
-    let (north_pole, south_pole) = (
-        geo::holds_pole(projection, bbox, 90.0),
-        geo::holds_pole(projection, bbox, -90.0),
-    );
-    let mut south = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-    let mut north = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-    if north_pole {
-        north = 90.0;
-    }
-    if south_pole {
-        south = -90.0;
-    }
-    let (west, east) = if north_pole || south_pole {
-        (-180.0, 180.0)
-    } else {
-        longitude_span(points.iter().map(|p| p.0))
-    };
-    // Inverse projection can overshoot a pole by rounding; a latitude bound
-    // past ±90° is the pole itself.
-    Bbox::new(west, south.max(-90.0), east, north.min(90.0)).ok()
-}
-
-/// The narrower of the direct longitude interval and the one crossing the
-/// antimeridian (`west > east`) covering every sample.
-fn longitude_span(lons: impl Iterator<Item = f64> + Clone) -> (f64, f64) {
-    let direct = lons
-        .clone()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), l| {
-            (lo.min(l), hi.max(l))
-        });
-    // The same samples on [0°, 360°): an interval through 180° is contiguous.
-    let shifted = lons.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), l| {
-        let l = if l < 0.0 { l + 360.0 } else { l };
-        (lo.min(l), hi.max(l))
-    });
-    if shifted.1 - shifted.0 < direct.1 - direct.0 {
-        let back = |l: f64| if l > 180.0 { l - 360.0 } else { l };
-        (back(shifted.0), back(shifted.1))
-    } else {
-        direct
     }
 }
 
@@ -578,7 +482,7 @@ mod tests {
 
     #[test]
     fn far_laea_points_fold_back_into_latitude_range() {
-        // The Newton inverse lands on 230.93° here; cs2cs EPSG:3035
+        // Past the pole from the projection's centre; cs2cs EPSG:3035
         // EPSG:4326 of N 3210000, E 17021000 is 50.929121°S, 174.232157°E.
         let point = FeatureCrs::Epsg3035
             .bbox_to_crs84([3_210_000.0, 17_021_000.0, 3_210_000.0, 17_021_000.0])

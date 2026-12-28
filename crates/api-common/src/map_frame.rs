@@ -270,6 +270,29 @@ pub struct Frame {
 /// cache keys a projected frame on its metres, not on this.
 pub const NO_READ_WINDOW: [f64; 4] = [f64::NAN; 4];
 
+/// The longitude/latitude frame of a projected box, `west <= east`, with
+/// `east` past 180° across the antimeridian. `geo::wgs84_envelope` holds the
+/// box in the turn the CRS's inverse gives, which spans every longitude for
+/// an EPSG:3035 box across 170°W, where that inverse cuts:
+/// `geo::crs84_envelope`, unwrapped, is then the narrower one. Around an
+/// EPSG:3067 pole the first is, which ends at the projection's area.
+fn lonlat_frame(crs: &geo::Crs, plane: [f64; 4]) -> Option<[f64; 4]> {
+    let whole = geo::wgs84_envelope(crs, plane)?;
+    let Some([west, south, mut east, north]) = geo::crs84_envelope(crs, plane) else {
+        return Some(whole);
+    };
+    if west > east {
+        east += 360.0;
+    }
+    // Both hold every place in the box; a hair's difference is their
+    // sampling, not a turn.
+    Some(if east - west < whole[2] - whole[0] - 1.0 {
+        [west, south, east, north]
+    } else {
+        whole
+    })
+}
+
 /// Why a box has no frame in the requested CRS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
@@ -321,7 +344,7 @@ impl Frame {
             MapCrs::Epsg3857 => Self::from_plane(from, plane).rect,
             MapCrs::Epsg3067 | MapCrs::Epsg3035 => {
                 let crs = from.projection().ok_or(FrameError::OutsideDomain)?;
-                geo::wgs84_envelope(&crs, plane).ok_or(FrameError::OutsideDomain)?
+                lonlat_frame(&crs, plane).ok_or(FrameError::OutsideDomain)?
             }
         };
         Ok(match to {
@@ -648,6 +671,35 @@ mod tests {
         assert!(
             w.abs() < 1e-9 && s.abs() < 1e-9 && (e - 20.0).abs() < 1e-9 && (n - 60.0).abs() < 1e-9
         );
+    }
+
+    /// An EPSG:3035 box over the Bering Strait, across the antimeridian and
+    /// 170°W, where the CRS's inverse cuts, frames the 25° and 21° it spans
+    /// in CRS84, not every longitude (#871). Bounds are PROJ's, `cs2cs
+    /// EPSG:3035 EPSG:4326` of 2001 points an edge.
+    #[test]
+    fn a_projected_box_across_the_antimeridian_frames_its_own_longitudes() {
+        for (easting, west, east) in [
+            ((4.0e6, 5.2e6), 171.779_456, 196.934_726),
+            ((3.6e6, 4.6e6), -176.037_220, -154.826_146),
+        ] {
+            let plane = [easting.0, 9.5e6, easting.1, 10.5e6];
+            for to in [MapCrs::Crs84, MapCrs::Epsg4326, MapCrs::Epsg3857] {
+                let [w, s, e, n] = Frame::from_box(MapCrs::Epsg3035, plane, to).unwrap().rect();
+                assert!(
+                    (w - west).abs() < 0.01 && (e - east).abs() < 0.01,
+                    "{to:?}: {w}..{e}"
+                );
+                assert!((57.0..58.0).contains(&s) && (69.0..69.1).contains(&n));
+            }
+        }
+        // Around EPSG:3067's pole the frame still ends at the projection's
+        // area, 90° either side of 27°E.
+        let pole = [0.0, 9.0e6, 1.0e6, 1.05e7];
+        let [w, _, e, n] = Frame::from_box(MapCrs::Epsg3067, pole, MapCrs::Crs84)
+            .unwrap()
+            .rect();
+        assert!((w + 63.0).abs() < 1e-6 && (e - 117.0).abs() < 1e-6 && n == 90.0);
     }
 
     #[test]
