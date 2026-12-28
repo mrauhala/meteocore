@@ -379,10 +379,32 @@ resource as currently filtered and paged.
   topic are the last card, "Other". A per-site collection counts like any
   other until collections have parents (#301).
 - **Catalog.** 24 collections per page, sorted by title, unless the request
-  says otherwise. Each row has fixed slots for advertised time, cadence,
-  area, vertical range, and parameters or styles. Feature collections also
-  show an item count. A dash marks a value that is not advertised. Results
-  can be shown as a list or as cards.
+  says otherwise.
+  - **Head.** The title with the catalog's size and newest data, and the
+    search box. Below it the landing page's groups as chips with their
+    counts, "All" first: a chip searches the catalog for the group's topic,
+    keeping the page's other filters, and the group a search is in is
+    marked. Its narrower topics follow as links. The counts are the whole
+    catalog's, whatever the search.
+  - **Filters.** Area, time, the advanced expression, order, page size and
+    offset are folded behind one button in the tools row, with the request
+    they would send and "Apply filters". The applied ones are chips beside
+    the button, each removing its filter. The results' count and the sort
+    control end the row.
+  - **Rows.** One card per collection: the title, which is the row's link,
+    the id, and each WIS2 topic as a chip named from its group down
+    (`Forecasts › Medium-range › Deterministic › Global`: the group's
+    title, then every level below it, leaving out a level whose label
+    repeats the one before). The chip searches the catalog for the topic.
+    The shared root's page adds a badge per API serving the collection.
+    Then the description, at most two lines, and fixed slots: the extents
+    first (area, time, levels), then parameters or styles; feature
+    collections also show an item count. Time is where the data ends, "to"
+    for data reaching past now and "newest" otherwise, with the cadence. A
+    dash marks a value that is not advertised. The foot has the licence,
+    the WCMP2 records and every member and link of the description, folded.
+  - **No match.** Says how the search reads its words, and offers the same
+    search for any of the words when they matched nothing as a phrase.
 - **Collection page.** Overview and metadata tabs. The metadata tab
   shows every member of the collection JSON as tables and links, including
   every link with its relation and media type. A missing member reads "Not
@@ -394,8 +416,7 @@ resource as currently filtered and paged.
     tileset). Then the title, the description, a line on what one item is
     when the engine gives one, the keywords as chips that search the
     catalog, the WIS2 topics as chips that search the catalog for them, the
-    WCMP2 records as links, and the licence with its link. Catalog rows show
-    the topics and records the same way, under the keywords.
+    WCMP2 records as links, and the licence with its link.
   - **Extent.** One box, a row each for the spatial, temporal and vertical
     extent, showing only what the document carries. Spatial: the bounds in
     the bbox's CRS with a Copy bbox button, and the storage CRS with its
@@ -607,7 +628,7 @@ resource as currently filtered and paged.
   (`parameter-name`, `datetime`, `elevation`), and each style has its own
   "Open map image" button. The time is a date and time input bounded by
   the axis and stepping by a regular grid's step. JavaScript adds the optional search fields, the
-  map, clipboard buttons and view switching.
+  map and clipboard buttons.
 - **Theme.** Light, dark or system, remembered in the browser.
 
 ## Limits

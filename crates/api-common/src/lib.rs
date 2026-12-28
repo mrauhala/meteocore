@@ -334,6 +334,18 @@ pub fn collections_response(
     request: CollectionRequest,
     entries: Vec<CollectionEntry<'_>>,
 ) -> Response {
+    collections_response_served(surface, request, entries, None)
+}
+
+/// [`collections_response`] for a root that knows which services outside it
+/// serve a collection: `served` answers it per collection, and the HTML
+/// page names every API serving a row.
+pub fn collections_response_served(
+    surface: workbench::Surface<'_>,
+    request: CollectionRequest,
+    entries: Vec<CollectionEntry<'_>>,
+    served: Option<&dyn Fn(&CollectionConfig) -> workbench::ServedFlags>,
+) -> Response {
     let url = &format!("{}/collections", surface.root);
     let (query, mut search) = match request.parsed {
         Ok(parsed) => parsed,
@@ -439,9 +451,21 @@ pub fn collections_response(
                 .map(|&i| workbench::CollectionView {
                     metadata: &entries[i].metadata,
                     license: entries[i].config.license.as_ref(),
+                    served: served.map(|served| served(entries[i].config)),
                 })
                 .collect();
-            Html(workbench::collections_html(
+            // The groups count the whole catalog, whatever the search.
+            let now = chrono::Utc::now();
+            let catalog = workbench::landing::catalog(
+                &entries
+                    .iter()
+                    .map(|entry| {
+                        workbench::landing::CatalogEntry::from_metadata(&entry.metadata, entry.time)
+                    })
+                    .collect::<Vec<_>>(),
+                now,
+            );
+            Html(workbench::catalog_html(
                 surface,
                 &query,
                 &search,
@@ -449,6 +473,10 @@ pub fn collections_response(
                 &metadata,
                 &nav,
                 &Value::Array(links),
+                &workbench::Listing {
+                    catalog: Some(&catalog),
+                    now,
+                },
             ))
             .into_response()
         }

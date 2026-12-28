@@ -63,11 +63,20 @@ pub struct Group {
     pub count: usize,
     /// The levels below the topic that tell the collections apart, most
     /// collections first.
-    pub children: Vec<(String, usize)>,
+    pub children: Vec<Child>,
     /// The newest data at or before now.
     pub newest: Option<DateTime<Utc>>,
     /// The end of data reaching past now (a forecast, a warning in force).
     pub until: Option<DateTime<Utc>>,
+}
+
+/// A narrower topic of a group.
+#[derive(Debug, PartialEq)]
+pub struct Child {
+    pub label: String,
+    /// The topic the catalog is searched for to list its collections.
+    pub topic: String,
+    pub count: usize,
 }
 
 /// The catalog as the landing page shows it.
@@ -129,7 +138,7 @@ fn group_title(topic: &str) -> String {
 /// The levels below `topic` that tell its collections apart. Levels every
 /// collection shares are stepped through (`prediction` → `forecast`); a
 /// collection tagged at the level reached has no child.
-fn children(topic: &str, below: &[Vec<&str>]) -> Vec<(String, usize)> {
+fn children(topic: &str, below: &[Vec<&str>]) -> Vec<Child> {
     let mut prefix = topic.to_owned();
     let mut depth = 0;
     loop {
@@ -149,12 +158,64 @@ fn children(topic: &str, below: &[Vec<&str>]) -> Vec<(String, usize)> {
             *counts.entry(level).or_default() += 1;
         }
     }
-    let mut children: Vec<(String, usize)> = counts
+    let mut children: Vec<Child> = counts
         .into_iter()
-        .map(|(level, count)| (topic_label(&format!("{prefix}/{level}")), count))
+        .map(|(level, count)| {
+            let topic = format!("{prefix}/{level}");
+            Child {
+                label: topic_label(&topic),
+                topic,
+                count,
+            }
+        })
         .collect();
-    children.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    children.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
     children
+}
+
+/// A topic as a catalog row names it: its group's title, then every level
+/// below the group, so rows of different groups tell themselves apart. A
+/// level whose label repeats the one before it (`Forecasts`, `Forecast`) is
+/// left out.
+pub fn topic_path(topic: &str) -> Vec<String> {
+    let same = |a: &str, b: &str| {
+        let plain = |text: &str| text.to_lowercase().trim_end_matches('s').to_owned();
+        plain(a) == plain(b)
+    };
+    let group = group_topic(topic);
+    let mut path = vec![group_title(&group)];
+    let mut prefix = group.clone();
+    for level in topic[group.len()..].split('/').filter(|l| !l.is_empty()) {
+        prefix = format!("{prefix}/{level}");
+        let label = topic_label(&prefix);
+        if !path.last().is_some_and(|last| same(last, &label)) {
+            path.push(label);
+        }
+    }
+    path
+}
+
+/// The group a search for `q` lists: the one whose topic `q` is, or is
+/// below.
+pub fn group_of<'a>(catalog: &'a Catalog, q: &str) -> Option<&'a Group> {
+    let q = q.trim();
+    catalog.groups.iter().find(|group| {
+        group.topic.as_deref().is_some_and(|topic| {
+            q == topic
+                || q.strip_prefix(topic)
+                    .is_some_and(|below| below.starts_with('/'))
+        })
+    })
+}
+
+/// What a row says of a collection's time: where data reaching past `now`
+/// ends, else its newest data.
+pub fn when(end: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    if end > now {
+        format!("to {}", instant(end))
+    } else {
+        format!("newest {}", instant(end))
+    }
 }
 
 /// Group `entries` by topic: most collections first, "Other" last. A
@@ -260,7 +321,7 @@ pub fn cards(root: &str, catalog: &Catalog) -> String {
             .children
             .iter()
             .take(MAX_CHILDREN)
-            .map(|(label, count)| format!("{label} {count}"))
+            .map(|child| format!("{} {}", child.label, child.count))
             .collect();
         if group.children.len() > MAX_CHILDREN {
             kids.push(format!("{} more", group.children.len() - MAX_CHILDREN));
@@ -371,12 +432,21 @@ mod tests {
         };
         assert_eq!(group.topic.as_deref(), Some("weather/prediction"));
         assert_eq!(group.title, "Forecasts");
+        let children: Vec<_> = group
+            .children
+            .iter()
+            .map(|c| (c.label.as_str(), c.topic.as_str(), c.count))
+            .collect();
         assert_eq!(
-            group.children,
+            children,
             [
-                ("Medium-range".to_owned(), 2),
-                ("Nowcasting".to_owned(), 1),
-                ("Short-range".to_owned(), 1)
+                (
+                    "Medium-range",
+                    "weather/prediction/forecast/medium-range",
+                    2
+                ),
+                ("Nowcasting", "weather/prediction/forecast/nowcasting", 1),
+                ("Short-range", "weather/prediction/forecast/short-range", 1)
             ]
         );
         assert_eq!((group.newest, group.until), (None, Some(at(17, 12))));
@@ -396,10 +466,12 @@ mod tests {
         );
         let group = &found.groups[0];
         assert_eq!((group.title.as_str(), group.count), ("Satellite", 3));
-        assert_eq!(
-            group.children,
-            [("GOES-18".to_owned(), 1), ("Himawari-9".to_owned(), 1)]
-        );
+        let children: Vec<_> = group
+            .children
+            .iter()
+            .map(|c| (c.label.as_str(), c.count))
+            .collect();
+        assert_eq!(children, [("GOES-18", 1), ("Himawari-9", 1)]);
     }
 
     #[test]
@@ -431,6 +503,39 @@ mod tests {
             .map(|g| (g.title.as_str(), g.count))
             .collect();
         assert_eq!(counts, [("Forecasts", 1), ("Weather radar", 1)]);
+    }
+
+    #[test]
+    fn a_row_names_its_topic_from_the_group_down() {
+        assert_eq!(
+            topic_path(GLOBAL),
+            ["Forecasts", "Medium-range", "Deterministic", "Global"],
+            "the level repeating the group's title is left out"
+        );
+        assert_eq!(topic_path(RADAR), ["Weather radar"]);
+        assert_eq!(
+            topic_path("weather/space-based-observations/goes-18/abi"),
+            ["Satellite", "GOES-18", "ABI"]
+        );
+        // A topic the hierarchy does not hold is named by its levels.
+        assert_eq!(
+            topic_path("ocean/unknown-level/deeper"),
+            ["Unknown-level", "Deeper"]
+        );
+    }
+
+    #[test]
+    fn a_search_for_a_topic_or_below_it_is_in_its_group() {
+        let found = catalog(&[entry(&[GLOBAL], None), entry(&[RADAR], None)], at(1, 20));
+        let title = |q: &str| group_of(&found, q).map(|g| g.title.as_str());
+        assert_eq!(title("weather/prediction"), Some("Forecasts"));
+        assert_eq!(
+            title("weather/prediction/forecast/medium-range"),
+            Some("Forecasts")
+        );
+        assert_eq!(title(RADAR), Some("Weather radar"));
+        assert_eq!(title("weather/predictions"), None);
+        assert_eq!(title("radar"), None);
     }
 
     #[test]
