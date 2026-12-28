@@ -1,4 +1,45 @@
+use std::time::{Duration, Instant};
+
 use ds_core::error::DataServerError;
+
+/// What an image was encoded as: the fixed `format` label of the server's
+/// `render_image_seconds` histogram. A PNG says which of its two encodings
+/// it took, which no request chooses and which cost very differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodedFormat {
+    /// 8-bit palette PNG: at most 256 colours.
+    Png8,
+    /// 32-bit PNG: a palette scan that met a 257th colour.
+    PngRgba,
+    Jpeg,
+    Webp,
+}
+
+impl EncodedFormat {
+    pub const ALL: [Self; 4] = [Self::Png8, Self::PngRgba, Self::Jpeg, Self::Webp];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png8 => "png8",
+            Self::PngRgba => "png_rgba",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+/// An encoded image, what it was encoded as, and what that took.
+#[derive(Clone, Debug)]
+pub struct EncodedImage {
+    pub bytes: Vec<u8>,
+    pub format: EncodedFormat,
+    /// PNG only: painting the background and scanning the pixels for a
+    /// palette of at most 256 colours.
+    pub palette: Option<Duration>,
+    /// The encoder: filtering and deflate for PNG. For JPEG and WebP it
+    /// includes painting the background.
+    pub encode: Duration,
+}
 
 /// Maximum number of distinct RGBA colours that can fit in an 8-bit indexed PNG.
 const PNG8_MAX_COLORS: usize = 256;
@@ -68,6 +109,16 @@ fn exact_len(buf: Vec<u8>) -> Vec<u8> {
 /// produce byte-identical output and the content-derived ETag stays stable
 /// across requests + redeploys (#145 invariant).
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DataServerError> {
+    encode_png_timed(rgba, width, height).map(|image| image.bytes)
+}
+
+/// [`encode_png`], with the encoding it chose and what the palette scan and
+/// the encoder took.
+pub(crate) fn encode_png_timed(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<EncodedImage, DataServerError> {
     // Cast to usize *before* multiplying so the product can't silently wrap
     // u32. Unreachable via the API layer (dimensions are capped well below
     // u32::MAX there), but `encode_png` has no internal cap — a non-API
@@ -83,11 +134,26 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DataS
             expected_len,
         )));
     }
-    // Length is validated; the two helpers can skip re-checking it.
-    match encode_png_indexed(rgba, width, height)? {
-        Some(bytes) => Ok(bytes),
-        None => encode_png_rgba(rgba, width, height),
-    }
+    // Length is validated; the encoders can skip re-checking it.
+    let start = Instant::now();
+    let mut image = IndexedImage::new(width, height);
+    let fits = image.push(rgba);
+    let scanned = Instant::now();
+    let (bytes, format) = if fits {
+        (image.encode()?, EncodedFormat::Png8)
+    } else {
+        drop(image);
+        (
+            encode_png_rgba(rgba, width, height)?,
+            EncodedFormat::PngRgba,
+        )
+    };
+    Ok(EncodedImage {
+        bytes,
+        format,
+        palette: Some(scanned - start),
+        encode: scanned.elapsed(),
+    })
 }
 
 /// Encode an RGBA buffer as a 32-bit RGBA PNG.
@@ -122,24 +188,6 @@ pub(crate) fn encode_png_rgba(
     }
 
     Ok(exact_len(buf))
-}
-
-/// Try to encode an RGBA buffer as an 8-bit indexed-palette PNG.
-///
-/// Returns `Ok(Some(bytes))` when the buffer fits in ≤256 distinct RGBA
-/// colours, `Ok(None)` when it doesn't (caller's signal to fall back to
-/// the 32-bit RGBA path), or `Err(_)` on a true encoder failure. `rgba`
-/// length is assumed pre-validated by the caller.
-fn encode_png_indexed(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) -> Result<Option<Vec<u8>>, DataServerError> {
-    let mut image = IndexedImage::new(width, height);
-    if !image.push(rgba) {
-        return Ok(None);
-    }
-    image.encode().map(Some)
 }
 
 /// An image of at most 256 colours, scanned to palette indices from RGBA
@@ -984,12 +1032,12 @@ mod tests {
         for (name, buf) in [("runs", &runs), ("noisy", &noisy)] {
             // Warmup
             for _ in 0..3 {
-                let _ = encode_png_indexed(buf, 1024, 1024).unwrap();
+                let _ = encode_png(buf, 1024, 1024).unwrap();
             }
             let n = 20;
             let t0 = std::time::Instant::now();
             for _ in 0..n {
-                let _ = encode_png_indexed(buf, 1024, 1024).unwrap();
+                let _ = encode_png(buf, 1024, 1024).unwrap();
             }
             println!("{name}: {:?}/encode", t0.elapsed() / n);
         }

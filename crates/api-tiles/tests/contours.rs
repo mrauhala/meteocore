@@ -316,3 +316,64 @@ async fn contours_are_listed_with_their_parameters_and_legend() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// The render phases `uri` ran, by name, and the image it encoded as
+/// `(format, size class)`.
+async fn phases(
+    app: &axum::Router,
+    uri: &str,
+) -> (Vec<&'static str>, (&'static str, &'static str)) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    let timing = response
+        .extensions()
+        .get::<ds_executor::RenderTiming>()
+        .expect("a render timing");
+    let image = timing.phases.image.expect("an encoded image");
+    (
+        timing.phases.iter().map(|(p, _)| p.as_str()).collect(),
+        (image.format, image.size_class()),
+    )
+}
+
+/// Drawing contour lines and colouring a fill are both `colorize`, apart
+/// from the encoder; only a PNG scans for a palette. The image is named by
+/// what it was encoded as and its size class.
+#[tokio::test]
+async fn phases_and_image_labels_per_style_format_and_size() {
+    let app = app();
+    let uri = |style: &str, extra: &str| tile_uri(style, 2, 1, 2, extra);
+    let png = ["queue", "engine", "colorize", "palette", "encode"];
+    let other = ["queue", "engine", "colorize", "encode"];
+    for (style, extra, expected, image) in [
+        (
+            "contours",
+            "&width=256&height=256",
+            &png[..],
+            ("png8", "0-0.3"),
+        ),
+        (
+            "default",
+            "&width=800&height=800",
+            &png[..],
+            ("png8", "0.3-1"),
+        ),
+        (
+            "contours",
+            "&width=1100&height=1100&f=image/jpeg",
+            &other[..],
+            ("jpeg", "1-2.5"),
+        ),
+        (
+            "default",
+            "&width=256&height=256&f=image/webp",
+            &other[..],
+            ("webp", "0-0.3"),
+        ),
+    ] {
+        let (ran, encoded) = phases(&app, &uri(style, extra)).await;
+        assert_eq!(ran, expected, "{style} {extra}");
+        assert_eq!(encoded, image, "{style} {extra}");
+    }
+}

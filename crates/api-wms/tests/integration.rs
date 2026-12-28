@@ -1791,26 +1791,26 @@ async fn render_phases(app: &axum::Router, crs: &str, bbox: &str, size: u32) -> 
         .collect()
 }
 
-/// Each path reports the phases it ran: a cold meta-tiled view all four, a
-/// hit none, a view from cached meta-tiles no engine read, and a direct
-/// render no assembly.
+/// Each path reports the phases it ran: a cold meta-tiled view all of them,
+/// a hit none, a view from cached meta-tiles neither engine read nor
+/// colourising, and a direct render no assembly.
 #[tokio::test]
 async fn getmap_reports_render_phases_per_path() {
     let (app, _tiles, _calls) = build_counting_router(64);
     let full = "2000000,8000000,3000000,9000000";
     assert_eq!(
         render_phases(&app, "EPSG:3857", full, 512).await,
-        ["queue", "engine", "assemble", "encode"]
+        ["queue", "engine", "colorize", "assemble", "palette", "encode"]
     );
     assert!(render_phases(&app, "EPSG:3857", full, 512).await.is_empty());
     let quarter = "2000000,8000000,2500000,8500000";
     assert_eq!(
         render_phases(&app, "EPSG:3857", quarter, 256).await,
-        ["queue", "assemble", "encode"]
+        ["queue", "assemble", "palette", "encode"]
     );
     assert_eq!(
         render_phases(&app, "CRS:84", "10,55,30,70", 256).await,
-        ["queue", "engine", "encode"]
+        ["queue", "engine", "colorize", "palette", "encode"]
     );
 }
 

@@ -317,7 +317,8 @@ Short timeline bursts wait for memory without occupying CPU slots. Sustained
 load still has finite capacity: watch `render_queue_depth`,
 `render_queue_rejected_total`, `render_deadline_exceeded_total`, and host
 available memory during busy weather. `render_phase_seconds` shows whether
-served renders wait in the queue or in the engine read. More RAM cannot remove CPU or upstream
+served renders wait in the queue or in the engine read, or spend their time
+on pixels, which `render_image_seconds` splits by output size and format. More RAM cannot remove CPU or upstream
 I/O bottlenecks. Clients should retry 503 responses according to `Retry-After`
 with bounded backoff, and cap concurrent full-resolution frame prefetches.
 Keep the three-second interactive deadline unless measurements justify a
@@ -3654,7 +3655,9 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `render_budget_reserved_peak_bytes` | gauge | — | Most transient render memory reserved at once since the previous scrape; every admission budget has its `<budget>_reserved_peak_bytes` next to `<budget>_reserved_bytes` (`geotiff_decode`, `zarr_read`, `netcdf_read`, `pvol_read`, `station_grid_compute`, `edr_response`) |
 | `render_budget_rejected_total` | counter | reason | Requests rejected at memory admission: `oversize` at once, `deadline` after an expired memory wait |
 | `render_deadline_exceeded_total` | counter | stage | Render deadline expiries: `queue` waiting for memory or a slot, `render` after admission |
-| `render_phase_seconds` | histogram | api, phase | Served WMS/Maps/Tiles render time per phase: `queue`, `engine`, `assemble` (WMS meta-tiles), `encode` |
+| `render_phase_seconds` | histogram | api, phase | Served WMS/Maps/Tiles render time per phase, for the renders that ran it: `queue` (admission), `engine` (source read and reprojection), `colorize` (values to pixels: colormap, composite or contour lines), `assemble` (WMS: pixels copied out of meta-tiles, layers drawn over each other), `palette` (PNG: background and palette scan), `encode` (the image encoder) |
+| `render_image_seconds` | histogram | phase, format, megapixels | The phases `colorize`, `assemble`, `palette` and `encode` of renders that encoded an image, by `format` (`png8`, `png_rgba` for a PNG with more than 256 colours, `jpeg`, `webp`) and output size in megapixels (`0-0.3`, `0.3-1`, `1-2.5`, `2.5-5`, `5+`) |
+| `wms_view_tiles` | histogram | source | Meta-tiles covering one served meta-tiled WMS view, over all its layers: `cached`, `colorized` (rendered for this view) or `empty` (rendered, all nodata) |
 | `render_semaphore_total` | gauge | — | Total render permits (`[server] render_concurrency`, default 2× CPU cores, min 8) |
 | `storage_bytes_read_total` | counter | collection, engine_type | Bytes read from remote storage by a GeoTIFF, GRIB, ODIM composite (`odim`) or polar-volume (`odim-volume`, by the source's id) collection |
 | `zarr_icechunk_storage_requests_total` | counter | collection | Storage requests an Icechunk repository issued: each part of a ranged read, each listing and each Icechunk retry. Retries inside the HTTP client are not counted |

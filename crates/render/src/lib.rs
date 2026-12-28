@@ -32,7 +32,9 @@ pub use contour::{
     render_contour_legend, source_spacing_deg, ContourPaint, ContourPlan, ContourStyle,
     CONTOUR_STYLE,
 };
-pub use encode::{draw_over, encode_jpeg, encode_png, encode_webp, flatten_onto};
+pub use encode::{
+    draw_over, encode_jpeg, encode_png, encode_webp, flatten_onto, EncodedFormat, EncodedImage,
+};
 pub use layer_style::{
     collection_style_offers, resolve_layer_style, LayerStyle, LayerStyleError, StyleOffer,
 };
@@ -54,6 +56,7 @@ pub use rasterize::{fill_polygon, Combine};
 pub use style::{ResolvedColormap, StyleContext, StyleSpec};
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -863,12 +866,43 @@ pub fn encode_map(
     background: Background,
     earth: Option<&[std::ops::Range<u32>]>,
 ) -> Result<Vec<u8>, DataServerError> {
+    encode_image(rgba, width, height, format, background, earth).map(|image| image.bytes)
+}
+
+/// [`encode_map`], with what the image was encoded as and what each step
+/// took, for the render phases an API layer reports.
+pub fn encode_image(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    background: Background,
+    earth: Option<&[std::ops::Range<u32>]>,
+) -> Result<EncodedImage, DataServerError> {
+    let start = Instant::now();
     background.paint(rgba, width, earth);
-    match format {
-        ImageFormat::Png => encode::encode_png(rgba, width, height),
-        ImageFormat::Jpeg { quality } => encode::encode_jpeg(rgba, width, height, quality),
-        ImageFormat::Webp { quality } => encode::encode_webp(rgba, width, height, quality),
-    }
+    let (bytes, format) = match format {
+        ImageFormat::Png => {
+            let painted = start.elapsed();
+            let mut image = encode::encode_png_timed(rgba, width, height)?;
+            image.palette = image.palette.map(|scan| painted + scan);
+            return Ok(image);
+        }
+        ImageFormat::Jpeg { quality } => (
+            encode::encode_jpeg(rgba, width, height, quality)?,
+            EncodedFormat::Jpeg,
+        ),
+        ImageFormat::Webp { quality } => (
+            encode::encode_webp(rgba, width, height, quality)?,
+            EncodedFormat::Webp,
+        ),
+    };
+    Ok(EncodedImage {
+        bytes,
+        format,
+        palette: None,
+        encode: start.elapsed(),
+    })
 }
 
 /// Render a raster tile to PNG bytes using the given colormap.

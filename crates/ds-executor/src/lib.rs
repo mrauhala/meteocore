@@ -134,40 +134,146 @@ pub enum RenderPhase {
     /// The engine's `get_raster_tile`: source read, decode and reproject.
     /// Summed over the uncached tiles of a meta-tiled WMS view.
     Engine,
-    /// WMS meta-tiling only: resampling cached tiles into the viewport.
+    /// Values to pixels: through the colormap, composing an RGB composite's
+    /// bands, or tracing contour lines. Summed over the uncached tiles of a
+    /// meta-tiled WMS view; a view of cached tiles has none.
+    Colorize,
+    /// WMS only: making one image of parts. Copying a view's pixels out of
+    /// its meta-tiles, also when a PNG copies them line by line as it scans
+    /// them, and drawing layers over each other.
     Assemble,
-    /// Colorize and image encode.
+    /// PNG only: painting the background and scanning the pixels for a
+    /// palette of at most 256 colours.
+    Palette,
+    /// The image encoder: filtering and deflate for PNG. For JPEG and WebP,
+    /// which scan nothing, it includes painting the background.
     Encode,
 }
 
 impl RenderPhase {
-    pub const ALL: [Self; 4] = [Self::Queue, Self::Engine, Self::Assemble, Self::Encode];
+    pub const ALL: [Self; 6] = [
+        Self::Queue,
+        Self::Engine,
+        Self::Colorize,
+        Self::Assemble,
+        Self::Palette,
+        Self::Encode,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Queue => "queue",
             Self::Engine => "engine",
+            Self::Colorize => "colorize",
             Self::Assemble => "assemble",
+            Self::Palette => "palette",
             Self::Encode => "encode",
         }
+    }
+
+    /// Whether the phase works on the output image, so its cost follows the
+    /// image's size and format: the phases `render_image_seconds` splits by
+    /// both.
+    pub const fn is_image(self) -> bool {
+        !matches!(self, Self::Queue | Self::Engine)
+    }
+}
+
+/// The image a render encoded: the bounded `format` and `megapixels` labels
+/// of the server's `render_image_seconds` histogram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderedImage {
+    /// What it was encoded as: a `ds_render::EncodedFormat` name, never a
+    /// request value.
+    pub format: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl RenderedImage {
+    /// Every value [`Self::size_class`] returns, smallest first.
+    pub const SIZE_CLASSES: [&'static str; 5] = ["0-0.3", "0.3-1", "1-2.5", "2.5-5", "5+"];
+
+    /// Which of the fixed size classes the image is in, by its megapixels
+    /// (10⁶ pixels), upper bound included: map tiles up to 512 × 512, small
+    /// maps, laptop to Full HD views, large screens, and beyond.
+    pub const fn size_class(self) -> &'static str {
+        let class = match self.width as u64 * self.height as u64 {
+            0..=300_000 => 0,
+            300_001..=1_000_000 => 1,
+            1_000_001..=2_500_000 => 2,
+            2_500_001..=5_000_000 => 3,
+            _ => 4,
+        };
+        Self::SIZE_CLASSES[class]
+    }
+}
+
+/// The meta-tiles covering one WMS view, summed over its meta-tiled layers,
+/// by where their pixels came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewTiles {
+    /// In the meta-tile cache.
+    pub cached: u32,
+    /// Read from the engine and colourised.
+    pub colorized: u32,
+    /// Read from the engine, or outside the projection: all nodata.
+    pub empty: u32,
+}
+
+impl ViewTiles {
+    /// The counts with their `source` label.
+    pub fn by_source(self) -> [(&'static str, u32); 3] {
+        [
+            ("cached", self.cached),
+            ("colorized", self.colorized),
+            ("empty", self.empty),
+        ]
     }
 }
 
 /// Where one served render spent its time, by [`RenderPhase`]. A phase the
 /// render skipped (a hit's admission, an all-nodata tile's encode) stays
 /// unset and records nothing, so it cannot drag that phase's quantiles to 0.
+/// It also says what the time went on: the encoded image and a WMS view's
+/// meta-tiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RenderPhases([Option<Duration>; 4]);
+pub struct RenderPhases {
+    times: [Option<Duration>; RenderPhase::ALL.len()],
+    /// The encoded image; `None` when nothing was encoded (an all-nodata
+    /// view, whose empty image is memoized).
+    pub image: Option<RenderedImage>,
+    /// `None` when no layer was meta-tiled.
+    pub view_tiles: Option<ViewTiles>,
+}
 
 impl RenderPhases {
     /// Add `elapsed` to `phase`.
     pub fn add(&mut self, phase: RenderPhase, elapsed: Duration) {
-        let slot = &mut self.0[phase as usize];
+        let slot = &mut self.times[phase as usize];
         *slot = Some(slot.unwrap_or_default() + elapsed);
     }
 
     pub fn get(&self, phase: RenderPhase) -> Option<Duration> {
-        self.0[phase as usize]
+        self.times[phase as usize]
+    }
+
+    /// Record the encoded `image`, its palette scan when it had one, and
+    /// its encode: the one way every raster path reports them.
+    pub fn add_image(&mut self, image: RenderedImage, palette: Option<Duration>, encode: Duration) {
+        self.image = Some(image);
+        if let Some(palette) = palette {
+            self.add(RenderPhase::Palette, palette);
+        }
+        self.add(RenderPhase::Encode, encode);
+    }
+
+    /// Count one meta-tiled layer's `tiles` into the view's.
+    pub fn add_view_tiles(&mut self, tiles: ViewTiles) {
+        let sum = self.view_tiles.get_or_insert_default();
+        sum.cached += tiles.cached;
+        sum.colorized += tiles.colorized;
+        sum.empty += tiles.empty;
     }
 
     /// The phases this render ran, in [`RenderPhase::ALL`] order.
@@ -912,7 +1018,7 @@ mod tests {
         phases.add(RenderPhase::Encode, Duration::from_millis(2));
         phases.add(RenderPhase::Queue, Duration::from_millis(1));
         phases.add(RenderPhase::Engine, Duration::ZERO);
-        // A meta-tiled view adds colorize and the final encode to one phase.
+        // Several layers add to one phase.
         phases.add(RenderPhase::Encode, Duration::from_millis(3));
         let recorded: Vec<_> = phases.iter().map(|(phase, _)| phase.as_str()).collect();
         assert_eq!(recorded, ["queue", "engine", "encode"]);
@@ -924,6 +1030,65 @@ mod tests {
         let timing = RenderTiming::since("radar", RenderOutcome::Cold, Instant::now());
         assert_eq!(timing.phases, RenderPhases::default());
         assert_eq!(timing.with_phases(phases).phases, phases);
+    }
+
+    /// The phase and size labels come from fixed lists, and every image size
+    /// the APIs admit has a class.
+    #[test]
+    fn image_labels_are_bounded() {
+        let names = RenderPhase::ALL.map(RenderPhase::as_str);
+        assert_eq!(
+            names,
+            ["queue", "engine", "colorize", "assemble", "palette", "encode"]
+        );
+        let class = |width, height| {
+            RenderedImage {
+                format: "png8",
+                width,
+                height,
+            }
+            .size_class()
+        };
+        for (width, height, expected) in [
+            (0, 0, "0-0.3"),
+            (512, 512, "0-0.3"),
+            (300_001, 1, "0.3-1"),
+            (1000, 1000, "0.3-1"),
+            (1920, 1080, "1-2.5"),
+            (2500, 2000, "2.5-5"),
+            (3640, 1650, "5+"),
+            (u32::MAX, u32::MAX, "5+"),
+        ] {
+            assert_eq!(class(width, height), expected, "{width}x{height}");
+            assert!(RenderedImage::SIZE_CLASSES.contains(&expected));
+        }
+    }
+
+    #[test]
+    fn an_image_and_its_view_tiles_are_recorded_with_the_phases() {
+        let mut phases = RenderPhases::default();
+        let image = RenderedImage {
+            format: "jpeg",
+            width: 8,
+            height: 8,
+        };
+        phases.add_image(image, None, Duration::from_millis(2));
+        assert_eq!(phases.image, Some(image));
+        assert_eq!(phases.get(RenderPhase::Palette), None);
+        phases.add_image(image, Some(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(phases.get(RenderPhase::Palette), Some(Duration::ZERO));
+        assert_eq!(phases.view_tiles, None);
+        let tiles = ViewTiles {
+            cached: 3,
+            colorized: 2,
+            empty: 1,
+        };
+        phases.add_view_tiles(tiles);
+        phases.add_view_tiles(tiles);
+        assert_eq!(
+            phases.view_tiles.unwrap().by_source(),
+            [("cached", 6), ("colorized", 4), ("empty", 2)]
+        );
     }
 
     /// Re-runs `test` alone in a child process and returns `true` in the
