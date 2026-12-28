@@ -281,9 +281,12 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   modification times, or move finished files into place by rename.
 - Soil, isentropic and fractional levels belong to no level view; model
   levels are not converted to height or pressure.
-- wgrib2 hour-window accumulations and averages are keyed by duration
-  (`APCP_acc_6h`, `DSWRF_avg_6h`) at the window end, not divided by its
-  length. A key repeated in one index serves its first record and logs one
+- wgrib2 accumulations and averages over a window of whole hours or days
+  are keyed by its duration in hours (`APCP_acc_6h`, `DSWRF_avg_6h`) at the
+  window end, not divided by its length. wgrib2 prints a window whose start
+  and length are both whole days in days, so GFS's run total `0-16 day acc
+  fcst` is `APCP_acc_384h`. Records over windows in other units (minutes,
+  months) or of no length are skipped. A key repeated in one index serves its first record and logs one
   summary warning per scan.
 - No EDR `locations` query. An area is answered at native resolution, up
   to 1 000 000 values (steps × levels × cells × parameters), else a 400. An

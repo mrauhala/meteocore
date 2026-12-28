@@ -351,7 +351,12 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - All rectangular scan orders are normalized to eastward columns and
   north-to-south rows using the decoder's grid-index iterator. Basic-angle
   units are honored; unsupported staggered scan flags are rejected.
-- Hour-window `acc fcst` and `ave fcst` records are preserved (#80).
+- `acc fcst` and `ave fcst` records over windows of whole hours or days are
+  preserved (#80). wgrib2 reduces a window to days when its start and length
+  are both whole days (GFS APCP: `0-30 hour` at f030, `0-1 day` at f024);
+  `parse_wgrib2_step` turns days into hours, so `0-16 day acc fcst` is
+  `APCP_acc_384h`. A parser change that gives an index other entries must
+  bump `catalog_state::VERSION`, or restored files keep the old ones.
   They use distinct keys (`APCP_acc_6h`, `DSWRF_avg_6h`), so two window
   lengths or an instantaneous field at the same valid time cannot collide.
   The `MessageEntry` retains the original start/end; EDR reports the window
