@@ -23,7 +23,9 @@ level type) exposes every parameter; each retained run is an EDR instance.
   listed again, so a poll with nothing new lists only the newest run and
   the newer prefixes still empty; for `data_path`, one fixed prefix.
   Older runs are re-listed hourly to catch late steps. The sidecars of a
-  run `max_runs` evicted are not read again while listed unchanged.
+  run `max_runs` evicted are not read again while listed unchanged, nor
+  is one holding none of the `parameters`, nor one whose step is outside
+  `time_window`, until the step enters it.
   Temporary names and hidden folders are skipped. New
   sidecars are fetched eight at a time; the data file is the index path
   with `index_suffix` replaced by `data_suffix`, and files of one run and
@@ -39,7 +41,8 @@ level type) exposes every parameter; each retained run is an EDR instance.
   before and reads only the index files it lists new or with another size
   or last-modified time: no GET for a file the snapshot holds, so a store
   refusing GETs while a run publishes no longer leaves the collection
-  without runs. A file the store no longer lists is dropped. A missing,
+  without runs. The snapshot also holds the files with none of the
+  `parameters`; those of steps outside `time_window` are read once more. A file the store no longer lists is dropped. A missing,
   corrupt or older-format snapshot, or one written under another store,
   index format or `parameters` list, is logged at INFO and the scan reads
   every index file, as without `state_dir`. The boot log gives the
@@ -210,7 +213,7 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `index_suffix` | `".index"` | Suffix of index files. |
 | `data_suffix` | `".grib2"` | Replaces `index_suffix` to name the data file; `""` for GFS names. |
 | `filename_contains` | – | Keep only index paths containing this substring. |
-| `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). |
+| `parameters` | all | Parameter filter; set it for wgrib2 sources (a GFS 0.25° file holds about 700 messages). A wgrib2 base name (`APCP`) also selects its window keys (`APCP_acc_6h`). A step with none of them, such as the analysis of a precipitation-only collection, is not advertised. |
 | `level_types` | – | Non-empty list of `"single"`, `"pressure"`, `"model"`. |
 | `poll_interval_secs` | `600` | Poll cadence, > 0. |
 | `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a restart one more run is listed and kept for 30 minutes, since a restart cannot tell whether the newest run still publishes; its index files are read unless the catalog snapshot holds them. Unset keeps every run found. |

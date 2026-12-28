@@ -34,6 +34,9 @@ mod moisture_tests;
 mod parameter_name_tests;
 #[cfg(test)]
 mod parameter_times_tests;
+mod passed_over;
+#[cfg(test)]
+mod passed_over_tests;
 #[cfg(test)]
 mod point_fetch_tests;
 mod point_index;
@@ -330,6 +333,11 @@ struct GribSource {
     /// [`EVICTED_MEMORY`] after a scan last listed it; memory only, so a
     /// restart reads them once more.
     evicted_indexes: Mutex<HashMap<String, (publication::Version, DateTime<Utc>)>>,
+    /// The index files read and not catalogued, by path: the `parameters`
+    /// filter kept none of their messages (#1604), or their step was
+    /// outside `time_window`. Not read again while listed unchanged, a
+    /// step outside the window until it comes into it.
+    passed_over: Mutex<passed_over::PassedOver>,
     /// Which index file format this collection uses.
     index_format: index::IndexFormat,
     /// Parameter metadata keyed by short name AND level identity. Populated
@@ -789,6 +797,7 @@ impl GribEngine {
                 param_filter: config.parameters.clone(),
                 time_window,
                 known_indexes: Mutex::default(),
+                passed_over: Mutex::default(),
                 restored: Mutex::default(),
                 state: None,
                 settled_prefixes: Mutex::new(HashSet::new()),
@@ -1084,7 +1093,12 @@ impl GribEngine {
         // only: it is static data, whose runs are all there at once.
         // Nor an evicted run's index listed unchanged (#1567). One the
         // catalog snapshot holds as listed is taken from it, not read
-        // (#1559), but merged in the same order.
+        // (#1559), but merged in the same order. Nor one read before that
+        // the `parameters` filter emptied or whose step is still outside
+        // the time window.
+        let window = self.source.time_window.as_ref().map(|tw| tw.to_range(now));
+        let in_window =
+            |valid: DateTime<Utc>| window.is_none_or(|(start, end)| start <= valid && valid <= end);
         let mut new_paths = Vec::new();
         {
             let known = self
@@ -1102,8 +1116,15 @@ impl GribEngine {
                 .restored
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (rank, path, version) in &all_index_paths {
-                if known.contains_key(path.as_ref()) {
+                if known.contains_key(path.as_ref())
+                    || passed_over.skips(path.as_ref(), *version, now, in_window)
+                {
                     continue;
                 }
                 match evicted.get_mut(path.as_ref()) {
@@ -1121,6 +1142,11 @@ impl GribEngine {
                 new_paths.push((*rank, path.clone(), *version, snapshot));
             }
             evicted.retain(|_, (_, listed)| now - *listed < EVICTED_MEMORY);
+            passed_over.forget_unlisted(
+                &listed_in_full,
+                all_index_paths.iter().map(|(_, path, _)| path.as_ref()),
+                now,
+            );
             restored.forget_below(&listed_in_full);
             restored.expire(now);
         }
@@ -1291,6 +1317,11 @@ impl GribEngine {
                 .known_indexes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for (path, version, entries) in new_paths {
                 let Some(index::IndexResult {
                     reference_time: ref_time,
@@ -1300,6 +1331,19 @@ impl GribEngine {
                 else {
                     continue;
                 };
+
+                // The filter kept nothing: no step to serve from this file,
+                // and none to advertise unless another file gives it data.
+                if messages.is_empty() {
+                    passed_over.insert(
+                        path.as_ref().to_owned(),
+                        version,
+                        (ref_time, step),
+                        passed_over::Why::Filter,
+                        now,
+                    );
+                    continue;
+                }
 
                 // Derive GRIB file URL from index file path
                 let grib_url = path.as_ref().replace(index_suffix, data_suffix);
@@ -1359,13 +1403,23 @@ impl GribEngine {
 
         ambiguities.emit(&self.collection_id);
 
-        // Apply time_window filtering: remove steps whose valid times fall outside the window
-        if let Some(tw) = &self.source.time_window {
-            let (tw_start, tw_end) = tw.to_range(now);
+        // Apply time_window filtering: remove steps whose valid times fall
+        // outside the window, keeping the data files of those removed, with their run
+        // and step.
+        let mut outside: HashMap<String, (DateTime<Utc>, u32)> = HashMap::new();
+        if window.is_some() {
             for run in new_catalog.runs.values_mut() {
-                run.steps.retain(|&step, _| {
-                    let vt = catalog::step_time(run.reference_time, step);
-                    vt >= tw_start && vt <= tw_end
+                let reference_time = run.reference_time;
+                run.steps.retain(|&step, file| {
+                    let keep = in_window(catalog::step_time(reference_time, step));
+                    if !keep {
+                        for url in step_data_files(file) {
+                            if !outside.contains_key(url) {
+                                outside.insert(url.to_owned(), (reference_time, step));
+                            }
+                        }
+                    }
+                    keep
                 });
             }
             // Remove runs that have no steps left
@@ -1388,8 +1442,8 @@ impl GribEngine {
         // Clean up known_indexes: remove entries for runs that were evicted.
         // An index of a run `max_runs` evicted that this scan listed is
         // remembered as listed, and not read again while listed unchanged
-        // (#1567). One the time window dropped is not: a step past the
-        // window's end comes into it later.
+        // (#1567), and so is one the time window dropped, until its step
+        // comes into the window.
         {
             let mut known = self
                 .source
@@ -1411,11 +1465,21 @@ impl GribEngine {
                 .evicted_indexes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            known.retain(|path, _| {
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            known.retain(|path, version| {
                 // Keep if the corresponding grib URL is still in the catalog
                 let grib_path = path.replace(index_suffix, data_suffix);
                 if valid_prefixes.contains(grib_path.as_str()) {
                     return true;
+                }
+                if let Some(&step) = outside.get(&grib_path) {
+                    let why = passed_over::Why::Window;
+                    passed_over.insert(path.clone(), *version, step, why, now);
+                    return false;
                 }
                 if evicted_files.contains(grib_path.as_str()) {
                     if let Some(&version) = listed.get(path.as_str()) {
@@ -1427,11 +1491,20 @@ impl GribEngine {
         }
 
         let total_steps: usize = new_catalog.runs.values().map(|r| r.steps.len()).sum();
+        let filtered = self
+            .source
+            .passed_over
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filtered()
+            .count();
         tracing::info!(
-            "Collection '{}': catalog updated: {} runs, {} total steps",
+            "Collection '{}': catalog updated: {} runs, {} total steps; {} index file(s) \
+             hold none of the configured parameters",
             self.collection_id,
             new_catalog.runs.len(),
-            total_steps
+            total_steps,
+            filtered
         );
 
         new_catalog.refresh_metadata();
@@ -1462,7 +1535,8 @@ impl GribEngine {
     /// listed `listed`, and return whether the catalog's newest run is still
     /// publishing: see [`publication::Publication::observe`]. An index file
     /// is the newest run's when its data file, the path with `suffixes`'
-    /// index suffix replaced by its data suffix, is one of that run's.
+    /// index suffix replaced by its data suffix, is one of that run's, or
+    /// when it was read as that run's and nothing of it kept.
     fn observe_publication(
         &self,
         now: DateTime<Utc>,
@@ -1471,17 +1545,24 @@ impl GribEngine {
         (index_suffix, data_suffix): (&str, &str),
     ) -> bool {
         let newest = catalog.latest_run();
-        // Built only for a new or rewritten file.
-        let urls = std::cell::OnceCell::new();
-        let in_newest = |path: &str| {
-            urls.get_or_init(|| data_files(newest))
-                .contains(path.replace(index_suffix, data_suffix).as_str())
-        };
         let known = self
             .source
             .known_indexes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let passed_over = self
+            .source
+            .passed_over
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Built only for a new or rewritten file.
+        let urls = std::cell::OnceCell::new();
+        let in_newest = |path: &str| match passed_over.run(path) {
+            Some(run) => newest.is_some_and(|newest| newest.reference_time == run),
+            None => urls
+                .get_or_init(|| data_files(newest))
+                .contains(path.replace(index_suffix, data_suffix).as_str()),
+        };
         let deferred = self
             .source
             .deferred_indexes
@@ -1496,7 +1577,7 @@ impl GribEngine {
                 newest.map(|run| run.reference_time),
                 listed,
                 publication::Reads {
-                    read: |path: &str| known.contains_key(path),
+                    read: |path: &str| known.contains_key(path) || passed_over.contains(path),
                     deferred: |path: &str| deferred.contains(path),
                     in_newest,
                 },
@@ -3035,11 +3116,15 @@ fn build_scan_prefixes(
 fn data_files<'a>(runs: impl IntoIterator<Item = &'a ForecastRun>) -> HashSet<&'a str> {
     runs.into_iter()
         .flat_map(|run| run.steps.values())
-        .flat_map(|file| {
-            std::iter::once(file.grib_url.as_str())
-                .chain(file.messages.iter().map(|entry| file.message_url(entry)))
-        })
+        .flat_map(step_data_files)
         .collect()
+}
+
+/// The data files of one step: its file and its messages' origins, each
+/// possibly repeated.
+fn step_data_files(file: &StepFile) -> impl Iterator<Item = &str> {
+    std::iter::once(file.grib_url.as_str())
+        .chain(file.messages.iter().map(|entry| file.message_url(entry)))
 }
 
 /// Update the set of "settled" run prefixes after a scan.
