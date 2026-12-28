@@ -96,7 +96,7 @@ const FORMAT: &str = "meteocore/grib-catalog";
 /// Bump on any non-additive change to this file's types, and when a parser
 /// change gives an index file other entries: an unchanged file is taken from
 /// the snapshot and never parsed again.
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 3;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Refuse to inflate a snapshot past this: a corrupt or foreign file must
 /// not exhaust memory before it is rejected. Three runs of a GFS 0.25°

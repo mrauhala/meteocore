@@ -355,7 +355,7 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         ),
         (
             "another version",
-            Some(gzip(json.replacen("\"version\":4,", "\"version\":1,", 1))),
+            Some(gzip(json.replacen("\"version\":3,", "\"version\":1,", 1))),
             &bucket.config,
             "snapshot version 1",
         ),
@@ -394,6 +394,39 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
             "{case}: {lines:#?}"
         );
     }
+}
+
+/// A snapshot naming no fallback, as every one written before
+/// `[grib.fallback]` (#1560), restores a collection without one. Once a
+/// fallback is configured it is another source's: every index file is read.
+#[test]
+fn a_snapshot_naming_no_fallback_restores_only_a_collection_without_one() {
+    let bucket = three_runs();
+    let boot = t("2026-04-06T12:00:00Z");
+    assert!(written(bucket.start(boot).write_state(false)));
+    poll_reads(&bucket.store);
+    let good = bucket.snapshot();
+    let mut json = String::new();
+    GzDecoder::new(&good[..]).read_to_string(&mut json).unwrap();
+    assert!(json.contains("\"version\":3,"));
+    assert!(!json.contains("fallback"));
+
+    let restarted = bucket.start(boot + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+    assert_eq!(runs(&restarted).len(), 3);
+
+    let mut config = bucket.config.clone();
+    config.fallback = Some(ds_core::config::GribFallbackConfig {
+        endpoint: Some("https://s3.example.com".into()),
+        bucket: Some("mirror".into()),
+        azure: None,
+    });
+    let source = SourceRepr::of(&config, IndexFormat::Wgrib2);
+    let refused = decode(&good, ID, &source).err().unwrap();
+    assert!(refused.contains("other source settings"), "{refused}");
+    let rebuilt = bucket.start_over(&config, bucket.store.clone(), boot + minutes(10));
+    assert_eq!(poll_reads(&bucket.store).1.len(), 15);
+    assert_eq!(runs(&rebuilt).len(), 3);
 }
 
 /// A fixed-prefix source holding more runs than `max_runs` keeps reads,
