@@ -3536,25 +3536,30 @@ mod default_parameter_styles {
         }
     }
 
-    /// A single-parameter collection is unchanged: its one layer is the
-    /// collection's, so a request without `parameter-name` draws the
-    /// collection's palette even though the server registered a style
-    /// layer for its parameter, as it does when that parameter matches a
-    /// built-in parameter default.
+    /// A single-parameter collection draws one style whether or not the
+    /// request names its parameter (#1160): the parameter's layer, where the
+    /// style builder already gave the collection's configured palette its
+    /// precedence. The legends agree with the maps.
     #[tokio::test]
-    async fn single_parameter_collection_keeps_the_collection_style() {
+    async fn single_parameter_collection_draws_its_parameters_layer_named_or_not() {
         let app = build_router_with_engine_and_styles(
             Arc::new(SingleTMockMapEngine),
             param_layer_styles(),
         );
-        let (status, _, body) = fetch(&app, MAP).await;
+        let (status, _, unnamed) = fetch(&app, MAP).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, reference_png(SIZE.0, SIZE.1, "viridis"));
+        assert_eq!(unnamed, reference_png(SIZE.0, SIZE.1, "grayscale"));
+        let (_, x_cache, named) = fetch(&app, &format!("{MAP}&parameter-name=T")).await;
+        assert_eq!(x_cache, "HIT", "both forms key one entry");
+        assert_eq!(unnamed, named);
 
-        let (status, _, legend) = fetch(&app, "/collections/radar/styles/default/legend").await;
+        let legend = "/collections/radar/styles/default/legend";
+        let (status, _, unnamed) = fetch(&app, legend).await;
         assert_eq!(status, StatusCode::OK);
-        let legend: Value = serde_json::from_slice(&legend).unwrap();
-        assert_eq!(legend["stops"][0]["color"], "#440154", "viridis");
+        let (_, _, named) = fetch(&app, &format!("{legend}?parameter-name=T")).await;
+        assert_eq!(unnamed, named);
+        let unnamed: Value = serde_json::from_slice(&unnamed).unwrap();
+        assert_eq!(unnamed["stops"][0]["color"], "#000000", "grayscale");
     }
 
     const T0: &str = "2024-01-01T00:00:00Z";

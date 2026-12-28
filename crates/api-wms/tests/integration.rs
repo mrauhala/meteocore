@@ -4745,32 +4745,36 @@ mod default_parameter_styles {
         assert_eq!(root, child);
     }
 
-    /// A single-parameter collection is unchanged: GetCapabilities
-    /// advertises its one layer with the collection's styles, and that
-    /// layer draws them, though the server registered a style layer for its
-    /// parameter, as it does when that parameter matches a built-in
-    /// parameter default. Its legend is the collection's too.
+    /// A single-parameter collection's one advertised layer draws what
+    /// `LAYERS=nwp/T` draws, from the parameter's style layer, and its legend
+    /// is that layer's (#1160). The style builder gave a configured
+    /// collection palette its precedence on that layer.
     #[tokio::test]
-    async fn single_parameter_layer_keeps_the_collection_style() {
+    async fn single_parameter_layer_draws_its_parameters_style() {
         for (crs, bbox) in VIEWS {
             let app = fixture_with(true).app;
-            let (status, _, body) = fetch(&app, &get_map("nwp", "", crs, bbox, 64)).await;
+            let (status, _, root) = fetch(&app, &get_map("nwp", "", crs, bbox, 64)).await;
             assert_eq!(status, StatusCode::OK, "{crs}");
+            let (_, x_cache, child) = fetch(&app, &get_map("nwp/T", "", crs, bbox, 64)).await;
+            assert_eq!(x_cache, "HIT", "{crs}: nwp/T keys as the root layer");
+            assert_eq!(root, child, "{crs}");
             assert!(
-                png_pixels(&body)
+                png_pixels(&root)
                     .iter()
-                    .any(|&[r, g, b, a]| a > 0 && !(r == g && g == b)),
-                "{crs}: the collection's viridis, not T's grayscale"
+                    .all(|&[r, g, b, a]| a == 0 || (r == g && g == b)),
+                "{crs}: T's grayscale"
             );
         }
-        let (status, _, legend) = fetch(
-            &fixture_with(true).app,
-            "REQUEST=GetLegendGraphic&LAYER=nwp&STYLE=default&FORMAT=application/json",
-        )
-        .await;
+        let app = fixture_with(true).app;
+        let legend = |layer: &str| {
+            format!("REQUEST=GetLegendGraphic&LAYER={layer}&STYLE=default&FORMAT=application/json")
+        };
+        let (status, _, root) = fetch(&app, &legend("nwp")).await;
         assert_eq!(status, StatusCode::OK);
-        let legend: serde_json::Value = serde_json::from_slice(&legend).unwrap();
-        assert_eq!(legend["stops"][0]["color"], "#440154", "viridis");
+        let (_, _, child) = fetch(&app, &legend("nwp/T")).await;
+        assert_eq!(root, child);
+        let root: serde_json::Value = serde_json::from_slice(&root).unwrap();
+        assert_eq!(root["stops"][0]["color"], "#000000", "grayscale");
     }
 }
 

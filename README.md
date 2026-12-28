@@ -3021,8 +3021,10 @@ water vapour `tcwv` (0–70 mm); snowfall `sf` (mm) takes `precipitation`.
 Unit-gated rules never guess (a temperature with no unit hint stays on the
 collection style). Units match in any spelling, here and in
 `[[parameter_defaults.unit_ranges]]`: `kg/m^2`, `kg m**-2` and `kg m-2`
-are one unit, as are `m/s` and `m s-1`, or `degC` and `°C`. Defaults win
-over the collection-level colormap for those parameters; opt out per
+are one unit, as are `m/s` and `m s-1`, or `degC` and `°C`. On a
+multi-parameter collection defaults win over the collection-level colormap
+for those parameters; on a single-parameter collection the `[wms]` or bundle
+default palette wins, whether or not a request names the parameter. Opt out per
 collection with
 `[wms] parameter_defaults = false`, or add/override rules globally with
 top-level `[[parameter_defaults]]` blocks (`names`/`contains`, `colormap`,

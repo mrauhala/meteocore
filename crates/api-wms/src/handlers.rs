@@ -578,8 +578,8 @@ fn resolve_map_layer(state: &WmsState, layer: &str, style: &str) -> Result<MapLa
     // Look up style, through the resolution Maps and Tiles share: a
     // "collection/param" layer (e.g. "ecmwf-kenya/2t") styles from that
     // parameter's own style layer, else the collection's. The root layer
-    // "collection" of a multi-parameter collection draws the default
-    // parameter with that parameter's style layer when it has one (#1133),
+    // "collection" draws the default parameter with that parameter's
+    // style layer when it has one (#1133, #1160),
     // as `collection/<default>` does.
     let (style_layer, paint, style_name, parameter) = match &composite {
         Some(spec) => {
@@ -1397,7 +1397,7 @@ pub async fn wms_handler(
             // (`ds_render::resolve_layer_style`): a "{collection}/{param}"
             // layer carries its own style map (the parameter's colormap from
             // `[[wms.parameters]]`, a bundle parameter entry, or a built-in
-            // default), and a multi-parameter collection's root layer draws
+            // default), and a collection's root layer draws
             // its default parameter from that parameter's map (#1133).
             // Falling straight through to the collection made the legend
             // describe a different palette than the GetMap of the same LAYER

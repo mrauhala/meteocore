@@ -1257,12 +1257,12 @@ one never implies the other.
 - **`ds_render::resolve_layer_style`** — the one style lookup for WMS GetMap
   and GetLegendGraphic, and the Maps and Tiles map, tile and legend routes
   (#1133). A named parameter styles from `"{collection}/{param}"`, else the
-  collection; on a multi-parameter collection (`RasterInfo.parameters`
-  longer than one) a request naming none draws the engine's default
+  collection; where the engine lists parameters (`RasterInfo.parameters`
+  not empty) a request naming none draws the engine's default
   parameter with its own layer's style, so `LAYERS=coll` and Maps/Tiles
   without `parameter-name` match `coll/<default>`. A single-parameter
-  collection keeps its collection style, the one WMS advertises for its
-  one layer. The rendered and meta-tile caches key on the `LayerStyle` it
+  collection's `[wms]` palette is that parameter's: it wins over the
+  built-in default on the parameter's layer too (#1160). The rendered and meta-tile caches key on the `LayerStyle` it
   returns (layer, style, parameter), never the raw request. Never resolve
   the style a map, tile or legend is drawn with by hand; the capability
   and collection-metadata style listings read the style maps directly.
