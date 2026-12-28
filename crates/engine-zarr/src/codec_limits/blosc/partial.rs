@@ -64,12 +64,7 @@ impl<T: ?Sized> PartialDecoder<T> {
                 .codec
                 .decode(Cow::Borrowed(encoded), &self.representation, options)?
                 .into_owned();
-            if decoded.len() != length {
-                return Err(CodecError::Other(
-                    "Blosc output does not match its frame".into(),
-                ));
-            }
-            full = Some(decoded);
+            full = Some(frame.exactly(decoded)?);
         }
         let owner = full
             .as_ref()
@@ -88,6 +83,11 @@ impl<T: ?Sized> PartialDecoder<T> {
                     let mut value =
                         blosc_decompress_bytes_partial(encoded, first, last - first, typesize)
                             .map_err(|error| CodecError::Other(error.to_string()))?;
+                    if value.len() != last - first {
+                        return Err(CodecError::Other(
+                            "Blosc getitem returned another length than asked".into(),
+                        ));
+                    }
                     value.truncate(end - first);
                     value.drain(..start - first);
                     value

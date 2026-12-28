@@ -288,7 +288,7 @@ async fn metadata_bodies_stop_at_their_limit() {
     };
     assert_eq!(
         read_metadata(body(), "refs/main", 10).await.unwrap(),
-        &b"0123456789"[..]
+        (Bytes::from_static(b"0123456789"), 10)
     );
     let error = read_metadata(body(), "refs/main", 9).await.unwrap_err();
     assert!(

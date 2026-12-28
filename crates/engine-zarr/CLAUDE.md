@@ -51,10 +51,16 @@ pool: they do not use the Icechunk runtime bridge.
   capabilities match zarrs 0.23's, and its `decode` is the same bounded
   `decode_zstd` path `BoundedCodec` (`Kind::Zstd`) runs.
   `exactly_one_zstd_plugin_is_registered_for_each_zarr_version` guards it.
+- **Shard indexes are checked by zarrs**, from 0.23.15 on, which is why the
+  manifest asks for it: an entry whose `offset + size` overflows or passes the
+  shard's end is an error. `shard_index_entries_outside_their_shard_are_errors`
+  pins it. One case is no error: a partial read of an uncompressed inner chunk
+  whose own bytes lie in the shard while the entry's length does not.
 - **Plain storage = ds-storage:** `src/store.rs` `DsStore`
   implements zarrs' `ReadableStorageTraits` + `ListableStorageTraits` over
   `ds_storage::DataStore`, with a `ds-cache` byte-bounded LRU of full object
-  bytes (byte ranges served by slicing the cached buffer). Group/child
+  bytes (byte ranges served by slicing the cached buffer; one that reaches
+  past the object is an error, `store::range_within`, never cut short). Group/child
   discovery uses one-level delimiter listing (`DataStore::list_dir`), not a
   recursive chunk-key walk.
   Payload fills use `ByteBoundedCache::get_or_insert_with_timeout`, scoped by
@@ -171,7 +177,11 @@ pool: they do not use the Icechunk runtime bridge.
   and getitem partial decoding, including that a block of more than one
   element is a whole number of typesize elements: c-blosc's encoder never
   writes another, and its split decoder would leave the remainder unwritten
-  while counting it as decoded. Keep getitem for partial reads: replacing it
+  while counting it as decoded. A block is also at most `blosc::MAX_BLOCK`
+  (64 MiB), whatever the frame's length: c-blosc writes through its scratch
+  allocation unchecked (#1615). The output must be as long as the frame states
+  under every representation (`Frame::exactly`); gzip and zstd state no
+  trusted length, so only `FixedSize` checks theirs. Keep getitem for partial reads: replacing it
   with full decompression amplifies small reads.
   Admit the serial/getitem scratch allowance from the same budget
   (2/3 times block size plus 4 times typesize in the pinned c-blosc). Keep its
@@ -404,6 +414,18 @@ errors clearly if the table is set without the feature.
   count bound (`Decompressor::upper_bound`), or no bound at all. Icechunk
   decodes metadata itself, so this is checked before it has the bytes.
   Real repositories' metadata is under 1 MB.
+- **Persisted config sets no limit (#1615).** `icechunk::limits` overrides
+  every concurrency, retry, cache-count and manifest-preload field a
+  repository persists with Icechunk's own defaults (the backend's, for
+  storage); compression, splitting, virtual chunk containers and storage
+  timeouts stay the repository's. An Icechunk update that adds such a field
+  adds it there and to `a_persisted_config_sets_none_of_the_engines_limits`.
+- **Decoded metadata is bounded in bytes.** Icechunk weighs its snapshot and
+  manifest caches by nodes and chunk references, so inline chunk payloads
+  weigh nothing. `metered/held.rs` adds up what each object read decodes to
+  and removes the oldest from Icechunk's caches past
+  `MAX_HELD_METADATA_BYTES` (1 GiB per repository, the most one object may
+  decode to). Objects in use or being decoded are beside that.
 - **Preload bound.** The engine runs `Catalog::preload` after
   `catalog::build` and before publishing, under a 30 s deadline
   (`catalog::PRELOAD_BOUND`) that its storage requests observe. Each load

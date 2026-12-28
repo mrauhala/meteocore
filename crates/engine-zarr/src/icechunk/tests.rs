@@ -268,11 +268,10 @@ async fn commit_values(repo: &Repository, value: f32) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cache_override_preserves_persisted_repository_settings() {
+async fn a_persisted_config_sets_none_of_the_engines_limits() {
     use icechunk::{
-        config::{CachingConfig, CompressionConfig, ObjectStoreConfig, S3Options},
+        config::{CompressionConfig, ManifestPreloadCondition, ObjectStoreConfig, S3Options},
         format::format_constants::SpecVersionBin,
-        storage::{ConcurrencySettings, Settings},
         virtual_chunks::VirtualChunkContainer,
     };
 
@@ -284,25 +283,48 @@ async fn cache_override_preserves_persisted_repository_settings() {
             .unwrap();
         let mut persisted = RepositoryConfig {
             inline_chunk_threshold_bytes: Some(17),
-            get_partial_values_concurrency: Some(3),
-            max_concurrent_requests: Some(7),
+            get_partial_values_concurrency: Some(u16::MAX),
+            max_concurrent_requests: Some(u16::MAX),
+            max_concurrent_decodes: Some(u16::MAX),
             compression: Some(CompressionConfig {
                 level: Some(1),
                 ..Default::default()
             }),
             caching: Some(CachingConfig {
-                num_snapshot_nodes: Some(1234),
-                num_chunk_refs: Some(2345),
-                num_transaction_changes: Some(3456),
-                num_bytes_attributes: Some(4567),
-                num_bytes_chunks: Some(1024 * 1024),
+                num_snapshot_nodes: Some(1 << 40),
+                num_chunk_refs: Some(1 << 40),
+                num_transaction_changes: Some(1 << 40),
+                num_bytes_attributes: Some(1 << 40),
+                num_bytes_chunks: Some(1 << 40),
             }),
             storage: Some(Settings {
                 concurrency: Some(ConcurrencySettings {
-                    max_concurrent_requests_for_object: Some(3.try_into().unwrap()),
-                    ideal_concurrent_request_size: Some(65536.try_into().unwrap()),
+                    max_concurrent_requests_for_object: Some(u16::MAX.try_into().unwrap()),
+                    ideal_concurrent_request_size: Some(1.try_into().unwrap()),
                 }),
+                retries: Some(RetriesSettings {
+                    max_tries: Some(u16::MAX.try_into().unwrap()),
+                    initial_backoff_ms: Some(u32::MAX),
+                    max_backoff_ms: Some(u32::MAX),
+                }),
+                storage_class: Some("PRESERVED".into()),
                 ..Default::default()
+            }),
+            manifest: Some(ManifestConfig {
+                preload: Some(ManifestPreloadConfig {
+                    max_total_refs: Some(u32::MAX),
+                    preload_if: Some(ManifestPreloadCondition::True),
+                    max_arrays_to_scan: Some(u32::MAX),
+                }),
+                max_concurrent_manifest_fetches_during_commit: Some(u16::MAX),
+                ..Default::default()
+            }),
+            repo_update_retries: Some(RepoUpdateRetryConfig {
+                default: Some(RetriesSettings {
+                    max_tries: Some(u16::MAX.try_into().unwrap()),
+                    initial_backoff_ms: Some(u32::MAX),
+                    max_backoff_ms: Some(u32::MAX),
+                }),
             }),
             ..Default::default()
         };
@@ -323,24 +345,126 @@ async fn cache_override_preserves_persisted_repository_settings() {
             .unwrap();
         let original = repo.config().clone();
         drop(repo);
+        let backend = storage.default_settings().await.unwrap();
 
         for cache_mb in [0, 4] {
             let mut config = config(dir.path());
             config.cache_mb = Some(ds_core::config::CacheSize::Mib(cache_mb));
             let source = Source::open("config-merge", &config).unwrap();
-            let mut expected = original.clone();
-            // The payload cache is the meter's; Icechunk's own keeps nothing.
-            expected.caching.as_mut().unwrap().num_bytes_chunks = Some(0);
-            assert_eq!(source.repo.config(), &expected);
+            let actual = source.repo.config();
+            // What Icechunk uses for a repository that persists nothing.
+            let default = RepositoryConfig::default();
+            assert_eq!(actual.get_partial_values_concurrency(), 10);
+            assert_eq!(actual.max_concurrent_requests(), 256);
+            assert_eq!(
+                actual.max_concurrent_decodes(),
+                default.max_concurrent_decodes()
+            );
+            assert_eq!(
+                actual.caching(),
+                &CachingConfig {
+                    num_snapshot_nodes: Some(500_000),
+                    num_chunk_refs: Some(15_000_000),
+                    num_transaction_changes: Some(0),
+                    num_bytes_attributes: Some(0),
+                    num_bytes_chunks: Some(0),
+                }
+            );
+            let settings = actual.storage().unwrap();
+            assert_eq!(settings.concurrency(), backend.concurrency());
+            let (ours, theirs) = (settings.retries(), backend.retries());
+            assert_eq!(
+                (
+                    ours.max_tries(),
+                    ours.initial_backoff_ms(),
+                    ours.max_backoff_ms()
+                ),
+                (
+                    theirs.max_tries(),
+                    theirs.initial_backoff_ms(),
+                    theirs.max_backoff_ms()
+                )
+            );
+            // The clients read through these, not through the config.
+            assert_eq!(
+                source.repo.asset_manager().storage_settings(),
+                settings,
+                "effective"
+            );
+            let preload = actual.manifest().preload();
+            assert_eq!(preload.max_total_refs(), 10_000);
+            assert_eq!(preload.max_arrays_to_scan(), 50);
+            assert_eq!(preload.preload_if, None);
+            assert_eq!(
+                actual
+                    .manifest()
+                    .max_concurrent_manifest_fetches_during_commit(),
+                1
+            );
+            assert_eq!(
+                actual.repo_update_retries().retries(),
+                default.repo_update_retries().retries()
+            );
+            // What is no limit stays the repository's.
+            assert_eq!(actual.inline_chunk_threshold_bytes, Some(17));
+            assert_eq!(actual.compression, original.compression);
+            assert_eq!(settings.storage_class, Some("PRESERVED".into()));
+            assert_eq!(
+                actual.virtual_chunk_containers,
+                original.virtual_chunk_containers
+            );
             assert_eq!(
                 source.meter().payload_metrics().capacity_bytes,
                 cache_mb * ds_cache::MIB
             );
         }
-        // Opening a reader must not persist its per-server cache override.
+        // Opening a reader must not persist its own limits.
         let reopened = Repository::open(storage).execute().await.unwrap();
         assert_eq!(reopened.config(), &original);
     }
+}
+
+/// Icechunk counts what it caches of a repository's metadata in nodes and
+/// chunk references; what that takes in bytes is bounded by the meter
+/// (#1615).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn icechunks_metadata_caches_stay_within_the_meters_byte_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path()).await;
+    let source = Source::open("held", &config(dir.path())).unwrap();
+    let store = source.snapshot(None).unwrap().unwrap();
+    // How many manifests looking up the chunk of `array` reads.
+    let manifests = |array: &str| {
+        source.meter().take_log();
+        let key = StoreKey::new(format!(
+            "{array}/c/0{}",
+            if array == "temp" { "/0/0" } else { "" }
+        ));
+        assert!(store.size_key(&key.unwrap()).unwrap().unwrap() > 0);
+        let log = source.meter().take_log();
+        log.iter()
+            .filter(|(path, _)| path.starts_with("manifests/"))
+            .count()
+    };
+    // Opening the session loads the coordinates' manifests in the background:
+    // wait for the snapshot and all three.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while source.meter().held().len() < 4 {
+        assert!(std::time::Instant::now() < end, "preload");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(manifests("temp"), 1);
+    assert_eq!(manifests("temp"), 0, "cached");
+    assert_eq!(manifests("time"), 0, "cached");
+    assert_eq!(source.meter().held().len(), 5);
+
+    // No room for two: the next one read replaces every other.
+    source.meter().held().set_limit(1);
+    source.repo.asset_manager().clear_manifest_cache();
+    assert_eq!(manifests("temp"), 1);
+    assert_eq!(source.meter().held().len(), 1);
+    assert_eq!(manifests("time"), 1);
+    assert_eq!(manifests("temp"), 1, "no longer cached");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
