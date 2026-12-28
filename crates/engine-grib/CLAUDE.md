@@ -18,7 +18,10 @@ unlike GeoTIFF's one band per collection.
   `ds_core::temp_files::is_temporary_below`.
 - **Data source (mutually exclusive):** remote
   `endpoint`+`bucket`+`prefix_pattern` (S3 with strftime/run-hour date
-  templating), or local `data_path` (a directory of `.grib2` + index
+  templating), `[grib.azure]`+`prefix_pattern` (an Azure Blob container read
+  with a SAS token, #1560: `ds_storage::build_azure_store` owns the token,
+  its renewal and its failures, `Unavailable`; the engine never sees it), or
+  local `data_path` (a directory of `.grib2` + index
   sidecars; also accepts an `s3://`/`http(s)://` fixed-prefix URL). For
   `data_path`, `prefix_pattern` is optional and literal (no date templating),
   appended to the URL's object prefix (or the local store root);

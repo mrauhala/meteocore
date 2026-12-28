@@ -1,4 +1,6 @@
 mod area;
+#[cfg(test)]
+mod azure_source_tests;
 pub mod cache;
 pub mod catalog;
 mod catalog_state;
@@ -69,7 +71,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ds_poll::{FirstTick, Shutdown};
 
-use ds_core::config::{GribConfig, GribLevelType};
+use ds_core::config::{AzureSourceConfig, GribConfig, GribLevelType};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::instances::{self, RunInfo};
@@ -212,6 +214,26 @@ enum ScanMode {
     /// (`""` = root). Named for the *prefix* behavior, not the backend: the
     /// store may be local or remote.
     FixedPrefix { prefix: String },
+}
+
+/// The store of a remote source, S3 `endpoint` and `bucket` or an Azure
+/// container (#1560); config load rejects one naming both or neither.
+fn remote_store(
+    endpoint: Option<&str>,
+    bucket: Option<&str>,
+    azure: Option<&AzureSourceConfig>,
+) -> Result<ds_storage::DataStore, DataServerError> {
+    if let Some(azure) = azure {
+        return ds_storage::build_azure_store(azure);
+    }
+    let (Some(endpoint), Some(bucket)) = (endpoint, bucket) else {
+        return Err(DataServerError::Config(
+            "a remote source needs 'endpoint' and 'bucket', or [grib.azure]".into(),
+        ));
+    };
+    // Construct URL from endpoint+bucket for S3 region detection.
+    let (store, _prefix) = ds_storage::build_store(&format!("{endpoint}/{bucket}/"))?;
+    Ok(store)
 }
 
 fn fixed_source_prefix(
@@ -673,7 +695,8 @@ impl GribEngine {
             .map(TimeWindow::parse)
             .transpose()?;
         // Data source: local `data_path` (a directory, or a fixed-prefix remote
-        // URL) vs S3 `endpoint`+`bucket`. Mutual exclusivity is enforced at
+        // URL) vs a remote one, S3 `endpoint`+`bucket` or an Azure container
+        // (#1560). Mutual exclusivity is enforced at
         // config load (`GribConfig` validation); re-check the presence here so
         // the engine has a clear error if constructed directly.
         let (store, scan_mode) = if let Some(data_path) = config.data_path.as_deref() {
@@ -691,16 +714,6 @@ impl GribEngine {
                 ScanMode::FixedPrefix { prefix },
             )
         } else {
-            let endpoint = config.endpoint.as_deref().ok_or_else(|| {
-                DataServerError::Config(format!(
-                    "Collection '{collection_id}': GRIB engine requires 'data_path' or 'endpoint'"
-                ))
-            })?;
-            let bucket = config.bucket.as_deref().ok_or_else(|| {
-                DataServerError::Config(format!(
-                    "Collection '{collection_id}': GRIB engine requires 'bucket'"
-                ))
-            })?;
             let prefix_pattern = config.prefix_pattern.clone().ok_or_else(|| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': remote GRIB engine requires 'prefix_pattern'"
@@ -709,9 +722,12 @@ impl GribEngine {
             // The run prefixes are expanded on every poll; reject a template
             // (or run hour) they cannot be expanded from now, not then.
             validate_run_prefix_pattern(&prefix_pattern, run_hours(config))?;
-            // Construct URL from endpoint+bucket for S3 region detection.
-            let store_url = format!("{endpoint}/{bucket}/");
-            let (store, _prefix) = ds_storage::build_store(&store_url).map_err(|e| {
+            let store = remote_store(
+                config.endpoint.as_deref(),
+                config.bucket.as_deref(),
+                config.azure.as_ref(),
+            )
+            .map_err(|e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store: {e}"
                 ))

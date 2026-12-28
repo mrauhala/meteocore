@@ -1,9 +1,10 @@
 //! Shared storage abstraction for the data server.
 //!
 //! Provides a synchronous `DataStore` over the `object_store` crate,
-//! supporting local filesystem, S3, and HTTP backends.
+//! supporting local filesystem, S3, Azure Blob, and HTTP backends.
 
 mod admitted;
+mod azure;
 mod bucket;
 pub mod discovery;
 mod document;
@@ -30,6 +31,7 @@ use object_store::path::Path as ObjectPath;
 // They must be in scope even though we only ever hold an `Arc<dyn ObjectStore>`.
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
+pub use azure::build_azure_store;
 pub use bytes;
 pub use error::{is_unavailable_status, StorageError};
 pub use gauge::HostRequests;
@@ -1773,7 +1775,7 @@ fn s3_store_from_parts(
         .with_retry(retry);
     let source = traced::s3_label(Some(endpoint), None, bucket);
     let path = bucket::endpoint_path(Some(endpoint));
-    let store = bucket::s3_store(&source, bucket, &path, |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -1842,7 +1844,7 @@ fn build_s3_store(data_path: &str) -> Result<(DataStore, ObjectPath), DataServer
         bucket,
     );
     let path = bucket::endpoint_path(endpoint.as_deref());
-    let store = bucket::s3_store(&source, bucket, &path, |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(bucket, &path), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -2026,7 +2028,7 @@ fn build_s3_from_http_url(data_path: &str) -> Result<(DataStore, ObjectPath), Da
         .with_skip_signature(true)
         .with_retry(S3_RETRY);
     let source = traced::s3_label(Some(&endpoint), None, &bucket);
-    let store = bucket::s3_store(&source, &bucket, "", |throttle| {
+    let store = bucket::store(&source, throttle::Kind::bucket(&bucket, ""), |throttle| {
         let store = builder
             .with_http_connector(bucket::Connector(throttle.clone()))
             .build()
@@ -2274,10 +2276,16 @@ fn http_base(data_path: &str) -> Result<(url::Url, ObjectPath), DataServerError>
 /// A no-redirect HTTP object store on `base_url`, under its host's
 /// throttle.
 fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataServerError> {
+    throttled_http_store(base_url, no_redirect_client(base_url)?)
+}
+
+/// The client of every store whose requests must not follow a redirect,
+/// for the scheme of `base_url`: https only unless that is http.
+fn no_redirect_client(base_url: &url::Url) -> Result<reqwest::Client, DataServerError> {
     // Own all transport options here rather than using ClientOptions (whose
     // reqwest builder is private). Disable transparent decompression to keep
     // GRIB/COG byte ranges and Content-Length exact even with feature unification.
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(base_url.scheme() != "http")
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -2287,8 +2295,7 @@ fn http_object_store(base_url: &url::Url) -> Result<Arc<dyn ObjectStore>, DataSe
         .no_zstd()
         .no_deflate()
         .build()
-        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))?;
-    throttled_http_store(base_url, client)
+        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))
 }
 
 /// An HTTP object store on `base_url` sending every request, object_store's

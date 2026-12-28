@@ -56,6 +56,7 @@ fn engine() -> GribEngine {
             data_path: Some(dir.to_string_lossy().into_owned()),
             endpoint: None,
             bucket: None,
+            azure: None,
             prefix_pattern: None,
             index_suffix: None,
             data_suffix: None,
