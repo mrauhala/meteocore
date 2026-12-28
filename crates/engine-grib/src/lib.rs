@@ -191,6 +191,13 @@ const SCAN_DAYS: u32 = 2;
 /// before parsing. Shared by all level collections of a source.
 const INDEX_FETCH_CONCURRENCY: usize = 8;
 
+/// The largest index sidecar a scan reads, 16 MiB, so a chunk of them holds
+/// at most [`INDEX_FETCH_CONCURRENCY`] times that. The largest of the
+/// 2026-12-27 public ones is 2.1 MB (ECMWF `enfo-ef`, every member of a step
+/// of the 0.25° ensemble); IFS `oper` ones are 42 KB, GFS 0.25° 40 KB and
+/// HRRR native levels 70 KB.
+const MAX_INDEX_BYTES: u64 = 16 << 20;
+
 /// How often to force a full re-list of all run prefixes, ignoring the settled
 /// skip. NWP runs publish sequentially so older runs are normally static, but a
 /// provider can append late/corrected step files to an already-scanned run; a
@@ -324,7 +331,9 @@ struct GribSource {
     /// The index files the last scan left unread because its source backed
     /// off (#1530): a run listing one is still publishing until it is read.
     deferred_indexes: Mutex<HashSet<String>>,
-    /// The index files of runs `max_runs` evicted (#1567), by path, with
+    /// The index files not to read again while listed unchanged: those
+    /// larger than [`MAX_INDEX_BYTES`] (#1613), never read, and those
+    /// of runs `max_runs` evicted (#1567), by path, with
     /// their version as the scan that evicted them listed them and when a
     /// scan last listed them. One listed unchanged is not read again: a
     /// fixed-prefix source, or a remote day's prefix holding several runs,
@@ -1096,10 +1105,14 @@ impl GribEngine {
         // (#1559), but merged in the same order. Nor one read before that
         // the `parameters` filter emptied or whose step is still outside
         // the time window.
+        // Nor one listed over MAX_INDEX_BYTES (#1613), logged once. It joins
+        // the evicted ones, not `passed_over`: never read, it has no run or
+        // step, and it must not count as read.
         let window = self.source.time_window.as_ref().map(|tw| tw.to_range(now));
         let in_window =
             |valid: DateTime<Utc>| window.is_none_or(|(start, end)| start <= valid && valid <= end);
         let mut new_paths = Vec::new();
+        let mut oversized: Option<(usize, &str, u64)> = None;
         {
             let known = self
                 .source
@@ -1138,6 +1151,16 @@ impl GribEngine {
                     }
                     None => {}
                 }
+                if version.0 > MAX_INDEX_BYTES {
+                    evicted.insert(path.as_ref().to_string(), (*version, now));
+                    oversized.get_or_insert((0, path.as_ref(), version.0)).0 += 1;
+                    tracing::debug!(
+                        "Collection '{}': index file {path} is {} bytes; not read",
+                        self.collection_id,
+                        version.0
+                    );
+                    continue;
+                }
                 let snapshot = restored.take(path.as_ref(), *version);
                 new_paths.push((*rank, path.clone(), *version, snapshot));
             }
@@ -1149,6 +1172,14 @@ impl GribEngine {
             );
             restored.forget_below(&listed_in_full);
             restored.expire(now);
+        }
+        if let Some((count, path, bytes)) = oversized {
+            tracing::warn!(
+                "Collection '{}': skipping {count} index file(s) over the \
+                 {MAX_INDEX_BYTES}-byte limit until they change, first {path} of {bytes} \
+                 bytes; does 'index_suffix' name index files?",
+                self.collection_id
+            );
         }
         new_paths.sort_by(|(a_run, a, ..), (b_run, b, ..)| {
             a_run
@@ -1240,19 +1271,21 @@ impl GribEngine {
             }
             let mut failed: Vec<ds_storage::object_store::path::Path> = Vec::new();
             // No HEAD per sidecar: the indexes are already listed and only
-            // their contents are needed. Each GET keeps its own timeout.
-            let results = match scan_store.get_many(&paths, INDEX_FETCH_CONCURRENCY, None) {
-                Ok(results) => results,
-                Err(e) => {
-                    tracing::warn!(
-                        "Collection '{}': index batch fetch failed: {}",
-                        self.collection_id,
-                        e
-                    );
-                    failed.extend_from_slice(&paths);
-                    Vec::new()
-                }
-            };
+            // their contents are needed. Each GET keeps its own timeout, and
+            // the size limit again, for a file larger than it was listed.
+            let results =
+                match scan_store.get_many(&paths, INDEX_FETCH_CONCURRENCY, Some(MAX_INDEX_BYTES)) {
+                    Ok(results) => results,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Collection '{}': index batch fetch failed: {}",
+                            self.collection_id,
+                            e
+                        );
+                        failed.extend_from_slice(&paths);
+                        Vec::new()
+                    }
+                };
             for ((&i, path), result) in chunk.iter().zip(&paths).zip(results) {
                 let bytes = match result {
                     Ok(b) => b,

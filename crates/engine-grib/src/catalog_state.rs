@@ -85,7 +85,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Catalog, MessageEntry, StepFile};
+use crate::catalog::{Catalog, MessageEntry, StepFile, MAX_MESSAGE_LEN};
 use crate::index::{IndexFormat, IndexResult};
 use crate::passed_over::PassedOver;
 use crate::publication::Version;
@@ -470,6 +470,13 @@ pub(crate) fn decode(
                     index.path
                 )
             })?;
+            // Written before the index parsers held every length to the limit.
+            if let Some(length) = length.filter(|&length| length > MAX_MESSAGE_LEN) {
+                return Err(format!(
+                    "{}: '{param}' is {length} bytes long, over the {MAX_MESSAGE_LEN}-byte limit",
+                    index.path
+                ));
+            }
             end = length.and_then(|length| offset.checked_add(length));
             messages.push(MessageEntry {
                 source_url: None,

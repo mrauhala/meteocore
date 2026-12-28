@@ -339,6 +339,11 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
     };
     let mut filtered = bucket.config.clone();
     filtered.parameters = Some(vec!["TMP".into()]);
+    let too_long = {
+        let mut snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        snapshot["indexes"][0]["messages"][0][4] = ((1u64 << 30) + 1).into();
+        snapshot.to_string()
+    };
 
     let cases: Vec<(&str, Option<Vec<u8>>, &GribConfig, &str)> = vec![
         ("none", None, &bucket.config, "no GRIB catalog snapshot"),
@@ -365,6 +370,12 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
             Some(gzip(json.replacen(ID, "other", 1))),
             &bucket.config,
             "snapshot of collection 'other'",
+        ),
+        (
+            "a message over the length limit",
+            Some(gzip(too_long)),
+            &bucket.config,
+            "over the 1073741824-byte limit",
         ),
         (
             "other source settings",

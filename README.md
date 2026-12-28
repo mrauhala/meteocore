@@ -1514,7 +1514,8 @@ The engine can discover GeoTIFF files via a STAC API instead of directory listin
 7. Later polls only fetch newly published items (incremental)
 
 **Security:**
-- `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix.
+- `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix, and each prefix's path must end in `/`, so that `https://host/data` cannot also admit `https://host/data-staging/`; an entry without the `/` is a load error.
+- A plain `http://` `stac_url` or allowlist entry loads with a WARN naming it.
 - HTTP redirects disabled (prevents redirect-based SSRF).
 - Pagination `next` links must be same-origin as the items URL.
 - Only `http://` and `https://` asset URLs are accepted.
@@ -1579,7 +1580,7 @@ The engine caches **compressed** tile bytes of remote sources (not decoded pixel
 | `scan_days` | no | auto | Number of days to scan for date-based prefixes |
 | `stac_url` | no | — | STAC API items endpoint URL |
 | `stac_asset_key` | no | `"data"` | Which STAC asset key to use |
-| `stac_asset_allowlist` | no | — | Required SSRF protection when `stac_url` is set |
+| `stac_asset_allowlist` | no | — | Required SSRF protection when `stac_url` is set; each entry's path ends in `/` |
 
 \* Either `filename_template` **or** both `filename_pattern` + `timestamp_format` must be set (not required in STAC mode).
 

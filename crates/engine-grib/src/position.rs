@@ -272,7 +272,10 @@ impl GribEngine {
         }
         // What the messages weigh in the compressed-message cache; a tail
         // record of unknown length is fetched whole and not counted.
-        let message_bytes = fields.iter().filter_map(|field| field.3.length).sum();
+        let message_bytes = fields
+            .iter()
+            .filter_map(|field| field.3.length)
+            .fold(0, u64::saturating_add);
         let plan = self.field_plan(fields.len(), Some(message_bytes));
         let engine = self.clone();
         let coords = coords.clone();

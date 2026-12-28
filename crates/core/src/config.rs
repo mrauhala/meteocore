@@ -1422,6 +1422,43 @@ fn quoted_collection_ids(ids: &[&str]) -> String {
 }
 
 impl ServerConfig {
+    /// One WARN line for the caller to log per CAP feed or STAC upstream
+    /// configured as `http://` (#1613), naming the collection, the key and
+    /// the URL without its credentials: what it sends could be read or
+    /// replaced on the way. They load anyway.
+    pub fn plain_http_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for collection in &self.collections {
+            let mut upstreams: Vec<(&str, &str)> = Vec::new();
+            if let Some(cap) = &collection.cap {
+                upstreams.extend(cap.feed_url.iter().map(|url| ("cap 'feed_url'", &**url)));
+                let allowed = cap.feed_allowlist.iter();
+                upstreams.extend(allowed.map(|url| ("cap 'feed_allowlist' entry", &**url)));
+            }
+            if let Some(geotiff) = &collection.geotiff {
+                let url = geotiff.stac_url.iter();
+                upstreams.extend(url.map(|url| ("geotiff 'stac_url'", &**url)));
+                let allowed = geotiff.stac_asset_allowlist.iter().flatten();
+                upstreams
+                    .extend(allowed.map(|url| ("geotiff 'stac_asset_allowlist' entry", &**url)));
+            }
+            for (key, url) in upstreams {
+                // A URL's scheme is case-insensitive.
+                let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
+                if scheme.eq_ignore_ascii_case("http") {
+                    warnings.push(format!(
+                        "Collection '{}': {key} '{}' is plain http, so its data is neither \
+                         encrypted nor authenticated on the way; use https where the server \
+                         offers it",
+                        collection.id,
+                        crate::redact::url(url)
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
     /// One WARN line for the caller to log per style block with keys it
     /// does not know: a collection's `[wms]`, `[[wms.styles]]` and
     /// `[[wms.parameters]]` entries, and a style bundle's default, extras
@@ -6753,6 +6790,38 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         // Allowlist without a feed is meaningless → rejected.
         let no_feed = cap_collection("data_path = \"x\"\nfeed_allowlist = [\"https://cdn/\"]\n");
         assert!(no_feed.validate().is_err());
+    }
+
+    /// Every `http://` CAP and STAC upstream is a warning naming its key,
+    /// without credentials, and none of them stops the load (#1613).
+    #[test]
+    fn plain_http_upstreams_are_warned_about() {
+        let cap = cap_collection(
+            "feed_url = \"http://u:s3cret@feed.example/f?token=s3cret\"\n\
+             feed_allowlist = [\"https://cdn.example/cap/\", \"http://cdn.example/cap/\"]\n",
+        );
+        assert!(cap.validate().is_ok());
+        let warnings = cap.plain_http_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("cap 'feed_url' 'http://feed.example/f' is plain http"));
+        assert!(warnings[1].contains("cap 'feed_allowlist' entry 'http://cdn.example/cap/'"));
+        assert!(!warnings.concat().contains("s3cret"));
+
+        let stac = |scheme: &str| {
+            let config: ServerConfig = toml::from_str(&format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\n[[collections]]\nid = \"s\"\ntitle = \"S\"\ndescription = \"\"\n\
+                 engine_type = \"geotiff\"\n[collections.geotiff]\nparameter = \"p\"\n\
+                 unit = \"u\"\nstac_url = \"{scheme}://api.example/items\"\n\
+                 stac_asset_allowlist = [\"{scheme}://cdn.example/\"]\n"
+            ))
+            .unwrap();
+            config.plain_http_warnings()
+        };
+        assert!(stac("https").is_empty());
+        let warnings = stac("HTTP");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("Collection 's': geotiff 'stac_url'"));
+        assert!(warnings[1].contains("geotiff 'stac_asset_allowlist' entry"));
     }
 
     #[test]

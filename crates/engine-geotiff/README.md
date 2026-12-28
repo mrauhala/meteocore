@@ -193,7 +193,7 @@ Pick one source. `data_path` is a collection field, outside `[geotiff]`.
 | `scan_days` | `2` | days of date prefixes to list when there is no `time_window` |
 | `stac_url` | – | STAC items endpoint |
 | `stac_asset_key` | `"data"` | asset to read from each item |
-| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match |
+| `stac_asset_allowlist` | required with `stac_url` | URL prefixes every asset URL must match, each path ending in `/` |
 
 Process-wide settings: `[memory.caches]` keys in `config.toml` (#1313; their `MC_…_MB` variables are deprecated) and environment variables:
 

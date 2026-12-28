@@ -538,7 +538,10 @@ impl GribEngine {
             let key = MessageKey::new(Path::from(fetch.url.as_str()).as_ref(), &fetch.entry);
             !cache.is_resident(&key)
         });
-        let deferred_bytes: u64 = fetches.iter().map(Fetch::length).sum();
+        let deferred_bytes = fetches
+            .iter()
+            .map(Fetch::length)
+            .fold(0, u64::saturating_add);
         let remaining = prewarm
             .remaining(reference_time, cache)
             .saturating_sub(deferred_bytes);

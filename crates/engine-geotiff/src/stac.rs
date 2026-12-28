@@ -292,6 +292,15 @@ impl StacClient {
                     redact::url(entry)
                 )));
             }
+            // As CAP's `feed_allowlist`: `https://host/data` would also
+            // admit `https://host/data-staging/…`. A bare host's path is `/`.
+            if !parsed.path().ends_with('/') {
+                return Err(DataServerError::Engine(format!(
+                    "'stac_asset_allowlist' entry '{}' must end with '/' (a path prefix) \
+                     to avoid unintended prefix widening",
+                    redact::url(entry)
+                )));
+            }
             parsed_allowlist.push(parsed);
         }
 
@@ -832,10 +841,9 @@ impl StacClient {
     /// starts with the allowlist entry's path. This prevents hostname confusion
     /// (e.g., allowlist "example.com" matching "example.comevil").
     ///
-    /// Path handling: if the allowlist entry has an empty path (e.g., "https://host.com"),
-    /// it is normalized to "/" so that it matches all paths on that host (since all valid
-    /// URLs have paths starting with "/"). To restrict to a specific prefix, include it
-    /// in the allowlist entry (e.g., "https://host.com/data/").
+    /// Path handling: every entry's path ends in "/" ([`Self::new`] refuses others), so a
+    /// prefix never admits a sibling path. An entry without a path (e.g.,
+    /// "https://host.com") has the path "/" and matches all paths on that host.
     fn is_url_allowed(&self, url: &str) -> bool {
         let parsed = match Url::parse(url) {
             Ok(u) => u,
@@ -843,15 +851,10 @@ impl StacClient {
         };
 
         self.asset_allowlist.iter().any(|allowed| {
-            let allowed_path = if allowed.path().is_empty() {
-                "/"
-            } else {
-                allowed.path()
-            };
             parsed.scheme() == allowed.scheme()
                 && parsed.host() == allowed.host()
                 && parsed.port() == allowed.port()
-                && parsed.path().starts_with(allowed_path)
+                && parsed.path().starts_with(allowed.path())
         })
     }
 
@@ -908,54 +911,6 @@ impl StacClient {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
         Ok(AssetHead::Size(size))
-    }
-
-    /// Fetch a byte range from an asset URL. A 429, 502, 503 or 504 is
-    /// `Unavailable` ([`reader::http_status_error`], #1523).
-    pub fn get_range(
-        &self,
-        url: &str,
-        start: u64,
-        end: u64,
-    ) -> Result<bytes::Bytes, DataServerError> {
-        let range_header = format!("bytes={}-{}", start, end);
-        let url_owned = url.to_string();
-        let http = self.http.clone();
-        self.block_on(async {
-            let resp = http
-                .get(&url_owned)
-                .header(reqwest::header::RANGE, &range_header)
-                .send()
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        "Range read failed for '{}': {}",
-                        redact::url(&url_owned),
-                        e.without_url()
-                    );
-                    DataServerError::Engine("Failed to read remote file".into())
-                })?;
-            if !resp.status().is_success() {
-                tracing::warn!(
-                    "Range read returned {} for '{}'",
-                    resp.status(),
-                    redact::url(&url_owned)
-                );
-                return Err(reader::http_status_error(
-                    "STAC asset range read",
-                    resp.status(),
-                ));
-            }
-            let data = resp.bytes().await.map_err(|e| {
-                tracing::warn!(
-                    "Failed to read body from '{}': {}",
-                    redact::url(&url_owned),
-                    e.without_url()
-                );
-                DataServerError::Engine("Failed to read remote file".into())
-            })?;
-            Ok(data)
-        })
     }
 
     /// Download an entire asset.
@@ -1390,6 +1345,31 @@ mod tests {
             vec!["not-a-url".to_string()],
         );
         assert!(result.is_err());
+    }
+
+    /// An entry whose path does not end in `/` would also admit sibling
+    /// paths that start with it (#1613); a bare host admits all its paths.
+    #[test]
+    fn an_allowlist_entry_must_be_a_path_prefix() {
+        let client = |entry: &str| {
+            StacClient::new(
+                "https://api.example.com/items",
+                "data",
+                vec![entry.to_string()],
+            )
+        };
+        let error = client("https://cdn.example.com/data?token=s3cret")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entry 'https://cdn.example.com/data' must end with '/'"),
+            "{error}"
+        );
+        let data = client("https://cdn.example.com/data/").unwrap();
+        assert!(data.is_url_allowed("https://cdn.example.com/data/a.tif"));
+        assert!(!data.is_url_allowed("https://cdn.example.com/data-staging/a.tif"));
+        let host = client("https://cdn.example.com").unwrap();
+        assert!(host.is_url_allowed("https://cdn.example.com/data/a.tif"));
     }
 
     #[test]

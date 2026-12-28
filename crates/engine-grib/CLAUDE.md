@@ -64,6 +64,18 @@ unlike GeoTIFF's one band per collection.
   missed its deadline (#1390). The last record's length is
   resolved via `DataStore::head()` on a full-field fetch. A failed HEAD/read is not cached
   and remains retryable; scanning does not issue a HEAD per index.
+- No length is taken on trust (#1613). `catalog::MAX_MESSAGE_LEN` (1 GiB)
+  bounds every message: ECMWF JSON leaves the entry out with one WARN per
+  file, wgrib2 refuses the file, a catalog snapshot holding a longer one is
+  rejected whole, and `fetch_message_bytes` refuses a last record's length
+  after its HEAD, before the GET. A new way for a length to enter holds it
+  too. Sum lengths with `saturating_add`. `MAX_INDEX_BYTES` (16 MiB) bounds
+  an index file: one listed over it is never read and is remembered with its
+  listed version in `evicted_indexes` (not `passed_over`, whose files were
+  read and have a run and step), so one WARN per scan that first finds
+  some names the first and counts them; one the listing understates is
+  refused by `get_many`'s cap before its body, a failed read like any other,
+  tried again at the next listing.
 - Fetch new indexes through `DataStore::get_many` in chunks of at most eight.
   Bound the chunk as well as concurrency so raw sidecar bodies do not collect
   for the entire scan. Read and merge the newest run's first (its prefix's

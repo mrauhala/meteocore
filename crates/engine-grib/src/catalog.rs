@@ -15,6 +15,15 @@ use ds_core::config::GribLevelType;
 /// centuries would stretch the collection's time axis for nothing.
 pub(crate) const MAX_STEP_HOURS: u32 = 100 * 366 * 24;
 
+/// The longest GRIB2 message an index may name, in bytes: 1 GiB. A longer
+/// one is a corrupt index or data file, and reading it would buffer it
+/// whole. The longest seen in the 2026-12-27 public indexes is 3.8 MB
+/// (HRRR native levels; GFS 0.25° has 1.7 MB), and the largest grid the
+/// reader decodes, 64 M nodes, packs to 256 MB at 32 bits a value.
+/// Every way a length enters holds it: both index parsers, the catalog
+/// snapshot, and the `HEAD` that resolves a wgrib2 index's last record.
+pub(crate) const MAX_MESSAGE_LEN: u64 = 1 << 30;
+
 /// When the forecast `step` hours into the run of `reference_time` is
 /// valid. A step past chrono's last date is valid at that date: adding it
 /// with `+` panics, and the scan would again at every restart of its poll loop.

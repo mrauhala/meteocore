@@ -107,7 +107,7 @@ the GET itself: a GET advertising more is refused before any of its body is
 read, whatever an earlier HEAD or listing said, and no HEAD is sent for it.
 A caller passes the limit its listings already apply: the ODIM engines
 64 MiB, GeoTIFF's whole downloads 50 MiB, CAP documents 8 MiB, BUFR files
-16 MiB. `get_opt_admitted` collects the same way, after its caller admits
+16 MiB, GRIB index files 16 MiB. `get_opt_admitted` collects the same way, after its caller admits
 the advertised size.
 
 # Catalog discovery
@@ -242,7 +242,9 @@ host's limit, with no redirect followed and nothing decompressed. The body is re
 whole with a size cap checked against a declared length first and then
 while it streams, never after; a 429, a 5xx or a failed connection is
 retried twice, within the request deadline or the fetch budget. Any other
-store answers a plain GET, capped the same way.
+store answers a plain GET, capped the same way. `get_query_documents` reads
+documents whose URLs carry a query string in the same way, such as a CAP
+feed's links (#1613); log lines and errors leave the query out.
 
 # Range reads of files read in place
 
