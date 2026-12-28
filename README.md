@@ -1507,7 +1507,7 @@ The engine can discover GeoTIFF files via a STAC API instead of directory listin
 **How it works:**
 1. On startup, fetches collection extent from the STAC collection endpoint (bbox + temporal interval)
 2. Right after, in the background, the first poll lists the last hour of items and loads the newest ones' headers; nothing waits on it
-3. When a query arrives for a window the catalog does not hold, fetches STAC items for that datetime range on-demand
+3. When a query arrives for a window the catalog does not hold, fetches STAC items for that datetime range on-demand. A listing longer than the request's deadline is continued by the next query over the same window, and a window older than everything a full `max_files` catalog keeps is not listed
 4. Creates lightweight stubs from STAC metadata (datetime, bbox, asset URL)
 5. GeoTIFF headers the poll did not load are loaded lazily via COG byte-range reads when pixel data is first needed
 6. Loaded metadata is cached — subsequent queries skip all HTTP
@@ -2813,7 +2813,7 @@ missing_values = [-32766]           # optional, ≤ 16 sentinels stored instead 
 | `bbox` | `west,south,east,north` or 6-value 3D | Bounding box filter. Supports antimeridian-crossing. |
 | `limit` | integer | Page size. Default 100, max 1000. |
 | `offset` | integer | Pagination offset. Default 0. |
-| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`). |
+| `datetime` | RFC 3339 instant or interval | Temporal filter. Supports open bounds (`../end`, `start/..`, or `/end`, `start/`). |
 
 ### Response Details
 
@@ -3480,7 +3480,7 @@ The Memory & admission tab stacks RSS less the caches into the stores, the heap 
 |--------|---------|
 | `loading` | Configured, not built yet: the server serves from boot and each collection once it is built, a few at a time, a derived collection after its sources. Every API answers for it as for an unknown collection until then |
 | `ready` | Engine loaded and has data |
-| `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source |
+| `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source. Also a collection whose background polling panicked: it serves the data it had, and is `ready` again once polling has run on for two poll intervals and ten minutes |
 | `failed` | Engine failed to load (error message included) |
 
 The overall `status` is `loading` while any collection is, else `healthy`, `degraded` or `unhealthy`. Returns HTTP 200 while collections load, so a container health check passes during a long boot, and 503 only once none is loading and every collection has failed; a server whose every collection failed then exits, unless each is a remote radar source it retries. `GET /health?loaded` is the readiness check: also 503 while collections load, until `[server] startup_readiness_grace_secs` (default 300) after the load started with some collection ready or degraded, and its `loaded` member says why it answers as it does (`settled`, `N still loading`, `N loading, none ready`, `grace elapsed, N still loading`). A load that never ends needs a restart: reloads keep answering 409 meanwhile, and `CollectionsLoading` fires. A reload requested while collections load answers 409; a `collections_dir` change the watcher sees then is applied once they have. Catalog and metadata documents (collection lists, landing pages, WMS GetCapabilities) carry `Cache-Control: no-cache` while collections load, so no cache keeps a partial list.
@@ -3514,6 +3514,7 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 | `collections_degraded` | gauge | — | Collections in degraded state |
 | `collections_failed` | gauge | — | Collections in failed state |
 | `collections_loading` | gauge | — | Configured collections the startup load has not built yet; 0 once it settles |
+| `poll_loop_panics_total` | counter | collection | Panics of the collection's background poll loop, 0 from its first poll loop on. Each is logged at ERROR and the loop started again, after 5 seconds, doubling with each panic in a row up to 5 minutes |
 | `collection_data_age_seconds` | gauge | collection, alerting | Seconds since the newest data a collection serves, its `/health` `data_age_secs`; only collections that hold data. A radar site's series, and its two below, carry `alerting="false"`, which the freshness alerts leave out (see [Alerting](#alerting)); no other series has the label |
 | `collection_has_data` | gauge | collection, alerting | 1 while a collection whose engine reports a data age (GeoTIFF, QueryData, BUFR, satellite, NetCDF, nowcast, polar-volume site) holds data, 0 when it holds none: it never loaded any, or all of it aged out of a satellite `time_window`, a BUFR `retention` or a polar-volume source's window. Alert on it next to the data age, which has no series then |
 | `collection_expected_interval_seconds` | gauge | collection, alerting | How often the collection's data arrives, measured on the timeline its data age is: the median spacing of the newest six timesteps (GeoTIFF), runs (QueryData, NetCDF with runs), valid times (NetCDF without runs), distinct report times (BUFR), scans (satellite), generations (nowcast) or volumes (polar-volume site). The collection's `expected_interval` wins. No series below two timesteps without one |
@@ -3770,6 +3771,7 @@ PRs still run normal CI without the review credential.
 | `CollectionEmpty` | `collection_has_data == 0`: the collection never loaded data, or all of it aged out; not for radar sites | 15m | warning |
 | `CollectionsFailed` | `collections_failed > 0` | 5m | warning |
 | `CollectionsLoading` | `collections_loading > 0`: a collection is still loading after start; its source is slow or unreachable (a boot that never ends no longer stops the server answering, so `MeteoCoreDown` stays quiet) | 15m | warning |
+| `PollLoopPanicking` | `poll_loop_panics_total` rose within the hour: a collection's background polling panicked, usually on an input file; it is started again, but falls behind if the file stays | — | warning |
 | `HighServerErrorRate` | 5xx responses above 5 % of an API's requests, per API (routes without an API, such as `/health`, are left out) | 10m | warning |
 | `WmsErrorTiles` | server-class error tiles above 5 % of a collection's GetMap responses: `wms_error_tiles_total` with `reason` `storage` or `internal`, over every error tile plus `render_duration_seconds_count{api="wms"}`. Tiles with `not_found` or `invalid_request`, mostly a client's request, count only as GetMaps served; `WmsRefusedTiles` counts them | 10m | warning |
 | `WmsRefusedTiles` | client-reason error tiles, `reason` `not_found` or `invalid_request`, above 50 % of a collection's GetMap responses, counted as `WmsErrorTiles` counts them but over 30 minutes, and at least one such tile a minute. A client's own bad request draws these tiles, but so does a data fault an engine reports with a client class, such as a COG that lost its overviews, whose zoomed-out views are over the GeoTIFF source pixel cap (#1506). The share, the minimum and the hour keep one client's bad requests from firing it | 1h | warning |
@@ -3838,7 +3840,7 @@ baseline before adding CodeQL to required merge checks. The existing RustSec
 - Raster sampling is engine-specific: GRIB, QueryData and Zarr use bilinear sampling; GeoTIFF, nowcast and station grids use nearest-neighbor. WMS meta-tile assembly uses nearest-neighbor to preserve discrete palettes; there is no request-level resampling selector.
 - STAC metadata discovery retries transport failures and server errors up to three times with backoff; it does not use conditional HTTP caching (ETag/Last-Modified).
 - Tiles: WebMercatorQuad and WorldCRS84Quad only; fixed 256x256 raster tiles; MVT is supported via `?f=mvt` for `FeatureEngine`-backed collections
-- GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 hour-window accumulation/average fields use duration-qualified keys (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
+- GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 accumulation/average fields over windows of whole hours or days use keys qualified by the duration in hours (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`, `APCP_acc_384h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
 - QueryData: uncompressed `.sqd` files only; EDR supports position, area and radius, but only level index 0 is exposed (no selectable vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
 - Zarr: geographic (WGS84 lat/lon) grids only; EDR supports position, area and radius. Forecast stores expose runs as EDR instances and WMS `DIM_REFERENCE_TIME`, defaulting to the latest run. Native 0–360° longitude axes are not normalized; STAC per-item-CRS and kerchunk modes are not implemented.
 - Zarr/Icechunk: requires the `icechunk` build feature, anonymous (public) S3 only; branch snapshots refresh on poll, explicit snapshot IDs remain pinned

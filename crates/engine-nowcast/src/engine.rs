@@ -1603,6 +1603,24 @@ impl NowcastEngine {
     }
 }
 
+impl ds_poll::PollLoop for NowcastEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.cfg.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// `RasterInfo` before the first generation: source geometry, no times.
 fn empty_info(source_info: &RasterInfo) -> RasterInfo {
     RasterInfo {

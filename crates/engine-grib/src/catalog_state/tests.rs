@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::publication::PUBLISHING_GRACE;
+use crate::test_support::log::capture;
 use crate::test_support::store::{mirror, poll_reads, TestStore};
 use crate::test_support::{message, TestSource};
 use crate::ScanMode;
@@ -314,20 +315,6 @@ fn a_restart_during_an_outage_keeps_the_snapshot() {
     assert_eq!(runs(&restarted).len(), 3);
 }
 
-/// Captures log lines as JSON.
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A missing, corrupt, truncated or foreign snapshot (another format
 /// version, another collection's, written under other source settings)
 /// builds the engine, says so at INFO, and its first scan reads every
@@ -368,9 +355,9 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         ),
         (
             "another version",
-            Some(gzip(json.replacen("\"version\":1,", "\"version\":2,", 1))),
+            Some(gzip(json.replacen("\"version\":2,", "\"version\":1,", 1))),
             &bucket.config,
-            "snapshot version 2",
+            "snapshot version 1",
         ),
         (
             "another collection's",
@@ -390,26 +377,11 @@ fn a_snapshot_it_cannot_use_is_a_scan_that_reads_every_index_file() {
         if let Some(snapshot) = snapshot {
             bucket.put_snapshot(snapshot);
         }
-        let log = LogBuffer::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .without_time()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        let engine = tracing::subscriber::with_default(subscriber, || {
+        let (engine, lines) = capture(tracing::Level::INFO, || {
             bucket.start_over(config, bucket.store.clone(), boot + minutes(5))
         });
         assert_eq!(runs(&engine).len(), 3, "{case}");
         assert_eq!(poll_reads(&bucket.store).1.len(), 15, "{case}");
-        let bytes = log.0.lock().unwrap();
-        let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
         let said = lines.iter().find(|line| {
             line["message"]
                 .as_str()

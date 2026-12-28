@@ -576,8 +576,9 @@ impl PeriodEngine {
             self.unusable(&mut poll, "the source reports no grid");
             return;
         };
-        if Some(geom) != poll.geom {
-            if poll.geom.is_some() {
+        // No roller on an unchanged grid: a poll panicked while it had it.
+        if Some(geom) != poll.geom || poll.roller.is_none() {
+            if poll.geom.is_some_and(|g| g != geom) {
                 warn!(
                     "[{}] source '{}' changed its grid; rebuilding every window",
                     self.collection_id, self.source_id
@@ -610,7 +611,10 @@ impl PeriodEngine {
             Some(times) => times.to_vec(),
             None => info.times.clone(),
         };
-        let roller = poll.roller.as_mut().expect("a grid has a roller");
+        // Out of the state while it works: a panic part way through a frame
+        // leaves sums and ledgers that disagree, which no later poll may
+        // build on, so the next one starts every window again.
+        let mut roller = poll.roller.take().expect("a grid has a roller");
         if revised {
             info!(
                 "[{}] source '{}' revised its frames; re-summing every window",
@@ -622,6 +626,7 @@ impl PeriodEngine {
             self.read(&geom, t, rows)
         });
         let rebuild_bytes = roller.rebuild_bytes();
+        poll.roller = Some(roller);
         drop(poll);
         self.publish(Some(geom), &statuses);
 
@@ -977,6 +982,24 @@ impl PeriodEngine {
                 self.collection_id
             ))
         })
+    }
+}
+
+impl ds_poll::PollLoop for PeriodEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 

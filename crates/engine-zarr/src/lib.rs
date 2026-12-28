@@ -17,6 +17,8 @@
 //! OGC domain mapping, and the poll-and-swap lifecycle shared by the other
 //! engines.
 
+#[cfg(test)]
+mod alloc_meter;
 mod catalog;
 mod cf;
 mod codec_limits;
@@ -378,6 +380,24 @@ impl ZarrEngine {
                 );
             }
         }
+    }
+}
+
+impl ds_poll::PollLoop for ZarrEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 

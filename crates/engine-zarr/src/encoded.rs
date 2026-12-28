@@ -84,7 +84,7 @@ pub(crate) struct Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         drop(self._permit.take());
-        let mut held = self.context.held.lock().unwrap();
+        let mut held = self.context.held.lock().unwrap_or_else(|e| e.into_inner());
         held.credit = held
             .credit
             .checked_add(self.credit)
@@ -97,7 +97,11 @@ impl Context {
     /// Release additional capacity and return borrowed credit after the native
     /// call. Overlapping calls must hold separate guards, even in one context.
     pub(crate) fn codec_scratch(self: &Arc<Self>, bytes: u64) -> Result<Scratch, DataServerError> {
-        let (credit, permit) = self.held.lock().unwrap().allocate(&self.budget, bytes)?;
+        let (credit, permit) = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocate(&self.budget, bytes)?;
         Ok(Scratch {
             context: self.clone(),
             _permit: permit,
@@ -112,13 +116,16 @@ impl Context {
         let bytes = (additional as u64)
             .checked_mul(2)
             .ok_or(DataServerError::ResourceExhausted)?;
-        self.held.lock().unwrap().reserve(&self.budget, bytes)
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(&self.budget, bytes)
     }
 
     /// Two copies cover the collected body and zarrs' owned encoded buffer.
     /// Transport buffers and compressor-private contexts are separate estimates.
     pub(crate) fn object(&self, key: &str, size: u64) -> Result<(), DataServerError> {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let previous = held.objects.get(key).copied().unwrap_or(0);
         if size > previous {
             let bytes = size
@@ -136,7 +143,10 @@ impl Context {
         let bytes = size
             .checked_mul(2)
             .ok_or(DataServerError::ResourceExhausted)?;
-        self.held.lock().unwrap().reserve(&self.budget, bytes)
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(&self.budget, bytes)
     }
 }
 

@@ -50,12 +50,13 @@ use ds_cache::ByteBoundedCache;
 use ds_core::error::DataServerError;
 use ds_core::feature_pick::{FeaturePick, PickedFeatures};
 use ds_core::map_engine::{MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile};
+use futures::{Stream, TryStreamExt};
 use tokio_postgres::Row;
 
 use crate::config::PostgisEngineConfig;
-use crate::engine::{fanout_limiter, fanout_width, PostgisEngine};
+use crate::engine::{fanout_limiter, fanout_width, map_pg_error, PostgisEngine};
 use crate::metadata::CollectionMeta;
-use crate::query::{build_events_window, BuiltQuery, WindowAttrs};
+use crate::query::{build_events_window, params_as_refs, BuiltQuery, WindowAttrs};
 use crate::schema::EventsShape;
 use crate::statement_deadline::Checkouts;
 
@@ -293,9 +294,8 @@ pub(crate) fn window_key(
 }
 
 /// Cache weight of one strike window: the key, the `Arc` header, and one
-/// `Strike` per slot the `Vec` **allocated** (#1052). The window reserves
-/// one slot per returned row and skips rows with an empty geometry, so the
-/// length can fall short of what the entry holds.
+/// `Strike` per slot the `Vec` **allocated** (#1052), which can exceed its
+/// length.
 fn strike_window_weight(k: &WindowKey, v: &Arc<Vec<Strike>>) -> u64 {
     (k.0.len() + 32 + v.capacity() * std::mem::size_of::<Strike>()) as u64
 }
@@ -335,15 +335,78 @@ pub fn resize_strike_window_cache(bytes: u64) -> u64 {
 /// request deadline and [`crate::MAP_FILL_GRACE`] ([`Checkouts::for_fill`]).
 /// The permit keeps the pool's headroom for the EDR and Features
 /// collections on the same database, as the station frames and the EDR
-/// area paths do.
-fn read_window(engine: &PostgisEngine, built: &BuiltQuery) -> Result<Vec<Row>, DataServerError> {
+/// area paths do. The rows are streamed into [`collect_strikes`], so the
+/// fill holds the compact strikes, never the window's database rows (#1617).
+fn read_window(
+    engine: &PostgisEngine,
+    built: &BuiltQuery,
+) -> Result<WindowStrikes, DataServerError> {
     let pool = engine.pool();
     let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(pool));
     let checkouts = Checkouts::for_fill();
     checkouts.block_on(async {
         let _permit = checkouts.permit(&limiter).await?;
-        checkouts.get(pool).await?.rows(built).await
+        let client = checkouts.get(pool).await?;
+        // The statement runs until its last row is read.
+        client
+            .run(built, async {
+                let rows = client
+                    .query_raw(&built.sql, params_as_refs(&built.params))
+                    .await
+                    .map_err(|e| map_pg_error(e, built))?;
+                let rows = rows.map_err(|e| map_pg_error(e, built));
+                collect_strikes(rows, MAX_WINDOW_STRIKES, |row| decode_strike(engine, row)).await
+            })
+            .await
     })
+}
+
+/// A strike window as read: its strikes in row order, newest first.
+struct WindowStrikes {
+    strikes: Vec<Strike>,
+    /// The window holds more rows than the cap; the newest are kept.
+    truncated: bool,
+}
+
+/// The first `cap` of `rows`, each decoded as it arrives and then dropped;
+/// a row past the cap ends the read, undecoded. `decode` answers `None` for
+/// a row that is no strike, which still counts toward the cap.
+async fn collect_strikes<R>(
+    rows: impl Stream<Item = Result<R, DataServerError>>,
+    cap: usize,
+    decode: impl Fn(&R) -> Result<Option<Strike>, DataServerError>,
+) -> Result<WindowStrikes, DataServerError> {
+    futures::pin_mut!(rows);
+    let mut strikes = Vec::new();
+    let mut read = 0usize;
+    let mut truncated = false;
+    while let Some(row) = rows.try_next().await? {
+        if read == cap {
+            truncated = true;
+            break;
+        }
+        read += 1;
+        strikes.extend(decode(&row)?);
+    }
+    // The window cache weighs, and holds, the allocated slots.
+    strikes.shrink_to_fit();
+    Ok(WindowStrikes { strikes, truncated })
+}
+
+/// One strike-window row; `None` for a degenerate geometry (`ST_X` of
+/// `POINT EMPTY`), skipped as the EDR decode path does.
+fn decode_strike(engine: &PostgisEngine, row: &Row) -> Result<Option<Strike>, DataServerError> {
+    engine.check_geometry_row(row)?;
+    let time: DateTime<Utc> = row
+        .try_get("time")
+        .map_err(|e| DataServerError::Engine(format!("decode strike time: {e}")))?;
+    let lon: Option<f64> = row
+        .try_get("lon")
+        .map_err(|e| DataServerError::Engine(format!("decode strike lon: {e}")))?;
+    let lat: Option<f64> = row
+        .try_get("lat")
+        .map_err(|e| DataServerError::Engine(format!("decode strike lat: {e}")))?;
+    Ok(lon.zip(lat).map(|(lon, lat)| Strike { time, lon, lat }))
 }
 
 /// Fetch (or reuse) the strike window `(start, end]` of `key`
@@ -366,29 +429,12 @@ fn fetch_window(
             WindowAttrs::Omit,
         )
         .map_err(|e| DataServerError::Engine(format!("build_events_window: {e}")))?;
-        let rows = read_window(engine, &built)?;
-        let truncated = rows.len() > MAX_WINDOW_STRIKES;
-        let mut strikes = Vec::with_capacity(rows.len().min(MAX_WINDOW_STRIKES));
-        // Rows arrive newest-first (truncation keeps the newest); take the
-        // cap then reverse to ascending so the splat paints newest LAST.
-        for row in rows.iter().take(MAX_WINDOW_STRIKES) {
-            engine.check_geometry_row(row)?;
-            let time: DateTime<Utc> = row
-                .try_get("time")
-                .map_err(|e| DataServerError::Engine(format!("decode strike time: {e}")))?;
-            let lon: Option<f64> = row
-                .try_get("lon")
-                .map_err(|e| DataServerError::Engine(format!("decode strike lon: {e}")))?;
-            let lat: Option<f64> = row
-                .try_get("lat")
-                .map_err(|e| DataServerError::Engine(format!("decode strike lat: {e}")))?;
-            // Degenerate geometries (ST_X of POINT EMPTY) skip the strike,
-            // mirroring the EDR decode path.
-            let (Some(lon), Some(lat)) = (lon, lat) else {
-                continue;
-            };
-            strikes.push(Strike { time, lon, lat });
-        }
+        let WindowStrikes {
+            mut strikes,
+            truncated,
+        } = read_window(engine, &built)?;
+        // Rows arrive newest first, so truncation kept the newest; reverse
+        // to ascending so the splat paints the newest LAST.
         strikes.reverse();
         if truncated {
             tracing::warn!(
@@ -625,9 +671,70 @@ impl MapEngine for PostgisEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
 
     fn ts(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    /// A result row that counts the rows held at once.
+    struct HeldRow<'a> {
+        n: i64,
+        held: &'a std::cell::Cell<usize>,
+    }
+
+    impl Drop for HeldRow<'_> {
+        fn drop(&mut self) {
+            self.held.set(self.held.get() - 1);
+        }
+    }
+
+    /// #1617: a window's rows are converted as they arrive, one held at a
+    /// time; the read stops at the first row past the cap, undecoded, and a
+    /// row without a position counts toward the cap.
+    #[tokio::test]
+    async fn strike_rows_are_converted_one_at_a_time_up_to_the_cap() {
+        use std::cell::Cell;
+        let (sent, held, most, decoded) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+        let rows = |count: i64| {
+            sent.set(0);
+            decoded.set(0);
+            futures::stream::iter(0..count).map(|n| {
+                sent.set(sent.get() + 1);
+                held.set(held.get() + 1);
+                most.set(most.get().max(held.get()));
+                Ok(HeldRow { n, held: &held })
+            })
+        };
+        let newest = ts("2026-07-11T20:20:00Z");
+        let strike = |n: i64| Strike {
+            time: newest - Duration::seconds(n),
+            lon: n as f64,
+            lat: 60.0,
+        };
+        // Row 1 has an empty geometry.
+        let decode = |row: &HeldRow| {
+            decoded.set(decoded.get() + 1);
+            Ok((row.n != 1).then(|| strike(row.n)))
+        };
+
+        let over = collect_strikes(rows(1000), 4, decode).await.unwrap();
+        assert!(over.truncated);
+        assert_eq!(over.strikes, [strike(0), strike(2), strike(3)]);
+        assert_eq!((sent.get(), decoded.get()), (5, 4), "one row past the cap");
+        assert_eq!((most.get(), held.get()), (1, 0));
+
+        let whole = collect_strikes(rows(4), 4, decode).await.unwrap();
+        assert!(!whole.truncated, "exactly the cap is complete");
+        assert_eq!(whole.strikes, over.strikes);
+
+        let failing = rows(3).chain(futures::stream::iter([Err(
+            DataServerError::DeadlineExceeded,
+        )]));
+        assert!(matches!(
+            collect_strikes(failing, 10, decode).await,
+            Err(DataServerError::DeadlineExceeded)
+        ));
     }
 
     /// #1052: the weight counts the slots the window reserved, not only

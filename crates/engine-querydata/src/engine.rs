@@ -323,6 +323,24 @@ impl QueryDataEngine {
     }
 }
 
+impl ds_poll::PollLoop for QueryDataEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 impl EdrEngine for QueryDataEngine {
     /// Area and radius answers are fitted to the value budget (#1436).
     fn coarsens_areas(&self) -> bool {
