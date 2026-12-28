@@ -33,6 +33,29 @@ reason `MapEngine::resolve_reference_time` exists (#521).
   `select_generation` + `select_time` (#507/#521 — one selection
   implementation, cannot drift).
 
+## A generation fails, it never stops the loop (#1616)
+
+- Degenerate source input is an `Err` from `generate`, checked before it is
+  used: an extent without area or across the antimeridian and an empty grid
+  (`GridGeom::working`), a buffer that is not width × height
+  (`fetch_frame`). `Grid::new` and `working_grid_size` still assert; never
+  hand them unchecked source values.
+- A panic is counted as a failure too (`CountPanic`), but caught only by
+  `ds_poll::supervise`, which degrades `/health` and restarts the loop. No
+  `catch_unwind` here.
+- `degraded_reason` degrades `/health` from three failures in a row until a
+  generation succeeds. Its text is public: never the error itself.
+- Under an explicit `step`, `motion_history` leaves out a source frame
+  closer than `step / 16` to the next one, which bounds a lead at
+  `MAX_STEPS_PER_LEAD` (64) integration steps per pixel; a source with no
+  frame far enough before its newest fails the generation.
+- `check_running()` stands before each expensive stage (each source read,
+  motion, segmentation, tracking, the lightning read, each lead) and before
+  publishing. A new stage gets one. An abandoned generation publishes
+  nothing and is no failure.
+- `MatchCost::cost` returns finite costs only and `hungarian` ends on any
+  input: a NaN once made it loop forever.
+
 ## Rendering & storage
 
 - Internal frames live on a **regular WGS84 grid** (source native cell

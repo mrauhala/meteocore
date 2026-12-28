@@ -307,17 +307,19 @@ impl MatchCost {
     }
 
     /// Cost of pairing `a` with `b`, or `None` when the distance gate
-    /// rejects the pair.
+    /// rejects the pair. A distance that is not a number is outside it, and
+    /// a returned cost is always finite.
     pub fn cost(&self, scale: PixelScale, a: &CellBlob, b: &CellBlob) -> Option<f32> {
         let d = scale.distance(a.centroid, b.centroid);
-        if d > self.gate {
+        if d.is_nan() || d > self.gate {
             return None;
         }
         let area_ratio = (b.area_km2(scale).max(f64::EPSILON) / a.area_km2(scale).max(f64::EPSILON))
             .ln()
             .abs() as f32;
         let ddb = (b.max_value - a.max_value).abs();
-        Some(d + self.area_per_efold * area_ratio + self.per_db * ddb)
+        let cost = d + self.area_per_efold * area_ratio + self.per_db * ddb;
+        cost.is_finite().then_some(cost)
     }
 }
 
@@ -374,10 +376,12 @@ pub fn match_cells_with(
 /// Classic O(n³) Hungarian algorithm (Kuhn–Munkres, potentials + augmenting
 /// paths). Returns `assignment[row] = col`. Small n (cells per frame; the
 /// tracker caps it at `cells2d::MAX_TRACKED_CELLS`), so clarity beats
-/// cleverness.
+/// cleverness. Costs must be finite; over any other it may assign nothing,
+/// but it always ends (#1616).
 fn hungarian(cost: &[f32], n: usize) -> Vec<usize> {
     // 1-indexed potentials formulation (standard competitive-programming
     // form, adapted from e2e-verified references).
+    debug_assert!(cost.iter().all(|c| c.is_finite()));
     let inf = f32::INFINITY;
     let mut u = vec![0f32; n + 1];
     let mut v = vec![0f32; n + 1];
@@ -407,6 +411,11 @@ fn hungarian(cost: &[f32], n: usize) -> Vec<usize> {
                     delta = minv[j];
                     j1 = j;
                 }
+            }
+            if j1 == 0 {
+                // No column has a cost below infinity: without finite costs
+                // the search would go round this row forever.
+                return vec![usize::MAX; n];
             }
             for j in 0..=n {
                 if used[j] {
@@ -974,5 +983,34 @@ mod tests {
                 .is_none(),
             "the gate is on distance only"
         );
+    }
+
+    /// A NaN distance, from a zero pixel scale say, is outside the gate: a
+    /// row of NaN costs once had the assignment look for a minimum forever
+    /// (#1616).
+    #[test]
+    fn a_nan_distance_never_matches_and_the_assignment_ends() {
+        let blob = |x: f32, y: f32| CellBlob {
+            centroid: (x, y),
+            area: 20,
+            physical_area_km2: Some(20.0),
+            volume: 100.0,
+            max_value: 45.0,
+        };
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lost = [blob(f32::NAN, 1.0), blob(f32::NAN, f32::NAN)];
+            let seen = [blob(1.0, 1.0), blob(9.0, 9.0)];
+            let none = match_cells(&lost, &seen, PixelScale::UNIT, 5.0);
+            // One lost cell leaves the others' matches alone.
+            let mixed = [blob(f32::NAN, 1.0), blob(8.0, 9.0)];
+            let one = match_cells(&mixed, &seen, PixelScale::UNIT, 5.0);
+            done.send((none, one)).unwrap();
+        });
+        let (none, one) = wait
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the assignment ends");
+        assert_eq!(none, []);
+        assert_eq!(one, [(1, 1)]);
     }
 }
