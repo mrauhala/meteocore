@@ -46,6 +46,22 @@ fn is_named_single_level(levtype: &str) -> bool {
             | "cloud_ceiling"
             | "zero_isotherm"
             | "highest_freezing"
+            | "cloud_base"
+            | "cloud_top"
+            | "adiabatic_condensation"
+            | "top_of_atmosphere"
+            | "free_convection"
+            | "boundary_layer_cloud"
+            | "low_cloud_bottom"
+            | "low_cloud_top"
+            | "low_cloud"
+            | "middle_cloud_bottom"
+            | "middle_cloud_top"
+            | "middle_cloud"
+            | "high_cloud_bottom"
+            | "high_cloud_top"
+            | "high_cloud"
+            | "equilibrium"
     )
 }
 
@@ -83,7 +99,8 @@ pub struct MessageEntry {
     /// Preserved source statistic/window (wgrib2); JSON sidecars do not carry it.
     pub step_kind: crate::wgrib2_index::StepKind,
     /// Level type: "sfc" (surface), "hag" (height above ground),
-    /// "pl" (pressure level), "ml" (model level), "iso" (isentropic), or a
+    /// "pl" (pressure level), "ml" (model level), "iso" (isentropic),
+    /// "isothermal" (level value a temperature in K), or a
     /// distinct named single level. Wgrib2 soil layers use "sol:top-bottom"
     /// in metres to retain both boundaries; ECMWF types are unchanged.
     pub levtype: String,
@@ -154,7 +171,7 @@ impl MessageEntry {
             (named, _) if is_named_single_level(named) => 7,
             ("pl", _) => 8,
             ("ml", _) => 9,
-            ("iso", _) => 10,
+            ("iso" | "isothermal", _) => 10,
             (soil, _) if soil == "sol" || soil.starts_with("sol:") => 11,
             _ => 12,
         }

@@ -73,6 +73,15 @@ unlike GeoTIFF's one band per collection.
   first message of a parameter and level is the one read, so the 0 h file's
   placeholder would shadow the 3 h file's field. `mx2t3` is thus at 3 h from
   the 3 h file and absent at 0 h.
+- At step 0 a maximum or minimum over the time before the step is left out
+  by its ECMWF short name (`index::is_window_extremum`: `10fg`, `mx2t`,
+  `mn2t`, … with or without a window length), counted in the same INFO. The
+  0 h file's `10fg` is such a placeholder at the file's own step: its
+  Section 4 states a maximum over 0 hours, its values are a constant 0, and
+  it was served as a gust of 0 m/s everywhere. Never drop on length: the
+  accumulations there (`tp`, `ssrd`, `ro`, …) are 224 bytes too, and their
+  0 is right. `10fg` is thus on its own time axis (#1005), from the first
+  forecast step on.
 - A parser change that gives an index other entries must bump
   `catalog_state::VERSION`, or restored files keep the old ones. One that
   only accepts files refused before need not: a refused file is in neither
@@ -183,7 +192,7 @@ while real files failed: every IFS 0 h index was refused once (#1667).
 - A new provider, product or index feature adds a real file here, whole or
   cut by a rule its README states, with its URL, fetch date and licence.
 - Where the parser is known to be wrong, leave the fact out with a comment
-  instead of pinning it, such as `10fg` at 0 h, a placeholder of zeros.
+  instead of pinning it.
 
 ## Level collections
 
@@ -203,7 +212,15 @@ while real files failed: every IFS 0 h index was refused once (#1667).
   in each family: run selection and instances must reflect that family's data.
 - Single: surface, fixed-height and named surface/layer products, no vertical
   axis; pressure: `pl`, hPa; model: `ml`, ordinal model/hybrid numbers.
-  Soil/isentropic/fractional levels are excluded.
+  Soil/isentropic/isothermal/fractional levels are excluded.
+- wgrib2's level texts are those of its `src/Level.c`; check a new one there.
+  `N K level` is isothermal (surface type 20, `isothermal`: HRRR's `REFD` at
+  263 K, the height where the air has that temperature), `N K isentropic
+  level` type 107 (`iso`). Neither is a vertical axis or in a level view.
+  Known and skipped: layers between two values, `m above mean sea level`,
+  `m underground`, fractional sigma, PV surfaces. `N sigma level` maps to
+  `ml` when whole, which would put `1 sigma level` on model level 1; no
+  fixture has one.
 - Wgrib2 named levels retain distinct level types (ground, MSL, whole
   atmosphere, tropopause, cloud ceiling, etc.). Never alias them all to `sfc`.
   Ground/MSL/whole-atmosphere products outrank named upper-air products for

@@ -17,6 +17,9 @@ pub struct Reads {
     /// Paths whose every GET fails as a bucket that kept answering
     /// `503 SlowDown` through object_store's retries does (#1355).
     pub throttled: HashSet<String>,
+    /// Paths whose GETs wait and never go out, as at a host that holds its
+    /// requests back (#1676).
+    pub unsent: HashSet<String>,
     /// Paths whose GETs answer the object at another path, listed as they
     /// were: a body cut short under an unchanged listing.
     pub instead: BTreeMap<String, String>,
@@ -100,6 +103,9 @@ impl ObjectStore for TestStore {
         }
         if !path.as_ref().ends_with(self.suffix) {
             return self.inner.get_opts(path, options).await;
+        }
+        if self.reads.lock().unwrap().unsent.contains(path.as_ref()) {
+            return std::future::pending().await;
         }
         let fail = {
             let mut reads = self.reads.lock().unwrap();

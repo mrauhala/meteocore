@@ -343,7 +343,9 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   is catalogued at the step of more than half of them; the others are left
   out, and an INFO line counts them. ECMWF's 0 h files are such: they hold
   placeholders of the 3-hour extremes `mx2t3` and `mn2t3` at step 3, whose
-  fields come from the 3 h file. A file is skipped with a WARN naming it, at
+  fields come from the 3 h file. A maximum or minimum of the file's own step
+  0, such as the gust `10fg`, is a placeholder of zeros too and is left out:
+  it is served from the first forecast step on. A file is skipped with a WARN naming it, at
   every scan that lists it, when no step has more than half of its lines,
   when its name (`…-6h-oper-fc.index`) gives another step than most of its
   lines, or when a step cannot be read. ECMWF's ensemble folders (`enfo`,
@@ -359,7 +361,7 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
   finish, so the collection keeps one extra run for good, always the one
   just below the newest. Copy with `rsync -t` or `-a`, which keep
   modification times, or move finished files into place by rename.
-- Soil, isentropic and fractional levels belong to no level view; model
+- Soil, isentropic, isothermal (HRRR `263 K level`) and fractional levels belong to no level view; model
   levels are not converted to height or pressure.
 - wgrib2 accumulations and averages over a window of whole hours or days
   are keyed by its duration in hours (`APCP_acc_6h`, `DSWRF_avg_6h`) at the

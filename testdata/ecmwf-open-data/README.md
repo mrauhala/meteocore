@@ -33,8 +33,10 @@ parse to.
 
 The 224-byte lines of a 0 h file are placeholders: in the 0.25° IFS file, read
 on 2026-12-28, each is a constant field of zero, `10fg` included.
-A 3-hour maximum or minimum does not exist at the analysis, and the real
-fields are in the 3 h file.
+A maximum or minimum over the time before the step does not exist at the
+analysis, and the real `mx2t3` and `mn2t3` are in the 3 h file; the parser
+leaves the three out. The accumulations (`tp`, `ssrd`, …) are kept: over no
+time they are 0.
 
 Reduced files keep whole lines, unchanged and in order:
 
