@@ -130,15 +130,19 @@ impl SubscriberOptions {
 /// the process-wide "which CryptoProvider" ambiguity (both `ring` and
 /// `aws-lc-rs` are in the dependency graph) cannot panic at connect time.
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, Wis2Error> {
+    // rustls 0.23.48 deprecated this constructor because *ring* has no
+    // post-quantum key exchange. It offers no other way to name the ring
+    // provider, whose parts are private; the alternative is another backend,
+    // `crypto::aws_lc_rs`.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Wis2Error::Config(format!("tls: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Wis2Error::Config(format!("tls: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
