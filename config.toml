@@ -6,9 +6,10 @@ collections_dir = "collections.d"
 # .sld), one per file, name = file stem. See colormaps.d/ for examples.
 colormaps_dir = "colormaps.d"
 # Derive each request's absolute link base from reverse-proxy headers
-# (Forwarded / X-Forwarded-*, X-Forwarded-Prefix for a stripped path prefix).
+# of the family it sets: "x-forwarded" (X-Forwarded-*, with X-Forwarded-Prefix
+# for a stripped path prefix) or "forwarded" (RFC 7239). The other is ignored.
 # Default false; enable only behind a trusted proxy that sets or removes them.
-# trust_proxy_headers = true
+# trust_proxy_headers = "x-forwarded"
 # Keep engine state across restarts (the WIS2 CAP alert set, #1000, and the
 # WIS2 BUFR report store, #1002): snapshots go to
 # <state_dir>/<collection id>.cap.state / .bufr.state. Needs a writable directory.

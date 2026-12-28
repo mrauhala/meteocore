@@ -123,7 +123,7 @@ where
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     let edr = api_edr::router(Arc::new(ArcSwap::from_pointee(
         api_edr::handlers::EdrState {
@@ -133,7 +133,7 @@ where
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         },
     )));
     Apis { wms, edr }
@@ -840,7 +840,7 @@ fn a_netcdf_pressure_level_map_draws_the_elevation_asked_for() {
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         map_tileset_ids: Default::default(),
     })));
     tokio::runtime::Builder::new_current_thread()
@@ -1408,7 +1408,7 @@ async fn a_cap_layer_answers_the_alerts_at_the_pixel() {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     let capabilities = get(&wms, "/?SERVICE=WMS&REQUEST=GetCapabilities")
         .await

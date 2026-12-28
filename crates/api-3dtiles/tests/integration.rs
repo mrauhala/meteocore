@@ -235,7 +235,7 @@ fn router() -> axum::Router {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_3dtiles::router(state)
 }
@@ -696,7 +696,7 @@ async fn voxels_not_advertised_without_coverage() {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     let app = api_3dtiles::router(state);
     let send = |uri: &str| {
@@ -757,7 +757,7 @@ async fn isosurface_on_unsupported_collection_is_400() {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     let app = api_3dtiles::router(state);
 
@@ -1211,7 +1211,7 @@ fn router_with(id: &str, engine: Arc<dyn VolumeEngine>) -> axum::Router {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_3dtiles::router(state)
 }
@@ -1542,7 +1542,7 @@ fn router_with_pool(
         collection_pages: HashMap::new(),
         content_semaphore: pool,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 
@@ -1949,7 +1949,7 @@ fn moments_router(id: &str, velocity_top: &str) -> (axum::Router, api_3dtiles::Q
         collection_pages: HashMap::from([(id.to_string(), format!("/collections/{id}"))]),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_3dtiles::router(state), styles)
 }
@@ -2141,7 +2141,7 @@ color = "#ff00ff"
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     let (status, body, _) = get_on(
         &app,

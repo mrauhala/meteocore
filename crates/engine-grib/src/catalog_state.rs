@@ -93,8 +93,10 @@ use crate::GribEngine;
 /// (`ds_core::state::collection_key`).
 pub(crate) const KIND: &str = "grib";
 const FORMAT: &str = "meteocore/grib-catalog";
-/// Bump on any non-additive change to this file's types.
-pub(crate) const VERSION: u32 = 1;
+/// Bump on any non-additive change to this file's types, and when a parser
+/// change gives an index file other entries: an unchanged file is taken from
+/// the snapshot and never parsed again.
+pub(crate) const VERSION: u32 = 4;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// Refuse to inflate a snapshot past this: a corrupt or foreign file must
 /// not exhaust memory before it is rejected. Three runs of a GFS 0.25°
@@ -608,7 +610,11 @@ impl GribEngine {
                     hours_minutes(age),
                     started.elapsed()
                 );
-                *self.source.restored.lock().unwrap() = decoded.restored;
+                *self
+                    .source
+                    .restored
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = decoded.restored;
             }
             Err(reason) => tracing::info!(
                 "Collection '{id}': GRIB catalog snapshot {at} not used ({reason}); the \

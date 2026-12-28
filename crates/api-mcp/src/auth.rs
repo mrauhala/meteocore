@@ -7,18 +7,18 @@
 //!   with `[mcp] enabled = true` and no resolvable token fails at load, so the
 //!   endpoint cannot be published unauthenticated by omission — the failure
 //!   mode a default-empty token would create.
-//! - **The comparison is constant-time.** `/admin` uses `==` on its token
-//!   (a known wart); a byte-by-byte compare leaks position-of-first-mismatch
-//!   through timing, which is a practical attack against a token an MCP
-//!   client will retry cheaply.
+//! - **The comparison is constant-time.** A byte-by-byte compare leaks
+//!   position-of-first-mismatch through timing, which is a practical attack
+//!   against a token an MCP client will retry cheaply. The server's `/admin`
+//!   guard uses the same [`token_matches`] and [`RateLimiter`].
 //! - **Rate limiting is global, not per-client.** One shared token means
 //!   there is no client identity to key on, so the limit protects the server
 //!   rather than fairly apportioning between callers. Said plainly here so
 //!   nobody mistakes it for the latter.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
@@ -26,20 +26,34 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+// Tokio's clock, which a test can pause and advance.
+use tokio::time::Instant;
+
+/// Failed attempts a minute where no setting gives the budget: the admin
+/// endpoints, and `/mcp` with `rate_limit_per_min = 0` (#1609).
+pub const FAILED_AUTH_PER_MIN: u64 = 60;
+
+const WINDOW: Duration = Duration::from_secs(60);
 
 /// Fixed-window rate limiter over the whole endpoint.
 pub struct RateLimiter {
     per_minute: u64,
-    window_start: std::sync::Mutex<Instant>,
-    count: AtomicU64,
+    window: Mutex<Window>,
+}
+
+struct Window {
+    start: Instant,
+    count: u64,
 }
 
 impl RateLimiter {
     pub fn new(per_minute: u64) -> Self {
         Self {
             per_minute,
-            window_start: std::sync::Mutex::new(Instant::now()),
-            count: AtomicU64::new(0),
+            window: Mutex::new(Window {
+                start: Instant::now(),
+                count: 0,
+            }),
         }
     }
 
@@ -51,17 +65,28 @@ impl RateLimiter {
     /// mechanism, and a sliding window would need per-request bookkeeping for
     /// no benefit at this scale.
     pub fn allow(&self) -> bool {
+        self.admit().is_ok()
+    }
+
+    /// [`Self::allow`], a refusal giving the whole seconds until the window
+    /// ends, 1 to 60: a `Retry-After`.
+    pub fn admit(&self) -> Result<(), u64> {
         if self.per_minute == 0 {
-            return true;
+            return Ok(());
         }
-        {
-            let mut start = self.window_start.lock().unwrap_or_else(|e| e.into_inner());
-            if start.elapsed() >= Duration::from_secs(60) {
-                *start = Instant::now();
-                self.count.store(0, Ordering::Relaxed);
-            }
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed = window.start.elapsed();
+        if elapsed >= WINDOW {
+            *window = Window {
+                start: Instant::now(),
+                count: 0,
+            };
         }
-        self.count.fetch_add(1, Ordering::Relaxed) < self.per_minute
+        if window.count < self.per_minute {
+            window.count += 1;
+            return Ok(());
+        }
+        Err((WINDOW - elapsed).as_millis().div_ceil(1000) as u64)
     }
 }
 
@@ -73,7 +98,8 @@ pub struct McpAuth {
     /// consulted first would let unauthenticated traffic exhaust it and lock
     /// out the legitimate client — trading a brute-force hole for a denial of
     /// service. Separate budgets throttle guessing without letting a stranger
-    /// spend the real caller's allowance.
+    /// spend the real caller's allowance. Never unlimited:
+    /// `rate_limit_per_min = 0` leaves it [`FAILED_AUTH_PER_MIN`].
     failure_limiter: RateLimiter,
     /// Flipped by reload. The route itself is nested at boot, so without this
     /// a config change disabling MCP would leave `/mcp` live and reachable
@@ -92,7 +118,10 @@ impl McpAuth {
             // every request 401s with no indication why.
             token: token.trim().to_string(),
             enabled: std::sync::atomic::AtomicBool::new(true),
-            failure_limiter: RateLimiter::new(rate_limit_per_min),
+            failure_limiter: RateLimiter::new(match rate_limit_per_min {
+                0 => FAILED_AUTH_PER_MIN,
+                limit => limit,
+            }),
             limiter: RateLimiter::new(rate_limit_per_min),
         }
     }
@@ -254,6 +283,36 @@ mod tests {
         // The authenticated budget is untouched by those failures.
         assert!(auth.limiter.allow());
         assert!(auth.limiter.allow());
+    }
+
+    /// An empty bucket names the seconds to its next window, and fills again
+    /// then, however many attempts were refused meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_bucket_recovers_when_its_window_ends() {
+        let limiter = RateLimiter::new(2);
+        assert_eq!(limiter.admit(), Ok(()));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(limiter.admit(), Ok(()));
+        assert_eq!(limiter.admit(), Err(60));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(limiter.admit(), Err(1));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(limiter.admit(), Ok(()));
+        assert_eq!(limiter.admit(), Ok(()));
+        assert_eq!(limiter.admit(), Err(60));
+    }
+
+    /// `rate_limit_per_min = 0` uncaps the client, never guessing (#1609).
+    #[test]
+    fn uncapped_requests_keep_a_failed_auth_budget() {
+        let auth = McpAuth::new("right".into(), 0);
+        for _ in 0..FAILED_AUTH_PER_MIN {
+            assert!(auth.failure_limiter.allow());
+        }
+        assert!(!auth.failure_limiter.allow(), "guessing is throttled");
+        for _ in 0..10 * FAILED_AUTH_PER_MIN {
+            assert!(auth.limiter.allow());
+        }
     }
 
     #[test]

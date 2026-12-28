@@ -108,7 +108,7 @@ impl Unread {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         if unread.remove(key) {
             self.pending.store(unread.len(), Ordering::Relaxed);
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -118,7 +118,7 @@ impl Unread {
     /// Wait on a first read of `key`, just fetched. A full set first
     /// forgets the messages `cache` no longer holds.
     fn insert(&self, key: &MessageKey, cache: &ByteBoundedCache<MessageKey, Bytes>) {
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         if unread.len() >= MAX_UNREAD {
             unread.retain(|key| cache.contains_key(key));
         }
@@ -134,14 +134,14 @@ impl Unread {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         unread.remove(key);
         self.pending.store(unread.len(), Ordering::Relaxed);
     }
 
     /// Stop waiting on a first read of the messages `cache` has evicted.
     fn forget_evicted(&self, cache: &ByteBoundedCache<MessageKey, Bytes>) {
-        let mut unread = self.unread.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
         unread.retain(|key| cache.contains_key(key));
         self.pending.store(unread.len(), Ordering::Relaxed);
     }
@@ -183,7 +183,7 @@ impl AheadFills {
         if !self.tracking() {
             return;
         }
-        let mut fills = self.fills.lock().unwrap();
+        let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fill) = fills.get_mut(key).filter(|fill| !fill.read) {
             fill.read = true;
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -196,7 +196,7 @@ impl AheadFills {
         if !self.tracking() {
             return;
         }
-        let mut fills = self.fills.lock().unwrap();
+        let mut fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
         fills.remove(key);
         self.update(&fills);
     }
@@ -231,16 +231,19 @@ impl Filled {
     /// Wait for the signal, at most `timeout` (`None`: as long as the fill
     /// takes, which the background budget bounds): whether it was raised.
     fn wait(&self, timeout: Option<Duration>) -> bool {
-        let done = self.done.lock().unwrap();
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.waiters.fetch_add(1, Ordering::SeqCst);
         match timeout {
-            None => *self.raised.wait_while(done, |done| !*done).unwrap(),
+            None => *self
+                .raised
+                .wait_while(done, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner()),
             Some(timeout) => {
                 let (done, _) = self
                     .raised
                     .wait_timeout_while(done, timeout, |done| !*done)
-                    .unwrap();
+                    .unwrap_or_else(|e| e.into_inner());
                 *done
             }
         }
@@ -249,7 +252,12 @@ impl Filled {
 
 impl Filling {
     fn contains(&self, key: &MessageKey) -> bool {
-        self.pending.load(Ordering::Relaxed) > 0 && self.keys.lock().unwrap().contains_key(key)
+        self.pending.load(Ordering::Relaxed) > 0
+            && self
+                .keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key)
     }
 
     /// The signal of `key`'s fill in flight, if one is.
@@ -257,13 +265,17 @@ impl Filling {
         if self.pending.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        self.keys.lock().unwrap().get(key).cloned()
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     /// Mark `key` filled ahead until the mark drops, which raises its
     /// signal; `None` when it is marked already.
     fn mark(&self, key: &MessageKey) -> Option<FillMark<'_>> {
-        let mut keys = self.keys.lock().unwrap();
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         if keys.contains_key(key) {
             return None;
         }
@@ -287,11 +299,11 @@ struct FillMark<'a> {
 impl Drop for FillMark<'_> {
     fn drop(&mut self) {
         {
-            let mut keys = self.filling.keys.lock().unwrap();
+            let mut keys = self.filling.keys.lock().unwrap_or_else(|e| e.into_inner());
             keys.remove(&self.key);
             self.filling.pending.store(keys.len(), Ordering::Relaxed);
         }
-        *self.filled.done.lock().unwrap() = true;
+        *self.filled.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.filled.raised.notify_all();
     }
 }
@@ -475,7 +487,11 @@ impl MessageCache {
         if !self.read_ahead.tracking() {
             return None;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let fill = fills.get_mut(key).filter(|fill| !fill.read)?;
         if let Some(bytes) = self.cache.peek(key) {
             fill.read = true;
@@ -503,7 +519,11 @@ impl MessageCache {
         if !self.read_ahead.tracking() {
             return false;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !fills.contains_key(key) {
             return false;
         }
@@ -531,7 +551,11 @@ impl MessageCache {
         if !self.read_ahead.tracking() {
             return 0;
         }
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         fills.retain(|key, _| self.cache.contains_key(key) || self.filling.contains(key));
         self.read_ahead.update(&fills);
         fills
@@ -544,7 +568,11 @@ impl MessageCache {
     /// Make every read-ahead fill `by` older, for tests of its accounting.
     #[cfg(test)]
     pub(crate) fn age_read_ahead(&self, by: Duration) {
-        let mut fills = self.read_ahead.fills.lock().unwrap();
+        let mut fills = self
+            .read_ahead
+            .fills
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for fill in fills.values_mut() {
             fill.at = fill.at.checked_sub(by).unwrap_or(fill.at);
         }
@@ -712,7 +740,11 @@ impl MessageCache {
             if window {
                 #[cfg(test)]
                 {
-                    let hook = self.before_keep.lock().unwrap().clone();
+                    let hook = self
+                        .before_keep
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(hook) = hook {
                         hook(&key);
                     }
@@ -807,7 +839,11 @@ impl MessageCache {
         // Recorded before the fill is admitted, so that a request waiting
         // for it takes its first read.
         {
-            let mut fills = self.read_ahead.fills.lock().unwrap();
+            let mut fills = self
+                .read_ahead
+                .fills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if fills.len() >= MAX_UNREAD {
                 fills.retain(|key, _| self.cache.contains_key(key));
             }

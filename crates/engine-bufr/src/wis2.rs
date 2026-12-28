@@ -377,6 +377,9 @@ impl Wis2Source {
         let mut summary = shutdown.ticker(FAILURE_SUMMARY_INTERVAL, FirstTick::Skip);
         'session: loop {
             let pipeline_shutdown = Arc::new(Shutdown::new());
+            // A panic below ends the subscription too: the restarted loop
+            // makes its own.
+            let _stop = ds_poll::ShutdownOnDrop(pipeline_shutdown.clone());
             let mut pipeline =
                 match ds_wis2::spawn_pipeline(&self.config, &label, pipeline_shutdown.clone()) {
                     Ok(p) => p,

@@ -29,6 +29,7 @@ pub mod openapi;
 pub mod proxy;
 pub mod radar_sites;
 pub mod raster_paint;
+pub mod redact;
 pub mod resample;
 pub mod satellite_recipes;
 pub mod significance;

@@ -99,8 +99,29 @@ mod tests {
         }
     }
 
+    /// Installs a global subscriber that enables nothing, once.
+    ///
+    /// tracing decides whether an event is wanted once per callsite, when a
+    /// thread first reaches it. While the process has one subscriber it asks
+    /// only that thread's default, so a test with none reaching a callsite first
+    /// during a capture on another thread turns the callsite off for the
+    /// capture. With two it asks them all. This subscriber is that second one
+    /// for good (as `ds-storage`'s `JsonLog`, #1414).
+    fn install_second_subscriber() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                    .finish(),
+            )
+            .expect("nothing else sets a global subscriber in these tests");
+        });
+    }
+
     /// What `run` logs at INFO and above.
     fn logged(run: impl FnOnce()) -> Vec<String> {
+        install_second_subscriber();
         let lines = Lines::default();
         let writer = lines.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -115,6 +136,20 @@ mod tests {
             .lines()
             .map(String::from)
             .collect()
+    }
+
+    /// A callsite another thread, with no subscriber, reaches first during a
+    /// capture is still captured.
+    #[test]
+    fn a_callsite_another_thread_reaches_first_is_captured() {
+        fn log() {
+            tracing::info!("reached");
+        }
+        let lines = logged(|| {
+            std::thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
     /// A new record is logged once; a repeat, a missing or invalid id add

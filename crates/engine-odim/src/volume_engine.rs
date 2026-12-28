@@ -592,8 +592,9 @@ fn build_source(
             };
             validate_prefix_pattern(&prefix_pattern, time_window.as_ref())?;
             tracing::info!(
-                "[{collection_id}] PVOL S3 source: endpoint={endpoint} bucket={bucket} \
-                 prefix='{prefix_pattern}'"
+                "[{collection_id}] PVOL S3 source: endpoint={} bucket={bucket} \
+                 prefix='{prefix_pattern}'",
+                ds_core::redact::url(endpoint)
             );
             Ok(Source::Remote {
                 store,
@@ -628,7 +629,10 @@ fn source_label(source: &Source) -> String {
             bucket,
             prefix_pattern,
             ..
-        } => format!("s3 {endpoint}/{bucket}/{prefix_pattern}"),
+        } => format!(
+            "s3 {}/{bucket}/{prefix_pattern}",
+            ds_core::redact::url(endpoint)
+        ),
     }
 }
 
@@ -4153,6 +4157,24 @@ impl PolarVolumeEngine {
     }
 }
 
+impl ds_poll::PollLoop for PolarVolumeEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Sample one moment of a sweep at a WGS84 `(lon, lat)`.
 ///
 /// Computes ground distance + azimuth from the site, maps them to a
@@ -4228,8 +4250,11 @@ fn sample_sweep_moment_class(
 }
 
 /// Bilinearly read one moment at a *fractional* `(ray, bin)` position —
-/// the shared core of the anti-spoke sampler. Blends the four
-/// surrounding cells in the moment's stored physical units, wrapping the
+/// the shared core of the anti-spoke sampler. The position is measured
+/// from cell starts, as nearest sampling's `floor` takes it: cell `i` spans
+/// `[i, i + 1)`, and its value sits at the centre, `i + 0.5` (the
+/// composite's `sample_px` convention). Blends the four cells whose centres
+/// surround it in the moment's stored physical units, wrapping the
 /// azimuth axis at the 0°/360° ray seam (ray `nrays` ≡ ray 0) and
 /// dropping any `nodata`/`undetect` or out-of-range neighbour while
 /// renormalising the weights over the cells that remain — so a masked
@@ -4249,6 +4274,11 @@ fn bilinear_cell(
     ray_f: f64,
     bin_f: f64,
 ) -> Option<f64> {
+    // Relative to cell centres. In the half bin next to the radar `b0` is
+    // -1, dropped below, so bin 0 reads alone there; the same holds past the
+    // last bin's centre.
+    let bin_f = bin_f - 0.5;
+    let ray_f = ray_f - 0.5;
     let b0 = bin_f.floor() as i64;
     let r0 = ray_f.floor() as i64;
     let bf = bin_f - b0 as f64;
@@ -4260,7 +4290,7 @@ fn bilinear_cell(
         if wr <= 0.0 {
             continue;
         }
-        // Azimuth wraps at the seam; `rem_euclid` keeps `nrays-1 → 0`.
+        // Azimuth wraps at the seam, both ways: `nrays → 0`, `-1 → nrays-1`.
         let ray = (r0 + dr).rem_euclid(nrays as i64) as usize;
         for (db, wb) in [(0i64, 1.0 - bf), (1, bf)] {
             let w = wr * wb;
@@ -4284,7 +4314,7 @@ fn bilinear_cell(
             }
         }
     }
-    (wsum > 0.0).then(|| sum / wsum)
+    (wsum > 0.0).then_some(sum / wsum)
 }
 
 /// Per-point bilinear sampler — resolves one `(lon, lat)` to a fractional
@@ -4318,7 +4348,7 @@ fn sample_sweep_moment_bilinear(
 
     // Fractional bin (ground-range interim). Bin `i` starts at
     // `rstart + i*rscale`, matching the nearest-neighbour `floor` mapping;
-    // the fractional part blends toward the next bin.
+    // `bilinear_cell` blends between bin centres.
     let bin_f = (dist - sweep.rstart) / sweep.rscale;
     if bin_f < 0.0 || bin_f >= sweep.nbins as f64 {
         return None;
@@ -4392,8 +4422,8 @@ fn drawn_sweep<'v>(volume: &'v PolarVolume, quantity: &str, z: Option<f64>) -> O
 ///      falls in (`floor` of the fractional `(ray, bin)`). Cells tile the
 ///      output and widen with range, so the discrete bins stay visible with
 ///      every gate's value preserved.
-///    - [`ResamplingMethod::Bilinear`] — blends the four surrounding cells
-///      ([`bilinear_cell`]) across rays to smooth the radial bin/wedge
+///    - [`ResamplingMethod::Bilinear`] — blends the four cells whose centres
+///      surround the pixel ([`bilinear_cell`]) across rays to smooth the radial bin/wedge
 ///      structure that gets coarse far from the radar (#186), at the cost of
 ///      softening peaks/detail.
 ///
@@ -11560,12 +11590,12 @@ mod tests {
             (1, 10) => 40,
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).unwrap();
+        let v = bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).unwrap();
         assert!((v - 30.0).abs() < 1e-9, "ray blend (20+40)/2, got {v}");
     }
 
     /// The azimuth axis wraps at the 0°/360° seam: ray 359 and ray 0
-    /// blend for a point just inside the last ray.
+    /// blend for a point on either side of it.
     #[test]
     fn bilinear_cell_wraps_azimuth_seam() {
         let (m, px) = moment_with(360, 20, |r, b| match (r, b) {
@@ -11573,8 +11603,10 @@ mod tests {
             (0, 10) => 30,
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 359.5, 10.0).unwrap();
-        assert!((v - 20.0).abs() < 1e-9, "seam blend (10+30)/2, got {v}");
+        for (ray_f, expected) in [(359.75, 15.0), (0.0, 20.0), (0.25, 25.0)] {
+            let v = bilinear_cell(&px, &m, 360, 20, ray_f, 10.5).unwrap();
+            assert!((v - expected).abs() < 1e-9, "ray {ray_f}: got {v}");
+        }
     }
 
     /// A `nodata`/`undetect` neighbour is dropped and the weights are
@@ -11588,7 +11620,7 @@ mod tests {
             (1, 10) => 65_535, // nodata
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).unwrap();
+        let v = bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).unwrap();
         assert!(
             (v - 20.0).abs() < 1e-9,
             "masked neighbour renormalised away, got {v}"
@@ -11599,29 +11631,98 @@ mod tests {
     #[test]
     fn bilinear_cell_all_masked_is_none() {
         let (m, px) = moment_with(360, 20, |_, b| if b == 10 { 65_535 } else { 0 });
-        assert!(bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).is_none());
+        assert!(bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).is_none());
     }
 
-    /// A range-edge neighbour (`bin + 1 == nbins`) is dropped, not read
-    /// out of bounds; the in-range cell still samples.
+    /// A range-edge neighbour (bin -1, or bin `nbins`) is dropped, not read
+    /// out of bounds: the half bin next to the radar reads bin 0 and the
+    /// outermost half bin the last one, blended across rays only.
     #[test]
     fn bilinear_cell_drops_range_edge_neighbour() {
-        let (m, px) = moment_with(360, 20, |_, b| if b == 19 { 42 } else { 0 });
-        let v = bilinear_cell(&px, &m, 360, 20, 5.0, 19.5).unwrap();
-        assert!((v - 42.0).abs() < 1e-9, "edge neighbour dropped, got {v}");
+        let (m, px) = moment_with(360, 20, |r, b| match b {
+            0 => 10 + r as u16,
+            19 => 40 + r as u16,
+            _ => 0,
+        });
+        for (bin_f, base) in [(0.0, 10.0), (0.25, 10.0), (19.75, 40.0), (19.999, 40.0)] {
+            let v = bilinear_cell(&px, &m, 360, 20, 5.5, bin_f).unwrap();
+            assert!((v - (base + 5.0)).abs() < 1e-9, "bin {bin_f}: got {v}");
+            let v = bilinear_cell(&px, &m, 360, 20, 6.0, bin_f).unwrap();
+            assert!((v - (base + 5.5)).abs() < 1e-9, "bin {bin_f}: got {v}");
+        }
+    }
+
+    /// The centre of a cell reads that cell's own value, on every ray and
+    /// bin, the seam and range edges included.
+    #[test]
+    fn bilinear_cell_centre_is_the_cell() {
+        let (m, px) = moment_with(36, 20, |r, b| (r * 100 + b) as u16);
+        for ray in 0..36 {
+            for bin in 0..20 {
+                let v = bilinear_cell(&px, &m, 36, 20, ray as f64 + 0.5, bin as f64 + 0.5);
+                assert_eq!(v, Some((ray * 100 + bin) as f64), "ray {ray} bin {bin}");
+            }
+        }
+    }
+
+    /// The bilinear render is registered as the nearest one: a pixel whose
+    /// centre is a cell's centre draws that cell's value under both.
+    #[test]
+    fn polar_sample_bilinear_and_nearest_agree_at_a_cell_centre() {
+        let (site_lon, site_lat) = (25.0, 60.0);
+        let vol = synthetic_volume(site_lon, site_lat); // 1° rays, 1 km bins
+        let (_, px) = moment_with(360, 100, |r, b| (r * 100 + b) as u16);
+        let file_id = unique_file_id();
+        pixel_cache().insert(&file_id, SYNTHETIC_DS, std::sync::Arc::new(px));
+        for (ray, bin) in [(0usize, 10usize), (90, 0), (200, 50), (359, 99)] {
+            // The great-circle destination at the cell's centre.
+            let az = (ray as f64 + 0.5).to_radians();
+            let d = (bin as f64 + 0.5) * 1_000.0 / EARTH_RADIUS_M;
+            let lat1 = site_lat.to_radians();
+            let lat = (lat1.sin() * d.cos() + lat1.cos() * d.sin() * az.cos()).asin();
+            let lon = site_lon
+                + (az.sin() * d.sin() * lat1.cos())
+                    .atan2(d.cos() - lat1.sin() * lat.sin())
+                    .to_degrees();
+            let lat = lat.to_degrees();
+            let bbox = [lon - 1e-6, lat - 1e-6, lon + 1e-6, lat + 1e-6];
+            for method in [ResamplingMethod::Nearest, ResamplingMethod::Bilinear] {
+                let tile = polar_sample(
+                    &vol,
+                    &file_id,
+                    test_pixels(),
+                    "DBZH",
+                    bbox,
+                    1,
+                    1,
+                    &OutputCrs::Wgs84,
+                    None,
+                    method,
+                )
+                .unwrap();
+                let v = tile.values.value_at(0).expect("in range");
+                let expected = (ray * 100 + bin) as f64;
+                assert!(
+                    (v - expected).abs() < 0.1,
+                    "{method:?} ray {ray} bin {bin}: expected {expected}, got {v}"
+                );
+            }
+        }
     }
 
     /// End-to-end: the bilinear sampler returns a *fractional* bin value
     /// where the nearest-neighbour sampler floors — confirming the
-    /// interpolation is wired into the render path.
+    /// interpolation is wired into the render path. A bin's value sits at
+    /// its centre: bin 10's at 10.5 km.
     #[test]
     fn sample_sweep_moment_bilinear_vs_nearest() {
         let (site_lon, site_lat) = (25.0, 60.0);
         let vol = synthetic_volume(site_lon, site_lat); // raw[ray][bin]=bin, 1 km bins
         let sweep = &vol.sweeps[0];
         let moment = &sweep.moments[0];
-        // ~10.5 km due east → fractional bin ≈ 10.5.
-        let dlon = 10_500.0 / (EARTH_RADIUS_M * site_lat.to_radians().cos()) * 180.0
+        // 10.75 km due east: a quarter of the way from bin 10's centre to
+        // bin 11's.
+        let dlon = 10_750.0 / (EARTH_RADIUS_M * site_lat.to_radians().cos()) * 180.0
             / std::f64::consts::PI;
         let (lon, lat) = (site_lon + dlon, site_lat);
         let bilinear = sample_sweep_moment_bilinear(
@@ -11644,8 +11745,8 @@ mod tests {
         )
         .expect("nn sample");
         assert!(
-            (bilinear - 10.5).abs() < 0.1,
-            "bilinear interpolates to ≈ 10.5, got {bilinear}"
+            (bilinear - 10.25).abs() < 0.05,
+            "bilinear interpolates to ≈ 10.25, got {bilinear}"
         );
         assert_eq!(nearest, 10.0, "nearest floors to bin 10");
     }

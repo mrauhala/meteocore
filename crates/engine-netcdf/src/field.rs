@@ -1090,6 +1090,7 @@ mod tests {
             name: "t".into(),
             dims: vec![Dim::Time, Dim::Whole(11), Dim::Whole(10)],
             stored: Stored::Float,
+            unsigned: false,
             packing: Packing {
                 scale: 1.0,
                 offset: 0.0,

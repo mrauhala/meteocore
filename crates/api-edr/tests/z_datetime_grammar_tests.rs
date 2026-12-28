@@ -253,7 +253,7 @@ fn router(flat: &Arc<Recorder>, levels: &Arc<Recorder>) -> axum::Router {
         styles: HashMap::new(),
         feature_engines: HashMap::new(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }
@@ -628,4 +628,48 @@ async fn malformed_repeating_datetimes_are_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.to_string().contains("320 position lookups"), "{body}");
     assert!(flat.calls().is_empty(), "rejected before any engine call");
+}
+
+/// A half-bounded interval with its open side left empty is the one with
+/// `..` there, on a data query and in the `/collections` search; an empty
+/// side beside no date-time stays a 400.
+#[tokio::test]
+async fn an_empty_open_side_answers_like_double_dots() {
+    let (flat, levels) = (Recorder::new(false), Recorder::new(true));
+    let app = router(&flat, &levels);
+    let position = "/collections/flat/position?coords=POINT(24%2060)&datetime=";
+    for (empty, dots, window) in [
+        (
+            "2024-01-01T01:00:00Z/",
+            "2024-01-01T01:00:00Z/..",
+            (at(1), DateTime::<Utc>::MAX_UTC),
+        ),
+        (
+            "/2024-01-01T01:00:00Z",
+            "../2024-01-01T01:00:00Z",
+            (DateTime::<Utc>::MIN_UTC, at(1)),
+        ),
+    ] {
+        flat.clear();
+        let (status, json, cache) = get(&app, &format!("{position}{empty}")).await;
+        assert_eq!(status, StatusCode::OK, "{empty}: {json}");
+        assert_eq!(flat.calls()[0].datetime, Some(window), "{empty}");
+        let (_, dotted, dotted_cache) = get(&app, &format!("{position}{dots}")).await;
+        assert_eq!((json, cache), (dotted, dotted_cache), "{empty}");
+
+        let (status, json, _) = get(&app, &format!("/collections?datetime={empty}")).await;
+        assert_eq!(status, StatusCode::OK, "{empty}: {json}");
+        assert_eq!(json["collections"].as_array().unwrap().len(), 2, "{empty}");
+    }
+    flat.clear();
+    for bad in ["/", "../", "/.."] {
+        for uri in [
+            format!("{position}{bad}"),
+            format!("/collections?datetime={bad}"),
+        ] {
+            let (status, _, _) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+    assert_eq!(flat.calls(), []);
 }

@@ -41,7 +41,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ds_cache::plan::{
     self, grant::pinned, Activity, Bounds, Demand, Entry, Kind, Row, Scope, SizeSource, Usage,
@@ -412,16 +413,15 @@ pub(crate) fn ghost_ring_bytes(row: &Row) -> u64 {
 /// `/admin/collections/reload`: [`to_json`]'s document, and the memory
 /// governor's last tick and pressure valve as `governor` (#1315,
 /// `crate::governor::json`).
-pub async fn handler(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    crate::admin::require_admin_token(&state, &headers)?;
+pub async fn handler(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(refusal) = crate::admin::require_admin_token(&state, &headers) {
+        return refusal.into_response();
+    }
     let memory = crate::admin::refresh_metrics(&state);
     let report = memory_plan::last();
     let mut document = to_json(&snapshot(&state), &memory, report.as_deref());
     document["governor"] = crate::governor::json(&state);
-    Ok(Json(document))
+    Json(document).into_response()
 }
 
 /// The endpoint's document: `caches` and `budgets`, one object each, their

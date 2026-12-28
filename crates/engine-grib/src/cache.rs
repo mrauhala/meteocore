@@ -127,8 +127,20 @@ pub struct DecodedGrid {
 pub(crate) struct GridSubset {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
+    /// `x` split where the axis may step past a grid's gap: the columns a
+    /// regional grid stores a turn past the bbox, then the rest. Either may
+    /// be empty.
+    x_runs: [std::ops::Range<usize>; 2],
     cols: Vec<usize>,
     rows: std::ops::Range<usize>,
+}
+
+impl GridSubset {
+    /// The runs of evenly spaced nodes along `x`: one, or two for a bbox
+    /// around the world on a regional grid across the antimeridian.
+    pub(crate) fn x_runs(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.x_runs.iter().filter(|run| !run.is_empty()).cloned()
+    }
 }
 
 /// A regular latitude/longitude grid in storage order: rows run from
@@ -210,9 +222,40 @@ impl Lattice {
         )
     }
 
-    /// The bilinear neighbours of (lon, lat): [`Self::bilinear_at`] its pixel.
+    /// `lon` moved by whole turns into the grid's own longitude frame,
+    /// `[lon_first, lon_first + 360)`: the one home of that shift, for the
+    /// EDR point readers ([`Self::bilinear`]) and the map sampler. A grid
+    /// across the antimeridian stores its columns east of it past 180°,
+    /// which EDR names by western longitudes, and a map viewport may reach
+    /// past ±180° too: OGC API Maps unwraps a bbox crossing the
+    /// antimeridian (#828), and WMS CRS:84 boxes can. On a regional grid,
+    /// which [`Self::wrap_col`] leaves unwrapped, that meridian is one turn
+    /// away: 185° is 175°W on a grid stored from 179.5°W, and 170°W is 190°
+    /// on one stored from 160°E. A longitude west of `lon_first` lands a
+    /// turn east, still off a regional grid. Global grids wrap in
+    /// [`Self::wrap_col`] instead, and a longitude already in the frame is
+    /// returned as is, so neither sample moves by a rounding error.
+    /// Non-finite input stays non-finite.
+    pub(crate) fn lon_in_frame(&self, lon: f64) -> f64 {
+        if (self.lon_first..self.lon_first + 360.0).contains(&lon) || self.wrap_modulus().is_some()
+        {
+            return lon;
+        }
+        let from_first = lon - self.lon_first;
+        let offset = from_first.rem_euclid(360.0);
+        // A longitude a turn from the first node can round to a hair less
+        // than the turn, which is that node and not the far end of the
+        // frame. One a hair west of the node in its own turn stays off.
+        if from_first.abs() > 180.0 && (360.0 - offset) / self.lon_inc <= NODE_TOLERANCE {
+            return self.lon_first;
+        }
+        self.lon_first + offset
+    }
+
+    /// The bilinear neighbours of (lon, lat), `lon` in any turn:
+    /// [`Self::bilinear_at`] its pixel in the grid's frame.
     pub(crate) fn bilinear(&self, lon: f64, lat: f64) -> Option<Bilinear> {
-        let (col_f, row_f) = self.lonlat_to_src_px(lon, lat);
+        let (col_f, row_f) = self.lonlat_to_src_px(self.lon_in_frame(lon), lat);
         self.bilinear_at(col_f, row_f)
     }
 
@@ -313,7 +356,7 @@ impl DecodedGrid {
     /// Get the value at the grid point nearest to (lon, lat).
     /// Returns None if the point is outside the grid (or non-finite).
     pub fn nearest_value(&self, lon: f64, lat: f64) -> Option<f64> {
-        let (col_f, row_f) = self.lonlat_to_src_px(lon, lat);
+        let (col_f, row_f) = self.lonlat_to_src_px(self.lon_in_frame(lon), lat);
         if !col_f.is_finite() || !row_f.is_finite() {
             return None;
         }
@@ -350,32 +393,18 @@ impl DecodedGrid {
         self.lattice().wrap_col(col_f)
     }
 
-    /// `lon` moved by whole turns into the grid's own longitude frame,
-    /// `[lon_first, lon_first + 360)`, for the map sampler. A map viewport
-    /// may reach past ±180°: OGC API Maps unwraps a bbox crossing the
-    /// antimeridian (#828), and WMS CRS:84 boxes can too. On a regional
-    /// grid, which [`Lattice::wrap_col`] leaves unwrapped, the meridian such a
-    /// pixel shows is one turn away: 185° is 175°W on a grid stored from
-    /// 179.5°W, and 170°W is 190° on one stored from 160°E. A longitude
-    /// west of `lon_first` lands a turn east, still off a regional grid.
-    /// Global grids wrap in [`Lattice::wrap_col`] instead, and a longitude
-    /// already in the frame is returned as is, so neither sample moves by
-    /// a rounding error. Non-finite input stays non-finite.
+    /// [`Lattice::lon_in_frame`].
     fn lon_in_frame(&self, lon: f64) -> f64 {
-        if (self.lon_first..self.lon_first + 360.0).contains(&lon) || self.wrap_modulus().is_some()
-        {
-            lon
-        } else {
-            self.lon_first + (lon - self.lon_first).rem_euclid(360.0)
-        }
+        self.lattice().lon_in_frame(lon)
     }
 
     /// Bilinear interpolation at (lon, lat).
     /// Interpolates between the 4 surrounding grid points.
     /// Returns None if the point is outside the grid.
     pub fn bilinear_value(&self, lon: f64, lat: f64) -> Option<f64> {
-        let (col_f, row_f) = self.lonlat_to_src_px(lon, lat);
-        self.bilinear_at(col_f, row_f)
+        self.lattice()
+            .bilinear(lon, lat)?
+            .interpolate(|node| f64::from(self.values[node]))
     }
 
     /// [`Lattice::lonlat_to_src_px`].
@@ -402,6 +431,12 @@ impl DecodedGrid {
         Some((subset.x, subset.y, values))
     }
 
+    /// The nodes enclosing `bbox`, longitudes ascending in the requester's
+    /// frame. On a regional grid stored across the antimeridian they are
+    /// the bbox's own turn and the one after it, each column once: a bbox
+    /// wholly east of 180° finds its cells, and one around the world both
+    /// sides, with a step in the axis between them
+    /// ([`GridSubset::x_runs`]).
     pub(crate) fn bbox_subset(&self, bbox: [f64; 4]) -> Option<GridSubset> {
         let [west, south, east, north] = bbox;
         if self.ni == 0 || self.nj == 0 || self.lon_inc <= 0.0 || self.lat_inc == 0.0 {
@@ -438,8 +473,10 @@ impl DecodedGrid {
         // are the same columns as unwrapped offsets from `lon_first`, which
         // is what the longitude axis is computed from — on a global grid a
         // wrapped column has lost its turn count, on a regional grid a
-        // clamped column is not the unclamped `c0`.
+        // clamped column is not the unclamped `c0`. `turned` counts the
+        // leading columns a regional grid stores a turn past the bbox.
         let mut column_shift = 0.0;
+        let mut turned = 0;
         let (cols, positions): (Vec<usize>, Vec<f64>) = if let Some(cols_per_360) = wrap {
             let shift = c0.rem_euclid(cols_per_360) - c0;
             column_shift = shift;
@@ -460,9 +497,23 @@ impl DecodedGrid {
                 })
                 .unzip()
         } else {
-            let start = c0.max(0.0).min(self.ni as f64) as usize;
-            let end = (c1 + 1.0).max(0.0).min(self.ni as f64) as usize;
-            (start..end).map(|c| (c, c as f64)).unzip()
+            let clamped = |c0: f64, c1: f64| {
+                let start = c0.max(0.0).min(self.ni as f64) as usize;
+                let end = (c1 + 1.0).max(0.0).min(self.ni as f64) as usize;
+                start..end
+            };
+            let own = clamped(c0, c1);
+            // The columns from 180° on hold the western longitudes a bbox
+            // names them by (its edges are within ±180°), a turn away.
+            let column = |lon: f64| snap_to_node((lon - self.lon_first) / self.lon_inc);
+            let east = if column(180.0) <= (self.ni - 1) as f64 {
+                clamped(column(west + 360.0).floor(), column(east + 360.0).ceil())
+            } else {
+                0..0
+            };
+            let cols: Vec<usize> = east.filter(|c| !own.contains(c)).collect();
+            turned = cols.len();
+            cols.into_iter().chain(own).map(|c| (c, c as f64)).unzip()
         };
 
         // Row range (lat_inc is negative for N→S grids), clamped before cast.
@@ -487,7 +538,15 @@ impl DecodedGrid {
         // independently would move it 360° ahead of the remaining axis.
         let x_coords: Vec<f64> = positions
             .iter()
-            .map(|&pos| node_coordinate(self.lon_first, pos - column_shift, self.lon_inc))
+            .enumerate()
+            .map(|(i, &pos)| {
+                let first = if i < turned {
+                    self.lon_first - 360.0
+                } else {
+                    self.lon_first
+                };
+                node_coordinate(first, pos - column_shift, self.lon_inc)
+            })
             .collect();
 
         let ny = row_end - row_start;
@@ -501,6 +560,7 @@ impl DecodedGrid {
         }
 
         Some(GridSubset {
+            x_runs: [0..turned, turned..x_coords.len()],
             x: x_coords,
             y: y_coords,
             cols,
@@ -1244,6 +1304,76 @@ mod tests {
             across.resample([-176.0, 15.0, -175.0, 16.0], 1, 1, &OutputCrs::Wgs84),
             vec![Some(9.0)]
         );
+    }
+
+    /// Every node of a 0.1° grid across the seam is found by its western
+    /// longitude, the first one too: −179.9 is 180.1 less a turn, which
+    /// rounds either side of it. A longitude just west of the first node
+    /// in the node's own turn stays off the grid.
+    #[test]
+    fn western_longitudes_find_their_node_across_the_seam() {
+        for first in [1755, 1799, 1800, 1801, 1815, 2000] {
+            let lon_first = f64::from(first) / 10.0;
+            let lattice = Lattice {
+                ni: 50,
+                nj: 2,
+                lon_first,
+                lat_first: 60.0,
+                lon_inc: 0.1,
+                lat_inc: -1.0,
+            };
+            for col in 0..50 {
+                let east = f64::from(first + col) / 10.0;
+                let west = f64::from(first + col - 3600) / 10.0;
+                for lon in [east, west] {
+                    let (col_f, _) = lattice.lonlat_to_src_px(lattice.lon_in_frame(lon), 60.0);
+                    assert!(
+                        (col_f - f64::from(col)).abs() < 1e-6,
+                        "{first} {lon} {col_f}"
+                    );
+                    // The first node has nothing west of it to fall back on.
+                    if col == 0 {
+                        assert!(lattice.bilinear(lon, 60.0).is_some(), "{first} {lon}");
+                    }
+                }
+            }
+            assert_eq!(lattice.bilinear(lon_first - 1e-9, 60.0), None);
+            assert_eq!(lattice.bilinear(lon_first - 0.5, 60.0), None);
+        }
+    }
+
+    /// A bbox at ±180° on regional grids that end short of it, on it and
+    /// past it: only a column on the meridian or past it is named from the
+    /// west.
+    #[test]
+    fn bbox_west_of_the_seam_meets_only_grids_that_reach_it() {
+        let grid = |lon_first: f64, ni: usize| DecodedGrid {
+            ni,
+            lon_first,
+            values: Arc::new(vec![0.0; 2 * ni]),
+            ..grid_2x2()
+        };
+        let x = |lon_first, ni, west, east| {
+            grid(lon_first, ni)
+                .bbox_subset([west, 59.0, east, 60.0])
+                .map(|subset| (subset.x, subset.cols))
+        };
+        assert_eq!(x(170.5, 10, -180.0, -178.0), None); // to 179.5
+        assert_eq!(x(170.0, 11, -180.0, -178.0), Some((vec![-180.0], vec![10])));
+        assert_eq!(
+            x(170.0, 13, -180.0, -178.0),
+            Some((vec![-180.0, -179.0, -178.0], vec![10, 11, 12]))
+        );
+        assert_eq!(
+            x(170.0, 13, 178.0, 180.0),
+            Some((vec![178.0, 179.0, 180.0], vec![8, 9, 10]))
+        );
+        // West of 180° and east of it by whole grids: as before.
+        assert_eq!(
+            x(-179.0, 10, -180.0, -178.0),
+            Some((vec![-179.0, -178.0], vec![0, 1]))
+        );
+        assert_eq!(x(170.0, 13, -160.0, -150.0), None);
     }
 
     /// 2×2 regular lat/lon grid (10–11°E, 59–60°N) for sampling tests.

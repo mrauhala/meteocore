@@ -164,7 +164,7 @@ fn build_empty_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -375,7 +375,7 @@ fn build_failing_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -638,7 +638,7 @@ fn build_populated_state_with_wms(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }))
 }
 
@@ -1042,7 +1042,7 @@ fn build_counting_router_versioned(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: tile_cache.clone(),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), tile_cache, calls, content_version)
 }
@@ -1324,7 +1324,7 @@ fn build_snapping_router_with(
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), catalog, calls)
 }
@@ -2685,7 +2685,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -3194,7 +3194,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), runs, calls)
 }
@@ -3392,7 +3392,7 @@ fn build_advancing_router() -> AdvancingFixture {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_wms::router(state), times, calls)
 }
@@ -4141,7 +4141,7 @@ fn build_param_layer_router() -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_wms::router(state)
 }
@@ -4395,7 +4395,7 @@ async fn every_advertised_legend_url_answers_with_its_legend() {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: BASE.to_string(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     let app = axum::Router::new().nest(api_common::mounts::WMS, api_wms::router(state));
 
@@ -4562,7 +4562,7 @@ mod default_parameter_styles {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: tile_cache.clone(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         Fixture {
             app: api_wms::router(state),
@@ -5363,7 +5363,7 @@ mod per_parameter_times {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         api_wms::router(state)
     }
@@ -6316,7 +6316,7 @@ mod composites {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: tile_cache.clone(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }));
         (api_wms::router(state), tile_cache)
     }
@@ -7881,7 +7881,7 @@ async fn capabilities_via_gateway(prefix: &str) -> String {
     let state = build_populated_state(Arc::new(PopulatedMockMapEngine));
     let mut trusted = WmsState::clone(&state.load());
     trusted.base_url = "http://127.0.0.1:8000".into();
-    trusted.trust_proxy_headers = true;
+    trusted.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
     state.store(Arc::new(trusted));
     let request = Request::builder()
         .uri("/?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0")

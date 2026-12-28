@@ -471,6 +471,7 @@ pub(crate) mod tests {
             reload_lock: Default::default(),
             learned_records,
             admin_token: None,
+            admin_failures: crate::admin::admin_failure_budget(),
             style_fingerprint: std::sync::atomic::AtomicU64::new(
                 crate::colormaps::style_config_fingerprint(&config, config_path.parent()),
             ),

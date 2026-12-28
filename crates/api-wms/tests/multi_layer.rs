@@ -341,7 +341,7 @@ impl Fixture {
             rendered_cache: Arc::new(RenderedCache::new(16)),
             tile_cache: tile_cache.clone(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         })));
         Self {
             app,

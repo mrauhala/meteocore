@@ -23,6 +23,9 @@ rain accumulation first. Read the root `CLAUDE.md` first — Critical Rules
   keep them that way. `rolling` is the poll-side bookkeeping (no I/O of its
   own: it is handed the frame times and a read function); `engine` owns
   config validation, the poll loop, the snapshot, `MapEngine`, `EdrEngine`.
+  A poll takes the `Roller` out of its state while it works, so one that
+  panics part way through a frame makes the next build every window again
+  instead of summing that frame's rows twice.
 
 ## The memory rule (do not weaken)
 

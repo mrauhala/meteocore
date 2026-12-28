@@ -215,7 +215,7 @@ fn router() -> axum::Router {
         collections,
         styles: HashMap::new(),
         base_url: "https://example.test".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }
@@ -432,6 +432,12 @@ async fn bbox_and_datetime_filter_and_ride_along_on_the_links() {
     );
     let (_, page) = get(next.strip_prefix("https://example.test/edr").unwrap()).await;
     assert_eq!(ids(&page), ["s6"]);
+
+    // The open side may be left empty.
+    let (status, doc) =
+        get("/collections/stations/items?bbox=21,59,23,61&datetime=2026-01-01T04:00:00Z/").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(ids(&doc), ["s4", "s5", "s6"]);
 
     // An antimeridian-crossing box is a box, not an error; it holds none here.
     let (status, doc) = get("/collections/stations/items?bbox=170,-10,-170,10").await;

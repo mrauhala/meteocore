@@ -159,7 +159,7 @@ apply here.
   poll backlog past the preload cap and items whose load failed; a windowed
   query loads those in its window.
 - The on-demand listing (`list_stac_window`, through
-  `StacClient::fetch_items_until`) counts the window's cold items page by
+  `StacClient::list_within`) counts the window's cold items page by
   page and stops paging once they pass `STAC_REQUEST_MAX_COLD_ITEMS`
   (#1075). Later pages only add items, so the 400 gives the count so far as
   "at least N" and installs nothing; a listing that reaches its last page
@@ -180,19 +180,36 @@ apply here.
   item. On a host that lists newest first the older part of that listing is
   then never read; a poll's window starts at its newest entry, so it takes
   over 100 k new items or 600 s to get there.
-- Nothing remembers a cut, and that has a cost: every EDR request for a cut
-  window lists it again, up to those caps and past its deadline, holding one
-  EDR query slot until the listing ends. api-edr's slots are shared by every
-  collection (`query_workers()`, 2 to 8), so repeats can keep other
-  collections' EDR queries waiting. A full `max_files` catalog's old window
-  already costs the same, cut or not: the trim empties the window again, so
-  every request lists it.
+- **Listings of one window (#1418, `src/listings.rs`):** an EDR query holds
+  one of api-edr's query slots, shared by every collection, while it lists.
+  So `list_stac_window` stops at the request's deadline, dropping the page in
+  flight, and `WindowListings` keeps its progress: the next query over the
+  window goes on from that page, and the page and time caps count over all of
+  a listing's requests. Never cut a query's listing at the deadline without
+  keeping its progress: each retry would list from the first page again and
+  never get past it. A kept link the host refuses starts the listing over.
+  Progress and cuts are kept 5 minutes (`REMEMBER`), in bounded numbers.
+  - A cut window, and any window holding it, is the same 400 without a
+    listing until then; one listing then tries again. A rolling or shifted
+    window is another window: each lists for itself, up to its deadline.
+  - Queries over the same window wait for its one listing, in
+    `block_in_place` and no longer than their own deadline.
+  - `window_to_list` lists nothing for a window older than all a full
+    `max_files` catalog keeps (`Catalog::trims_all_until`): the trim would
+    drop every item, so the answer is no data either way. Live entries
+    count, since a gone one frees its slot.
+  - A render's listing (`fetch_items_until`) still runs past its deadline:
+    it lists only over an empty catalog, and the first poll to install an
+    item ends those listings.
 - **Circuit breaker** (`STAC_CIRCUIT_BREAKER_THRESHOLD`): it guards the
   request paths' on-demand listings and counts only those. It is checked
   right before each listing, never on entry: a render or EDR query the
   catalog answers is served while it is open, loaded frames and stubs
   alike. It counts the STAC API's failures: a 5xx or transport error
-  through the retries, a 408 or 429, a render's cut listing. A page the
+  through the retries, a 408 or 429, a render's cut listing, and a query's
+  listing whose deadline came with no page answered in 10 s or more
+  (`HostAnswer::Stalled`, #1418): the deadline comes before the page's own
+  timeouts, so nothing else would count a host that hangs. A page the
   host refused with another 4xx is `StacListing::Refused` and counts
   nothing: a client shapes the window, so a refusal says nothing of the
   host's health.
@@ -241,12 +258,12 @@ apply here.
   load: its frame is a 503 until the loader's own HTTP timeouts (30 s per
   request) end the load; an EDR query's 30 s still takes over at 10 s. Past the
   deadline nothing new starts: no load is claimed and no on-demand listing
-  begins (`StacClient::fetch_items_until`), which counts no circuit-breaker
+  begins (`StacClient::list_within`), which counts no circuit-breaker
   failure. What started runs to its end within its own limits and installs
   for the retry: a claimed load (the metadata fetch has no deadline), a
   query's cold loads in flight, which one failing does not drop, and a
-  listing that began. Never cut a listing at the deadline: each retry would list
-  from the first page again and never get past it. The client has its 504
+  render's listing. A query's listing stops there and keeps its progress
+  (#1418, above). The client has its 504
   or 503 from the executor at the deadline; this only holds the worker. EDR
   position and area check the deadline before each file and a render before
   it decodes: a local read checks none of its own.
@@ -528,6 +545,10 @@ depends on the kind:
 
 ## Rendering gotchas (hard-won)
 
+- **Mask IFDs are not overviews.** GDAL puts the overviews of an internal
+  mask (NewSubfileType bit 4) after the image's, at the same sizes, so the
+  metadata reader skips them; the mask itself is not applied. Fixture:
+  `tests/fixtures/mask-cog/`.
 - **Overview selection:** pick overviews with bounded upscale
   (`select_overview`, `MIN_OVERVIEW_FRACTION = 0.5`) — selecting full-res
   just above the largest overview caused 36 MP decodes for desktop WMS.

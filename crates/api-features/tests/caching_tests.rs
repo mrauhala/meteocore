@@ -179,7 +179,7 @@ fn build_router() -> axum::Router {
         engines,
         collections,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         vector_tileset_ids: Default::default(),
         collection_pages: Default::default(),
         discovery: Default::default(),
@@ -264,6 +264,9 @@ async fn items_cache_control_follows_the_datetime_window() {
         "/collections/cities/items",
         "/collections/cities/items?datetime=../2024-01-01T06:00:00Z",
         "/collections/cities/items?datetime=2024-01-01T00:00:00Z/..",
+        // The open side left empty.
+        "/collections/cities/items?datetime=/2024-01-01T06:00:00Z",
+        "/collections/cities/items?datetime=2024-01-01T00:00:00Z/",
     ] {
         let resp = get_response(uri, None).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");

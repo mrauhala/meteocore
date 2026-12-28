@@ -42,6 +42,10 @@ const MAX_RASTER_DIMENSION: u32 = 100_000;
 const MAX_DECODED_TILE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 const MAX_IFD_LEVELS: usize = 256;
 
+/// The NewSubfileType bit (TIFF 6.0, tag 254) of an IFD that holds a
+/// transparency mask for another image of the file.
+const SUBFILE_MASK: u32 = 4;
+
 /// Compute tile index with overflow protection.
 fn safe_tile_index(
     tile_row: u32,
@@ -395,7 +399,7 @@ impl DataSource {
             DataSource::LocalFile { path, .. } => path.display().to_string(),
             DataSource::InMemory(_) => "<in-memory>".to_string(),
             DataSource::Remote { path, .. } => format!("<remote:{}>", path),
-            DataSource::HttpDirect { url, .. } => format!("<http:{}>", url),
+            DataSource::HttpDirect { url, .. } => format!("<http:{}>", ds_core::redact::url(url)),
         }
     }
 
@@ -837,8 +841,13 @@ impl TiffMetadata {
                 break;
             }
             if let Ok((ov_width, ov_height)) = decoder.dimensions() {
+                // A transparency mask (bit 4 of NewSubfileType) is no image:
+                // a COG with an internal mask holds one per overview, of the
+                // same size, after the image's.
+                let is_mask =
+                    read_tag_u32(decoder, Tag::NewSubfileType).unwrap_or(0) & SUBFILE_MASK != 0;
                 // Overview must be smaller than full resolution
-                if ov_width < width && ov_height < height {
+                if !is_mask && ov_width < width && ov_height < height {
                     if let (Some(ov_tw), Some(ov_th)) = (
                         read_tag_u32(decoder, Tag::TileWidth),
                         read_tag_u32(decoder, Tag::TileLength),
@@ -986,7 +995,9 @@ impl TiffMetadata {
             .header(reqwest::header::RANGE, format!("bytes=0-{}", range.end - 1))
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP header read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
         }
@@ -1005,7 +1016,10 @@ impl TiffMetadata {
             )));
         }
         Ok(
-            match Self::parse_header(header_bytes, format!("<http:{}>", url)) {
+            match Self::parse_header(
+                header_bytes,
+                format!("<http:{}>", ds_core::redact::url(url)),
+            ) {
                 Some(header) => HttpHeaderRead::Cog(Box::new(header)),
                 None => HttpHeaderRead::NotCog,
             },
@@ -1036,24 +1050,21 @@ impl TiffMetadata {
 
     /// Check if a raw value is nodata (before scale/offset).
     ///
-    /// Uses bitwise comparison for integer-representable nodata values (exact match)
-    /// and ULP-aware comparison for float nodata to handle f32→f64 promotion.
+    /// GDAL_NODATA is text, parsed to f64, and need not be the exact value of
+    /// the sample it names. Float32 samples compare with it rounded to
+    /// float32, whatever its magnitude: `-3.4028235e+38`, the lowest float32,
+    /// is a whole number as an f64 but not that float32's value. Other
+    /// samples compare exactly with a whole number and within float32
+    /// precision with a fraction.
     fn is_nodata_raw(&self, raw: f64) -> bool {
-        if let Some(nd) = self.nodata {
-            // If nodata is an exact integer (common: 255, 0, 65535, -9999, etc.),
-            // use exact comparison — integer-to-f64 conversion is lossless for
-            // all integers up to 2^53.
-            if nd == nd.trunc() && nd.is_finite() {
-                return raw == nd;
-            }
-            // For non-integer nodata (e.g., -3.4028235e+38 from GDAL float32 max),
-            // compare via f32 roundtrip to handle f32→f64 promotion mismatch.
-            // The GDAL_NODATA tag is stored as ASCII text and parsed to f64,
-            // but the actual pixel values may have been f32 promoted to f64.
-            (raw as f32) == (nd as f32)
-        } else {
-            false
+        let Some(nd) = self.nodata else {
+            return false;
+        };
+        let exact = nd == nd.trunc() && nd.is_finite();
+        if exact && self.sample_type != Some(SampleType::F32) {
+            return raw == nd;
         }
+        (raw as f32) == (nd as f32)
     }
 
     /// Select the overview level to read for the given bbox and output size.
@@ -1717,7 +1728,9 @@ fn read_http_range_answer(
             .header(reqwest::header::RANGE, &range_header)
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP range read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
         }
@@ -1806,7 +1819,7 @@ pub(crate) async fn read_body_within(
     }
     // At most `limit`, checked above.
     let mut data = Vec::with_capacity(stated.map_or(0, |n| n as usize));
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if chunk.len() > limit - data.len() {
             return Ok(None);
         }
@@ -3302,20 +3315,28 @@ fn parse_crs_inner(decoder: &mut DecoderWrapper) -> Result<(Crs, u16), DataServe
             // Value is stored directly in the value_offset field
             keys.insert(key_id, GeoKeyValue::Short(value_offset as u16));
         } else if tiff_tag == 34736 {
-            // Value is in GeoDoubleParamsTag
-            if value_offset < double_params.len() {
-                if count == 1 {
-                    keys.insert(key_id, GeoKeyValue::Double(double_params[value_offset]));
-                } else {
-                    keys.insert(
-                        key_id,
-                        GeoKeyValue::Doubles(
-                            double_params[value_offset..value_offset + count].to_vec(),
-                        ),
-                    );
-                }
-            }
+            // Values in GeoDoubleParamsTag. A key that reaches past the array
+            // leaves the file's CRS unknown: reject it, never guess.
+            let values = value_offset
+                .checked_add(count)
+                .and_then(|end| double_params.get(value_offset..end))
+                .ok_or_else(|| {
+                    DataServerError::Engine(format!(
+                        "GeoKey {key_id} names {count} values at {value_offset} of \
+                         GeoDoubleParamsTag, which holds {}",
+                        double_params.len()
+                    ))
+                })?;
+            keys.insert(
+                key_id,
+                match values {
+                    [value] => GeoKeyValue::Double(*value),
+                    _ => GeoKeyValue::Doubles(values.to_vec()),
+                },
+            );
         }
+        // Keys in GeoAsciiParamsTag (34737) are citations, never read, and
+        // no key read here is an array of shorts (34735).
     }
 
     // Key 1024: GTModelTypeGeoKey (1=Projected, 2=Geographic)
@@ -3713,6 +3734,8 @@ fn extract_doubles(value: &tiff::decoder::ifd::Value) -> Option<Vec<f64>> {
             }
             Some(result)
         }
+        // The decoder returns a tag of one value as that value, not a list.
+        tiff::decoder::ifd::Value::Double(v) => Some(vec![*v]),
         _ => None,
     }
 }
@@ -5327,6 +5350,40 @@ mod tests {
         );
     }
 
+    /// GDAL_NODATA `-3.4028235e+38`, the shortest text of the lowest float32,
+    /// parses to a float64 that is not that float32 but is a whole number,
+    /// as every float64 from 2^53 on is. It is nodata all the same.
+    #[test]
+    fn nodata_lowest_float32_by_its_shortest_text() {
+        let nodata: f64 = "-3.4028235e+38".parse().unwrap();
+        let pixel = f64::from(f32::MIN);
+        assert_eq!(pixel, -3.402_823_466_385_288_6e38);
+        assert_ne!(nodata, pixel);
+
+        let mut meta = meta_with_nodata(nodata);
+        meta.sample_type = Some(SampleType::F32);
+        assert!(meta.is_nodata_raw(pixel));
+        assert_eq!(raw_sample_to_value(pixel, &meta), None);
+        // The next float32 is data.
+        let next = f64::from(f32::from_bits(f32::MIN.to_bits() - 1));
+        assert!(!meta.is_nodata_raw(next));
+        assert_eq!(raw_sample_to_value(-12.5, &meta), Some(-12.5));
+    }
+
+    /// A small whole nodata value still matches only itself in float32
+    /// samples, and integer samples keep the exact comparison.
+    #[test]
+    fn nodata_whole_number_stays_exact() {
+        let mut meta = meta_with_nodata(-9999.0);
+        for sample_type in [SampleType::F32, SampleType::F64, SampleType::I16] {
+            meta.sample_type = Some(sample_type);
+            assert!(meta.is_nodata_raw(-9999.0));
+            assert!(!meta.is_nodata_raw(-9998.0));
+        }
+        meta.sample_type = Some(SampleType::F32);
+        assert!(!meta.is_nodata_raw(f64::from(-9998.999_f32)));
+    }
+
     #[test]
     fn nodata_zero() {
         let meta = meta_with_nodata(0.0);
@@ -5785,6 +5842,109 @@ mod tests {
         let (lon, lat) = gt.pixel_to_world(0, 0);
         assert!((lon - 13.463229343).abs() < 1e-6, "lon {lon}");
         assert!((lat - 63.966371701).abs() < 1e-6, "lat {lat}");
+    }
+
+    /// A COG with an internal mask renders zoomed out from its image
+    /// overviews, locally and by range reads. GDAL appends the mask's
+    /// overviews (NewSubfileType 5) after the image's (1), at the same
+    /// sizes, so the last of each size used to be a 1-bit mask, which no
+    /// read decodes. The fixture is 256 × 256 bytes of 7 at 20..36°E,
+    /// 54..70°N, its west quarter masked out, written by GDAL 3.13's COG
+    /// driver with `GDAL_TIFF_INTERNAL_MASK=YES`, `COMPRESS=DEFLATE`,
+    /// `BLOCKSIZE=128`, `OVERVIEW_COUNT=2`.
+    #[test]
+    fn a_mask_ifd_is_not_an_overview() {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mask-cog");
+        let name = "mask_20260101T0000Z.tif";
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let config: ds_core::config::GeoTiffConfig = serde_json::from_value(serde_json::json!({
+            "filename_template": "mask_%Y%m%dT%H%MZ.tif", "parameter": "p", "unit": "1"
+        }))
+        .unwrap();
+        let store = Arc::new(ds_storage::object_store::memory::InMemory::new());
+        futures::executor::block_on(ds_storage::object_store::ObjectStoreExt::put(
+            &*store,
+            &format!("cog/{name}").into(),
+            bytes.clone().into(),
+        ))
+        .unwrap();
+        let store = ds_storage::DataStore::new(store);
+        let engines = [
+            crate::GeoTiffEngine::new("mask-local", dir.to_str(), &config).unwrap(),
+            crate::GeoTiffEngine::remote_for_test("mask-remote", &config, store, "cog").unwrap(),
+        ];
+        for engine in &engines {
+            for size in [256, 128, 100, 64, 32] {
+                let tile = engine
+                    .get_raster_tile(
+                        [20.0, 54.0, 36.0, 70.0],
+                        size,
+                        size,
+                        None,
+                        &OutputCrs::Wgs84,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("{size} px: {e}"));
+                let centre = (size * size / 2 + size / 2) as usize;
+                assert_eq!(tile.values.value_at(centre), Some(7.0), "{size} px");
+            }
+        }
+
+        let meta = TiffMetadata::from_source(&DataSource::from_bytes(bytes)).unwrap();
+        let levels: Vec<_> = meta
+            .overviews
+            .iter()
+            .map(|o| (o.ifd_index, o.width))
+            .collect();
+        assert_eq!(levels, [(2, 128), (3, 64)]);
+    }
+
+    /// `lcc_sphere.tif` with the directory entry of its `key` GeoKey, which
+    /// points into GeoDoubleParams, rewritten to `count` values at `offset`.
+    fn lcc_sphere_with_geokey(key: u16, count: u16, offset: u16) -> DataSource {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lcc_sphere.tif");
+        let mut bytes = std::fs::read(path).unwrap();
+        let entry: Vec<u8> = [key, 34736, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let at: Vec<usize> = (0..bytes.len() - entry.len())
+            .filter(|&i| bytes[i..].starts_with(&entry))
+            .collect();
+        assert_eq!(at.len(), 1, "one directory entry of GeoKey {key}");
+        bytes[at[0] + 4..at[0] + 6].copy_from_slice(&count.to_le_bytes());
+        bytes[at[0] + 6..at[0] + 8].copy_from_slice(&offset.to_le_bytes());
+        DataSource::from_bytes(bytes)
+    }
+
+    /// A GeoKey whose values reach past GeoDoubleParams is an error the scan
+    /// skips the file on. A count past the end used to panic, which ended
+    /// the collection's poll loop; an offset past it dropped the key, so the
+    /// grid was placed with that parameter 0.
+    #[test]
+    fn a_geokey_past_the_double_params_rejects_the_file() {
+        const LAT_1: u16 = 3078; // ProjStdParallel1GeoKey
+        for (count, offset) in [(100, 0), (u16::MAX, 0), (2, u16::MAX), (1, 100)] {
+            let source = lcc_sphere_with_geokey(LAT_1, count, offset);
+            let error = TiffMetadata::from_source(&source)
+                .expect_err("values past the array")
+                .to_string();
+            assert!(error.contains("GeoKey 3078"), "{count}@{offset}: {error}");
+        }
+        // One value inside the array still reads.
+        assert!(TiffMetadata::from_source(&lcc_sphere_with_geokey(LAT_1, 1, 0)).is_ok());
+    }
+
+    /// A GeoDoubleParams tag of a single value, which the decoder returns
+    /// bare, is an array of one: its key must not be taken as out of range.
+    #[test]
+    fn a_single_double_param_is_an_array_of_one() {
+        let value = tiff::decoder::ifd::Value::Double(6_371_220.0);
+        assert_eq!(extract_doubles(&value), Some(vec![6_371_220.0]));
     }
 
     /// A polar azimuthal equal-area GeoTIFF on the original EASE-Grid's

@@ -112,7 +112,7 @@ impl Source {
     pub fn label(&self) -> String {
         match self {
             Source::Local { base, .. } => format!("local dir '{base}'"),
-            Source::Feed { feed_url, .. } => format!("feed '{feed_url}'"),
+            Source::Feed { feed_url, .. } => format!("feed '{}'", ds_core::redact::url(feed_url)),
             Source::Wis2 { topics, .. } => format!("wis2 {} topic filter(s)", topics.len()),
         }
     }
@@ -224,8 +224,9 @@ fn load_feed(
     let index_xml = String::from_utf8_lossy(&index_bytes);
     validate_feed(&index_xml)?;
 
+    let shown = ds_core::redact::url(feed_url);
     let base = Url::parse(feed_url)
-        .map_err(|e| DataServerError::Engine(format!("invalid cap feed_url '{feed_url}': {e}")))?;
+        .map_err(|e| DataServerError::Engine(format!("invalid cap feed_url '{shown}': {e}")))?;
     let feed_origin = origin_of(&base);
     let links = extract_feed_links(&index_xml);
 
@@ -256,13 +257,13 @@ fn load_feed(
     }
     if blocked > 0 {
         tracing::warn!(
-            "cap feed '{feed_url}': dropped {blocked} cross-origin entry link(s) not on the \
+            "cap feed '{shown}': dropped {blocked} cross-origin entry link(s) not on the \
              feed origin or allowlist (SSRF guard)"
         );
     }
 
     if resolved.is_empty() {
-        tracing::warn!("cap feed '{feed_url}' yielded no CAP document links");
+        tracing::warn!("cap feed '{shown}' yielded no CAP document links");
         return Ok(cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -292,7 +293,7 @@ fn load_feed(
     let query_total = resolved.iter().filter(|u| u.query().is_some()).count();
     if query_total > MAX_QUERY_ENTRIES {
         tracing::warn!(
-            "cap feed '{feed_url}': {query_total} query-bearing entry links — only the first \
+            "cap feed '{shown}': {query_total} query-bearing entry links — only the first \
              {MAX_QUERY_ENTRIES} are fetched (each needs its own connection)"
         );
     }
@@ -327,9 +328,12 @@ fn load_feed(
                 .unwrap_or_else(|| Err(DataServerError::Engine("empty fetch result".into())))
         });
         let parsed = match fetched {
-            Ok(bytes) => parse_bytes(&bytes, u.as_str()),
+            Ok(bytes) => parse_bytes(&bytes, &ds_core::redact::url(u.as_str())),
             Err(e) => {
-                tracing::warn!("cap feed doc '{u}' fetch failed: {e}");
+                tracing::warn!(
+                    "cap feed doc '{}' fetch failed: {e}",
+                    ds_core::redact::url(u.as_str())
+                );
                 None
             }
         };
