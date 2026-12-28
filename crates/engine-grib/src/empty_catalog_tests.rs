@@ -4,6 +4,7 @@
 //! list skips, never the `Engine` 500 the API layers log at ERROR.
 
 use super::*;
+use crate::test_support::log::with_subscriber;
 use crate::test_support::TestSource;
 use ds_core::cube::CubeResolution;
 use ds_core::error::ErrorClass;
@@ -121,7 +122,7 @@ fn an_empty_source_answers_every_query_with_no_data_yet() {
 
     let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let subscriber = ErrorCounter(errors.clone());
-    tracing::subscriber::with_default(subscriber, || {
+    with_subscriber(subscriber, || {
         for engine in [&engine, &view] {
             let answers = every_query(engine);
             assert!(answers.len() >= 20, "{}", answers.len());

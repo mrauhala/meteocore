@@ -127,7 +127,8 @@ skipped with a warning in the log.
   semi-major axis with the semi-minor axis or inverse flattening, else an
   EPSG ellipsoid code (#1243). With none stated, WGS84. An unknown
   ellipsoid code, an invalid figure, and a conic on an ellipsoid other
-  than WGS84 or GRS 1980 are load errors. EPSG:3067 and EPSG:3035 are also
+  than WGS84 or GRS 1980 are load errors. So is a GeoKey that names values
+  past the end of the double parameters. EPSG:3067 and EPSG:3035 are also
   recognised by code alone.
 - **Samples:** UInt8, UInt16, Int16, Float32, Float64; other types fail
   when read. A multi-band file serves one band (`band`). Value = raw ×

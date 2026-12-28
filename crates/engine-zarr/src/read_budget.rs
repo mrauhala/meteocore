@@ -33,6 +33,12 @@ impl Budget {
         self.bytes.metrics()
     }
 
+    /// The most bytes reserved at once since the previous call.
+    #[cfg(test)]
+    pub(crate) fn take_peak(&self) -> u64 {
+        self.bytes.take_peak()
+    }
+
     /// Transient chunk, encoded storage or intermediate codec capacity. Never
     /// wait while holding a native window.
     pub(crate) fn reserve_bytes(&self, bytes: u64) -> Result<Arc<Permit>, DataServerError> {

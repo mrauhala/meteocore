@@ -2231,7 +2231,11 @@ impl Lcc {
 
         let rho = (xp * xp + yp * yp).sqrt().copysign(n);
         let t = (rho / (self.a * self.f)).powf(1.0 / n);
-        let theta = xp.atan2(yp);
+        // Snyder eq. 14-11: a southern cone's `n`, `ρ` and `ρ0` are
+        // negative, so `xp` and `yp` change sign before the arctangent. With
+        // them as they are, θ is half a turn off and the longitude 180°/|n|.
+        // A northern cone multiplies by 1, to the bit.
+        let theta = (xp * n.signum()).atan2(yp * n.signum());
 
         let lon = theta / n + self.lon0;
 
@@ -4328,6 +4332,78 @@ mod tests {
             radius: Some(6_371_220.0),
         };
         assert_matches_proj(&crs, &[(10.75, 59.91, 595623.4605, 8092895.0783)]);
+    }
+
+    /// Southern cones, whose constant `n` is negative, pinned to `cs2cs
+    /// +proj=longlat +datum=WGS84 +to +proj=lcc +lat_1=… +lat_2=… +lat_0=…
+    /// +lon_0=… +datum=WGS84 +units=m` (PROJ 9.x): a secant cone and a
+    /// tangent one, the latter also on a sphere (`+R=6371220`). The inverse
+    /// used to place every longitude `180/|n|` degrees away.
+    #[test]
+    fn lcc_southern_cones_match_proj() {
+        let cone =
+            |lat1: f64, lat2: f64, lat0: f64, lon0: f64, radius| Crs::LambertConformalConic {
+                lat1: lat1.to_radians(),
+                lat2: lat2.to_radians(),
+                lat0: lat0.to_radians(),
+                lon0: lon0.to_radians(),
+                false_e: 0.0,
+                false_n: 0.0,
+                radius,
+            };
+        assert_matches_proj(
+            &cone(-18.0, -36.0, 0.0, 134.0, None),
+            &[
+                (134.0, -25.0, 0.0, -2841857.8184),
+                (115.86, -31.95, -1694204.7118, -3725841.7179),
+                (153.03, -27.47, 1850794.0693, -3252610.7303),
+                (130.84, -12.46, -350174.8168, -1458111.3342),
+                (147.33, -42.88, 1117739.1582, -4883251.7005),
+            ],
+        );
+        assert_matches_proj(
+            &cone(-50.0, -50.0, -50.0, -70.0, None),
+            &[
+                (-70.0, -50.0, 0.0, 0.0),
+                (-58.38, -34.6, 1097459.3009, 1644643.4832),
+                (-83.3, -41.5, -1116236.9374, 848568.5912),
+                (-57.85, -51.7, 836686.4612, -257252.8918),
+                (-68.3, -58.0, 101566.2949, -894627.1399),
+            ],
+        );
+        assert_matches_proj(
+            &cone(-50.0, -50.0, -50.0, -70.0, Some(6_371_220.0)),
+            &[
+                (-70.0, -50.0, 0.0, 0.0),
+                (-58.38, -34.6, 1095229.6826, 1646755.1497),
+                (-83.3, -41.5, -1113426.5005, 849278.0368),
+                (-57.85, -51.7, 834055.3761, -256959.5227),
+            ],
+        );
+    }
+
+    /// The extent of a southern LCC grid is where its cells are: the grid of
+    /// ±800 km × ±900 km around (-70, -50) used to report 55.0..164.0.
+    #[test]
+    fn lcc_southern_envelope_holds_the_grid() {
+        let crs = Crs::LambertConformalConic {
+            lat1: -50.0_f64.to_radians(),
+            lat2: -50.0_f64.to_radians(),
+            lat0: -50.0_f64.to_radians(),
+            lon0: -70.0_f64.to_radians(),
+            false_e: 0.0,
+            false_n: 0.0,
+            radius: None,
+        };
+        let [west, south, east, north] =
+            wgs84_envelope(&crs, [-800_000.0, -900_000.0, 800_000.0, 900_000.0]).unwrap();
+        // PROJ: the southern corners reach furthest west and east, the
+        // middle of the southern edge furthest south, the northern corners
+        // furthest north.
+        assert!((west + 83.26776).abs() < 1e-4, "west={west}");
+        assert!((east + 56.73224).abs() < 1e-4, "east={east}");
+        assert!((south + 58.05799).abs() < 1e-3, "south={south}");
+        assert!((north + 41.47491).abs() < 1e-4, "north={north}");
     }
 
     // FMI radar extreme corners — verified against GDAL gdaltransform
