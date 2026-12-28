@@ -74,7 +74,9 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use url::Url;
 
-use super::template::{Answers, ProbeReport, ProbedFile, TemplateProber, TemplateSpec};
+use super::template::{
+    Answers, ProbeReport, ProbedFile, RestoredFile, TemplateProber, TemplateSpec,
+};
 use super::PROBE_CONCURRENCY;
 use crate::{DataStore, FetchBudget, ObjectVersion};
 
@@ -857,6 +859,59 @@ impl CatalogProber {
                 Some(ProbedFile { version, ..file })
             })
             .collect()
+    }
+
+    /// The catalog's version of each file listed whose own version a HEAD
+    /// found: what [`RestoredFile::listed`] takes. Empty through OPeNDAP,
+    /// where the two are one.
+    pub fn listed_versions(&self) -> HashMap<String, ObjectVersion> {
+        self.exact
+            .iter()
+            .filter(|(_, exact)| exact.version.is_some())
+            .map(|(key, exact)| (key.clone(), exact.listed.clone()))
+            .collect()
+    }
+
+    /// Start from the files a prober of the same source listed before a
+    /// restart, as [`TemplateProber::restore`] does. The first poll looks
+    /// every one up in its directory's catalog, which costs no more than
+    /// looking up one, and HEADs only those whose catalog entry changed. A
+    /// file read by range without its catalog version is dropped.
+    pub fn restore(&mut self, files: Vec<RestoredFile>, now: DateTime<Utc>) -> Vec<ProbedFile> {
+        if self.walk.service == FileService::OpenDap {
+            return self.prober.restore_as(files, true, now);
+        }
+        let mut exact = HashMap::new();
+        let listed = files
+            .into_iter()
+            .filter_map(|file| {
+                let listed = file.listed?;
+                exact.insert(
+                    file.key.clone(),
+                    Exact {
+                        listed: listed.clone(),
+                        version: Some(file.version),
+                        stale: false,
+                    },
+                );
+                Some(RestoredFile {
+                    key: file.key,
+                    version: listed,
+                    listed: None,
+                })
+            })
+            .collect();
+        let restored = self.prober.restore_as(listed, true, now);
+        exact.retain(|key, _| restored.iter().any(|file| file.key == *key));
+        self.exact = exact;
+        let mut files = self.files();
+        files.sort_by_key(|file| (std::cmp::Reverse(file.time), file.lead));
+        files
+    }
+
+    /// [`TemplateProber::has_pending_slot`].
+    pub fn has_pending_slot(&self) -> bool {
+        self.prober.has_pending_slot()
     }
 
     /// Check the settled file `key` again on the next poll: its catalog

@@ -1,5 +1,7 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use serde::{Deserialize, Serialize};
+
 use crate::feature::Geometry;
 use crate::map_engine::OutputCrs;
 
@@ -32,7 +34,7 @@ const WGS84_E2: f64 = 2.0 * WGS84_F - WGS84_F * WGS84_F; // eccentricity squared
 /// GRS 1980's axes is that ellipsoid exactly, whatever precision the source
 /// wrote it to, so it compares equal and its WKT2 names it. The two differ
 /// by 0.1 mm in the semi-minor axis.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ellipsoid {
     /// Semi-major axis, or the sphere's radius, in metres.
     a: f64,
@@ -305,7 +307,10 @@ pub fn intermediate_point(
 ///
 /// Stores projection parameters and provides forward/inverse transforms
 /// between WGS84 geographic coordinates and projected coordinates.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Its serde form is written to disk in engine-netcdf's state snapshot:
+/// a renamed or changed variant or field bumps that snapshot's version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Crs {
     /// WGS84 geographic (EPSG:4326 / CRS84). Coordinates are (lon, lat) in degrees.
     Wgs84,
@@ -424,7 +429,7 @@ pub enum Crs {
 /// The axis a geostationary imager sweeps, which fixes the order of its
 /// two scan angles (PROJ `+sweep`). GOES-R scans x (`sweep=x`); Himawari,
 /// Meteosat and GK2A scan y (`sweep=y`, the PROJ default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SweepAxis {
     X,
     Y,
@@ -1289,7 +1294,7 @@ impl Crs {
 /// Supports both axis-aligned rasters (from ModelPixelScaleTag + ModelTiepointTag)
 /// and general affine transforms (from ModelTransformationTag, tag 34264).
 /// Rotated or skewed rasters are detected and rejected at parse time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeoTransform {
     /// Origin X in source CRS (easting or longitude).
     pub origin_x: f64,

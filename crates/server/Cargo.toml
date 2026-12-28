@@ -79,6 +79,8 @@ ds-render = { path = "../render", features = ["test-util"] }
 # delays its reads, `SlowReads`, for a `datetime` list's instants (#1522).
 ds-storage = { path = "../storage", features = ["test-util"] }
 engine-geotiff = { path = "../engine-geotiff", features = ["test-util"] }
+# Writes a gzip-compressed state snapshot for an engine to restore.
+flate2 = "1"
 http-body-util = "0.1"
 # An HTTP/2 client that answers pings, for the listener's tests.
 hyper = { version = "1", features = ["client", "http2"] }
