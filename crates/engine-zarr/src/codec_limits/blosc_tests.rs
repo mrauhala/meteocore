@@ -488,6 +488,68 @@ fn blosc_rejects_malformed_headers_without_reserving_scratch() {
 }
 
 #[test]
+fn blosc_block_sizes_must_be_whole_elements_before_any_native_call() {
+    let options = crate::catalog::single_threaded_opts();
+    let codec = Arc::new(codec());
+    let good = codec
+        .encode(Cow::Owned(vec![0; 1024]), &options)
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        (good[3], u32::from_le_bytes(good[8..12].try_into().unwrap())),
+        (4, 128),
+        "typesize and block size of the encoded frame"
+    );
+    let header = |typesize: u8, block: u32| {
+        let mut frame = good.clone();
+        frame[3] = typesize;
+        frame[8..12].copy_from_slice(&block.to_le_bytes());
+        frame
+    };
+    let repr = BytesRepresentation::FixedSize(1024);
+    // A zero read budget refuses the scratch of any frame that passes the
+    // header checks, so no frame here reaches c-blosc.
+    let decode = |frame: Vec<u8>| {
+        let budget = Arc::new(crate::read_budget::Budget::new(0));
+        let _scope = crate::encoded::enter(Some(budget.clone()));
+        let full = codec
+            .decode(Cow::Borrowed(&frame), &repr, &options)
+            .unwrap_err();
+        let partial = codec
+            .clone()
+            .partial_decoder(Arc::new(Cow::Owned(frame)), &repr, &options)
+            .unwrap()
+            .partial_decode(ByteRange::FromStart(0, Some(4)), &options)
+            .unwrap_err();
+        let errors = [full, partial].map(|error| crate::catalog::chunk_read_error(error.into()));
+        (errors, budget.metrics())
+    };
+    for block in [130, 514, 1022] {
+        let (errors, metrics) = decode(header(4, block));
+        for error in errors {
+            assert!(
+                matches!(&error, DataServerError::Engine(message)
+                    if message.contains("Blosc block size is not a whole number of elements")),
+                "block {block}: {error:?}"
+            );
+        }
+        assert_eq!(metrics, (0, 0, 0), "refused before admission");
+    }
+    // Whole elements, or a block of at most one element as the encoder
+    // writes for input shorter than its typesize, pass to admission.
+    for (typesize, block) in [(4, 128), (4, 1024), (255, 128), (8, 5)] {
+        let (errors, metrics) = decode(header(typesize, block));
+        for error in errors {
+            assert!(
+                matches!(error, DataServerError::ResourceExhausted),
+                "typesize {typesize}, block {block}: {error:?}"
+            );
+        }
+        assert_eq!(metrics.2, 2, "both scratch admissions were refused");
+    }
+}
+
+#[test]
 fn blosc_scratch_and_intermediate_admission_is_typed_and_released() {
     let options = crate::catalog::single_threaded_opts();
     let codec = Arc::new(codec());

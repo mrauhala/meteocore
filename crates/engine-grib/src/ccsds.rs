@@ -24,7 +24,7 @@ mod tests;
 
 use std::io::Cursor;
 
-use grib::def::grib2::DataRepresentationTemplate;
+use grib::def::grib2::{template::Template5_42, DataRepresentationTemplate};
 
 use crate::cache::{Bilinear, Lattice};
 use crate::metadata::{GridGeometry, MessageMetadata};
@@ -227,19 +227,14 @@ impl Header {
         metadata.uv_frame = crate::reader::uv_frame(grid_def);
 
         let simple = &template.simple;
-        let aec = aec::Params {
-            bits_per_sample: simple.num_bits.into(),
-            block_size: template.block_size.into(),
-            rsi: template.ref_sample_interval.into(),
-            flags: template.mask.into(),
-        };
+        let aec = coding(template);
         let exp = i32::from(simple.exp);
         let dec = i32::from(simple.dec);
         let constant = (simple.num_bits == 0).then(|| simple.ref_val * 10_f32.powi(-dec));
         if constant.is_none() {
             // `grib` reads each sample as `ceil(bits / 8)` bytes, most
             // significant first, unsigned: libaec must have written it so.
-            if aec.bytes_per_sample() != usize::from(simple.num_bits).div_ceil(8) {
+            if !aec.writes_grib_width() {
                 return Err(PointError::Unsupported("sample width"));
             }
             if aec.bytes_per_sample() > 1 && !aec.has(aec::DATA_MSB) {
@@ -688,6 +683,40 @@ pub(crate) fn check_sections(message: &[u8]) -> Result<(), &'static str> {
         if at > end {
             return Err("a section past Section 8");
         }
+    }
+    Ok(())
+}
+
+/// Template 5.42's coding parameters, as `grib` hands them to libaec.
+fn coding(template: &Template5_42) -> aec::Params {
+    aec::Params {
+        bits_per_sample: template.simple.num_bits.into(),
+        block_size: template.block_size.into(),
+        rsi: template.ref_sample_interval.into(),
+        flags: template.mask.into(),
+    }
+}
+
+/// Check what `grib`'s CCSDS decoder (template 5.42) hands libaec before
+/// a full decode runs it: Section 5's bits, block size, RSI and flags go to
+/// libaec as they are, and libaec's decoder checks only the bits. They must
+/// be coding parameters the point reads accept
+/// ([`aec::Params::check_coding`]), and libaec must write each sample in
+/// the bytes `grib` reads it from ([`aec::Params::writes_grib_width`]): with
+/// both, libaec decodes coding its encoder writes, into whole samples. A
+/// constant field (zero bits) never reaches libaec, and other templates
+/// pass.
+pub(crate) fn check_coding(template: &DataRepresentationTemplate) -> Result<(), String> {
+    let DataRepresentationTemplate::_5_42(template) = template else {
+        return Ok(());
+    };
+    if template.simple.num_bits == 0 {
+        return Ok(());
+    }
+    let params = coding(template);
+    params.check_coding().map_err(|error| error.to_string())?;
+    if !params.writes_grib_width() {
+        return Err("CCSDS samples wider than grib reads them".into());
     }
     Ok(())
 }

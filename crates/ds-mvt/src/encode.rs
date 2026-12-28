@@ -6,7 +6,8 @@
 //! `WorldCRS84Quad` — so map clients render features in the right place
 //! without any client-side reprojection.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use ds_core::feature::{Feature, Geometry, PropertyValue};
 use mvt::{Error as MvtError, GeomEncoder, GeomType, Tile};
@@ -87,13 +88,31 @@ pub enum EncodeError {
     InvalidBbox(&'static str),
     #[error("mvt encoder error: {0}")]
     Mvt(#[from] MvtError),
+    /// The request deadline ([`ds_core::deadline`]) passed during the
+    /// encode, which stopped there.
+    #[error("render deadline exceeded")]
+    DeadlineExceeded,
+    /// The mvt encoder's tile was not the one layer of untagged features
+    /// [`encode_tile`] builds on.
+    #[error("unexpected mvt tile layout")]
+    Layout,
 }
+
+/// How many features [`encode_tile`] encodes between two checks of the
+/// request deadline. A check costs one clock read.
+pub const DEADLINE_CHECK_FEATURES: usize = 32;
 
 /// Encode a slice of features into the bytes of a single MVT tile.
 ///
 /// `tile_bbox` is the tile's WGS84 [west, south, east, north] envelope as
 /// returned by `tilematrixset::tile_bbox`. The output is a complete tile —
 /// callers don't need to wrap it further.
+///
+/// The cost is linear in the features and their tags: mvt encodes each
+/// feature's geometry, and the layer's key and value tables are interned in
+/// hash maps here, since mvt's own tag and id calls search the whole layer
+/// on every call. The bytes are the ones those calls produce. The request
+/// deadline is checked every [`DEADLINE_CHECK_FEATURES`] features.
 pub fn encode_tile(
     features: &[Feature],
     tile_bbox: [f64; 4],
@@ -103,55 +122,362 @@ pub fn encode_tile(
 
     let mut tile = Tile::new(opts.extent);
     let mut layer = tile.create_layer(&opts.layer_name);
+    let mut tables = TagTables::default();
+    let mut encoded: Vec<FeatureTags> = Vec::new();
 
-    for feature in features {
+    for (n, feature) in features.iter().enumerate() {
+        if n.is_multiple_of(DEADLINE_CHECK_FEATURES) {
+            check_deadline()?;
+        }
         let Some(geom_data) = encode_geometry(&feature.geometry, &projector, opts.extent)? else {
             continue;
         };
 
-        let mut mvt_feature = layer.into_feature(geom_data);
-        if let Some(id) = parse_numeric_id(&feature.id) {
-            mvt_feature.set_id(id);
-        }
+        // Geometry only: the id and tags are added when the layer is
+        // assembled.
+        layer = layer.into_feature(geom_data).into_layer();
+        let first = tables.tags.len();
         for (key, value) in feature.properties.iter() {
             if !opts.properties.allows(key) {
                 continue;
             }
-            add_tag(&mut mvt_feature, key, value);
+            tables.add(key, value);
         }
-        layer = mvt_feature.into_layer();
+        encoded.push(FeatureTags {
+            id: parse_numeric_id(&feature.id),
+            tags: first..tables.tags.len(),
+        });
     }
 
     tile.add_layer(layer)?;
-    let bytes = tile.to_bytes()?;
-    Ok(bytes)
+    let untagged = tile.to_bytes()?;
+    drop(tile);
+    check_deadline()?;
+    assemble_tile(&untagged, &encoded, &tables)
 }
 
-fn add_tag(feature: &mut mvt::Feature, key: &str, value: &PropertyValue) {
-    match value {
-        PropertyValue::String(s) => feature.add_tag_string(key, s),
-        PropertyValue::Float(f) => feature.add_tag_double(key, *f),
-        PropertyValue::Integer(i) => feature.add_tag_sint(key, *i),
-        PropertyValue::Bool(b) => feature.add_tag_bool(key, *b),
-        // MVT has no null tag type. Dropping a null-valued tag matches what
-        // every other tile-producing stack does (PostGIS ST_AsMVT, tippecanoe).
-        // A record has no scalar form either, so it is dropped the same way.
-        PropertyValue::Null | PropertyValue::Object(_) => {}
-        // MVT tag values are scalar — flatten a list to a comma-joined string
-        // (nested lists / nulls contribute nothing).
-        PropertyValue::List(items) => {
-            let joined = items
-                .iter()
-                .filter_map(scalar_tag_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            // An empty / all-null list contributes no scalar value — drop the
-            // tag entirely, matching how `Null` is handled (no empty-string tag).
-            if !joined.is_empty() {
-                feature.add_tag_string(key, &joined);
+fn check_deadline() -> Result<(), EncodeError> {
+    ds_core::deadline::check().map_err(|_| EncodeError::DeadlineExceeded)
+}
+
+/// What one encoded feature adds to its geometry: its numeric id and its
+/// tags, a range of [`TagTables::tags`].
+struct FeatureTags {
+    id: Option<u64>,
+    tags: std::ops::Range<usize>,
+}
+
+/// A value as the layer's value table holds it, compared as mvt compares
+/// its `Value`s: by type, and a double by `==`, so `0.0` and `-0.0` share
+/// the entry of the one seen first and NaN, equal to nothing, gets an entry
+/// each time it occurs.
+#[derive(PartialEq, Eq, Hash)]
+enum TagValue<'a> {
+    String(Cow<'a, str>),
+    /// The double's bits, `-0.0` as `0.0`; NaN never becomes a key.
+    Double(u64),
+    Sint(i64),
+    Bool(bool),
+}
+
+/// A layer's key and value tables, each entry found or added in O(1), with
+/// the entries encoded in table order, and every feature's tags.
+#[derive(Default)]
+struct TagTables<'a> {
+    keys: HashMap<&'a str, u32>,
+    values: HashMap<TagValue<'a>, u32>,
+    value_count: u32,
+    /// The layer's `keys` fields, in table order.
+    key_fields: Vec<u8>,
+    /// The layer's `values` fields, in table order.
+    value_fields: Vec<u8>,
+    /// Every feature's tags, key and value index pairs, back to back.
+    tags: Vec<u32>,
+}
+
+impl<'a> TagTables<'a> {
+    /// Add one property as a tag, as mvt's typed tag calls did: a string,
+    /// a double, a signed integer or a bool; a list as its scalars joined
+    /// with commas. Nulls, records and lists without a scalar are dropped.
+    fn add(&mut self, key: &'a str, value: &'a PropertyValue) {
+        let value = match value {
+            PropertyValue::String(s) => TagValue::String(Cow::Borrowed(s)),
+            PropertyValue::Float(f) => return self.add_double(key, *f),
+            PropertyValue::Integer(i) => TagValue::Sint(*i),
+            PropertyValue::Bool(b) => TagValue::Bool(*b),
+            // MVT has no null tag type. Dropping a null-valued tag matches
+            // what every other tile-producing stack does (PostGIS ST_AsMVT,
+            // tippecanoe). A record has no scalar form either, so it is
+            // dropped the same way.
+            PropertyValue::Null | PropertyValue::Object(_) => return,
+            // MVT tag values are scalar — flatten a list to a comma-joined
+            // string (nested lists / nulls contribute nothing).
+            PropertyValue::List(items) => {
+                let joined = items
+                    .iter()
+                    .filter_map(scalar_tag_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                // An empty / all-null list contributes no scalar value —
+                // drop the tag entirely, matching how `Null` is handled (no
+                // empty-string tag).
+                if joined.is_empty() {
+                    return;
+                }
+                TagValue::String(Cow::Owned(joined))
+            }
+        };
+        let k = self.key(key);
+        let v = self.value(value);
+        self.tags.extend([k, v]);
+    }
+
+    fn add_double(&mut self, key: &'a str, f: f64) {
+        let k = self.key(key);
+        let v = if f.is_nan() {
+            self.push_value(&TagValue::Double(f.to_bits()))
+        } else {
+            let bits = if f == 0.0 { 0 } else { f.to_bits() };
+            match self.values.get(&TagValue::Double(bits)) {
+                Some(&v) => v,
+                None => {
+                    let v = self.push_value(&TagValue::Double(f.to_bits()));
+                    self.values.insert(TagValue::Double(bits), v);
+                    v
+                }
+            }
+        };
+        self.tags.extend([k, v]);
+    }
+
+    fn key(&mut self, key: &'a str) -> u32 {
+        if let Some(&k) = self.keys.get(key) {
+            return k;
+        }
+        let k = self.keys.len() as u32;
+        put_len_field(&mut self.key_fields, LAYER_KEYS, key.as_bytes());
+        self.keys.insert(key, k);
+        k
+    }
+
+    fn value(&mut self, value: TagValue<'a>) -> u32 {
+        if let Some(&v) = self.values.get(&value) {
+            return v;
+        }
+        let v = self.push_value(&value);
+        self.values.insert(value, v);
+        v
+    }
+
+    /// Append `value` to the value table, as a `Value` message with its one
+    /// field, and return its index.
+    fn push_value(&mut self, value: &TagValue<'_>) -> u32 {
+        let mut message = Vec::new();
+        match value {
+            TagValue::String(s) => put_len_field(&mut message, VALUE_STRING, s.as_bytes()),
+            TagValue::Double(bits) => {
+                put_varint(&mut message, field_key(VALUE_DOUBLE, WIRE_I64));
+                message.extend_from_slice(&bits.to_le_bytes());
+            }
+            TagValue::Sint(i) => {
+                put_varint(&mut message, field_key(VALUE_SINT, WIRE_VARINT));
+                put_varint(&mut message, ((*i << 1) ^ (*i >> 63)) as u64);
+            }
+            TagValue::Bool(b) => {
+                put_varint(&mut message, field_key(VALUE_BOOL, WIRE_VARINT));
+                put_varint(&mut message, u64::from(*b));
             }
         }
+        put_len_field(&mut self.value_fields, LAYER_VALUES, &message);
+        let v = self.value_count;
+        self.value_count += 1;
+        v
     }
+}
+
+// Protobuf field numbers and wire types of the vector tile schema
+// (vector_tile.proto, MVT spec 2.1) that the assembly writes.
+const TILE_LAYERS: u64 = 3;
+const LAYER_FEATURES: u64 = 2;
+const LAYER_KEYS: u64 = 3;
+const LAYER_VALUES: u64 = 4;
+const FEATURE_ID: u64 = 1;
+const FEATURE_TAGS: u64 = 2;
+const VALUE_STRING: u64 = 1;
+const VALUE_DOUBLE: u64 = 3;
+const VALUE_SINT: u64 = 6;
+const VALUE_BOOL: u64 = 7;
+const WIRE_VARINT: u64 = 0;
+const WIRE_I64: u64 = 1;
+const WIRE_LEN: u64 = 2;
+const WIRE_I32: u64 = 5;
+
+fn field_key(field: u64, wire: u64) -> u64 {
+    (field << 3) | wire
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+fn put_len_field(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    put_varint(out, field_key(field, WIRE_LEN));
+    put_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// One field of a protobuf message: its number, and its bytes with and
+/// without its key (and a length-delimited field's length).
+struct Field<'a> {
+    number: u64,
+    wire: u64,
+    whole: &'a [u8],
+    payload: &'a [u8],
+}
+
+/// The fields of one protobuf message, in order.
+struct Fields<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Fields<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn varint(&mut self) -> Result<u64, EncodeError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.buf.get(self.pos).ok_or(EncodeError::Layout)?;
+            self.pos += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(EncodeError::Layout)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], EncodeError> {
+        let end = self.pos.checked_add(len).ok_or(EncodeError::Layout)?;
+        let bytes = self.buf.get(self.pos..end).ok_or(EncodeError::Layout)?;
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn next_field(&mut self) -> Result<Option<Field<'a>>, EncodeError> {
+        if self.pos == self.buf.len() {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let key = self.varint()?;
+        let payload = match key & 7 {
+            WIRE_VARINT => {
+                let at = self.pos;
+                self.varint()?;
+                &self.buf[at..self.pos]
+            }
+            WIRE_I64 => self.take(8)?,
+            WIRE_LEN => {
+                let len = usize::try_from(self.varint()?).map_err(|_| EncodeError::Layout)?;
+                self.take(len)?
+            }
+            WIRE_I32 => self.take(4)?,
+            _ => return Err(EncodeError::Layout),
+        };
+        Ok(Some(Field {
+            number: key >> 3,
+            wire: key & 7,
+            whole: &self.buf[start..self.pos],
+            payload,
+        }))
+    }
+}
+
+/// The tile mvt encoded, its one layer's features carrying only their type
+/// and geometry, with each feature's id and tags and the layer's key and
+/// value tables added. Fields go in field-number order, as mvt's own
+/// encoder writes them: a feature's id and tags before its type and
+/// geometry, the tables after the features and before the extent and
+/// version.
+fn assemble_tile(
+    untagged: &[u8],
+    features: &[FeatureTags],
+    tables: &TagTables<'_>,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut tile = Fields::new(untagged);
+    let layer = tile.next_field()?.ok_or(EncodeError::Layout)?;
+    if layer.number != TILE_LAYERS || layer.wire != WIRE_LEN || tile.next_field()?.is_some() {
+        return Err(EncodeError::Layout);
+    }
+    // The layer is written after room for the tile's field key and the
+    // layer's length, which are known only once it is complete.
+    const HEAD: usize = 11;
+    let mut out = Vec::with_capacity(
+        HEAD + layer.payload.len()
+            + tables.key_fields.len()
+            + tables.value_fields.len()
+            + 2 * tables.tags.len()
+            + 4 * features.len(),
+    );
+    out.resize(HEAD, 0);
+    let mut fields = Fields::new(layer.payload);
+    let mut features = features.iter();
+    let mut tables_written = false;
+    let mut feature = Vec::new();
+    while let Some(field) = fields.next_field()? {
+        if field.number > LAYER_VALUES && !tables_written {
+            out.extend_from_slice(&tables.key_fields);
+            out.extend_from_slice(&tables.value_fields);
+            tables_written = true;
+        }
+        match field.number {
+            LAYER_FEATURES if field.wire == WIRE_LEN => {
+                let tags = features.next().ok_or(EncodeError::Layout)?;
+                feature.clear();
+                if let Some(id) = tags.id {
+                    put_varint(&mut feature, field_key(FEATURE_ID, WIRE_VARINT));
+                    put_varint(&mut feature, id);
+                }
+                let pairs = &tables.tags[tags.tags.clone()];
+                if !pairs.is_empty() {
+                    let len: usize = pairs.iter().map(|&t| varint_len(u64::from(t))).sum();
+                    put_varint(&mut feature, field_key(FEATURE_TAGS, WIRE_LEN));
+                    put_varint(&mut feature, len as u64);
+                    for &t in pairs {
+                        put_varint(&mut feature, u64::from(t));
+                    }
+                }
+                feature.extend_from_slice(field.payload);
+                put_len_field(&mut out, LAYER_FEATURES, &feature);
+            }
+            LAYER_FEATURES | LAYER_KEYS | LAYER_VALUES => return Err(EncodeError::Layout),
+            _ => out.extend_from_slice(field.whole),
+        }
+    }
+    if features.next().is_some() {
+        return Err(EncodeError::Layout);
+    }
+    if !tables_written {
+        out.extend_from_slice(&tables.key_fields);
+        out.extend_from_slice(&tables.value_fields);
+    }
+    let mut head = Vec::with_capacity(HEAD);
+    put_varint(&mut head, field_key(TILE_LAYERS, WIRE_LEN));
+    put_varint(&mut head, (out.len() - HEAD) as u64);
+    let start = HEAD - head.len();
+    out[start..HEAD].copy_from_slice(&head);
+    out.drain(..start);
+    Ok(out)
 }
 
 /// Render a scalar `PropertyValue` as a string for the MVT list-flattening
@@ -1224,6 +1550,211 @@ mod tests {
         // coords. Callers must split antimeridian-crossing tiles themselves.
         assert!(
             Projector::new(TmsKind::WorldCRS84Quad, [170.0, -10.0, -170.0, 10.0], 4096).is_err()
+        );
+    }
+
+    /// The encoder as it was, adding each id and tag through mvt's own
+    /// calls, which search the layer's tables: the reference the interned
+    /// tables must reproduce byte for byte.
+    fn encode_with_mvt_tags(
+        features: &[Feature],
+        tile_bbox: [f64; 4],
+        opts: &TileEncodeOptions,
+    ) -> Vec<u8> {
+        let projector = Projector::new(opts.tms, tile_bbox, opts.extent).unwrap();
+        let mut tile = Tile::new(opts.extent);
+        let mut layer = tile.create_layer(&opts.layer_name);
+        for feature in features {
+            let Some(geom) = encode_geometry(&feature.geometry, &projector, opts.extent).unwrap()
+            else {
+                continue;
+            };
+            let mut f = layer.into_feature(geom);
+            if let Some(id) = parse_numeric_id(&feature.id) {
+                f.set_id(id);
+            }
+            for (key, value) in feature.properties.iter() {
+                if !opts.properties.allows(key) {
+                    continue;
+                }
+                match value {
+                    PropertyValue::String(s) => f.add_tag_string(key, s),
+                    PropertyValue::Float(x) => f.add_tag_double(key, *x),
+                    PropertyValue::Integer(i) => f.add_tag_sint(key, *i),
+                    PropertyValue::Bool(b) => f.add_tag_bool(key, *b),
+                    PropertyValue::Null | PropertyValue::Object(_) => {}
+                    PropertyValue::List(items) => {
+                        let joined = items
+                            .iter()
+                            .filter_map(scalar_tag_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if !joined.is_empty() {
+                            f.add_tag_string(key, &joined);
+                        }
+                    }
+                }
+            }
+            layer = f.into_layer();
+        }
+        tile.add_layer(layer).unwrap();
+        tile.to_bytes().unwrap()
+    }
+
+    /// Features whose tags repeat and vary every way the tables
+    /// distinguish: shared and unique strings, every value type, `0.0` and
+    /// `-0.0`, NaN, lists, nulls and records, numeric, repeated and text
+    /// ids, a feature outside the tile and one without properties.
+    fn tagged_fixture() -> Vec<Feature> {
+        let square = |w: f64, s: f64| Geometry::Polygon {
+            exterior: vec![
+                [w, s],
+                [w + 2.0, s],
+                [w + 2.0, s + 2.0],
+                [w, s + 2.0],
+                [w, s],
+            ],
+            holes: vec![],
+        };
+        let mut features = Vec::new();
+        for i in 0..40 {
+            let x = -60.0 + 3.0 * i as f64;
+            let geometry = if i % 3 == 0 {
+                square(x, 10.0)
+            } else {
+                Geometry::Point { x, y: -20.0 }
+            };
+            let id = match i % 4 {
+                0 => format!("{i}"),
+                1 => "7".to_string(),
+                2 => format!("alert-{i}"),
+                _ => format!("{}", 1_000_000 + i),
+            };
+            let zero = if i % 2 == 0 { 0.0 } else { -0.0 };
+            features.push(feature(
+                &id,
+                geometry,
+                &[
+                    ("name", PropertyValue::String(format!("feature {i}"))),
+                    ("kind", PropertyValue::String(["a", "b", "c"][i % 3].into())),
+                    ("level", PropertyValue::Integer(i as i64 % 5 - 2)),
+                    ("ratio", PropertyValue::Float(i as f64 / 8.0)),
+                    ("zero", PropertyValue::Float(zero)),
+                    ("nan", PropertyValue::Float(f64::NAN)),
+                    ("flag", PropertyValue::Bool(i % 2 == 0)),
+                    (
+                        "codes",
+                        PropertyValue::List(vec![
+                            PropertyValue::String("x".into()),
+                            PropertyValue::Integer(i as i64 % 2),
+                        ]),
+                    ),
+                    ("empty", PropertyValue::List(vec![PropertyValue::Null])),
+                    ("none", PropertyValue::Null),
+                    ("record", PropertyValue::Object(vec![])),
+                    (&format!("only-{}", i % 7), PropertyValue::Integer(i as i64)),
+                ],
+            ));
+        }
+        features.push(feature(
+            "99",
+            Geometry::Point { x: 20.0, y: 89.0 },
+            &[("name", PropertyValue::String("outside".into()))],
+        ));
+        features.push(feature("100", Geometry::Point { x: 1.0, y: 1.0 }, &[]));
+        features
+    }
+
+    #[test]
+    fn interned_tables_match_the_mvt_tag_calls_byte_for_byte() {
+        let features = tagged_fixture();
+        let mut opts = TileEncodeOptions::new("tagged", TmsKind::WebMercatorQuad);
+        for bbox in [web_mercator_tile_z0(), [-90.0, -45.0, 0.0, 45.0]] {
+            let bytes = encode_tile(&features, bbox, &opts).unwrap();
+            assert_eq!(bytes, encode_with_mvt_tags(&features, bbox, &opts));
+        }
+        opts.properties = PropertyAllowlist::Subset(
+            ["name", "zero", "only-3"]
+                .iter()
+                .map(|k| k.to_string())
+                .collect(),
+        );
+        let bytes = encode_tile(&features, web_mercator_tile_z0(), &opts).unwrap();
+        assert_eq!(
+            bytes,
+            encode_with_mvt_tags(&features, web_mercator_tile_z0(), &opts)
+        );
+        let empty = encode_tile(&[], web_mercator_tile_z0(), &opts).unwrap();
+        assert_eq!(
+            empty,
+            encode_with_mvt_tags(&[], web_mercator_tile_z0(), &opts)
+        );
+    }
+
+    #[test]
+    fn a_passed_deadline_stops_the_encode() {
+        let features = tagged_fixture();
+        let opts = TileEncodeOptions::new("tagged", TmsKind::WebMercatorQuad);
+        {
+            let _deadline = ds_core::deadline::enter(Some(std::time::Instant::now()));
+            assert!(matches!(
+                encode_tile(&features, web_mercator_tile_z0(), &opts),
+                Err(EncodeError::DeadlineExceeded)
+            ));
+        }
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let _deadline = ds_core::deadline::enter(Some(later));
+        assert!(encode_tile(&features, web_mercator_tile_z0(), &opts).is_ok());
+    }
+
+    /// `n` points, each with `per` properties whose values no other feature
+    /// shares: every tag adds a key-table lookup and a new value.
+    fn distinct_valued(n: usize, per: usize) -> Vec<Feature> {
+        (0..n)
+            .map(|i| {
+                let props: Vec<(String, PropertyValue)> = (0..per)
+                    .map(|k| {
+                        (
+                            format!("p{k}"),
+                            PropertyValue::String(format!("value {i} of property {k}")),
+                        )
+                    })
+                    .collect();
+                let props: Vec<(&str, PropertyValue)> =
+                    props.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                let x = -170.0 + 340.0 * i as f64 / n as f64;
+                feature(&i.to_string(), Geometry::Point { x, y: 0.0 }, &props)
+            })
+            .collect()
+    }
+
+    /// Timing-based, so not run in CI: `cargo test -p ds-mvt --release --
+    /// --ignored encode_time_grows_linearly`. Byte equality with the tag-call
+    /// encoder is pinned by `interned_tables_match_the_mvt_tag_calls_byte_for_byte`.
+    #[test]
+    #[ignore = "timing-based; run by hand"]
+    fn encode_time_grows_linearly_with_distinct_tag_values() {
+        // Eight times the features and distinct values: a table searched
+        // per tag costs some 64 times as much, interned tables about 8.
+        // The fastest of three interleaved runs of each keeps scheduling
+        // noise out of the ratio, and the bound is generous.
+        let small = distinct_valued(300, 12);
+        let large = distinct_valued(2400, 12);
+        let opts = TileEncodeOptions::new("distinct", TmsKind::WebMercatorQuad);
+        let time = |features: &[Feature]| {
+            let start = std::time::Instant::now();
+            let bytes = encode_tile(features, web_mercator_tile_z0(), &opts).unwrap();
+            assert!(!bytes.is_empty());
+            start.elapsed()
+        };
+        let (mut t_small, mut t_large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            t_small = t_small.min(time(&small));
+            t_large = t_large.min(time(&large));
+        }
+        assert!(
+            t_large < t_small * 24,
+            "8x the distinct values took {t_large:?} against {t_small:?}"
         );
     }
 

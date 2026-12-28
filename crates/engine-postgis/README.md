@@ -60,9 +60,28 @@ time index serves the order too.
 
 A statement the `statement_timeout` cancels is logged at WARN and answered
 503 with `Retry-After: 1` (EDR: 504), as a read past its time budget is in
-every engine. Until a metadata refresh has checked the tables, queries
-answer 503 with `Retry-After: 1` too. Any other database error is a 500
-whose body names nothing internal.
+every engine. A statement still running at the request deadline of an EDR
+query, a Features page of events or a GetFeatureInfo pick gets the same
+answer at that deadline: the engine logs its SQL template at WARN, asks the
+server to cancel it and closes its connection rather than return it to the
+pool. The map layers' strike-window and station-frame reads, cache fills
+other map requests join, are bounded the same way by the deadline of the
+map request that started them: they wait for a connection only until it,
+and a read already running gets 3 seconds past it, so a frame that takes a
+little longer than the deadline still serves the retry, before it is
+canceled too. Area queries and these reads together use at most the pool
+size minus two connections (at most 16), so map requests leave connections
+free for the other queries on the same database. No request waits for a
+free pooled connection longer than 30 seconds; past that it is answered
+503 with `Retry-After: 1`. Connecting to a host that does not answer fails
+after 5 seconds, or the DSN's own `connect_timeout=<seconds>`, and a server
+that accepts the connection has 5 more to complete the login. The role's
+`statement_timeout` stays the backstop, for a cancel that cannot reach the
+server and for the reads no request deadline ends: the metadata refresh and
+a station grid's analysis reads.
+Until a metadata refresh has checked the tables, queries answer 503 with
+`Retry-After: 1` too. Any other database error is a 500 whose body names
+nothing internal.
 
 Put the DSN in an environment variable
 (`export OBS_DSN='postgres://meteocore_ro:…@127.0.0.1:5432/weather'`); a
@@ -90,7 +109,7 @@ id_col = "station_id"
 label_col = "name"
 geom_col = "geom"
 property_cols = ["country"]  # Features properties and filters
-# where = "active = true"    # fixed filter: no ';', comments, subqueries
+# where = "active = true"    # fixed filter, see below
 
 [postgis.observations]
 shape = "long"
@@ -130,6 +149,14 @@ geometry advertises the stations reporting within `locations_window`, with
 the ID as label; with a registry too, registered reporters take its label,
 properties and geometry, and `where` filters only that metadata. For
 `per_parameter`, observation geometry counts only when every table has one.
+
+`where` is a fixed filter on the registry of at most 512 bytes:
+`column OP literal` (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`),
+`column IN (literal, …)` and `column IS [NOT] NULL`, joined by `AND`, `OR`
+and parentheses. A literal is a number, a `'string'`, `TRUE` or `FALSE`; a
+column may be qualified (`stations.active`) or double-quoted. Config load
+refuses anything else, `NOT`, `LIKE`, `BETWEEN`, casts, function calls and
+subqueries included: put such a filter in a view and name it as `table`.
 
 ### Missing values and valid ranges
 
@@ -269,11 +296,16 @@ source publishes, when it publishes it. So a frame is settled only once its
 window ends an hour or more before the newest event the last refresh read
 (the hour EDR and Features responses use for late observations). Until
 then, an explicit `TIME`, a future one included, revalidates
-(`max-age=60, must-revalidate`) rather than being `immutable`, and keeps the
-events its first read found. Once settled it is read again, and its
-responses are `immutable`. With no events yet no frame settles, and while
-ingest is stalled none within that hour of the newest event, or after it,
-does.
+(`max-age=60, must-revalidate`) rather than being `immutable`, and the
+frame is read again after each refresh that finds a newer event: one window
+read per refresh for each such frame a client asks for again, at most 60
+frames at the one-minute step plus any past the newest event. The frame's
+earlier window and renders stay in their caches until evicted. An event
+written late while no newer one arrives is drawn once one does, or once
+the frame settles. A settling frame is read once more, its responses are
+`immutable`, and later refreshes keep its read. With no events yet no
+frame settles, and while ingest is stalled none within that hour of the
+newest event, or after it, does.
 
 WMS GetFeatureInfo answers the events of the frame's window whose drawn
 disc covers the clicked pixel, newest first, with their time, id, the
@@ -307,8 +339,9 @@ column's index probe.
   through the `(time, id)` index: no offset scan. `offset` is a 400.
 - No statement counts. `numberMatched` is reported only on a first page
   that holds every match, and left out of every other page.
-- The reads run on the shared query runtime, never a request worker, with
-  the role's `statement_timeout` and the Features 30 s deadline.
+- The reads run on the shared query runtime, never a request worker, and
+  end at the Features 30 s deadline, canceled in the database; the role's
+  `statement_timeout` is the backstop.
 - `numberItems` is left out of the collection: the table is not counted.
   The temporal extent is the snapshot's.
 - `tiles` stays the strike layer's raster tiles; there are no vector tiles
@@ -321,6 +354,10 @@ column's index probe.
 - `position` picks the nearest station within 25 km. An instant `datetime`
   matches that timestamp exactly.
 - `radius` runs as an area query over a circle polygon.
+- An area polygon is read as every engine reads it before any statement
+  runs, so what that refuses is a 400 (`POLYGON Z`, `M` and `EMPTY`
+  included), and PostGIS gets it written out again as a bind. A
+  `west,south,east,north` box across the antimeridian covers both sides.
 - Without `datetime`, station queries read full history and event queries
   the `default_datetime` window ending now. Events come newest first.
 - No data in the window: 404 for `locations`/`position`; the station is left
@@ -332,7 +369,9 @@ column's index probe.
   EDR location. Event Features: see [Event collection](#event-collection).
 
 A response holds at most 500 000 values (NULLs and filtered values
-included) and an area at most 200 000 stations. Windows up to 12 hours run
+included), and an area at most 100 000 coverages: 100 000 stations, each
+station inside the polygon counted, data in the window or not, before any
+observation is read, or 100 000 events. Windows up to 12 hours run
 one statement per observation table. Longer windows and no `datetime` run
 one per station (and parameter, for `per_parameter`), each at most 10 000
 rows; past 20 000 statements a window runs per table again and no

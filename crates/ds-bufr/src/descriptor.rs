@@ -65,8 +65,51 @@ pub enum ResolvedDescriptor<'a> {
     Sequence(&'a TableDEntry, Vec<ResolvedDescriptor<'a>>),
 }
 
+/// The most descriptors one message's description may resolve to: every
+/// node of the expanded tree, that is each descriptor of section 3, each
+/// element of a Table D sequence it names, and each replicated descriptor
+/// once, since resolution does not repeat replications. The largest real
+/// SYNOP message resolves to 226 and the largest WMO Table D sequence alone
+/// to 256. It also keeps every sequence within the reader's `u16` cursor.
+pub const MAX_RESOLVED_DESCRIPTORS: usize = 16_384;
+
+/// The most replications and sequences that may enclose a descriptor.
+/// Real SYNOP messages nest at most 5 deep and the deepest WMO Table D
+/// sequence 9. Resolution recurses, and the reader stacks, once per level.
+pub const MAX_NESTING_DEPTH: usize = 32;
+
+const _: () = assert!(MAX_RESOLVED_DESCRIPTORS <= u16::MAX as usize);
+
+/// What resolving one description has used so far.
+#[derive(Default)]
+struct Resolution {
+    resolved: usize,
+}
+
+impl Resolution {
+    fn count(&mut self) -> Result<(), Error> {
+        self.resolved += 1;
+        if self.resolved > MAX_RESOLVED_DESCRIPTORS {
+            return Err(Error::NotSupported(format!(
+                "Description resolves to more than {MAX_RESOLVED_DESCRIPTORS} descriptors"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> ResolvedDescriptor<'a> {
     pub fn from_descriptor(desc: &Descriptor, tables: &Tables) -> Result<Self, Error> {
+        Self::resolve(desc, tables, &mut Resolution::default(), 0)
+    }
+
+    fn resolve(
+        desc: &Descriptor,
+        tables: &Tables,
+        resolution: &mut Resolution,
+        depth: usize,
+    ) -> Result<Self, Error> {
+        resolution.count()?;
         Ok(match desc.f {
             0 => {
                 let Some(b) = tables.table_b.get(&desc.xy()) else {
@@ -84,7 +127,7 @@ impl<'a> ResolvedDescriptor<'a> {
                         "Table D entry not found for {desc:?}"
                     )));
                 };
-                let resolved_elements = resolve_descriptors(tables, d.elements)?;
+                let resolved_elements = resolve_nested(tables, d.elements, resolution, depth + 1)?;
                 ResolvedDescriptor::Sequence(d, resolved_elements)
             }
             _ => {
@@ -94,10 +137,27 @@ impl<'a> ResolvedDescriptor<'a> {
     }
 }
 
+/// Resolve a message's description, bounded by [`MAX_RESOLVED_DESCRIPTORS`]
+/// and [`MAX_NESTING_DEPTH`].
 pub(crate) fn resolve_descriptors<'a>(
     tables: &Tables,
     descriptors: &'a [Descriptor],
 ) -> Result<Vec<ResolvedDescriptor<'a>>, Error> {
+    resolve_nested(tables, descriptors, &mut Resolution::default(), 0)
+}
+
+/// `descriptors` enclosed by `depth` replications and sequences.
+fn resolve_nested<'a>(
+    tables: &Tables,
+    descriptors: &'a [Descriptor],
+    resolution: &mut Resolution,
+    depth: usize,
+) -> Result<Vec<ResolvedDescriptor<'a>>, Error> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(Error::NotSupported(format!(
+            "Replications and sequences nest more than {MAX_NESTING_DEPTH} deep"
+        )));
+    }
     let mut resolved = vec![];
     let mut pos = 0;
     while pos < descriptors.len() {
@@ -129,15 +189,23 @@ pub(crate) fn resolve_descriptors<'a>(
                         "Replication range out of bounds".to_string(),
                     ));
                 }
+                resolution.count()?;
                 resolved.push(ResolvedDescriptor::Replication {
                     y,
-                    descriptors: resolve_descriptors(tables, &descriptors[pos..pos + x as usize])?,
+                    descriptors: resolve_nested(
+                        tables,
+                        &descriptors[pos..pos + x as usize],
+                        resolution,
+                        depth + 1,
+                    )?,
                     delayed_bits,
                 });
                 pos += x as usize;
             }
             desc => {
-                resolved.push(ResolvedDescriptor::from_descriptor(desc, tables)?);
+                resolved.push(ResolvedDescriptor::resolve(
+                    desc, tables, resolution, depth,
+                )?);
                 pos += 1;
             }
         }
@@ -156,6 +224,64 @@ mod tests {
         assert!(matches!(
             resolve_descriptors(&tables, &[Descriptor { f: 1, x: 1, y: 0 }]),
             Err(Error::Invalid(_))
+        ));
+    }
+
+    const CANCEL_WIDTH: Descriptor = Descriptor { f: 2, x: 1, y: 0 };
+
+    #[test]
+    fn nesting_deeper_than_the_limit_is_refused() {
+        let tables = Tables::default();
+        // `levels` replications, each of every descriptor after it, around
+        // an operator.
+        let nested = |levels: usize| {
+            let mut descriptors: Vec<_> = (0..levels)
+                .map(|level| Descriptor {
+                    f: 1,
+                    x: (levels - level) as u8,
+                    y: 1,
+                })
+                .collect();
+            descriptors.push(CANCEL_WIDTH);
+            descriptors
+        };
+        assert!(resolve_descriptors(&tables, &nested(MAX_NESTING_DEPTH)).is_ok());
+        assert!(matches!(
+            resolve_descriptors(&tables, &nested(MAX_NESTING_DEPTH + 1)),
+            Err(Error::NotSupported(_))
+        ));
+    }
+
+    fn resolved(descriptors: &[ResolvedDescriptor<'_>]) -> usize {
+        descriptors
+            .iter()
+            .map(|d| {
+                1 + match d {
+                    ResolvedDescriptor::Replication { descriptors, .. }
+                    | ResolvedDescriptor::Sequence(_, descriptors) => resolved(descriptors),
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn descriptions_resolving_past_the_limit_are_refused() {
+        let tables = Tables::default();
+        let operators = |n: usize| vec![CANCEL_WIDTH; n];
+        assert!(resolve_descriptors(&tables, &operators(MAX_RESOLVED_DESCRIPTORS)).is_ok());
+        assert!(matches!(
+            resolve_descriptors(&tables, &operators(MAX_RESOLVED_DESCRIPTORS + 1)),
+            Err(Error::NotSupported(_))
+        ));
+        // A Table D sequence counts every descriptor it resolves to.
+        let synop = Descriptor { f: 3, x: 7, y: 80 };
+        let each = resolved(&resolve_descriptors(&tables, &[synop]).unwrap());
+        let fits = MAX_RESOLVED_DESCRIPTORS / each;
+        assert!(resolve_descriptors(&tables, &vec![synop; fits]).is_ok());
+        assert!(matches!(
+            resolve_descriptors(&tables, &vec![synop; fits + 1]),
+            Err(Error::NotSupported(_))
         ));
     }
 }

@@ -61,16 +61,18 @@ const PREVIEW_CSP: &str = "default-src 'self'; \
                            frame-ancestors 'none'";
 
 /// Format the `[u8; 32]` SHA-256 hash that `rust-embed` exposes per asset
-/// into a quoted hex ETag (`"hexhexhex..."`, 64 hex chars + quotes).
-/// Stable across binary rebuilds for the same asset bytes; changes the
-/// moment the embedded content does.
+/// into a weak quoted hex ETag (`W/"hexhexhex..."`, 64 hex chars). Weak, as
+/// `index.html`'s: the server's `CompressionLayer` gzips the asset after it
+/// was tagged, so one tag names both forms (#1500). Stable across binary
+/// rebuilds for the same asset bytes; changes the moment the embedded
+/// content does.
 ///
 /// `write!` straight onto the `String` avoids the 32 temporary
 /// `format!(...)` heap allocations the obvious push-loop would do.
 fn sha256_etag(hash: &[u8; 32]) -> String {
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(2 + 64);
-    out.push('"');
+    let mut out = String::with_capacity(4 + 64);
+    out.push_str("W/\"");
     for b in hash {
         // `write!` into a String never fails — `Write` impl for String is
         // infallible — so unwrapping is safe and the compiler optimises
@@ -116,7 +118,7 @@ fn serve_index(state: &AdminState, request_headers: &axum::http::HeaderMap) -> R
     let Some(html) = index_html(ds_core::proxy::path_of(&base)) else {
         return not_found();
     };
-    let etag = ds_core::http_cache::etag_of(html.as_bytes());
+    let etag = ds_core::http_cache::weak_etag_of(html.as_bytes());
     respond("index.html", html.into_bytes(), etag, request_headers)
 }
 
@@ -189,26 +191,27 @@ fn respond(
     // Conditional GET: short-circuit to `304 Not Modified` when the client
     // already has the same body. Saves the full payload on every reload of
     // a `no-cache`-marked asset.
-    if let Some(inm) = request_headers.get(header::IF_NONE_MATCH) {
-        if let Ok(inm_str) = inm.to_str() {
-            if ds_render::etag_matches(inm_str, &etag) {
-                // `nosniff` here is mostly cosmetic — browsers fold a 304's
-                // headers into the cached 200, which already carried this
-                // value — but keeping the two paths symmetric removes a
-                // class of "did we cover that header in every branch?"
-                // bookkeeping when the response shape evolves.
-                return Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, &etag)
-                    .header(header::CACHE_CONTROL, cache_control)
-                    .header(
-                        header::HeaderName::from_static("x-content-type-options"),
-                        "nosniff",
-                    )
-                    .body(Body::empty())
-                    .expect("static 304 response headers are valid");
-            }
+    if api_common::caching::if_none_match(request_headers, &etag) {
+        // `nosniff` here is mostly cosmetic — browsers fold a 304's
+        // headers into the cached 200, which already carried this
+        // value — but keeping the two paths symmetric removes a
+        // class of "did we cover that header in every branch?"
+        // bookkeeping when the response shape evolves.
+        let mut response = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(
+                header::HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            )
+            .body(Body::empty())
+            .expect("static 304 response headers are valid");
+        // The `Vary` the compression layer gives the 200 (RFC 9110 §15.4.5).
+        if api_common::caching::compressed_by_server(Some(mime), Some(body.len() as u64)) {
+            api_common::caching::vary_as_compressed(response.headers_mut());
         }
+        return response;
     }
     let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, mime)
@@ -531,17 +534,17 @@ fn edr_parameters(
     config: Option<&CollectionConfig>,
     engine: &dyn ds_core::edr_engine::EdrEngine,
 ) -> Vec<Value> {
-    let mut descriptions: Vec<_> = engine.get_parameter_descriptions().into_iter().collect();
-    descriptions.sort_by(|a, b| a.0.cmp(&b.0));
-    descriptions
-        .into_iter()
+    // The engine's snapshot (#1500), in name order.
+    engine
+        .get_parameter_descriptions()
+        .iter()
         .map(|(name, description)| {
             let mut entry = json!({
                 "name": name,
                 "title": description.label,
                 "unit": description.unit,
             });
-            if let Some(times) = engine.get_parameter_available_times(&name) {
+            if let Some(times) = engine.get_parameter_available_times(name) {
                 entry["temporal_extent"] = parameter_temporal_extent(id, config, None, &times);
             }
             entry
@@ -664,12 +667,12 @@ fn collection_parameters(
         .get(id)
         .or_else(|| tiles.map_engines.get(id))
         .or_else(|| wms.engines.get(id))?;
-    let info = engine.raster_info();
+    // The engine's snapshot (#1485): borrowed, never a deep copy per request.
+    let info = engine.raster_info_shared();
     let default_parameter = default_parameter_name(&info);
-    let raster_params = info.parameters;
 
     // Single-band engine → no meaningful per-request selection.
-    if raster_params.is_empty() {
+    if info.parameters.is_empty() {
         return None;
     }
 
@@ -679,20 +682,20 @@ fn collection_parameters(
         .map(|engine| engine.get_parameter_descriptions())
         .unwrap_or_default();
 
-    let mut out: Vec<Value> = raster_params
-        .into_iter()
+    let mut out: Vec<Value> = info
+        .parameters
+        .iter()
         .map(|parameter| {
-            let name = parameter.name;
-            let title = parameter.title;
+            let name = parameter.name.as_str();
             let (label, unit) = edr_descs
-                .get(&name)
-                .map(|d| (d.label.clone(), d.unit.clone()))
-                .unwrap_or((title, parameter.unit));
+                .get(name)
+                .map(|d| (d.label.as_str(), d.unit.as_str()))
+                .unwrap_or((parameter.title.as_str(), parameter.unit.as_str()));
             let mut entry = json!({ "name": name, "title": label, "unit": unit });
-            if default_parameter.as_deref() == Some(name.as_str()) {
+            if default_parameter.as_deref() == Some(name) {
                 entry["default"] = json!(true);
             }
-            if let Some(times) = engine.parameter_times(&name) {
+            if let Some(times) = engine.parameter_times(name) {
                 entry["temporal_extent"] =
                     parameter_temporal_extent(id, config, engine.default_time(), &times);
             }
@@ -766,13 +769,9 @@ fn first_config<'a>(
         .or_else(|| wms.collections.get(id))
 }
 
-// TODO: `resolve_spatial_extent` and `resolve_temporal_extent` both call
-// `raster_info()` on every maps / tiles / wms engine, which clones the
-// engine's `times: Vec<DateTime<Utc>>`. At default `limit=100` with
-// archive-sized collections (hundreds of timesteps) this is ~2× the
-// necessary clone work. Out of scope for the initial Phase 1 PR; the fix
-// is to call `raster_info()` once per entry in `build_entry` and pass
-// references down to both resolvers.
+// `resolve_spatial_extent` and `resolve_temporal_extent` read each map
+// engine's metadata through `raster_info_shared()`, the engine's snapshot
+// (#1485): an `Arc` clone, never a copy of its times per call.
 #[allow(clippy::too_many_arguments)]
 fn resolve_spatial_extent(
     id: &str,
@@ -788,12 +787,12 @@ fn resolve_spatial_extent(
         }
     }
     if let Some(engine) = maps.engines.get(id) {
-        if let Some(bbox) = engine.raster_info().spatial_extent {
+        if let Some(bbox) = engine.raster_info_shared().spatial_extent {
             return Some(bbox);
         }
     }
     if let Some(engine) = tiles.map_engines.get(id) {
-        if let Some(bbox) = engine.raster_info().spatial_extent {
+        if let Some(bbox) = engine.raster_info_shared().spatial_extent {
             return Some(bbox);
         }
     }
@@ -809,7 +808,7 @@ fn resolve_spatial_extent(
     }
     // WMS-only collection — same `MapEngine` interface as Maps/Tiles.
     if let Some(engine) = wms.engines.get(id) {
-        if let Some(bbox) = engine.raster_info().spatial_extent {
+        if let Some(bbox) = engine.raster_info_shared().spatial_extent {
             return Some(bbox);
         }
     }
@@ -840,8 +839,9 @@ fn resolve_temporal_extent(
         .or_else(|| wms.engines.get(id));
     let default_time = raster_engine.and_then(|e| e.default_time());
     let raster_times = raster_engine
-        .map(|e| e.raster_info().times)
-        .filter(|t| !t.is_empty());
+        .map(|e| e.raster_info_shared())
+        .filter(|info| !info.times.is_empty())
+        .map(|info| info.times.clone());
 
     // Pick the source that backs `values`, then derive `interval` from the
     // same source so the preview card's "Time" row matches the slider's
@@ -1199,7 +1199,7 @@ mod tests {
             discovery: Default::default(),
             styles: HashMap::new(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1209,7 +1209,7 @@ mod tests {
             collections: HashMap::new(),
             discovery: Default::default(),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             vector_tileset_ids: Default::default(),
             collection_pages: Default::default(),
         }
@@ -1225,7 +1225,7 @@ mod tests {
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             tile_cache: Arc::new(ds_render::TilePixelCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1238,7 +1238,7 @@ mod tests {
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
             map_tileset_ids: Default::default(),
         }
     }
@@ -1255,7 +1255,7 @@ mod tests {
             rendered_cache: Arc::new(ds_render::RenderedCache::new(1)),
             vector_tile_cache: Arc::new(ds_mvt::VectorTileCache::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
             collection_pages: HashMap::new(),
             content_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             base_url: String::new(),
-            trust_proxy_headers: false,
+            trust_proxy_headers: Default::default(),
         }
     }
 
@@ -1312,6 +1312,7 @@ mod tests {
             netcdf_parameters: RwLock::new(HashMap::new()),
             odim_engines: RwLock::new(Vec::new()),
             odim_volume_engines: RwLock::new(Vec::new()),
+            pvol_sites: RwLock::new(HashMap::new()),
             cap_engines: RwLock::new(Vec::new()),
             bufr_engines: RwLock::new(Vec::new()),
             postgis_engines: RwLock::new(Vec::new()),
@@ -1321,11 +1322,13 @@ mod tests {
             reload_lock: Default::default(),
             learned_records: Default::default(),
             admin_token: None,
+            admin_failures: crate::admin::admin_failure_budget(),
             style_fingerprint: std::sync::atomic::AtomicU64::new(0),
             last_collections: RwLock::new(HashMap::new()),
             engine_handles: RwLock::new(HashMap::new()),
             wind_handles: RwLock::new(HashMap::new()),
             delivery_delays: Default::default(),
+            startup: Default::default(),
         })
     }
 
@@ -1552,7 +1555,7 @@ mod tests {
         // — this is the /preview/manifest.json endpoint that was initially missed.
         let mut tiles = empty_tiles();
         tiles.base_url = "http://127.0.0.1:8000".into();
-        tiles.trust_proxy_headers = true;
+        tiles.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
         let raster: Arc<dyn MapEngine> = Arc::new(RasterMock {
             default_time: None,
             spatial_extent: Some([-180.0, -85.0, 180.0, 85.0]),
@@ -2165,8 +2168,8 @@ mod tests {
             fn get_parameters(&self) -> Vec<String> {
                 vec!["2t".into(), "msl".into(), "10u".into()]
             }
-            fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-                let mut m = HashMap::new();
+            fn get_parameter_descriptions(&self) -> Arc<ds_core::model::ParameterDescriptions> {
+                let mut m = ds_core::model::ParameterDescriptions::new();
                 m.insert(
                     "2t".into(),
                     ParameterDescription {
@@ -2194,7 +2197,7 @@ mod tests {
                         standard_name: None,
                     },
                 );
-                m
+                Arc::new(m)
             }
             fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
                 None
@@ -2515,8 +2518,8 @@ mod tests {
             fn get_parameters(&self) -> Vec<String> {
                 vec!["a".into(), "b".into()]
             }
-            fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-                let mut m = HashMap::new();
+            fn get_parameter_descriptions(&self) -> Arc<ds_core::model::ParameterDescriptions> {
+                let mut m = ds_core::model::ParameterDescriptions::new();
                 for n in ["a", "b"] {
                     m.insert(
                         n.to_string(),
@@ -2528,7 +2531,7 @@ mod tests {
                         },
                     );
                 }
-                m
+                Arc::new(m)
             }
             fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
                 None
@@ -2614,8 +2617,8 @@ mod tests {
             fn get_parameters(&self) -> Vec<String> {
                 vec!["2t".into(), "msl".into(), "derived_index".into()]
             }
-            fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-                let mut m = HashMap::new();
+            fn get_parameter_descriptions(&self) -> Arc<ds_core::model::ParameterDescriptions> {
+                let mut m = ds_core::model::ParameterDescriptions::new();
                 m.insert(
                     "2t".into(),
                     ParameterDescription {
@@ -2643,7 +2646,7 @@ mod tests {
                         standard_name: None,
                     },
                 );
-                m
+                Arc::new(m)
             }
             fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
                 None
@@ -3018,21 +3021,21 @@ mod tests {
         fn get_parameters(&self) -> Vec<String> {
             self.parameters.iter().map(|p| p.0.to_string()).collect()
         }
-        fn get_parameter_descriptions(
-            &self,
-        ) -> HashMap<String, ds_core::model::ParameterDescription> {
-            self.parameters
-                .iter()
-                .map(|&(name, label, unit)| {
-                    let description = ds_core::model::ParameterDescription {
-                        label: label.into(),
-                        unit: unit.into(),
-                        observed_property: name.into(),
-                        standard_name: None,
-                    };
-                    (name.to_string(), description)
-                })
-                .collect()
+        fn get_parameter_descriptions(&self) -> Arc<ds_core::model::ParameterDescriptions> {
+            Arc::new(
+                self.parameters
+                    .iter()
+                    .map(|&(name, label, unit)| {
+                        let description = ds_core::model::ParameterDescription {
+                            label: label.into(),
+                            unit: unit.into(),
+                            observed_property: name.into(),
+                            standard_name: None,
+                        };
+                        (name.to_string(), description)
+                    })
+                    .collect(),
+            )
         }
         fn get_parameter_available_times(&self, parameter: &str) -> Option<Vec<DateTime<Utc>>> {
             self.own_times
@@ -3215,7 +3218,7 @@ mod tests {
     async fn index_urls_follow_the_forwarded_prefix() {
         let mut tiles = empty_tiles();
         tiles.base_url = "http://127.0.0.1:8000".into();
-        tiles.trust_proxy_headers = true;
+        tiles.trust_proxy_headers = ds_core::proxy::TrustedProxyHeaders::Any;
         let state = make_state(
             empty_edr(),
             empty_features(),
@@ -3624,6 +3627,11 @@ mod tests {
             second.headers().get("x-content-type-options").unwrap(),
             "nosniff"
         );
+        // The compression layer's `Vary`, which it gives the 200 only.
+        assert_eq!(
+            second.headers().get(header::VARY).unwrap(),
+            "accept-encoding"
+        );
         let body = axum::body::to_bytes(second.into_body(), 1024)
             .await
             .unwrap();
@@ -3632,6 +3640,17 @@ mod tests {
             "304 must have an empty body, got {} bytes",
             body.len()
         );
+        // Weak, as the compression layer gzips the page after it was
+        // tagged; the strong form of the tag revalidates too (#1500).
+        let etag = etag.to_str().unwrap();
+        assert!(etag.starts_with("W/\""), "{etag}");
+        let mut req_headers = axum::http::HeaderMap::new();
+        req_headers.insert(
+            header::IF_NONE_MATCH,
+            etag.trim_start_matches("W/").parse().unwrap(),
+        );
+        let third = index_handler(axum::extract::State(asset_state()), req_headers).await;
+        assert_eq!(third.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]

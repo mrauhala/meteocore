@@ -18,8 +18,10 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, TimeoutType};
+use ds_core::error::DataServerError;
 use thiserror::Error;
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{Config as PgConfig, NoTls};
@@ -27,6 +29,27 @@ use tokio_postgres::{Config as PgConfig, NoTls};
 /// Hard cap enforced on every pool. Server-side `max_connections` is usually
 /// 100; 32 leaves plenty of headroom for multiple collections on one DB.
 pub const HARD_POOL_CAP: u32 = 32;
+
+/// The longest a checkout waits for a pooled connection to come free: the
+/// longest request deadline, an EDR query's or a Features page's 30 s. A
+/// request under a deadline stops waiting at its deadline first
+/// (`statement_deadline::Checkouts`); a checkout without one, such as the
+/// poll's metadata refresh, now waits no longer than a request could, rather
+/// than for as long as every connection stays checked out. Past it the
+/// checkout is [`DataServerError::ResourceExhausted`] ([`checkout_error`]).
+pub const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long opening one TCP connection to the database may take, unless the
+/// DSN sets its own `connect_timeout` ([`with_connect_timeout`]). Without
+/// one, connecting to a host that drops packets lasts until the operating
+/// system gives up, minutes later, and holds a pool slot and the caller
+/// meanwhile (#1617).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the server may take to answer a new connection's startup and
+/// authentication, past its TCP connect: a host that accepts connections
+/// and never answers is no `connect_timeout` ([`create_timeout`]).
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors produced by the registry. Never leak raw DB error strings to the
 /// caller — those get mapped in the engine layer.
@@ -221,27 +244,14 @@ impl PoolRegistry {
             );
         }
 
-        // Recycling is `Fast` — no SQL probe on checkout. Session
-        // limits (statement_timeout, lock_timeout) are enforced via
-        // `ALTER ROLE meteocore_ro SET ...` (see crate README). A
-        // `Custom(SET ...)` recycle query would only run *between*
-        // checkouts, not on the first use of a freshly-connected
-        // client, leaving a window where the timeouts aren't in effect.
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-        // TODO(#110): wire rustls so sslmode=require is actually enforced.
-        // Until then ALL connections use NoTls regardless of the parsed
-        // sslmode — the WARN above is the only signal for non-loopback,
-        // non-require deployments.
-        let manager = deadpool_postgres::Manager::from_config(pg_config, NoTls, mgr_config);
-
-        let pool = Pool::builder(manager)
-            .max_size(size.get() as usize)
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(|e| RegistryError::PoolBuild(e.to_string()))?;
-        let pool = Arc::new(pool);
+        let pg_config = with_connect_timeout(pg_config);
+        let create = create_timeout(&pg_config);
+        let pool = Arc::new(build_pool(
+            pg_config,
+            size.get() as usize,
+            Some(POOL_WAIT_TIMEOUT),
+            create,
+        )?);
 
         self.pools.insert(
             key,
@@ -282,12 +292,137 @@ impl PoolRegistry {
     }
 }
 
+/// `pg_config` with a bound on each TCP connect: the DSN's own
+/// `connect_timeout`, else [`CONNECT_TIMEOUT`].
+fn with_connect_timeout(mut pg_config: PgConfig) -> PgConfig {
+    if pg_config.get_connect_timeout().is_none() {
+        pg_config.connect_timeout(CONNECT_TIMEOUT);
+    }
+    pg_config
+}
+
+/// The bound on opening a pooled connection, startup and authentication
+/// included: a connect timeout for each host the DSN lists, which are tried
+/// in turn, and [`STARTUP_TIMEOUT`].
+fn create_timeout(pg_config: &PgConfig) -> Duration {
+    let hosts = pg_config.get_hosts().len().max(1) as u32;
+    let connect = pg_config.get_connect_timeout().copied();
+    connect.unwrap_or(CONNECT_TIMEOUT) * hosts + STARTUP_TIMEOUT
+}
+
+/// A pool of `max_size` connections to `pg_config`, whose checkouts wait at
+/// most `wait` for one to come free and `create` for a new one to open.
+fn build_pool(
+    pg_config: PgConfig,
+    max_size: usize,
+    wait: Option<Duration>,
+    create: Duration,
+) -> Result<Pool, RegistryError> {
+    // Recycling is `Fast` — no SQL probe on checkout. Session
+    // limits (statement_timeout, lock_timeout) are enforced via
+    // `ALTER ROLE meteocore_ro SET ...` (see crate README). A
+    // `Custom(SET ...)` recycle query would only run *between*
+    // checkouts, not on the first use of a freshly-connected
+    // client, leaving a window where the timeouts aren't in effect.
+    let mgr_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
+    // TODO(#110): wire rustls so sslmode=require is actually enforced.
+    // Until then ALL connections use NoTls regardless of the parsed
+    // sslmode — the WARN above is the only signal for non-loopback,
+    // non-require deployments.
+    let manager = deadpool_postgres::Manager::from_config(pg_config, NoTls, mgr_config);
+    // The timeouts need the runtime: deadpool times them on it.
+    Pool::builder(manager)
+        .max_size(max_size)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(wait)
+        .create_timeout(Some(create))
+        .build()
+        .map_err(|e| RegistryError::PoolBuild(e.to_string()))
+}
+
+/// A pool to a database nothing listens on, with room for `max_size`
+/// connections: at `0` every checkout waits, for `wait` or for good.
+#[cfg(test)]
+pub(crate) fn test_pool(max_size: usize, wait: Option<Duration>) -> Pool {
+    let (pg_config, _, _) = normalize_dsn("postgres://user:pw@127.0.0.1:1/db").expect("test DSN");
+    build_pool(pg_config, max_size, wait, CONNECT_TIMEOUT).expect("test pool")
+}
+
+/// A failed checkout as the engine answers it: a wait the pool's
+/// [`POOL_WAIT_TIMEOUT`] ended is [`DataServerError::ResourceExhausted`], a
+/// 503 to retry, logged at WARN; any other failure (the database
+/// unreachable, its connect or create timeout included, a refused login)
+/// the opaque 500, as before.
+pub(crate) fn checkout_error(e: PoolError) -> DataServerError {
+    match e {
+        PoolError::Timeout(TimeoutType::Wait) => {
+            tracing::warn!(
+                wait_secs = POOL_WAIT_TIMEOUT.as_secs(),
+                "postgis: no pooled connection came free within the pool's wait timeout"
+            );
+            DataServerError::ResourceExhausted
+        }
+        e => DataServerError::Engine(format!("pool acquire failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn nz(n: u32) -> NonZeroU32 {
         NonZeroU32::new(n).unwrap()
+    }
+
+    /// #1617: every pool bounds its TCP connects, by the DSN's own
+    /// `connect_timeout` when it sets one, and the whole opening of a
+    /// connection by that per host plus the startup allowance.
+    #[test]
+    fn opening_a_connection_is_bounded() {
+        let config = |dsn: &str| with_connect_timeout(normalize_dsn(dsn).unwrap().0);
+        let default = config("postgres://u:p@db.example.com/d");
+        assert_eq!(default.get_connect_timeout(), Some(&CONNECT_TIMEOUT));
+        assert_eq!(create_timeout(&default), CONNECT_TIMEOUT + STARTUP_TIMEOUT);
+
+        let own = config("postgres://u:p@a.example.com,b.example.com/d?connect_timeout=2");
+        let two = Duration::from_secs(2);
+        assert_eq!(own.get_connect_timeout(), Some(&two));
+        assert_eq!(create_timeout(&own), two * 2 + STARTUP_TIMEOUT);
+
+        let pool = PoolRegistry::new()
+            .get_or_create("postgres://u:p@db.example.com/d", nz(1))
+            .unwrap();
+        assert_eq!(
+            pool.timeouts().create,
+            Some(CONNECT_TIMEOUT + STARTUP_TIMEOUT)
+        );
+    }
+
+    /// A server that accepts connections and never answers holds a checkout
+    /// only until the create timeout, and frees its slot: the next checkout
+    /// tries again rather than waiting for it.
+    #[tokio::test]
+    async fn a_checkout_gives_up_on_a_silent_server() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let (pg_config, _, _) =
+            normalize_dsn(&format!("postgres://u:p@127.0.0.1:{port}/d")).unwrap();
+        let create = Duration::from_millis(50);
+        let pool = build_pool(pg_config, 1, Some(POOL_WAIT_TIMEOUT), create).unwrap();
+        for _ in 0..2 {
+            let checkout = tokio::time::timeout(Duration::from_secs(5), pool.get()).await;
+            let error = match checkout.expect("the create timeout ends the checkout") {
+                Err(e) => e,
+                Ok(_) => panic!("nothing answers the startup message"),
+            };
+            assert!(
+                matches!(error, PoolError::Timeout(TimeoutType::Create)),
+                "{error:?}"
+            );
+            assert!(matches!(checkout_error(error), DataServerError::Engine(_)));
+        }
     }
 
     #[test]
@@ -440,5 +575,30 @@ mod tests {
             .unwrap();
         let p2 = r.get_or_create("postgres://bob:s@h:5432/d", nz(4)).unwrap();
         assert!(!Arc::ptr_eq(&p1, &p2));
+    }
+
+    /// Every registry pool bounds a checkout's wait for a free connection.
+    #[test]
+    fn registry_pools_bound_the_wait_for_a_connection() {
+        let mut r = PoolRegistry::new();
+        let pool = r
+            .get_or_create("postgres://alice:s@h:5432/d", nz(4))
+            .unwrap();
+        assert_eq!(pool.timeouts().wait, Some(POOL_WAIT_TIMEOUT));
+    }
+
+    /// A checkout that waited out the pool's wait timeout is the retryable
+    /// 503, not the opaque 500 a refused connection is.
+    #[tokio::test]
+    async fn a_wait_past_the_pool_timeout_is_resource_exhausted() {
+        let full = test_pool(0, Some(Duration::from_millis(20)));
+        let started = std::time::Instant::now();
+        let err = checkout_error(full.get().await.expect_err("no connection is free"));
+        assert!(matches!(err, DataServerError::ResourceExhausted), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let unreachable = test_pool(1, Some(Duration::from_millis(20)));
+        let err = checkout_error(unreachable.get().await.expect_err("nothing listens"));
+        assert!(matches!(err, DataServerError::Engine(_)), "{err:?}");
     }
 }

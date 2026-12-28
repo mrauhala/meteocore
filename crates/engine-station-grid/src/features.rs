@@ -11,27 +11,30 @@
 //!   (times × parameters), the EDR cap; more is `QueryTooLarge` (400). A
 //!   `parameter` or `time` property filter narrows what is read.
 //! - **Reads.** The residuals are cached with each grid, computed with it on
-//!   the station-grid pool. A request reads them through the start/finish
-//!   path a map uses: hits are served, misses are queued (single-flight,
-//!   bytes reserved) and waited for until the request deadline. A Features
-//!   request runs on a request worker without a deadline, which must not
-//!   block, so it does not wait at all: a miss is `ResourceExhausted`
-//!   (503, `Retry-After`) and its computation goes on to serve the retry.
-//!   Never a partial page. The poll keeps the latest `precompute` times
-//!   cached, so the default request is a hit.
+//!   the station-grid pool. A request with a deadline reads them through
+//!   the start/finish path a map uses: hits are served, misses are queued
+//!   (single-flight, bytes reserved) and waited for until the request
+//!   deadline. A Features request runs on a request worker without a
+//!   deadline, which must not block, so it does not wait at all: a miss is
+//!   `ResourceExhausted` (503, `Retry-After`). It queues at most
+//!   [`MAX_STARTS_WITHOUT_WAITING`](crate::engine::MAX_STARTS_WITHOUT_WAITING)
+//!   of its misses, each dropped unstarted if no slot frees within
+//!   [`REQUEST_GRACE`](crate::engine::REQUEST_GRACE), to serve the retry; the
+//!   others are left for a retry to queue. Never a partial page. The poll
+//!   keeps the latest `precompute` times cached, so the default request is
+//!   a hit.
 //! - **Paging.** Filters (`bbox`, then the property filters) apply before
 //!   counting; `sortby` sorts every match before paging. Without `sortby`
 //!   only the page's features are built.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ds_core::error::DataServerError;
 use ds_core::feature::{
-    matches_property_filters, sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery,
-    FilterableProperties, Geometry, PropertyValue,
+    sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, FilterableProperties,
+    Geometry, PropertyFilters, PropertyValue,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::MapEngine;
@@ -85,7 +88,7 @@ fn time_text(time: DateTime<Utc>) -> String {
 }
 
 /// Whether `text` passes every `name` property filter: an exact string,
-/// as [`matches_property_filters`] compares a string property.
+/// as [`PropertyFilters`] compares a string property.
 fn passes(filters: &[(String, String)], name: &str, text: &str) -> bool {
     filters
         .iter()
@@ -162,16 +165,18 @@ fn build(parameter: &str, time: &str, r: &Residual, twin: usize) -> Feature {
 impl StationGridEngine {
     /// The analyses of `params × times`, read without blocking a request
     /// worker: waiting until the caller's deadline, or not at all without
-    /// one (module docs).
+    /// one, queueing at most `MAX_STARTS_WITHOUT_WAITING` misses then
+    /// (module docs).
     fn residual_grids(
         &self,
         params: &[usize],
         times: &[DateTime<Utc>],
     ) -> Result<Vec<Vec<Arc<AnalysisGrid>>>, DataServerError> {
-        let _no_wait = ds_core::deadline::current()
-            .is_none()
-            .then(|| ds_core::deadline::enter(Some(Instant::now())));
-        self.grids_for(params, times)
+        if ds_core::deadline::current().is_some() {
+            self.grids_for(params, times)
+        } else {
+            self.cached_grids_for(params, times)
+        }
     }
 }
 
@@ -207,6 +212,7 @@ impl FeatureEngine for StationGridEngine {
 
         let sorting = !query.sortby.is_empty();
         let checking = sorting || !filters.is_empty();
+        let prepared = PropertyFilters::new(filters);
         // Sorting: every match. Otherwise: the page alone.
         let mut kept: Vec<Feature> = Vec::new();
         let mut matched = 0usize;
@@ -224,7 +230,7 @@ impl FeatureEngine for StationGridEngine {
                     }
                     let feature = if checking {
                         let feature = build(parameter, &time, r, twin);
-                        if !matches_property_filters(&feature, filters) {
+                        if !prepared.matches_feature(&feature) {
                             continue;
                         }
                         Some(feature)

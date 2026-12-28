@@ -175,6 +175,8 @@ const STORE_FAMILIES: &[&str] = &[
     "pvol_catalog_bytes",
     "netcdf_open_file_bytes",
     "zarr_icechunk_staged_bytes",
+    // Not a store, but heap outside the caches' weight all the same (#1314).
+    "cache_ghost_ring_bytes",
 ];
 
 /// Fit `rows` to the accepted config's total, apply the plan as its
@@ -182,8 +184,53 @@ const STORE_FAMILIES: &[&str] = &[
 /// the `/metrics` refresh before it read.
 pub(crate) fn replan(state: &ServerState, rows: &[Row], memory: &MemoryReading) -> Arc<Report> {
     let mut report = fit(state, rows, memory);
+    // Elastic memory's loans held to this plan before it applies them
+    // (#1314).
+    crate::governor::bound_to(state, rows, report.plan.as_ref());
     report.changes = apply(&report, rows);
     keep(report, rows)
+}
+
+/// The plan at boot, before the startup load builds any collection
+/// (#317): fitted over what is registered then, and applied in `auto` only
+/// to the process-wide entries (the render caches and budget, which
+/// requests fill during the load) and only where it lowers a size. Every
+/// cache is empty then, so a shrink keeps nothing a later plan must hold: a
+/// grant this partial plan gives above the full one is never applied, one
+/// below it the plan fitted once the load settles grows back. An engine's
+/// caches and budgets wait for that plan: some engines check them while
+/// built (a station grid its grid cache and computation budget). Kept as
+/// the last report, so `/admin/cache-plan` and the governor's valve read it
+/// during the load.
+pub(crate) fn lower_at_boot(state: &crate::admin::AdminState) -> Arc<Report> {
+    let memory = crate::admin::refresh_metrics(state);
+    let rows = crate::cache_plan::snapshot(state);
+    let mut report = fit(state, &rows, &memory);
+    report.changes = match (report.mode, &report.plan) {
+        (MemoryMode::Auto, Some(_)) => {
+            let process: Vec<Row> = rows
+                .iter()
+                .filter(|row| row.entry.scope == Scope::Process)
+                .cloned()
+                .collect();
+            apply_with(&report, &process, &|row, grant| {
+                Some(grant.bytes.min(row.usage.capacity_bytes))
+            })
+        }
+        _ => Vec::new(),
+    };
+    keep(report, &rows)
+}
+
+/// The plan fitted again as the startup load publishes a collection
+/// (#317), applying nothing: kept as the last report, so the governor's
+/// pressure valve finds a grant and a floor for every cache registered so
+/// far, a later collection's included, rather than only those the boot
+/// report saw. Sizes move once the load settles.
+pub(crate) fn refit_during_load(state: &crate::admin::AdminState) -> Arc<Report> {
+    let memory = crate::admin::refresh_metrics(state);
+    let rows = crate::cache_plan::snapshot(state);
+    keep(fit(state, &rows, &memory), &rows)
 }
 
 /// [`replan`]'s second half for the memory governor's re-plan tick
@@ -645,6 +692,7 @@ fn store_bytes() -> u64 {
 fn local_grib(collection: &CollectionConfig) -> bool {
     collection.grib.as_ref().is_some_and(|grib| {
         grib.endpoint.is_none()
+            && grib.azure.is_none()
             && grib.data_path.as_deref().is_none_or(|path| {
                 let lower = path.to_ascii_lowercase();
                 !["s3://", "http://", "https://"]

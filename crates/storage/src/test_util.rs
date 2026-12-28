@@ -5,6 +5,14 @@
 //! pins with them which [`FetchBudget`] a caller passes: the stall outlasts
 //! [`FetchBudget::Request`], not [`FetchBudget::Background`], so a read under
 //! the wrong budget fails or succeeds where the test expects the other.
+//! And [`SlowReads`], a store whose every GET takes a set time and counts
+//! as in flight meanwhile, for a test of how many reads a caller overlaps.
+//! And [`FailingReads`], a store whose GETs fail as a store that kept
+//! answering one status through every retry, for a test of what a caller
+//! answers an unavailable store (#1523). And [`ThrottledBucket`], a back-off
+//! a test drives, for a caller that pauses while its bucket backs off
+//! (#1530). And [`BlobServer`], a local Azure Blob container with its SAS
+//! token endpoint (#1560).
 //!
 //! Compiled for ds-storage's own tests and, through its `test-util`
 //! feature, for the tests of a crate that enables the feature on its
@@ -12,8 +20,12 @@
 //!
 //! [`DataStore`]: crate::DataStore
 
+mod blob_server;
+pub use blob_server::{BlobServer, TOKEN_SECRET};
+
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -357,10 +369,318 @@ impl ObjectStore for StalledBody {
     }
 }
 
+/// Wraps [`InMemory`]: every GET, a HEAD included, sleeps for the store's
+/// delay while it counts as in flight (and, unless a HEAD, as fetching),
+/// and records its key when it starts:
+/// for the batched range read tests (#1042), and for the engines' tests of
+/// how many frames an EDR query reads at once (#1495). The delay can change
+/// between reads ([`Self::set_delay`]), so a test builds its engine at once
+/// and then times the reads it means.
+#[derive(Debug, Default)]
+pub struct SlowReads {
+    pub inner: InMemory,
+    delay: Mutex<Duration>,
+    /// GETs in flight now, and the most there ever were.
+    pub active: Arc<AtomicUsize>,
+    pub peak: Arc<AtomicUsize>,
+    /// The same of the GETs that are not HEADs, which fetch bytes.
+    pub fetching: Arc<AtomicUsize>,
+    pub fetch_peak: Arc<AtomicUsize>,
+    /// Every key GET, in the order the GETs started.
+    pub started: Mutex<Vec<String>>,
+}
+
+impl SlowReads {
+    /// An empty store whose every GET takes `delay`.
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            delay: Mutex::new(delay),
+            ..Self::default()
+        }
+    }
+
+    /// Every GET from now on takes `delay`.
+    pub fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
+    }
+
+    /// Store `bytes` under `key`.
+    pub fn put(&self, key: &str, bytes: impl Into<Bytes>) {
+        futures::executor::block_on(
+            self.inner
+                .put(&Path::from(key), PutPayload::from(bytes.into())),
+        )
+        .expect("an in-memory put");
+    }
+
+    /// Forget the GETs so far: the keys started and the peaks in flight.
+    pub fn reset(&self) {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.peak.store(0, Ordering::SeqCst);
+        self.fetch_peak.store(0, Ordering::SeqCst);
+    }
+
+    /// How many GETs have started.
+    pub fn reads(&self) -> usize {
+        self.started.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The most GETs in flight at once.
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    /// The most GETs in flight at once that fetch bytes, HEADs left out.
+    pub fn fetch_peak(&self) -> usize {
+        self.fetch_peak.load(Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for SlowReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SlowReads")
+    }
+}
+
+/// Counts one GET in flight until it finishes or is dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowReads {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_string());
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let _in_flight = InFlight(self.active.clone());
+        let _fetching = (!options.head).then(|| {
+            let now = self.fetching.fetch_add(1, Ordering::SeqCst) + 1;
+            self.fetch_peak.fetch_max(now, Ordering::SeqCst);
+            InFlight(self.fetching.clone())
+        });
+        let delay = *self.delay.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::time::sleep(delay).await;
+        self.inner.get_opts(path, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Wraps [`InMemory`]: while a status is set ([`Self::fail_with`]), every
+/// GET but a HEAD fails as object_store fails a GET whose every attempt the
+/// server answered with that status, retries included (#1523). The error
+/// reads as object_store's does, a `Generic` error whose source chain ends
+/// in `Server returned non-2xx status code: <status>`, so a
+/// [`DataStore`](crate::DataStore) types it as it types the real answer:
+/// 429, 502, 503 and 504 are `DataServerError::Unavailable`, any other
+/// status a `Storage` error. HEADs, LISTs and writes answer from the store,
+/// so a test builds its engine on it first and then lets the reads fail.
+#[derive(Debug, Default)]
+pub struct FailingReads {
+    pub inner: InMemory,
+    /// The status every GET fails with; 0 while none does.
+    status: std::sync::atomic::AtomicU16,
+    /// GETs that are not HEADs, failed or not.
+    reads: AtomicUsize,
+}
+
+impl FailingReads {
+    /// Store `bytes` under `key`.
+    pub fn put(&self, key: &str, bytes: impl Into<Bytes>) {
+        futures::executor::block_on(
+            self.inner
+                .put(&Path::from(key), PutPayload::from(bytes.into())),
+        )
+        .expect("an in-memory put");
+    }
+
+    /// Fail every GET from now on with `status`, or serve them again with
+    /// `None`.
+    pub fn fail_with(&self, status: Option<u16>) {
+        self.status.store(status.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// How many GETs, HEADs left out, have started.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for FailingReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FailingReads")
+    }
+}
+
+/// The server's last answer to a request object_store gave up on, in
+/// object_store's wording, which `error::http_status` reads.
+#[derive(Debug)]
+struct LastAnswer(http::StatusCode);
+
+impl std::fmt::Display for LastAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Server returned non-2xx status code: {}: ", self.0)
+    }
+}
+
+impl std::error::Error for LastAnswer {}
+
+/// object_store's retry loop giving up on a GET: the request and its
+/// retries, with the last answer as its source.
+#[derive(Debug)]
+struct GaveUp {
+    path: String,
+    answer: LastAnswer,
+}
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Error performing GET {} in 1s, after 10 retries, max_retries: 10, \
+             retry_timeout: 120s  - {}",
+            self.path, self.answer
+        )
+    }
+}
+
+impl std::error::Error for GaveUp {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.answer)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FailingReads {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if options.head {
+            return self.inner.get_opts(path, options).await;
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        match self.status.load(Ordering::SeqCst) {
+            0 => self.inner.get_opts(path, options).await,
+            status => Err(object_store::Error::Generic {
+                store: "S3",
+                source: Box::new(GaveUp {
+                    path: path.to_string(),
+                    answer: LastAnswer(
+                        http::StatusCode::from_u16(status).expect("an HTTP status code"),
+                    ),
+                }),
+            }),
+        }
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// What [`quick_backoff`] returns: the host keeps the shorter times while
 /// this lives.
 #[derive(Debug)]
-pub struct QuickBackoff(#[allow(dead_code)] Arc<crate::throttle::HostThrottle>);
+pub struct QuickBackoff(#[allow(dead_code)] pub(crate) Arc<crate::throttle::HostThrottle>);
 
 /// Back off from the host of `url` with times a hundredth of the real
 /// ones (#1290): its pace from 2.5 ms up to 20 ms, a request it refuses
@@ -371,13 +691,191 @@ pub struct QuickBackoff(#[allow(dead_code)] Arc<crate::throttle::HostThrottle>);
 /// theirs. Build the stores on the host while the guard lives: the
 /// throttle is the host's for as long as something holds it.
 pub fn quick_backoff(url: &str) -> QuickBackoff {
-    use crate::throttle::{Timing, PACE_CAP, PACE_FLOOR, RETRY_DELAY};
     let url = url::Url::parse(url).expect("an absolute URL");
     let host = crate::throttle::for_url(&url);
+    quicken(&host);
+    QuickBackoff(host)
+}
+
+/// [`quick_backoff`] of the S3 bucket `bucket` at `endpoint` (#1530), as
+/// its `503 SlowDown`s back it off: its pace from 2.5 ms up to 20 ms, a
+/// refused request retried after 20 ms. The bucket lives while the guard
+/// or a store on it does: build the stores while the guard lives, or call
+/// it after building one.
+pub fn quick_bucket_backoff(endpoint: &str, bucket: &str) -> QuickBackoff {
+    let label = crate::traced::s3_label(Some(endpoint), None, bucket);
+    let path = crate::bucket::endpoint_path(Some(endpoint));
+    let host = crate::bucket::bucket(&label, crate::throttle::Kind::bucket(bucket, &path)).throttle;
+    quicken(&host);
+    QuickBackoff(host)
+}
+
+/// [`quick_bucket_backoff`] of the Azure container of `source` (#1560).
+pub fn quick_container_backoff(source: &ds_core::config::AzureSourceConfig) -> QuickBackoff {
+    let (label, kind) = crate::azure::container(source);
+    let host = crate::bucket::bucket(&label, kind).throttle;
+    quicken(&host);
+    QuickBackoff(host)
+}
+
+/// Back `host` off on a hundredth of the real times.
+fn quicken(host: &crate::throttle::HostThrottle) {
+    use crate::throttle::{Timing, COOL_DOWN, PACE_CAP, PACE_FLOOR, RETRY_DELAY};
     host.set_timing(Timing {
         pace_floor: PACE_FLOOR / 100,
         pace_cap: PACE_CAP / 100,
         retry_delay: RETRY_DELAY / 100,
+        cool_down: COOL_DOWN / 100,
     });
-    QuickBackoff(host)
+}
+
+/// A store recording, for each GET or HEAD of `inner`, whether it ran as
+/// background work (`DataStore::for_background`, #1530): a test pins which
+/// of a caller's reads are background work and which a request waits on.
+/// Put a remote store over it ([`ThrottledBucket::store`]): a read's class
+/// is set by the remote store's layers.
+#[derive(Debug)]
+pub struct ReadClasses {
+    inner: Arc<dyn ObjectStore>,
+    reads: Mutex<Vec<(String, bool)>>,
+}
+
+impl ReadClasses {
+    pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            reads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The reads since the last call: each path and whether it was
+    /// background work.
+    pub fn take(&self) -> Vec<(String, bool)> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+
+impl std::fmt::Display for ReadClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReadClasses({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ReadClasses {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let background = crate::throttle::background();
+        self.reads
+            .lock()
+            .unwrap()
+            .push((path.to_string(), background));
+        self.inner.get_opts(path, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// An S3 bucket's back-off that a test drives (#1530): stores on it
+/// ([`Self::store`]) report it through [`crate::DataStore::back_off`],
+/// [`Self::slow_down`] backs it off as a `503 SlowDown` the bucket
+/// answered would, and [`Self::quiet`] ends it, as the quiet intervals
+/// after the last one would. Nothing is sent through it: a store's reads
+/// are its inner store's, so a test fails them itself, as
+/// [`FailingReads`] does, and reports their `SlowDown`s.
+#[derive(Debug, Clone)]
+pub struct ThrottledBucket(Arc<crate::throttle::HostThrottle>);
+
+impl ThrottledBucket {
+    /// A bucket's back-off, labelled `source` (`host[:port]/bucket`), its
+    /// own whatever other test made one of that name.
+    pub fn new(source: &str) -> Self {
+        let bucket = source.rsplit('/').next().unwrap_or(source);
+        Self(Arc::new(crate::throttle::HostThrottle::new(
+            source.to_string(),
+            crate::throttle::Kind::bucket(bucket, ""),
+        )))
+    }
+
+    /// A remote store reading `inner` from this bucket.
+    pub fn store(&self, inner: Arc<dyn ObjectStore>) -> crate::DataStore {
+        let source = crate::traced::Labels {
+            store: self.0.host().into(),
+            collection: None,
+            background: false,
+        };
+        crate::DataStore::layered(
+            inner,
+            Some(source),
+            Some(self.0.clone()),
+            Default::default(),
+        )
+    }
+
+    /// The bucket throttles: it answers `503 SlowDown` as often as it
+    /// takes a bucket to back off (three times), as through a store's
+    /// transport, and backs off.
+    pub fn slow_down(&self) {
+        for request in 0..crate::throttle::BUCKET_TRIGGER as u64 {
+            self.0
+                .throttled(reqwest::StatusCode::SERVICE_UNAVAILABLE, None, request);
+        }
+    }
+
+    /// The bucket gives no usable answer as often as makes it down.
+    pub fn go_down(&self) {
+        for _ in 0..crate::throttle::OUTAGE_TRIGGER {
+            self.0.failed();
+        }
+    }
+
+    /// Its back-off is over.
+    pub fn quiet(&self) {
+        self.0.quiet();
+    }
 }

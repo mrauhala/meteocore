@@ -30,11 +30,13 @@ use ds_core::config::{
 };
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
+use ds_core::feature::{parse_area_coords, MAX_AREA_POINT_COVERAGES};
 use ds_core::model::{CoverageResponse, DomainDescription, QueryResult};
 use engine_postgis::engine::AreaPath;
 use engine_postgis::pool::PoolRegistry;
 use engine_postgis::query::{
-    build_area_set, params_as_refs, MAX_AREA_QUERIES, MAX_RESPONSE_VALUES, SET_BASED_MAX_WINDOW,
+    build_area_set, build_stations_in_polygon, params_as_refs, MAX_AREA_QUERIES,
+    MAX_RESPONSE_VALUES, MAX_STATIONS_IN_POLYGON, SET_BASED_MAX_WINDOW,
 };
 use engine_postgis::security::quote_ident;
 use engine_postgis::{PostgisEngine, PostgisEngineConfig};
@@ -469,6 +471,10 @@ fn expected_at_t0(shape: Shape, n: i64) -> Vec<(String, Vec<Option<f64>>)> {
 ///    the fixture's values;
 /// 2. the same request over a week: the 400 that names the value budget;
 /// 3. the set-based and fan-out paths: the same values in the same order.
+///
+/// And of #1494: 4. the polygon is the shared parser's in every mode, so
+/// each spelling it reads answers as the canonical one, and what it refuses
+/// is its 400.
 async fn check_shape(engine: &Arc<PostgisEngine>, shape: Shape) {
     let both: &[&str] = &["t2m", "rh"];
     let locations: HashSet<(u64, u64)> = engine
@@ -592,6 +598,49 @@ async fn check_shape(engine: &Arc<PostgisEngine>, shape: Shape) {
     .await
     .unwrap();
     assert!(skipping.len() < 2_500, "{} stations", skipping.len());
+
+    check_area_polygons(engine, shape).await;
+}
+
+/// The area polygon is read by the shared parser in every mode (#1494):
+/// stations-only mode, whose `ST_Within` PostGIS evaluates, used to pass a
+/// `POLYGON` to the database as written. Every spelling the parser reads
+/// answers as [`BLOCK`] does, and what it refuses is its own 400. No
+/// statement runs for that: a database error is never `InvalidParameter`.
+async fn check_area_polygons(engine: &Arc<PostgisEngine>, shape: Shape) {
+    let instant = Some((t0(), t0()));
+    let block = comparable(&area(engine, None, BLOCK, instant, None).await.unwrap());
+    assert_eq!(block.len(), 2_500, "{shape:?}: the block");
+    for spelling in [
+        "polygon((0.95 40.95,5.95 40.95,5.95 45.95,0.95 45.95,0.95 40.95))",
+        "POLYGON ((0.95 40.95, 5.95 40.95, 5.95 45.95, 0.95 45.95, 0.95 40.95))",
+        // An open ring is read closed, as every engine reads it.
+        "Polygon ( ( 0.95 40.95 , 5.95 40.95 , 5.95 45.95 , 0.95 45.95 ) )",
+        "0.95,40.95,5.95,45.95",
+    ] {
+        let answer = area(engine, None, spelling, instant, None)
+            .await
+            .unwrap_or_else(|e| panic!("{shape:?}, {spelling}: {e:?}"));
+        assert_eq!(comparable(&answer), block, "{shape:?}, {spelling}");
+    }
+    for bad in [
+        "POLYGON((0.95 40.95, 5.95 x, 5.95 45.95, 0.95 40.95))",
+        "POLYGON((0.95 40.95, 5.95 40.95, 5.95 45.95, 0.95 40.95)",
+        "POLYGON Z((0.95 40.95 0, 5.95 40.95 0, 5.95 45.95 0, 0.95 40.95 0))",
+        "POLYGON EMPTY",
+        "POLYGON((0.95 40.95, 5.95 40.95, 5.95 95, 0.95 40.95))",
+    ] {
+        let err = area(engine, None, bad, instant, None).await.unwrap_err();
+        assert!(
+            matches!(err, DataServerError::InvalidParameter(_)),
+            "{shape:?}, {bad}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            parse_area_coords(bad).unwrap_err().to_string(),
+            "{shape:?}, {bad}"
+        );
+    }
 }
 
 async fn run_shape(schema: &str, shape: Shape, shape_sql: &str, cfg: fn(&str) -> PostgisConfig) {
@@ -1399,6 +1448,505 @@ async fn value_filters_events_shape() {
     exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
 }
 
+/// An events table, filled by [`BOUNDED_EVENTS_ROWS`].
+const BOUNDED_EVENTS: &str = "
+DROP SCHEMA IF EXISTS __S__ CASCADE;
+CREATE SCHEMA __S__;
+CREATE TABLE __S__.strikes (
+    id bigint PRIMARY KEY,
+    time timestamptz NOT NULL,
+    geom geometry(Point, 4326) NOT NULL,
+    peak_current real
+);
+CREATE INDEX ON __S__.strikes (time);
+";
+
+/// `$1` events, event `g` at `2026-01-01T00:00:00Z` plus `g` seconds, on a
+/// 100-column grid of points 0.001° apart from (1°, 1°).
+const BOUNDED_EVENTS_ROWS: &str = "
+INSERT INTO __S__.strikes
+SELECT g,
+       '2026-01-01 00:00:00+00'::timestamptz + g * interval '1 second',
+       ST_SetSRID(ST_MakePoint(1 + (g % 100) * 0.001, 1 + (g / 100) * 0.001), 4326),
+       g % 50
+FROM generate_series(1, $1::bigint) AS g
+";
+
+/// The events cap these tests bound an area by: a request's is
+/// `MAX_AREA_POINT_COVERAGES`, the same code with a smaller cap, so a window
+/// past it holds few rows.
+const EVENTS_CAP: usize = 100;
+
+/// The events area query bounded by `cap`, on a blocking thread as the EDR
+/// executor runs it.
+async fn events_area_within(
+    engine: &Arc<PostgisEngine>,
+    coords: &str,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    cap: usize,
+) -> Result<Vec<QueryResult>, DataServerError> {
+    let engine = Arc::clone(engine);
+    let coords = coords.to_string();
+    tokio::task::spawn_blocking(move || {
+        match engine.events_area_within(&coords, window, None, cap)? {
+            CoverageResponse::Collection(coverages) => Ok(coverages),
+            CoverageResponse::Single(coverage) => Ok(vec![coverage]),
+        }
+    })
+    .await
+    .expect("events area task")
+}
+
+/// An events area answer is bounded by events, one `Point` coverage each,
+/// here by [`EVENTS_CAP`]. A window holding more is the 400 naming the
+/// event budget, and the statement the engine runs for it returns one row
+/// past the cap, not every event in the window; a window holding exactly
+/// the cap is answered whole, newest first. A request's statement reads one
+/// row past `MAX_AREA_POINT_COVERAGES`, and under it the same window is
+/// answered whole. A radius query is the area query over its circle, so it
+/// is bounded the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_area_answers_are_bounded_by_events() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc_events_bound";
+    let held = EVENTS_CAP + 10;
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, BOUNDED_EVENTS).await;
+        let insert = BOUNDED_EVENTS_ROWS.replace("__S__", &quote_ident(schema).unwrap());
+        let inserted = client
+            .execute(insert.as_str(), &[&(held as i64)])
+            .await
+            .expect("insert the events");
+        assert_eq!(inserted, held as u64);
+        exec(&client, schema, "ANALYZE __S__.strikes;").await;
+    }
+    let mut cfg = config(
+        None,
+        PostgisObservationsConfig {
+            table: Some(format!("{schema}.strikes")),
+            time_col: Some("time".into()),
+            geom_col: Some("geom".into()),
+            id_col: Some("id".into()),
+            extent_bbox: Some([0.0, 0.0, 10.0, 10.0]),
+            ..observations("events")
+        },
+    );
+    cfg.parameters = vec![PostgisParameterConfig {
+        name: "peak_current".into(),
+        label: "Peak current".into(),
+        unit: "kA".into(),
+        observed_property: None,
+        source_key: None,
+        valid_range: None,
+        missing_values: vec![],
+    }];
+    let engine = engine(schema, &cfg).await;
+    let polygon = "POLYGON((0 0,10 0,10 10,0 10,0 0))";
+    let start: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+    let after = |events: usize| start + TimeDelta::seconds(events as i64);
+    let time = |c: &QueryResult| match &c.domain {
+        DomainDescription::Point { t, .. } => *t,
+        other => panic!("an event is a Point, got {other:?}"),
+    };
+
+    // Every event: past the cap, refused.
+    let every = Some((after(1), after(held)));
+    let refused = events_area_within(&engine, polygon, every, EVENTS_CAP)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, DataServerError::QueryTooLarge(m)
+            if m.contains(&format!("{EVENTS_CAP}-event budget"))),
+        "{refused:?}"
+    );
+    // The statement it ran reads one row past the cap.
+    let statement = engine
+        .events_area_statement_within(polygon, every, None, EVENTS_CAP)
+        .expect("the events statement");
+    let rows = client
+        .query(statement.sql.as_str(), &params_as_refs(&statement.params))
+        .await
+        .expect("run the events statement");
+    assert_eq!(rows.len(), EVENTS_CAP + 1);
+
+    // Exactly the cap: answered whole, newest first.
+    let at_cap = Some((after(1), after(EVENTS_CAP)));
+    let events = events_area_within(&engine, polygon, at_cap, EVENTS_CAP)
+        .await
+        .expect("an answer at the cap");
+    assert_eq!(events.len(), EVENTS_CAP);
+    assert_eq!(time(&events[0]), Some(after(EVENTS_CAP)));
+    assert_eq!(time(&events[events.len() - 1]), Some(after(1)));
+
+    // A request: bounded by `MAX_AREA_POINT_COVERAGES`, so every event is
+    // answered, newest first.
+    let request = engine
+        .events_area_statement(polygon, every, None)
+        .expect("a request's events statement");
+    assert_eq!(request.row_limit(), Some(MAX_AREA_POINT_COVERAGES + 1));
+    let events = area(&engine, None, polygon, every, None)
+        .await
+        .expect("a request's events answer");
+    assert_eq!(events.len(), held);
+    assert_eq!(time(&events[0]), Some(after(held)));
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
+/// The stations table of [`station_areas_are_bounded_by_coverages`], filled
+/// by [`STATION_CAP_ROWS`].
+const STATION_CAP: &str = "
+DROP SCHEMA IF EXISTS __S__ CASCADE;
+CREATE SCHEMA __S__;
+CREATE TABLE __S__.stations (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    n integer NOT NULL,
+    geom geometry(Point, 4326) NOT NULL
+);
+";
+
+/// `$1` stations on a grid of 1 000 columns 0.001° apart from (0°, 0°),
+/// northwards, in one `INSERT … SELECT`: rows 0 to 99 hold the first
+/// 100 000.
+const STATION_CAP_ROWS: &str = "
+INSERT INTO __S__.stations (id, name, n, geom)
+SELECT 's' || lpad(n::text, 6, '0'), 'Station ' || n, n,
+       ST_SetSRID(ST_MakePoint(((n - 1) % 1000) * 0.001::float8,
+                               ((n - 1) / 1000) * 0.001::float8), 4326)
+FROM generate_series(1, $1::integer) AS n
+";
+
+/// A `long` table with geometry: every station reports `t2m` = `n` an hour
+/// before `t0()`, and every 10 000th also at `t0()`, in one
+/// `INSERT … SELECT`.
+const STATION_CAP_OBS: &str = "
+CREATE INDEX ON __S__.stations USING gist (geom);
+CREATE TABLE __S__.obs (
+    station_id text NOT NULL,
+    obstime timestamptz NOT NULL,
+    param text NOT NULL,
+    value double precision,
+    geom geometry(Point, 4326) NOT NULL
+);
+INSERT INTO __S__.obs
+SELECT id, TIMESTAMPTZ '2026-01-01 05:00:00+00', 't2m', n, geom FROM __S__.stations
+UNION ALL
+SELECT id, TIMESTAMPTZ '2026-01-01 06:00:00+00', 't2m', n, geom FROM __S__.stations
+WHERE n % 10000 = 0;
+CREATE INDEX ON __S__.obs (station_id, obstime DESC);
+ANALYZE __S__.stations;
+ANALYZE __S__.obs;
+";
+
+/// Every station of [`STATION_CAP`]: rows 0 to 100 of the grid.
+const STATION_CAP_EVERY: &str =
+    "POLYGON((-0.0005 -0.0005,1 -0.0005,1 0.1005,-0.0005 0.1005,-0.0005 -0.0005))";
+/// Rows 0 to 99, without the ten of row 100: exactly the cap.
+const STATION_CAP_AT_CAP: &str =
+    "POLYGON((-0.0005 -0.0005,1 -0.0005,1 0.0995,-0.0005 0.0995,-0.0005 -0.0005))";
+
+/// An EDR query of `engine` on a blocking thread, as the EDR executor runs
+/// it.
+async fn edr_query<F>(
+    engine: &Arc<PostgisEngine>,
+    query: F,
+) -> Result<Vec<QueryResult>, DataServerError>
+where
+    F: FnOnce(&PostgisEngine) -> Result<CoverageResponse, DataServerError> + Send + 'static,
+{
+    let engine = Arc::clone(engine);
+    tokio::task::spawn_blocking(move || match query(engine.as_ref())? {
+        CoverageResponse::Collection(coverages) => Ok(coverages),
+        CoverageResponse::Single(coverage) => Ok(vec![coverage]),
+    })
+    .await
+    .expect("EDR query task")
+}
+
+/// #1501: a station area answers a `PointSeries` coverage per station, so
+/// it is bounded by `MAX_AREA_POINT_COVERAGES` stations, counted where the
+/// polygon matches them, data or not, before any observation is read. Ten
+/// stations past the cap are the 400 naming it through
+/// `EdrEngine::query_area` and `query_radius`, in stations-only mode and
+/// both observation-derived modes, even at an instant only ten of them
+/// report at; the stations-only statement reads one row past the cap.
+/// Exactly the cap is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn station_areas_are_bounded_by_coverages() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc1501_station_cap";
+    let held = MAX_AREA_POINT_COVERAGES + 10;
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, STATION_CAP).await;
+        let insert = STATION_CAP_ROWS.replace("__S__", &quote_ident(schema).unwrap());
+        let inserted = client
+            .execute(insert.as_str(), &[&(held as i32)])
+            .await
+            .expect("insert the stations");
+        assert_eq!(inserted, held as u64);
+        exec(&client, schema, STATION_CAP_OBS).await;
+    }
+    let long = |geom_col: Option<&str>| PostgisObservationsConfig {
+        table: Some(format!("{schema}.obs")),
+        station_fk_col: Some("station_id".into()),
+        time_col: Some("obstime".into()),
+        param_col: Some("param".into()),
+        value_col: Some("value".into()),
+        geom_col: geom_col.map(String::from),
+        locations_window: geom_col.map(|_| "all".into()),
+        ..observations("long")
+    };
+    let modes = [
+        ("stations-only", config(Some(stations(schema)), long(None))),
+        (
+            "stations with observation geometry",
+            config(Some(stations(schema)), long(Some("geom"))),
+        ),
+        (
+            "observation geometry only",
+            config(None, long(Some("geom"))),
+        ),
+    ];
+    let instant = Some((t0(), t0()));
+    let refused = |mode: &str, answer: Result<Vec<QueryResult>, DataServerError>| match answer {
+        Err(DataServerError::QueryTooLarge(m))
+            if m.contains(&format!("{MAX_AREA_POINT_COVERAGES} stations"))
+                && m.contains("narrow the polygon") => {}
+        Err(other) => panic!("{mode}: expected the coverage cap's 400, got {other:?}"),
+        Ok(coverages) => panic!(
+            "{mode}: expected the coverage cap's 400, got {} coverages",
+            coverages.len()
+        ),
+    };
+    for (mode, cfg) in modes {
+        let engine = engine(schema, &cfg).await;
+        let t2m = || Some(vec!["t2m".to_string()]);
+
+        // Ten past the cap: refused, though only ten stations report at
+        // `t0()`.
+        let parameters = t2m();
+        refused(
+            mode,
+            edr_query(&engine, move |e| {
+                e.query_area(
+                    STATION_CAP_EVERY,
+                    instant,
+                    parameters.as_deref(),
+                    None,
+                    None,
+                )
+            })
+            .await,
+        );
+        // A circle around every station.
+        let parameters = t2m();
+        refused(
+            mode,
+            edr_query(&engine, move |e| {
+                e.query_radius(
+                    "POINT(0.5 0.05)",
+                    60_000.0,
+                    instant,
+                    parameters.as_deref(),
+                    None,
+                    None,
+                )
+            })
+            .await,
+        );
+
+        // Exactly the cap: answered, a coverage for each station reporting
+        // at `t0()`, every 10 000th.
+        let parameters = t2m();
+        let coverages = edr_query(&engine, move |e| {
+            e.query_area(
+                STATION_CAP_AT_CAP,
+                instant,
+                parameters.as_deref(),
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{mode}: an answer at the cap, got {e:?}"));
+        let mut values: Vec<f64> = coverages
+            .iter()
+            .map(|c| c.ranges["t2m"].values[0].expect("a value at t0"))
+            .collect();
+        values.sort_by(f64::total_cmp);
+        let expected: Vec<f64> = (1..=10).map(|k| f64::from(k * 10_000)).collect();
+        assert_eq!(values, expected, "{mode}");
+    }
+
+    // The stations-only prefilter reads one row past the cap.
+    let validated = PostgisEngineConfig::resolve(&config(Some(stations(schema)), long(None)))
+        .expect("resolve the stations-only config");
+    let statement =
+        build_stations_in_polygon(&validated, STATION_CAP_EVERY).expect("the prefilter");
+    let rows = client
+        .query(statement.sql.as_str(), &params_as_refs(&statement.params))
+        .await
+        .expect("run the prefilter");
+    assert_eq!(rows.len(), MAX_STATIONS_IN_POLYGON);
+    assert_eq!(MAX_STATIONS_IN_POLYGON, MAX_AREA_POINT_COVERAGES + 1);
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
+/// Four events in an hour: one in Finland, one on each side of the
+/// antimeridian at 15° N, and one on the Greenwich meridian.
+const AREA_EVENTS: &str = "
+DROP SCHEMA IF EXISTS __S__ CASCADE;
+CREATE SCHEMA __S__;
+CREATE TABLE __S__.strikes (
+    id bigint PRIMARY KEY,
+    time timestamptz NOT NULL,
+    geom geometry(Point, 4326) NOT NULL,
+    peak_current real
+);
+INSERT INTO __S__.strikes VALUES
+    (1, '2026-01-01 05:10:00+00', ST_SetSRID(ST_MakePoint(24.7, 60.2), 4326), 10),
+    (2, '2026-01-01 05:20:00+00', ST_SetSRID(ST_MakePoint(175, 15), 4326), 20),
+    (3, '2026-01-01 05:30:00+00', ST_SetSRID(ST_MakePoint(-175, 15), 4326), 30),
+    (4, '2026-01-01 05:40:00+00', ST_SetSRID(ST_MakePoint(0, 15), 4326), 40);
+CREATE INDEX ON __S__.strikes (time);
+ANALYZE;
+";
+
+/// #1494 on the events shape: the area polygon is read by the shared parser
+/// before the statement, which binds it written out again.
+///
+/// - Every spelling the parser reads answers as the canonical one: the
+///   keyword in any case, standard spacing, an open ring (the issue's
+///   triangle, which PostGIS refused as a 500), the bbox form, and a radius.
+/// - A ring of three pairs that closes itself, which PostGIS refuses
+///   as too short, is an answer.
+/// - What the parser refuses is its 400 with its message, `POLYGON Z`
+///   included, and no statement runs: a database error is never
+///   `InvalidParameter`.
+/// - The bbox form across the antimeridian finds the events on both sides
+///   of it, not the one on the other side of the Earth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_area_polygons_are_parsed_first() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc1494_events";
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, AREA_EVENTS).await;
+    }
+    let mut cfg = config(
+        None,
+        PostgisObservationsConfig {
+            table: Some(format!("{schema}.strikes")),
+            time_col: Some("time".into()),
+            geom_col: Some("geom".into()),
+            id_col: Some("id".into()),
+            extent_bbox: Some([-180.0, -90.0, 180.0, 90.0]),
+            ..observations("events")
+        },
+    );
+    cfg.parameters = vec![PostgisParameterConfig {
+        name: "peak_current".into(),
+        label: "Peak current".into(),
+        unit: "kA".into(),
+        observed_property: None,
+        source_key: None,
+        valid_range: None,
+        missing_values: vec![],
+    }];
+    let engine = engine(schema, &cfg).await;
+    let window = Some((on_jan_1("05:00"), on_jan_1("06:00")));
+    let places = |events: &[QueryResult]| -> Vec<(f64, f64)> {
+        events
+            .iter()
+            .map(|c| match &c.domain {
+                DomainDescription::Point { x, y, .. } => (*x, *y),
+                other => panic!("an event is a Point, got {other:?}"),
+            })
+            .collect()
+    };
+
+    let finland = vec![(24.7, 60.2)];
+    for spelling in [
+        "POLYGON((24 60,25 60,25 61,24 61,24 60))",
+        "POLYGON ((24 60, 25 60, 25 61, 24 61, 24 60))",
+        "polygon((24 60,25 60,25 61,24 61,24 60))",
+        "POLYGON((24 60, 25 60, 25 61))",
+        "24,60,25,61",
+    ] {
+        let events = area(&engine, None, spelling, window, None)
+            .await
+            .unwrap_or_else(|e| panic!("{spelling}: {e:?}"));
+        assert_eq!(places(&events), finland, "{spelling}");
+    }
+    let engine_for_radius = Arc::clone(&engine);
+    let radius = tokio::task::spawn_blocking(move || {
+        engine_for_radius.query_radius("POINT(24.7 60.2)", 10_000.0, window, None, None, None)
+    })
+    .await
+    .expect("radius task")
+    .expect("a radius around the Finnish event");
+    let CoverageResponse::Collection(radius) = radius else {
+        panic!("an events answer is a collection");
+    };
+    assert_eq!(places(&radius), finland, "radius");
+
+    let collapsed = area(
+        &engine,
+        None,
+        "POLYGON((24 60, 25 61, 24 60))",
+        window,
+        None,
+    )
+    .await
+    .expect("a ring of three pairs is an answer, not a database error");
+    assert!(places(&collapsed).is_empty(), "{:?}", places(&collapsed));
+
+    let too_long = format!("POLYGON((24 60,{}25 61,24 60))", " ".repeat(10_240));
+    for bad in [
+        "POLYGON((24 60, 25 x, 25 61, 24 60))",
+        "POLYGON((24 60, 25 60, 25 61, 24 60)",
+        "POLYGON Z((24 60 0, 25 60 0, 25 61 0, 24 60 0))",
+        "POLYGON EMPTY",
+        "POLYGON((24 60, 25 60, 25 91, 24 60))",
+        too_long.as_str(),
+    ] {
+        let err = area(&engine, None, bad, window, None).await.unwrap_err();
+        assert!(
+            matches!(err, DataServerError::InvalidParameter(_)),
+            "{bad:.60}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            parse_area_coords(bad).unwrap_err().to_string(),
+            "{bad:.60}"
+        );
+    }
+
+    let seam = area(&engine, None, "170,10,-170,20", window, None)
+        .await
+        .expect("a box across the antimeridian");
+    assert_eq!(
+        places(&seam),
+        vec![(-175.0, 15.0), (175.0, 15.0)],
+        "newest first"
+    );
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
 const PICK_EVENTS: &str = "
 DROP SCHEMA IF EXISTS __S__ CASCADE;
 CREATE SCHEMA __S__;
@@ -1576,6 +2124,167 @@ async fn events_pick_shape() {
             .expect("pick");
         assert_eq!(picked_ids(&picked), expected, "{pixel:?}");
     }
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
+}
+
+/// The late-strike fixture (#1432): strike 1 inside the 06:00 frame's
+/// window, strike 2 after it, the newest.
+const LATE_EVENTS: &str = "
+DROP SCHEMA IF EXISTS __S__ CASCADE;
+CREATE SCHEMA __S__;
+CREATE TABLE __S__.strikes (
+    id bigint PRIMARY KEY,
+    time timestamptz NOT NULL,
+    geom geometry(Point, 4326) NOT NULL,
+    peak_current real
+);
+INSERT INTO __S__.strikes VALUES
+    (1, '2026-01-01 05:30:00+00', ST_SetSRID(ST_MakePoint(1.05, 1.05), 4326), 5),
+    (2, '2026-01-01 06:10:00+00', ST_SetSRID(ST_MakePoint(9.05, 9.05), 4326), 5);
+CREATE INDEX ON __S__.strikes (time);
+ANALYZE;
+";
+
+/// The lightning layer at `at` over 0°–10° in 100 × 100 CRS:84 pixels, on a
+/// blocking thread as the render executor draws it: the ages at the pixels
+/// of (1.05, 1.05), (3.05, 3.05) and (5.05, 5.05), columns 10, 30 and 50 of
+/// rows 89, 69 and 49.
+async fn events_frame(engine: &Arc<PostgisEngine>, at: DateTime<Utc>) -> Vec<Option<f64>> {
+    use ds_core::map_engine::{MapEngine, OutputCrs};
+    let engine = Arc::clone(engine);
+    let tile = tokio::task::spawn_blocking(move || {
+        engine.get_raster_tile(
+            [0.0, 0.0, 10.0, 10.0],
+            100,
+            100,
+            Some(at),
+            &OutputCrs::Wgs84,
+            Some("lightning_age"),
+            None,
+            None,
+        )
+    })
+    .await
+    .expect("render task")
+    .expect("events frame");
+    [(10, 89), (30, 69), (50, 49)]
+        .into_iter()
+        .map(|(col, row)| tile.values.value_at(row * 100 + col))
+        .collect()
+}
+
+/// #1432: an unsettled lightning frame draws a strike written late into its
+/// window from the first refresh that brings a newer strike, not only once
+/// it settles; a refresh without one keeps the frame's version and read. A
+/// frame settling draws the strikes written until then, under version `0`,
+/// which later refreshes keep. The 06:00 frame draws `(05:00, 06:00]`; each
+/// value is a strike's age in minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_frames_follow_late_strikes_until_settled() {
+    use ds_core::map_engine::MapEngine;
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc1432_events";
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(&client, schema, LATE_EVENTS).await;
+    }
+    let mut cfg = config(
+        None,
+        PostgisObservationsConfig {
+            table: Some(format!("{schema}.strikes")),
+            time_col: Some("time".into()),
+            geom_col: Some("geom".into()),
+            id_col: Some("id".into()),
+            extent_bbox: Some([0.0, 0.0, 10.0, 10.0]),
+            ..observations("events")
+        },
+    );
+    cfg.parameters = vec![PostgisParameterConfig {
+        name: "peak_current".into(),
+        label: "Peak current".into(),
+        unit: "kA".into(),
+        observed_property: None,
+        source_key: None,
+        valid_range: None,
+        missing_values: vec![],
+    }];
+    let engine = engine(schema, &cfg).await;
+    let frame = on_jan_1("06:00");
+    let version = |engine: &Arc<PostgisEngine>| {
+        let end = engine.resolve_time(Some(frame), None);
+        assert_eq!(end, Some(frame));
+        engine.content_version_for(None, end, None, None)
+    };
+
+    // Newest strike 06:10: the frame is unsettled.
+    let first = version(&engine);
+    assert_ne!(first, 0);
+    assert_eq!(events_frame(&engine, frame).await, [Some(30.0), None, None]);
+
+    // A strike written late, and no newer one: the refresh keeps the
+    // version, and the frame its read.
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.strikes VALUES \
+         (3, '2026-01-01 05:45:00+00', ST_SetSRID(ST_MakePoint(3.05, 3.05), 4326), 5);",
+    )
+    .await;
+    engine.refresh_metadata().await.expect("refresh");
+    assert_eq!(version(&engine), first);
+    assert_eq!(events_frame(&engine, frame).await, [Some(30.0), None, None]);
+
+    // A newer strike, 06:40, the frame still unsettled: the version moves
+    // and the frame draws the late strike.
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.strikes VALUES \
+         (4, '2026-01-01 06:40:00+00', ST_SetSRID(ST_MakePoint(9.05, 1.05), 4326), 5);",
+    )
+    .await;
+    engine.refresh_metadata().await.expect("refresh");
+    let second = version(&engine);
+    assert_ne!(second, 0);
+    assert_ne!(second, first);
+    assert_eq!(
+        events_frame(&engine, frame).await,
+        [Some(30.0), Some(15.0), None],
+        "the late strike is drawn before the frame settles"
+    );
+
+    // Another late strike, and one at 07:00, an hour after the frame: it
+    // settles and draws every strike written until then.
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.strikes VALUES \
+         (5, '2026-01-01 05:50:00+00', ST_SetSRID(ST_MakePoint(5.05, 5.05), 4326), 5), \
+         (6, '2026-01-01 07:00:00+00', ST_SetSRID(ST_MakePoint(9.05, 1.05), 4326), 5);",
+    )
+    .await;
+    engine.refresh_metadata().await.expect("refresh");
+    assert_eq!(version(&engine), 0);
+    assert_eq!(
+        events_frame(&engine, frame).await,
+        [Some(30.0), Some(15.0), Some(10.0)],
+        "a settling frame is read again"
+    );
+
+    // Later strikes keep a settled frame's version.
+    exec(
+        &client,
+        schema,
+        "INSERT INTO __S__.strikes VALUES \
+         (7, '2026-01-01 08:00:00+00', ST_SetSRID(ST_MakePoint(9.05, 1.05), 4326), 5);",
+    )
+    .await;
+    engine.refresh_metadata().await.expect("refresh");
+    assert_eq!(version(&engine), 0);
     exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
 }
 
@@ -2129,3 +2838,6 @@ mod temporal_extent;
 
 #[path = "support/order_and_timeouts.rs"]
 mod order_and_timeouts;
+
+#[path = "support/request_deadline.rs"]
+mod request_deadline;

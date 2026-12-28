@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -8,11 +8,11 @@ use bytes::Bytes;
 use ds_core::error::DataServerError;
 use ds_core::model::ValuePrecision;
 use ds_storage::{RangeAnswer, RangeRefusal};
-use memmap2::Mmap;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 
 use crate::decode_budget::{Permit, BUDGET};
+use crate::local_file::LocalFileReader;
 use ds_core::geo::{Crs, Ellipsoid, GeoTransform, WGS84_A};
 
 /// Bridge async to sync for standalone functions.
@@ -41,6 +41,10 @@ const MAX_RASTER_DIMENSION: u32 = 100_000;
 /// from `decode_budget::BUDGET`.
 const MAX_DECODED_TILE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
 const MAX_IFD_LEVELS: usize = 256;
+
+/// The NewSubfileType bit (TIFF 6.0, tag 254) of an IFD that holds a
+/// transparency mask for another image of the file.
+const SUBFILE_MASK: u32 = 4;
 
 /// Compute tile index with overflow protection.
 fn safe_tile_index(
@@ -136,27 +140,57 @@ impl RemoteTileInfo {
     }
 }
 
-/// Backing bytes for a [`Decoder`] — either heap-owned (downloaded payload) or
-/// memory-mapped (local file). Both impl `AsRef<[u8]>` so a single
-/// [`DecoderWrapper`] variant covers both.
-#[derive(Clone)]
-enum SharedBytes {
-    Heap(Bytes),
-    Mmap(Arc<Mmap>),
+/// What a [`Decoder`] reads: bytes held in memory (a downloaded payload or
+/// a remote header), or a local file by position
+/// ([`crate::local_file`]), never through a memory mapping.
+enum TiffBytes {
+    Heap(Cursor<Bytes>),
+    File(BufReader<LocalFileReader>),
 }
 
-impl AsRef<[u8]> for SharedBytes {
-    fn as_ref(&self) -> &[u8] {
+impl TiffBytes {
+    fn heap(bytes: Bytes) -> Self {
+        Self::Heap(Cursor::new(bytes))
+    }
+
+    fn file(file: Arc<File>, len: u64) -> Self {
+        Self::File(BufReader::with_capacity(
+            crate::local_file::READ_BUFFER_BYTES,
+            LocalFileReader::new(file, len),
+        ))
+    }
+}
+
+impl Read for TiffBytes {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Heap(b) => b,
-            Self::Mmap(m) => m,
+            Self::Heap(bytes) => bytes.read(buf),
+            Self::File(file) => file.read(buf),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::Heap(bytes) => bytes.read_exact(buf),
+            Self::File(file) => file.read_exact(buf),
         }
     }
 }
 
-/// Lazily-populated mmap cache. Shared across clones of `DataSource::LocalFile`
-/// so the file is mmaped once per catalog entry and reused on every render.
-type MmapCache = Arc<OnceLock<Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), String>>>;
+impl Seek for TiffBytes {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Heap(bytes) => bytes.seek(to),
+            Self::File(file) => file.seek(to),
+        }
+    }
+}
+
+/// A local file opened once, on its first decoder open (in practice the
+/// catalog scan), with the identity of the bytes it was opened on. Shared
+/// across clones of `DataSource::LocalFile`, so every render of a catalog
+/// entry reads the one handle.
+type LocalHandle = Arc<OnceLock<Result<(Arc<File>, crate::decoded_cache::FileIdentity), String>>>;
 
 /// What tile reads learned about a remote object after the scan catalogued
 /// it (#1074): whether the store refused one of its ranges for good. Clones
@@ -213,14 +247,12 @@ impl ObjectHealth {
 /// Data source for reading GeoTIFF data.
 #[derive(Debug, Clone)]
 pub enum DataSource {
-    /// Local filesystem path. The mmap is built lazily on first decoder open
-    /// (which in practice is the catalog scan) and cached for the lifetime of
-    /// this entry — every subsequent render reuses the same mapping with no
-    /// per-request `File::open` / `BufReader` / IFD re-parse from disk (#204).
-    LocalFile {
-        path: PathBuf,
-        mmap_cache: MmapCache,
-    },
+    /// Local filesystem path. The file is opened lazily on first decoder
+    /// open (which in practice is the catalog scan) and the handle kept for
+    /// the lifetime of this entry: every later render reads that handle by
+    /// position, with no per-request `File::open` of the path (#204). It is
+    /// never memory-mapped ([`crate::local_file`]).
+    LocalFile { path: PathBuf, handle: LocalHandle },
     /// In-memory bytes (downloaded from S3/HTTP). Used as fallback.
     InMemory(Bytes),
     /// Remote file accessed via byte-range reads. Only IFD metadata is cached;
@@ -266,6 +298,14 @@ impl DataSource {
         }
     }
 
+    /// Whether its tiles are byte ranges of an object-store object, each
+    /// read a round trip through a `DataStore`, whose host limits and 429
+    /// back-off bound its reads (#1495): not decoded in process from a
+    /// local file or bytes held in memory, nor read by direct HTTP.
+    pub(crate) fn reads_from_object_store(&self) -> bool {
+        matches!(self, DataSource::Remote { .. })
+    }
+
     /// What tile reads learned about a remote object (#1074); `None` for a
     /// local or in-memory source, which has no range to refuse.
     pub(crate) fn health(&self) -> Option<&ObjectHealth> {
@@ -280,7 +320,7 @@ impl DataSource {
     pub fn from_path(path: &Path) -> Self {
         DataSource::LocalFile {
             path: path.to_path_buf(),
-            mmap_cache: Arc::new(OnceLock::new()),
+            handle: Arc::new(OnceLock::new()),
         }
     }
 
@@ -288,28 +328,29 @@ impl DataSource {
         DataSource::InMemory(data.into())
     }
 
-    /// Map a local file lazily and cache the result (success or error) for the
-    /// lifetime of this `DataSource`. A cached error means this `DataSource`
-    /// won't retry — but the next catalog scan rebuilds a fresh `DataSource`
-    /// when the file is new or its size has changed, so the recovery window
-    /// for a transient failure (`EMFILE`, `ENOMEM`, NFS hiccup, …) is at most
-    /// one `poll_interval_secs`. Files whose mmap fails on the initial scan
-    /// are skipped by the scan loop with a warning rather than poisoning the
-    /// catalog.
+    /// Open a local file lazily and cache the result (success or error) for
+    /// the lifetime of this `DataSource`. A cached error means this
+    /// `DataSource` won't retry — but the next catalog scan rebuilds a fresh
+    /// `DataSource` when the file is new or its size has changed, so the
+    /// recovery window for a transient failure (`EMFILE`, NFS hiccup, …) is
+    /// at most one `poll_interval_secs`. Files that fail to open on the
+    /// initial scan are skipped by the scan loop with a warning rather than
+    /// poisoning the catalog.
     ///
-    /// Safety note on `Mmap::map`: read-only mapping of a file that, by our
-    /// publishing convention, is replaced via atomic rename (creating a new
-    /// inode) rather than overwritten in place. An in-place overwrite would
-    /// produce torn reads — same hazard as the previous `File::open` path.
-    fn load_mmap(
+    /// The handle is read by position, never mapped
+    /// ([`crate::local_file`]): a file rewritten in place after the scan
+    /// fails or tears that request's reads until the next scan reads it
+    /// again, as a replace by rename never does. A deleted or renamed-over
+    /// file keeps serving the bytes catalogued through the open handle.
+    fn open_local(
         path: &Path,
-        cache: &OnceLock<Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), String>>,
-    ) -> Result<(Arc<Mmap>, crate::decoded_cache::FileIdentity), DataServerError> {
+        cache: &OnceLock<Result<(Arc<File>, crate::decoded_cache::FileIdentity), String>>,
+    ) -> Result<(Arc<File>, crate::decoded_cache::FileIdentity), DataServerError> {
         let cached = cache.get_or_init(|| {
             let file =
                 File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
             // Content identity for the decoded-chunk cache (#463), read from
-            // the SAME handle the mapping is created from — it describes the
+            // the SAME handle every read goes through — it describes the
             // bytes the decoder will see, not whatever inode later sits at
             // this path.
             let identity = crate::decoded_cache::FileIdentity::from_metadata(
@@ -317,14 +358,10 @@ impl DataSource {
                     .metadata()
                     .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?,
             );
-            // SAFETY: see the doc comment above — read-only mapping of a file
-            // we treat as immutable for the lifetime of this `DataSource`.
-            let mmap = unsafe { Mmap::map(&file) }
-                .map_err(|e| format!("Cannot mmap {}: {e}", path.display()))?;
-            Ok((Arc::new(mmap), identity))
+            Ok((Arc::new(file), identity))
         });
         match cached {
-            Ok((m, identity)) => Ok((Arc::clone(m), *identity)),
+            Ok((file, identity)) => Ok((Arc::clone(file), *identity)),
             Err(msg) => Err(DataServerError::Engine(msg.clone())),
         }
     }
@@ -332,27 +369,23 @@ impl DataSource {
     /// Open a decoder for this data source (LocalFile and InMemory only).
     fn open_decoder(&self) -> Result<DecoderWrapper, DataServerError> {
         match self {
-            DataSource::LocalFile { path, mmap_cache } => {
-                let (mmap, _) = Self::load_mmap(path, mmap_cache)?;
-                let cursor = Cursor::new(SharedBytes::Mmap(mmap));
+            DataSource::LocalFile { path, handle } => {
+                let (file, identity) = Self::open_local(path, handle)?;
                 Ok(DecoderWrapper(
-                    Decoder::new(cursor)
+                    Decoder::new(TiffBytes::file(file, identity.size))
                         .map_err(|e| {
-                            DataServerError::Engine(format!("Invalid TIFF {}: {e}", path.display()))
+                            decoder_read_error(self, e, |e| {
+                                format!("Invalid TIFF {}: {e}", path.display())
+                            })
                         })?
                         .with_limits(decode_limits()),
                 ))
             }
-            DataSource::InMemory(bytes) => {
-                let cursor = Cursor::new(SharedBytes::Heap(bytes.clone()));
-                Ok(DecoderWrapper(
-                    Decoder::new(cursor)
-                        .map_err(|e| {
-                            DataServerError::Engine(format!("Invalid TIFF (in-memory): {e}"))
-                        })?
-                        .with_limits(decode_limits()),
-                ))
-            }
+            DataSource::InMemory(bytes) => Ok(DecoderWrapper(
+                Decoder::new(TiffBytes::heap(bytes.clone()))
+                    .map_err(|e| DataServerError::Engine(format!("Invalid TIFF (in-memory): {e}")))?
+                    .with_limits(decode_limits()),
+            )),
             DataSource::Remote { .. } | DataSource::HttpDirect { .. } => {
                 Err(DataServerError::Engine(
                     "Cannot open decoder for remote source; use range reads".into(),
@@ -366,21 +399,21 @@ impl DataSource {
             DataSource::LocalFile { path, .. } => path.display().to_string(),
             DataSource::InMemory(_) => "<in-memory>".to_string(),
             DataSource::Remote { path, .. } => format!("<remote:{}>", path),
-            DataSource::HttpDirect { url, .. } => format!("<http:{}>", url),
+            DataSource::HttpDirect { url, .. } => format!("<http:{}>", ds_core::redact::url(url)),
         }
     }
 
     /// Scope for the process-global decoded-chunk cache (#463) on the local
     /// decoder path: local files have a stable path + content identity
-    /// (captured at mmap time). `InMemory` fallbacks decode uncached (no
-    /// stable identity); remote reads key by their engine's tile-cache
-    /// namespace instead (`remote_scope`, #468).
+    /// (captured when the file was opened). `InMemory` fallbacks decode
+    /// uncached (no stable identity); remote reads key by their engine's
+    /// tile-cache namespace instead (`remote_scope`, #468).
     fn decoded_cache_scope(
         &self,
     ) -> Result<Option<crate::decoded_cache::FileScope>, DataServerError> {
         match self {
-            DataSource::LocalFile { path, mmap_cache } => {
-                let (_, identity) = Self::load_mmap(path, mmap_cache)?;
+            DataSource::LocalFile { path, handle } => {
+                let (_, identity) = Self::open_local(path, handle)?;
                 Ok(Some(crate::decoded_cache::FileScope::new(
                     path.to_string_lossy().as_ref(),
                     identity,
@@ -422,8 +455,10 @@ impl RemoteTile {
 #[derive(Debug)]
 enum TileReadError {
     /// The encoded bytes did not arrive: a storage or transport error, or a
-    /// short body. Retried; one that still fails fails the read with
-    /// `ResourceExhausted`, so no cache keeps a gap in its place.
+    /// short body. Retried; one that still fails fails the read, so no
+    /// cache keeps a gap in its place: with `Unavailable` when the store's
+    /// last answer was a 429, 502, 503 or 504 (#1523), else with
+    /// `ResourceExhausted`.
     Fetch(DataServerError),
     /// The bytes arrived but do not decode. A retry would decode the same
     /// bytes, which the compressed cache already holds, so the tile is a
@@ -483,11 +518,12 @@ fn fetch_tile_range(
 }
 
 /// Context for a failed object-store range read. The deadline and admission
-/// pass through unchanged, so a retry loop still stops on them.
+/// pass through unchanged, so a retry loop still stops on them, and an
+/// unavailable store stays `Unavailable` (#1355, #1523).
 fn range_read_error(e: DataServerError) -> DataServerError {
     match e {
         DataServerError::ResourceExhausted | DataServerError::DeadlineExceeded => e,
-        e => DataServerError::Storage(format!("Failed to read tile range: {e}")),
+        e => e.with_storage_context("Failed to read tile range"),
     }
 }
 
@@ -549,12 +585,34 @@ fn ensure_decoder<'a>(
         let mut decoder = source.open_decoder()?;
         if ifd_index > 0 {
             decoder.seek_to_image(ifd_index as usize).map_err(|e| {
-                DataServerError::Engine(format!("Failed to seek to overview IFD {ifd_index}: {e}"))
+                decoder_read_error(source, e, |e| {
+                    format!("Failed to seek to overview IFD {ifd_index}: {e}")
+                })
             })?;
         }
         *slot = Some(decoder);
     }
     Ok(slot.as_mut().expect("decoder was just initialised"))
+}
+
+/// The error for a failed decoder read of `source`. A read past the current
+/// end of a local file shortened since the scan opened it is a failed read
+/// (root CLAUDE.md, a `MapEngine` failed read): `ResourceExhausted`, a 503
+/// in every API, with the detail logged, until the next poll reads the
+/// file again. Any other is `Engine`, as `context` describes it: a file
+/// whose bytes do not decode, or whose offsets point past its own end.
+fn decoder_read_error(
+    source: &DataSource,
+    error: tiff::TiffError,
+    context: impl FnOnce(&tiff::TiffError) -> String,
+) -> DataServerError {
+    if let (DataSource::LocalFile { path, .. }, tiff::TiffError::IoError(io)) = (source, &error) {
+        if crate::local_file::is_shortened(io) {
+            crate::local_file::warn_shortened(path, io);
+            return DataServerError::ResourceExhausted;
+        }
+    }
+    DataServerError::Engine(context(&error))
 }
 
 /// Read one decoded chunk for the local/in-memory path, memoized in the
@@ -584,7 +642,7 @@ fn read_chunk_cached(
         let _permit = BUDGET.reserve((size + MAX_DECODED_TILE_BYTES) as u64)?;
         decoder
             .read_chunk(chunk_index)
-            .map_err(|e| DataServerError::Engine(format!("Failed to read tile: {e}")))
+            .map_err(|e| decoder_read_error(source, e, |e| format!("Failed to read tile: {e}")))
     };
     match scope {
         Some(scope) => {
@@ -594,9 +652,9 @@ fn read_chunk_cached(
     }
 }
 
-/// Newtype over the unified `Decoder<Cursor<SharedBytes>>` so existing call
-/// sites in this file don't need to thread the cursor type around.
-struct DecoderWrapper(Decoder<Cursor<SharedBytes>>);
+/// Newtype over the unified `Decoder<TiffBytes>` so existing call sites in
+/// this file don't need to thread the reader type around.
+struct DecoderWrapper(Decoder<TiffBytes>);
 
 impl DecoderWrapper {
     fn dimensions(&mut self) -> Result<(u32, u32), DataServerError> {
@@ -783,8 +841,13 @@ impl TiffMetadata {
                 break;
             }
             if let Ok((ov_width, ov_height)) = decoder.dimensions() {
+                // A transparency mask (bit 4 of NewSubfileType) is no image:
+                // a COG with an internal mask holds one per overview, of the
+                // same size, after the image's.
+                let is_mask =
+                    read_tag_u32(decoder, Tag::NewSubfileType).unwrap_or(0) & SUBFILE_MASK != 0;
                 // Overview must be smaller than full resolution
-                if ov_width < width && ov_height < height {
+                if !is_mask && ov_width < width && ov_height < height {
                     if let (Some(ov_tw), Some(ov_th)) = (
                         read_tag_u32(decoder, Tag::TileWidth),
                         read_tag_u32(decoder, Tag::TileLength),
@@ -897,8 +960,7 @@ impl TiffMetadata {
     /// Parse the metadata and tile layout from the first bytes of a COG, or
     /// `None` when they are not a COG header this reader handles.
     fn parse_header(header_bytes: Bytes, source_name: String) -> Option<(Self, RemoteTileInfo)> {
-        let cursor = Cursor::new(SharedBytes::Heap(header_bytes));
-        let mut decoder = DecoderWrapper(Decoder::new(cursor).ok()?);
+        let mut decoder = DecoderWrapper(Decoder::new(TiffBytes::heap(header_bytes)).ok()?);
         let metadata = Self::from_decoder_wrapper(&mut decoder, source_name).ok()?;
         let tile_info = extract_tile_info(&mut decoder, &metadata)?;
         Some((metadata, tile_info))
@@ -913,7 +975,8 @@ impl TiffMetadata {
     ///
     /// As on the object-store scan (#1003), a read that fails is not a
     /// header that does not parse (#1025). `Err` is a failed read: no
-    /// answer, a status that is neither a refusal nor a success, a body cut
+    /// answer, a status that is neither a refusal nor a success (a 429,
+    /// 502, 503 or 504 `Unavailable`, [`http_status_error`]), a body cut
     /// short. The caller fails this load, since a full download would go to
     /// the same storage. Only [`HttpHeaderRead::NotCog`] and
     /// [`HttpHeaderRead::RangeIgnored`] take the full-download fallback. A
@@ -932,7 +995,9 @@ impl TiffMetadata {
             .header(reqwest::header::RANGE, format!("bytes=0-{}", range.end - 1))
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP header read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
         }
@@ -940,11 +1005,7 @@ impl TiffMetadata {
             reqwest::StatusCode::PARTIAL_CONTENT => {}
             // The whole object instead of the range.
             reqwest::StatusCode::OK => return Ok(HttpHeaderRead::RangeIgnored),
-            status => {
-                return Err(DataServerError::Engine(format!(
-                    "HTTP header read returned {status}"
-                )))
-            }
+            status => return Err(http_status_error("HTTP header read", status)),
         }
         let header_bytes = read_range_body(resp, range.len()).await?;
         if header_bytes.len() != range.len() {
@@ -955,7 +1016,10 @@ impl TiffMetadata {
             )));
         }
         Ok(
-            match Self::parse_header(header_bytes, format!("<http:{}>", url)) {
+            match Self::parse_header(
+                header_bytes,
+                format!("<http:{}>", ds_core::redact::url(url)),
+            ) {
                 Some(header) => HttpHeaderRead::Cog(Box::new(header)),
                 None => HttpHeaderRead::NotCog,
             },
@@ -986,24 +1050,21 @@ impl TiffMetadata {
 
     /// Check if a raw value is nodata (before scale/offset).
     ///
-    /// Uses bitwise comparison for integer-representable nodata values (exact match)
-    /// and ULP-aware comparison for float nodata to handle f32→f64 promotion.
+    /// GDAL_NODATA is text, parsed to f64, and need not be the exact value of
+    /// the sample it names. Float32 samples compare with it rounded to
+    /// float32, whatever its magnitude: `-3.4028235e+38`, the lowest float32,
+    /// is a whole number as an f64 but not that float32's value. Other
+    /// samples compare exactly with a whole number and within float32
+    /// precision with a fraction.
     fn is_nodata_raw(&self, raw: f64) -> bool {
-        if let Some(nd) = self.nodata {
-            // If nodata is an exact integer (common: 255, 0, 65535, -9999, etc.),
-            // use exact comparison — integer-to-f64 conversion is lossless for
-            // all integers up to 2^53.
-            if nd == nd.trunc() && nd.is_finite() {
-                return raw == nd;
-            }
-            // For non-integer nodata (e.g., -3.4028235e+38 from GDAL float32 max),
-            // compare via f32 roundtrip to handle f32→f64 promotion mismatch.
-            // The GDAL_NODATA tag is stored as ASCII text and parsed to f64,
-            // but the actual pixel values may have been f32 promoted to f64.
-            (raw as f32) == (nd as f32)
-        } else {
-            false
+        let Some(nd) = self.nodata else {
+            return false;
+        };
+        let exact = nd == nd.trunc() && nd.is_finite();
+        if exact && self.sample_type != Some(SampleType::F32) {
+            return raw == nd;
         }
+        (raw as f32) == (nd as f32)
     }
 
     /// Select the overview level to read for the given bbox and output size.
@@ -1017,6 +1078,11 @@ impl TiffMetadata {
     /// that the output is at/near native resolution and `None` is returned so the
     /// caller reads full resolution. Also returns `None` when the bbox misses the
     /// raster or full resolution already fits the output.
+    ///
+    /// Each level's pixels are `GeoTransform::bbox_to_pixels`' window of the
+    /// bbox. A map render counts the windows it reads in the raster's own
+    /// frame instead ([`Self::select_overview_by`], #1540).
+    #[cfg(test)]
     pub fn select_overview(
         &self,
         bbox_west: f64,
@@ -1026,18 +1092,29 @@ impl TiffMetadata {
         output_width: u32,
         output_height: u32,
     ) -> Option<&OverviewLevel> {
+        self.select_overview_by(output_width, output_height, |gt| {
+            gt.bbox_to_pixels(bbox_west, bbox_south, bbox_east, bbox_north)
+                .map(|(c0, r0, c1, r1)| (c1 - c0, r1 - r0))
+        })
+    }
+
+    /// [`Self::select_overview`] with each level's source pixels counted by
+    /// `pixels`: the `(columns, rows)` a read of that level's transform
+    /// takes, `None` when it takes none. A map render counts the windows it
+    /// reads in the raster's own longitude frame (`map_read::MapRead`,
+    /// #1540), two of them across the raster's seam.
+    pub(crate) fn select_overview_by(
+        &self,
+        output_width: u32,
+        output_height: u32,
+        pixels: impl Fn(&GeoTransform) -> Option<(u32, u32)>,
+    ) -> Option<&OverviewLevel> {
         if self.overviews.is_empty() {
             return None;
         }
 
-        // Check how many full-res pixels the bbox covers
-        let full_range = self
-            .geo_transform
-            .bbox_to_pixels(bbox_west, bbox_south, bbox_east, bbox_north);
-        let (full_cols, full_rows) = match full_range {
-            Some((c0, r0, c1, r1)) => ((c1 - c0), (r1 - r0)),
-            None => return None, // bbox doesn't intersect
-        };
+        // Check how many full-res pixels the bbox covers; none: it misses.
+        let (full_cols, full_rows) = pixels(&self.geo_transform)?;
 
         // If full resolution already fits the output, no need for overviews
         if full_cols <= output_width && full_rows <= output_height {
@@ -1054,10 +1131,8 @@ impl TiffMetadata {
         let mut best: Option<&OverviewLevel> = None;
         for ov in &self.overviews {
             let ov_gt = self.overview_geo_transform(ov);
-            match ov_gt.bbox_to_pixels(bbox_west, bbox_south, bbox_east, bbox_north) {
-                Some((c0, r0, c1, r1))
-                    if (c1 - c0) >= output_width && (r1 - r0) >= output_height =>
-                {
+            match pixels(&ov_gt) {
+                Some((cols, rows)) if cols >= output_width && rows >= output_height => {
                     best = Some(ov);
                 }
                 // Stop at the first level that doesn't qualify. Overviews are
@@ -1091,11 +1166,10 @@ impl TiffMetadata {
         // requests instead of every retina viewport just above an overview.
         const MIN_OVERVIEW_FRACTION: f64 = 0.5; // accept up to a 2× nearest-neighbour upscale
         let largest = self.overviews.first()?;
-        let lg = self.overview_geo_transform(largest);
-        let (c0, r0, c1, r1) = lg.bbox_to_pixels(bbox_west, bbox_south, bbox_east, bbox_north)?;
+        let (cols, rows) = pixels(&self.overview_geo_transform(largest))?;
         let min_cols = (output_width as f64 * MIN_OVERVIEW_FRACTION).ceil() as u32;
         let min_rows = (output_height as f64 * MIN_OVERVIEW_FRACTION).ceil() as u32;
-        if (c1 - c0) >= min_cols && (r1 - r0) >= min_rows {
+        if cols >= min_cols && rows >= min_rows {
             Some(largest)
         } else {
             None
@@ -1557,6 +1631,8 @@ fn read_encoded_chunk(
     let compressed = match cached {
         Some(cached) => cached,
         None => {
+            // The miss's cost (#1314): a failed fetch drops it.
+            let fill = cache.map(crate::cache::TileCache::fill_timer);
             let fetched = fetch_range(offset..end)?;
             // A short body is bytes that did not arrive: a fetch failure.
             if fetched.len() != byte_count {
@@ -1575,6 +1651,9 @@ fn read_encoded_chunk(
                     ifd_index,
                     fetched.clone(),
                 );
+            }
+            if let Some(fill) = fill {
+                fill.finish();
             }
             fetched
         }
@@ -1631,7 +1710,8 @@ fn read_http_range(
 /// store's [`ds_storage::DataStore::get_range_or_refusal`] is (#1074): a 404,
 /// a 401/403 and a 416 are refusals, and so is a 206 whose `Content-Range`
 /// names a total size that ends before the range. Any other failure is an
-/// `Err`.
+/// `Err`: a host that answered 429, 502, 503 or 504 an `Unavailable` one, as
+/// a store that kept answering so is ([`http_status_error`], #1523).
 fn read_http_range_answer(
     http: &reqwest::Client,
     url: &str,
@@ -1648,15 +1728,14 @@ fn read_http_range_answer(
             .header(reqwest::header::RANGE, &range_header)
             .send()
             .await
-            .map_err(|e| DataServerError::Engine(format!("HTTP range read failed: {e}")))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+            })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
         }
         if !resp.status().is_success() {
-            return Err(DataServerError::Engine(format!(
-                "HTTP range read returned {}",
-                resp.status()
-            )));
+            return Err(http_status_error("HTTP range read", resp.status()));
         }
         let limit = range.end.saturating_sub(range.start);
         Ok(RangeAnswer::Read(read_range_body(resp, limit).await?))
@@ -1700,32 +1779,53 @@ fn http_range_refusal(
     }
 }
 
+/// A direct HTTP read that `status` failed, typed as the object store types
+/// its own (#1523): `Unavailable` when the host answered 429, 502, 503 or
+/// 504 ([`ds_storage::is_unavailable_status`]), which every API answers 503
+/// `SourceUnavailable` with `Retry-After: 10`; any other status an `Engine`
+/// error. One home for STAC tile and header reads, HEADs and downloads.
+pub(crate) fn http_status_error(read: &str, status: reqwest::StatusCode) -> DataServerError {
+    let detail = format!("{read} returned {status}");
+    if ds_storage::is_unavailable_status(status.as_u16()) {
+        DataServerError::Unavailable(detail)
+    } else {
+        DataServerError::Engine(detail)
+    }
+}
+
 /// The body of an HTTP answer to a range request, at most `limit` bytes,
 /// streamed with that cap even when the origin omits `Content-Length` or
 /// ignores `Range`: more is an error.
-async fn read_range_body(
-    mut resp: reqwest::Response,
-    limit: usize,
-) -> Result<Bytes, DataServerError> {
-    if resp.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(DataServerError::Engine(
-            "HTTP range body exceeds requested size".into(),
-        ));
-    }
-    let mut data = Vec::with_capacity(limit);
-    while let Some(chunk) = resp
-        .chunk()
+async fn read_range_body(resp: reqwest::Response, limit: usize) -> Result<Bytes, DataServerError> {
+    read_body_within(resp, limit)
         .await
         .map_err(|e| DataServerError::Engine(format!("Failed to read body: {e}")))?
-    {
+        .ok_or_else(|| DataServerError::Engine("HTTP range body exceeds requested size".into()))
+}
+
+/// The body of an HTTP answer if it holds at most `limit` bytes, else
+/// `None`: refused on a `Content-Length` over the cap before any of it is
+/// read, and otherwise as soon as the bytes read pass the cap, so an origin
+/// that omits or understates the length is held to it too. The buffer starts
+/// at the stated length. One home for range reads, STAC asset downloads and
+/// STAC pages.
+pub(crate) async fn read_body_within(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    let stated = resp.content_length();
+    if stated.is_some_and(|n| n > limit as u64) {
+        return Ok(None);
+    }
+    // At most `limit`, checked above.
+    let mut data = Vec::with_capacity(stated.map_or(0, |n| n as usize));
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if chunk.len() > limit - data.len() {
-            return Err(DataServerError::Engine(
-                "HTTP range body exceeds requested size".into(),
-            ));
+            return Ok(None);
         }
         data.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(data))
+    Ok(Some(Bytes::from(data)))
 }
 
 /// The object's total size a `Content-Range: bytes a-b/total` header names.
@@ -1795,8 +1895,10 @@ fn read_http_chunk(
 /// For remote sources, `cache` enables compressed tile caching and `file_path`
 /// identifies the file in the cache. A remote tile read follows the map
 /// path's policy ([`read_remote_chunk_with_retry`], #1051): a fetch that still
-/// fails after its retries is `ResourceExhausted`, never a `None` value; so is
-/// a forbidden range, and a gone object's range is `None` (#1074).
+/// fails after its retries is an error, never a `None` value: `Unavailable`
+/// from a store that kept answering 429, 502, 503 or 504 (#1523), else
+/// `ResourceExhausted`, as a forbidden range is; a gone object's range is
+/// `None` (#1074).
 /// `band_index` selects which band (0-based) for multi-band files.
 pub fn read_pixel(
     source: &DataSource,
@@ -2213,11 +2315,8 @@ pub fn read_bbox_u8(
     // `read_bbox_overview` does NOT — the caller's overview selection
     // deliberately accepts an over-cap read of the coarsest overview as
     // "the smallest available source" rather than failing.
-    if overview.is_none() && total_pixels > MAX_MAP_PIXELS {
-        return Err(DataServerError::InvalidParameter(format!(
-            "Map render source area {} pixels exceeds maximum {}.",
-            total_pixels, MAX_MAP_PIXELS
-        )));
+    if overview.is_none() {
+        check_map_pixels(total_pixels)?;
     }
 
     let tile_col_start = col_start / level_meta.tile_width;
@@ -2325,6 +2424,19 @@ pub fn max_map_pixels() -> usize {
     MAX_MAP_PIXELS
 }
 
+/// The 400 of a full-resolution map read of `total_pixels` source pixels
+/// over [`MAX_MAP_PIXELS`]: one window's, or the sum of the two a map reads
+/// across a raster's seam (#1540).
+pub(crate) fn check_map_pixels(total_pixels: usize) -> Result<(), DataServerError> {
+    if total_pixels > MAX_MAP_PIXELS {
+        return Err(DataServerError::InvalidParameter(format!(
+            "Map render source area {} pixels exceeds maximum {}.",
+            total_pixels, MAX_MAP_PIXELS
+        )));
+    }
+    Ok(())
+}
+
 /// Read a bbox for map rendering with a higher pixel limit.
 /// Used by MapEngine::get_raster_tile where output size is already bounded.
 #[allow(clippy::too_many_arguments)]
@@ -2342,13 +2454,7 @@ pub fn read_bbox_map(
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
-
-    if total_pixels > MAX_MAP_PIXELS {
-        return Err(DataServerError::InvalidParameter(format!(
-            "Map render source area {} pixels exceeds maximum {}.",
-            total_pixels, MAX_MAP_PIXELS
-        )));
-    }
+    check_map_pixels(total_pixels)?;
 
     read_bbox_inner(
         source,
@@ -2523,12 +2629,15 @@ pub(crate) const TILE_FETCH_RETRIES: u64 = 2;
 /// times within the request deadline. The failure's class decides the rest
 /// (#1051):
 ///
-/// - A fetch that still fails after the last retry fails the read with
-///   `ResourceExhausted` (HTTP 503) and logs the detail. It is never a nodata
-///   tile: the rendered and meta-tile caches keep every `Ok` tile with no
-///   TTL, and an explicit-time response is browser-cached for a day, so a gap
-///   from a short storage outage would outlive the outage. The client's
-///   retry renders the tile.
+/// - A fetch that still fails after the last retry fails the read. A store
+///   whose last answer was a 429, 502, 503 or 504 stays `Unavailable`
+///   (#1523), which every API answers 503 `SourceUnavailable` with
+///   `Retry-After: 10` and logs at WARN with the detail. Any other failure
+///   is `ResourceExhausted` (HTTP 503 `ServerBusy`), its detail logged here.
+///   It is never a nodata tile: the rendered and meta-tile caches keep
+///   every `Ok` tile with no TTL, and an explicit-time response is
+///   browser-cached for a day, so a gap from a short storage outage would
+///   outlive the outage. The client's retry renders the tile.
 /// - Bytes that arrived but do not decode are a logged nodata gap at once,
 ///   since a retry would decode the same bytes.
 /// - A range the store refused for good is not retried (#1074), and the
@@ -2591,6 +2700,15 @@ where
                 // Past the deadline the request ran out of time; the store
                 // did not necessarily fail.
                 ds_core::deadline::check()?;
+                // The store kept refusing: its own 503, which the API logs.
+                if matches!(e, DataServerError::Unavailable(_)) {
+                    tracing::debug!(
+                        "Tile ({tile_row}, {tile_col}), chunk {chunk_index}: the store stayed \
+                         unavailable through {} attempts: {e}. Failing the read.",
+                        attempt + 1
+                    );
+                    return Err(e);
+                }
                 tracing::error!(
                     "Tile ({tile_row}, {tile_col}), chunk {chunk_index} fetch failed after {} \
                      attempts: {e}. Failing the read.",
@@ -2669,7 +2787,14 @@ fn read_bbox_tiles(
             jobs.push(Job::Batch(batch));
         }
     }
-    let read_one = |i: usize, batch: Option<(&std::ops::Range<usize>, &Bytes)>| {
+    // A coalesced read's tiles: its range, its bytes, and how many of them
+    // the tile cache admitted, which share the read's time (#1314).
+    type Batched<'a> = (
+        &'a std::ops::Range<usize>,
+        &'a Bytes,
+        &'a std::sync::atomic::AtomicU64,
+    );
+    let read_one = |i: usize, batch: Option<Batched<'_>>| {
         let (row, col) = coords[i];
         let chunk = chunks[i];
         let data = read_remote_chunk_with_retry(
@@ -2691,15 +2816,20 @@ fn read_bbox_tiles(
                         {
                             return Ok(bytes);
                         }
-                        let bytes = if let Some((whole, bytes)) = batch {
+                        // A single read's cost is timed here, a batch's
+                        // around its one read (#1314).
+                        let (bytes, fill, inserted) = if let Some((whole, bytes, inserted)) = batch
+                        {
                             // Copy ONLY this tile. A Bytes slice in the LRU would
                             // retain the whole batch while charging just the slice.
                             // The chunk's admission already covers this copy.
-                            Bytes::copy_from_slice(
+                            let tile = Bytes::copy_from_slice(
                                 &bytes[range.start - whole.start..range.end - whole.start],
-                            )
+                            );
+                            (tile, None, Some(inserted))
                         } else {
-                            fetch(range.clone())?
+                            let fill = cache.map(crate::cache::TileCache::fill_timer);
+                            (fetch(range.clone())?, fill, None)
                         };
                         if bytes.len() != range.len() {
                             return Err(TileReadError::Fetch(DataServerError::Engine(
@@ -2714,6 +2844,12 @@ fn read_bbox_tiles(
                                 ifd_index,
                                 bytes.clone(),
                             );
+                            if let Some(inserted) = inserted {
+                                inserted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(fill) = fill {
+                            fill.finish();
                         }
                         Ok(bytes)
                     },
@@ -2737,11 +2873,17 @@ fn read_bbox_tiles(
                         // compressed copy + decoder/output allocations. It lives
                         // until the whole batch is decoded; failures unwind it.
                         let permit = BUDGET.reserve(batch.range.len() as u64)?;
+                        // One read fills the batch's tiles: each it inserts
+                        // counts its share of the read, which ends here,
+                        // before any tile decodes (#1314).
+                        let started = std::time::Instant::now();
                         let bytes = match fetch(batch.range.clone()) {
                             Ok(bytes) if bytes.len() == batch.range.len() => Some(bytes),
                             Err(TileReadError::Fatal(e)) => return Err(e),
                             _ => None,
                         };
+                        let fetched_in = started.elapsed();
+                        let inserted = std::sync::atomic::AtomicU64::new(0);
                         if bytes.is_none() {
                             // The failed input has already been released. Do not
                             // charge an absent batch throughout individual retries.
@@ -2752,11 +2894,18 @@ fn read_bbox_tiles(
                         // (`read_remote_chunk_with_retry`), sharing the same
                         // absolute deadline. After a refusal that showed the
                         // object gone, those reads make no I/O.
-                        batch
+                        let read: Result<Vec<_>, _> = batch
                             .tiles
                             .iter()
-                            .map(|&i| read_one(i, bytes.as_ref().map(|b| (&batch.range, b))))
-                            .collect()
+                            .map(|&i| {
+                                read_one(i, bytes.as_ref().map(|b| (&batch.range, b, &inserted)))
+                            })
+                            .collect();
+                        if let (Some(cache), Some(_)) = (cache, &bytes) {
+                            let inserted = inserted.load(std::sync::atomic::Ordering::Relaxed);
+                            cache.record_fills(inserted, fetched_in);
+                        }
+                        read
                     }
                 }
             })
@@ -3072,6 +3221,10 @@ fn parse_geo_transform(
     let (crs, epsg) = parse_crs(decoder)?;
     tracing::debug!("Parsed CRS: {:?}", crs);
 
+    // How far, in pixels, the georeferenced point of a pixel lies from its
+    // top-left corner, which is what `GeoTransform`'s origin is.
+    let anchor = if is_pixel_is_point(decoder) { 0.5 } else { 0.0 };
+
     // Try ModelTiepointTag (33922) + ModelPixelScaleTag (33550) first — the common case
     let tiepoint_result = decoder.get_tag(Tag::Unknown(33922));
     let pixelscale_result = decoder.get_tag(Tag::Unknown(33550));
@@ -3088,8 +3241,8 @@ fn parse_geo_transform(
             ));
         }
 
-        let origin_x = tp[3] - tp[0] * ps[0];
-        let origin_y = tp[4] + tp[1] * ps[1];
+        let origin_x = tp[3] - (tp[0] + anchor) * ps[0];
+        let origin_y = tp[4] + (tp[1] + anchor) * ps[1];
 
         return Ok((
             GeoTransform {
@@ -3111,7 +3264,11 @@ fn parse_geo_transform(
             .ok_or_else(|| DataServerError::Engine("Cannot parse ModelTransformationTag".into()))?;
 
         return GeoTransform::from_transformation_matrix(&matrix, width, height, crs)
-            .map(|gt| (gt, epsg))
+            .map(|mut gt| {
+                gt.origin_x -= anchor * gt.pixel_width;
+                gt.origin_y += anchor * gt.pixel_height;
+                (gt, epsg)
+            })
             .map_err(DataServerError::Engine);
     }
 
@@ -3120,6 +3277,31 @@ fn parse_geo_transform(
          ModelPixelScaleTag (33550), or ModelTransformationTag (34264)"
             .into(),
     ))
+}
+
+/// Whether the file's `GTRasterTypeGeoKey` (1025) is RasterPixelIsPoint (2):
+/// raster position (0, 0) is then the first pixel's centre and not its
+/// top-left corner (OGC 19-008r4, B.2.2), as GDAL reads it too. An absent
+/// key, or any other value, is RasterPixelIsArea, the default.
+fn is_pixel_is_point(decoder: &mut DecoderWrapper) -> bool {
+    let Some(geokeys) = decoder
+        .get_tag(Tag::Unknown(34735))
+        .ok()
+        .and_then(|v| extract_shorts(&v))
+    else {
+        return false;
+    };
+    // A four-value header, whose last is the number of keys, then
+    // [id, tag, count, value] per key; tag 0 holds the value itself.
+    let [_, _, _, num_keys, entries @ ..] = geokeys.as_slice() else {
+        return false;
+    };
+    entries
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(usize::from(*num_keys))
+        .any(|key| key[0] == 1025 && key[1] == 0 && key[3] == 2)
 }
 
 /// Parse the CRS from GeoTIFF GeoKey Directory, with the EPSG code the
@@ -3166,20 +3348,28 @@ fn parse_crs_inner(decoder: &mut DecoderWrapper) -> Result<(Crs, u16), DataServe
             // Value is stored directly in the value_offset field
             keys.insert(key_id, GeoKeyValue::Short(value_offset as u16));
         } else if tiff_tag == 34736 {
-            // Value is in GeoDoubleParamsTag
-            if value_offset < double_params.len() {
-                if count == 1 {
-                    keys.insert(key_id, GeoKeyValue::Double(double_params[value_offset]));
-                } else {
-                    keys.insert(
-                        key_id,
-                        GeoKeyValue::Doubles(
-                            double_params[value_offset..value_offset + count].to_vec(),
-                        ),
-                    );
-                }
-            }
+            // Values in GeoDoubleParamsTag. A key that reaches past the array
+            // leaves the file's CRS unknown: reject it, never guess.
+            let values = value_offset
+                .checked_add(count)
+                .and_then(|end| double_params.get(value_offset..end))
+                .ok_or_else(|| {
+                    DataServerError::Engine(format!(
+                        "GeoKey {key_id} names {count} values at {value_offset} of \
+                         GeoDoubleParamsTag, which holds {}",
+                        double_params.len()
+                    ))
+                })?;
+            keys.insert(
+                key_id,
+                match values {
+                    [value] => GeoKeyValue::Double(*value),
+                    _ => GeoKeyValue::Doubles(values.to_vec()),
+                },
+            );
         }
+        // Keys in GeoAsciiParamsTag (34737) are citations, never read, and
+        // no key read here is an array of shorts (34735).
     }
 
     // Key 1024: GTModelTypeGeoKey (1=Projected, 2=Geographic)
@@ -3577,6 +3767,8 @@ fn extract_doubles(value: &tiff::decoder::ifd::Value) -> Option<Vec<f64>> {
             }
             Some(result)
         }
+        // The decoder returns a tag of one value as that value, not a list.
+        tiff::decoder::ifd::Value::Double(v) => Some(vec![*v]),
         _ => None,
     }
 }
@@ -3607,10 +3799,6 @@ mod tests {
         panic!("No .tif files found in {}", dir.display());
     }
 
-    /// Regression test for #204: a `DataSource::LocalFile` must mmap the file
-    /// exactly once and reuse the same `Arc<Mmap>` across every subsequent
-    /// decoder open, so per-request rendering avoids `File::open`/`BufReader`
-    /// and the on-disk IFD re-parse.
     #[test]
     fn direct_http_range_rejects_oversized_bodies_with_or_without_length() {
         use std::io::{Read, Write};
@@ -3996,52 +4184,128 @@ mod tests {
         ));
     }
 
+    /// Regression test for #204: a `DataSource::LocalFile` opens its file
+    /// exactly once and every later decoder open reads the same handle, so
+    /// per-request rendering makes no `File::open` of the path.
     #[test]
-    fn local_file_mmaps_once_and_reuses_across_calls() {
+    fn local_file_opens_once_and_reuses_across_calls() {
         let dir = find_test_radar_dir();
         let tif_path = find_first_tif(&dir);
 
         let source = DataSource::from_path(&tif_path);
-        // First open populates the cache.
-        let _decoder1 = source.open_decoder().expect("first open");
-
-        let cached_ptr = match &source {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                let entry = mmap_cache
+        let handle_of = |source: &DataSource| match source {
+            DataSource::LocalFile { handle, .. } => {
+                let (file, _) = handle
                     .get()
-                    .expect("mmap cache populated after first open");
-                let (mmap, _) = entry.as_ref().expect("mmap should succeed for the fixture");
-                Arc::as_ptr(mmap)
+                    .expect("handle opened by the first decoder open")
+                    .as_ref()
+                    .expect("the fixture opens");
+                Arc::as_ptr(file)
             }
             _ => panic!("from_path should produce LocalFile"),
         };
+        // First open populates the handle.
+        let _decoder1 = source.open_decoder().expect("first open");
+        let opened = handle_of(&source);
 
-        // Subsequent opens must NOT re-mmap — they must yield the same Arc.
+        // Subsequent opens must NOT open the path again.
         for _ in 0..5 {
             let _ = source.open_decoder().expect("subsequent open");
-            let entry = match &source {
-                DataSource::LocalFile { mmap_cache, .. } => mmap_cache.get().unwrap(),
-                _ => unreachable!(),
-            };
-            let (mmap, _) = entry.as_ref().unwrap();
             assert_eq!(
-                Arc::as_ptr(mmap),
-                cached_ptr,
-                "open_decoder must reuse the cached Arc<Mmap>, not allocate a fresh one"
+                handle_of(&source),
+                opened,
+                "open_decoder must reuse the cached handle, not open the path again"
             );
         }
 
-        // Cloning the DataSource shares the cache too — a fresh clone must see
-        // the same mmap, not start over.
+        // Cloning the DataSource shares the handle too.
         let source_clone = source.clone();
         let _ = source_clone.open_decoder().unwrap();
-        let cloned_ptr = match &source_clone {
-            DataSource::LocalFile { mmap_cache, .. } => {
-                Arc::as_ptr(&mmap_cache.get().unwrap().as_ref().unwrap().0)
-            }
+        assert_eq!(
+            handle_of(&source_clone),
+            opened,
+            "Clone must share the handle"
+        );
+    }
+
+    /// A local file shorter now than when it was catalogued: its tiles are
+    /// read through the handle by position, so a tile past the file's
+    /// current end fails that read as a failed read, `ResourceExhausted`,
+    /// and the bytes before it still read. The handle here is a second file
+    /// holding the catalogued file's first bytes: no file changes under a
+    /// reader.
+    #[test]
+    fn a_local_tile_past_the_files_current_end_is_a_read_error() {
+        let bytes = std::fs::read(find_first_tif(&find_test_radar_dir())).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "meteocore_short_local_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalogued_path = dir.join("catalogued.tif");
+        std::fs::write(&catalogued_path, &bytes).unwrap();
+        let catalogued = DataSource::from_path(&catalogued_path);
+        let metadata = TiffMetadata::from_source(&catalogued).expect("the fixture parses");
+
+        // The first full-resolution tile's offset: everything before it
+        // (the header and its tag values) stays readable.
+        let (_, layout) = TiffMetadata::parse_header(Bytes::from(bytes.clone()), String::new())
+            .expect("the fixture is a COG");
+        let tiles_start = layout
+            .tile_offsets
+            .iter()
+            .copied()
+            .filter(|&o| o > 0)
+            .min()
+            .unwrap() as usize;
+        let short_path = dir.join("short.tif");
+        std::fs::write(&short_path, &bytes[..tiles_start]).unwrap();
+
+        let identity = match &catalogued {
+            DataSource::LocalFile { handle, .. } => handle.get().unwrap().as_ref().unwrap().1,
             _ => unreachable!(),
         };
-        assert_eq!(cloned_ptr, cached_ptr, "Clone must share the mmap cache");
+        let short = DataSource::LocalFile {
+            path: catalogued_path.clone(),
+            handle: Arc::new(OnceLock::from(Ok((
+                Arc::new(File::open(&short_path).unwrap()),
+                identity,
+            )))),
+        };
+        assert_eq!(
+            TiffMetadata::from_source(&short).unwrap().width,
+            metadata.width,
+            "the header before the tiles still reads"
+        );
+
+        let (cols, rows) = (metadata.tile_width.min(metadata.width), 1);
+        let read = |source: &DataSource| {
+            read_bbox(
+                source,
+                &metadata,
+                0,
+                0,
+                cols,
+                rows,
+                None,
+                &catalogued_path,
+                0,
+            )
+        };
+        // Read the short handle first: the decoded-chunk cache keys on the
+        // catalogued identity, which both sources share.
+        let error = read(&short).expect_err("a tile past the file's end");
+        assert!(
+            matches!(error, DataServerError::ResourceExhausted),
+            "a failed read is a 503: {error:?}"
+        );
+        assert_eq!(read(&catalogued).unwrap().len(), cols as usize);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4360,6 +4624,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #1314 review: a coalesced read counts one fill for each tile it
+    /// inserted into the tile cache, sharing the read's time and not the
+    /// decodes after it; a tile another reader cached meanwhile is not one.
+    /// Before, the batch's timer ran through every tile's decode and counted
+    /// every tile of the batch.
+    #[test]
+    fn a_coalesced_read_counts_the_tiles_it_inserted_at_its_reads_time() {
+        let (meta, info, bytes) = batch_fixture();
+        let cache = crate::cache::TileCache::new(4096);
+        let file = Path::new("batch-fixture");
+        let coords = [(0, 0), (0, 1), (0, 2), (0, 3)];
+        let read = std::time::Duration::from_millis(300);
+        // Tile 1 is cached, so tile 0 is read alone and tiles 2 and 3 in
+        // one read, during which another reader caches tile 3.
+        cache.insert(
+            file,
+            info.generation,
+            1,
+            0,
+            Bytes::copy_from_slice(&bytes[68..132]),
+        );
+        let fetch = |range: std::ops::Range<usize>| {
+            if range.len() > 64 {
+                std::thread::sleep(read);
+                cache.insert(
+                    file,
+                    info.generation,
+                    3,
+                    0,
+                    Bytes::copy_from_slice(&bytes[204..268]),
+                );
+            }
+            Ok(Bytes::copy_from_slice(&bytes[range]))
+        };
+        let result = read_bbox_tiles(
+            &coords,
+            &info,
+            &meta,
+            Some(&cache),
+            None,
+            file,
+            0,
+            0,
+            None,
+            4,
+            &fetch,
+        )
+        .unwrap();
+        assert_eq!(result.len(), 4);
+        let churn = cache.metrics().churn;
+        assert_eq!(churn.fills, 2, "tile 0 alone, tile 2 from the batch");
+        let time = std::time::Duration::from_nanos(churn.fill_nanos);
+        assert!(time >= read, "{time:?}");
+        assert!(time < 2 * read, "the batch's read once: {time:?}");
     }
 
     fn batch_fixture() -> (TiffMetadata, RemoteTileInfo, Vec<u8>) {
@@ -5063,6 +5383,40 @@ mod tests {
         );
     }
 
+    /// GDAL_NODATA `-3.4028235e+38`, the shortest text of the lowest float32,
+    /// parses to a float64 that is not that float32 but is a whole number,
+    /// as every float64 from 2^53 on is. It is nodata all the same.
+    #[test]
+    fn nodata_lowest_float32_by_its_shortest_text() {
+        let nodata: f64 = "-3.4028235e+38".parse().unwrap();
+        let pixel = f64::from(f32::MIN);
+        assert_eq!(pixel, -3.402_823_466_385_288_6e38);
+        assert_ne!(nodata, pixel);
+
+        let mut meta = meta_with_nodata(nodata);
+        meta.sample_type = Some(SampleType::F32);
+        assert!(meta.is_nodata_raw(pixel));
+        assert_eq!(raw_sample_to_value(pixel, &meta), None);
+        // The next float32 is data.
+        let next = f64::from(f32::from_bits(f32::MIN.to_bits() - 1));
+        assert!(!meta.is_nodata_raw(next));
+        assert_eq!(raw_sample_to_value(-12.5, &meta), Some(-12.5));
+    }
+
+    /// A small whole nodata value still matches only itself in float32
+    /// samples, and integer samples keep the exact comparison.
+    #[test]
+    fn nodata_whole_number_stays_exact() {
+        let mut meta = meta_with_nodata(-9999.0);
+        for sample_type in [SampleType::F32, SampleType::F64, SampleType::I16] {
+            meta.sample_type = Some(sample_type);
+            assert!(meta.is_nodata_raw(-9999.0));
+            assert!(!meta.is_nodata_raw(-9998.0));
+        }
+        meta.sample_type = Some(SampleType::F32);
+        assert!(!meta.is_nodata_raw(f64::from(-9998.999_f32)));
+    }
+
     #[test]
     fn nodata_zero() {
         let meta = meta_with_nodata(0.0);
@@ -5280,6 +5634,28 @@ mod tests {
         }
     }
 
+    /// Whether to run the test `name` of this module here: in a process of
+    /// its own, where no other test's chunks fill the process-wide
+    /// decoded-chunk cache. Once other entries fill a shard's hot share, a
+    /// fresh chunk waits in its small cold share, and the next insert past
+    /// the shard's capacity evicts it unread, so a test that reads its own
+    /// chunks back failed now and then beside the rest of the suite
+    /// (#1495). In the suite's process this runs `name` in a child and
+    /// returns `false`; in the child, `true`.
+    fn alone_in_a_process(name: &str) -> bool {
+        const CHILD: &str = "MC_TEST_DECODED_CACHE_ALONE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed in its own process");
+        false
+    }
+
     // The decoded-chunk cache (#463) must be transparent: a repeat read of the
     // same window returns identical values while serving the chunks from cache
     // (hits increase by at least the covering-tile count, and no new misses for
@@ -5289,6 +5665,9 @@ mod tests {
     // delta-based and directional (other tests can only ADD counts).
     #[test]
     fn decoded_chunk_cache_serves_repeat_reads() {
+        if !alone_in_a_process("reader::tests::decoded_chunk_cache_serves_repeat_reads") {
+            return;
+        }
         let dir = find_test_radar_dir();
         let tif_path = find_first_tif(&dir);
         let tmp =
@@ -5376,6 +5755,10 @@ mod tests {
     /// over the same object path must not share those chunks.
     #[tokio::test(flavor = "multi_thread")]
     async fn remote_decoded_chunks_serve_repeat_reads_per_engine() {
+        if !alone_in_a_process("reader::tests::remote_decoded_chunks_serve_repeat_reads_per_engine")
+        {
+            return;
+        }
         let (store, source, meta, pseudo_path) = remote_fixture();
         // Two tile columns and rows of the full-resolution grid.
         let (col_end, row_end) = (
@@ -5492,6 +5875,146 @@ mod tests {
         let (lon, lat) = gt.pixel_to_world(0, 0);
         assert!((lon - 13.463229343).abs() < 1e-6, "lon {lon}");
         assert!((lat - 63.966371701).abs() < 1e-6, "lat {lat}");
+    }
+
+    /// A RasterPixelIsPoint file georeferences pixel centres: its extent
+    /// starts half a pixel outside the tiepoint, or the matrix's
+    /// translation. Both 8 × 8 fixtures hold the 0.25° grid whose first
+    /// centre is 20.125°E, 59.875°N, so its corner is 20°E, 60°N, the origin
+    /// `gdalinfo` 3.13 reports for each. The first is written by GDAL with
+    /// `AREA_OR_POINT=Point`, the second has a ModelTransformationTag set by
+    /// `geotifcp -g`. The same bytes stating RasterPixelIsArea place the
+    /// corner on the tiepoint.
+    #[test]
+    fn a_pixel_is_point_file_georeferences_pixel_centres() {
+        for name in ["pixel_is_point.tif", "pixel_is_point_matrix.tif"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let mut bytes = std::fs::read(path).unwrap();
+            let transform = |bytes: &[u8]| {
+                TiffMetadata::from_source(&DataSource::from_bytes(bytes.to_vec()))
+                    .unwrap()
+                    .geo_transform
+            };
+            let gt = transform(&bytes);
+            assert_eq!((gt.origin_x, gt.origin_y), (20.0, 60.0), "{name}");
+            assert_eq!((gt.pixel_width, gt.pixel_height), (0.25, 0.25), "{name}");
+            assert_eq!(gt.pixel_to_world(0, 0), (20.125, 59.875), "{name}");
+            assert_eq!(gt.bbox(), [20.0, 58.0, 22.0, 60.0], "{name}");
+
+            let entry = [1025u16, 0, 1, 2].map(u16::to_le_bytes).concat();
+            let at = bytes
+                .windows(entry.len())
+                .position(|w| w == entry)
+                .expect("GTRasterTypeGeoKey");
+            bytes[at + 6] = 1; // RasterPixelIsArea
+            let gt = transform(&bytes);
+            assert_eq!((gt.origin_x, gt.origin_y), (20.125, 59.875), "{name}");
+        }
+    }
+
+    /// A COG with an internal mask renders zoomed out from its image
+    /// overviews, locally and by range reads. GDAL appends the mask's
+    /// overviews (NewSubfileType 5) after the image's (1), at the same
+    /// sizes, so the last of each size used to be a 1-bit mask, which no
+    /// read decodes. The fixture is 256 × 256 bytes of 7 at 20..36°E,
+    /// 54..70°N, its west quarter masked out, written by GDAL 3.13's COG
+    /// driver with `GDAL_TIFF_INTERNAL_MASK=YES`, `COMPRESS=DEFLATE`,
+    /// `BLOCKSIZE=128`, `OVERVIEW_COUNT=2`.
+    #[test]
+    fn a_mask_ifd_is_not_an_overview() {
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mask-cog");
+        let name = "mask_20260101T0000Z.tif";
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let config: ds_core::config::GeoTiffConfig = serde_json::from_value(serde_json::json!({
+            "filename_template": "mask_%Y%m%dT%H%MZ.tif", "parameter": "p", "unit": "1"
+        }))
+        .unwrap();
+        let store = Arc::new(ds_storage::object_store::memory::InMemory::new());
+        futures::executor::block_on(ds_storage::object_store::ObjectStoreExt::put(
+            &*store,
+            &format!("cog/{name}").into(),
+            bytes.clone().into(),
+        ))
+        .unwrap();
+        let store = ds_storage::DataStore::new(store);
+        let engines = [
+            crate::GeoTiffEngine::new("mask-local", dir.to_str(), &config).unwrap(),
+            crate::GeoTiffEngine::remote_for_test("mask-remote", &config, store, "cog").unwrap(),
+        ];
+        for engine in &engines {
+            for size in [256, 128, 100, 64, 32] {
+                let tile = engine
+                    .get_raster_tile(
+                        [20.0, 54.0, 36.0, 70.0],
+                        size,
+                        size,
+                        None,
+                        &OutputCrs::Wgs84,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("{size} px: {e}"));
+                let centre = (size * size / 2 + size / 2) as usize;
+                assert_eq!(tile.values.value_at(centre), Some(7.0), "{size} px");
+            }
+        }
+
+        let meta = TiffMetadata::from_source(&DataSource::from_bytes(bytes)).unwrap();
+        let levels: Vec<_> = meta
+            .overviews
+            .iter()
+            .map(|o| (o.ifd_index, o.width))
+            .collect();
+        assert_eq!(levels, [(2, 128), (3, 64)]);
+    }
+
+    /// `lcc_sphere.tif` with the directory entry of its `key` GeoKey, which
+    /// points into GeoDoubleParams, rewritten to `count` values at `offset`.
+    fn lcc_sphere_with_geokey(key: u16, count: u16, offset: u16) -> DataSource {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lcc_sphere.tif");
+        let mut bytes = std::fs::read(path).unwrap();
+        let entry: Vec<u8> = [key, 34736, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let at: Vec<usize> = (0..bytes.len() - entry.len())
+            .filter(|&i| bytes[i..].starts_with(&entry))
+            .collect();
+        assert_eq!(at.len(), 1, "one directory entry of GeoKey {key}");
+        bytes[at[0] + 4..at[0] + 6].copy_from_slice(&count.to_le_bytes());
+        bytes[at[0] + 6..at[0] + 8].copy_from_slice(&offset.to_le_bytes());
+        DataSource::from_bytes(bytes)
+    }
+
+    /// A GeoKey whose values reach past GeoDoubleParams is an error the scan
+    /// skips the file on. A count past the end used to panic, which ended
+    /// the collection's poll loop; an offset past it dropped the key, so the
+    /// grid was placed with that parameter 0.
+    #[test]
+    fn a_geokey_past_the_double_params_rejects_the_file() {
+        const LAT_1: u16 = 3078; // ProjStdParallel1GeoKey
+        for (count, offset) in [(100, 0), (u16::MAX, 0), (2, u16::MAX), (1, 100)] {
+            let source = lcc_sphere_with_geokey(LAT_1, count, offset);
+            let error = TiffMetadata::from_source(&source)
+                .expect_err("values past the array")
+                .to_string();
+            assert!(error.contains("GeoKey 3078"), "{count}@{offset}: {error}");
+        }
+        // One value inside the array still reads.
+        assert!(TiffMetadata::from_source(&lcc_sphere_with_geokey(LAT_1, 1, 0)).is_ok());
+    }
+
+    /// A GeoDoubleParams tag of a single value, which the decoder returns
+    /// bare, is an array of one: its key must not be taken as out of range.
+    #[test]
+    fn a_single_double_param_is_an_array_of_one() {
+        let value = tiff::decoder::ifd::Value::Double(6_371_220.0);
+        assert_eq!(extract_doubles(&value), Some(vec![6_371_220.0]));
     }
 
     /// A polar azimuthal equal-area GeoTIFF on the original EASE-Grid's

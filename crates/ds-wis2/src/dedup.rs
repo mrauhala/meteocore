@@ -8,6 +8,14 @@
 //!
 //! Two keys are tracked: the message `id` (exact re-delivery, e.g. a QoS-1
 //! redelivery after a reconnect) and `data_id` → newest `pubtime` seen.
+//! Both are scoped to the topic's centre-id ([`Notification::scoped`]): the
+//! Global Caches republish a centre's notification under that centre's
+//! topic, so its copies still collapse, while a notification on another
+//! centre's topic naming the same `data_id` neither suppresses those copies
+//! nor is suppressed by them. A `pubtime` more than
+//! [`crate::notification::MAX_PUBTIME_SKEW`] past receipt is refused before
+//! anything is recorded ([`Verdict::FuturePubtime`]), so it cannot order
+//! ahead of the centre's later notifications of that object.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,21 +26,22 @@ use crate::Notification;
 
 /// Hard cap on remembered `data_id`s regardless of the window — bounds memory
 /// on a firehose subscription (`cache/a/wis2/+/…`): at the cap, with
-/// ~100-character `data_id`s and uuid message ids, about 130 MB
-/// ([`Dedup::heap_bytes`]).
+/// ~100-character `data_id`s and uuid message ids, each scoped to its
+/// centre-id, about 140 MB ([`Dedup::heap_bytes`]).
 pub const MAX_ENTRIES: usize = 200_000;
 
 #[derive(Debug)]
 pub struct Dedup {
     window: Duration,
-    /// data_id → newest pubtime accepted + the sequence number of its
-    /// current expiry record.
+    /// Centre-scoped data_id → newest pubtime accepted + the sequence
+    /// number of its current expiry record.
     by_data_id: HashMap<String, (DateTime<Utc>, u64)>,
     /// Insertion order by *receipt* time for window pruning (a data_id is
     /// re-queued with a fresh sequence number when a newer pubtime replaces
     /// it; the stale record is then ignored when it expires).
     expiry: BTreeMap<(DateTime<Utc>, u64), String>,
     seq: u64,
+    /// Centre-scoped message ids.
     ids: HashSet<String>,
     id_expiry: BTreeMap<(DateTime<Utc>, u64), String>,
     /// Capacity of every string the four collections hold, kept as they
@@ -46,9 +55,13 @@ pub enum Verdict {
     Accept,
     /// Same message `id` already processed (broker redelivery).
     DuplicateId,
-    /// Same `data_id` with an equal or newer `pubtime` already processed
-    /// (another Global Cache's copy, or an out-of-order older revision).
+    /// Same `data_id` from the same centre with an equal or newer
+    /// `pubtime` already processed (another Global Cache's copy, or an
+    /// out-of-order older revision).
     DuplicateData,
+    /// `pubtime` more than [`crate::notification::MAX_PUBTIME_SKEW`] past
+    /// receipt. Nothing is recorded.
+    FuturePubtime,
 }
 
 impl Dedup {
@@ -68,30 +81,35 @@ impl Dedup {
     /// time (injectable for tests).
     pub fn accept_at(&mut self, n: &Notification, now: DateTime<Utc>) -> Verdict {
         self.prune(now);
-        if self.ids.contains(&n.id) {
+        if n.pubtime_ahead_of(now) {
+            return Verdict::FuturePubtime;
+        }
+        let id = n.scoped(&n.id);
+        if self.ids.contains(&id) {
             return Verdict::DuplicateId;
         }
-        if let Some((seen, _)) = self.by_data_id.get(&n.data_id) {
+        let data_id = n.scoped(&n.data_id);
+        if let Some((seen, _)) = self.by_data_id.get(&data_id) {
             if *seen >= n.pubtime {
                 return Verdict::DuplicateData;
             }
         }
         self.seq = self.seq.wrapping_add(1);
         let key = (now, self.seq);
-        let id = self.held(&n.id);
-        self.ids.insert(id);
-        let id = self.held(&n.id);
+        let copy = self.held(&id);
+        self.ids.insert(copy);
+        let id = self.owned(id);
         let replaced = self.id_expiry.insert(key, id);
         self.track_replaced(replaced);
-        match self.by_data_id.get_mut(&n.data_id) {
+        match self.by_data_id.get_mut(&data_id) {
             // The map keeps its own key: only the value changes.
             Some(entry) => *entry = (n.pubtime, self.seq),
             None => {
-                let data_id = self.held(&n.data_id);
-                self.by_data_id.insert(data_id, (n.pubtime, self.seq));
+                let copy = self.held(&data_id);
+                self.by_data_id.insert(copy, (n.pubtime, self.seq));
             }
         }
-        let data_id = self.held(&n.data_id);
+        let data_id = self.owned(data_id);
         let replaced = self.expiry.insert(key, data_id);
         self.track_replaced(replaced);
         while self.by_data_id.len() > MAX_ENTRIES {
@@ -115,7 +133,7 @@ impl Dedup {
         self.accept_at(n, Utc::now())
     }
 
-    /// Number of `data_id`s currently remembered.
+    /// Number of centre-scoped `data_id`s currently remembered.
     pub fn len(&self) -> usize {
         self.by_data_id.len()
     }
@@ -138,9 +156,13 @@ impl Dedup {
 
     /// A copy of `s` to hold, counted in [`Self::heap_bytes`].
     fn held(&mut self, s: &str) -> String {
-        let held = s.to_owned();
-        self.string_bytes += held.capacity();
-        held
+        self.owned(s.to_owned())
+    }
+
+    /// `s`, now held: counted in [`Self::heap_bytes`].
+    fn owned(&mut self, s: String) -> String {
+        self.string_bytes += s.capacity();
+        s
     }
 
     /// Account for the string an expiry insert replaced (a sequence number
@@ -215,8 +237,78 @@ mod tests {
         }
     }
 
+    /// [`n`] on `centre`'s topic.
+    fn from(centre: &str, id: &str, data_id: &str, pub_secs: i64) -> Notification {
+        Notification {
+            topic: format!("cache/a/wis2/{centre}/data"),
+            centre_id: Some(centre.into()),
+            ..n(id, data_id, pub_secs)
+        }
+    }
+
     fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    }
+
+    /// A notification on one centre's topic naming another centre's
+    /// `data_id`, sent first with a later `pubtime`, leaves that centre's
+    /// notification and its cache copies to be judged on their own; each
+    /// centre's copies still collapse.
+    #[test]
+    fn duplicates_are_suppressed_per_centre() {
+        let mut d = Dedup::new(Duration::hours(1));
+        assert_eq!(
+            d.accept_at(&from("fi-fmi", "f1", "d1", 600), at(0)),
+            Verdict::Accept
+        );
+        assert_eq!(
+            d.accept_at(&from("se-smhi", "s1", "d1", 0), at(1)),
+            Verdict::Accept
+        );
+        assert_eq!(
+            d.accept_at(&from("se-smhi", "s2", "d1", 0), at(2)),
+            Verdict::DuplicateData
+        );
+        assert_eq!(
+            d.accept_at(&from("fi-fmi", "f2", "d1", 600), at(3)),
+            Verdict::DuplicateData
+        );
+        // Message ids are scoped the same way.
+        assert_eq!(
+            d.accept_at(&from("se-smhi", "f1", "d2", 0), at(4)),
+            Verdict::Accept
+        );
+        assert_eq!(
+            d.accept_at(&from("se-smhi", "f1", "d3", 0), at(5)),
+            Verdict::DuplicateId
+        );
+        assert_eq!(d.len(), 3);
+    }
+
+    /// A `pubtime` past the skew is refused and leaves nothing behind: the
+    /// centre's genuine notification and its copies are judged as if it
+    /// never came.
+    #[test]
+    fn a_pubtime_past_the_skew_is_refused_and_not_recorded() {
+        let skew = crate::notification::MAX_PUBTIME_SKEW.num_seconds();
+        let mut d = Dedup::new(Duration::hours(1));
+        assert_eq!(
+            d.accept_at(&n("far", "d1", 100 * 365 * 86_400), at(0)),
+            Verdict::FuturePubtime
+        );
+        assert_eq!(
+            d.accept_at(&n("ahead", "d1", skew + 1), at(0)),
+            Verdict::FuturePubtime
+        );
+        assert!(d.is_empty() && d.ids.is_empty());
+        assert_eq!(d.heap_bytes(), 0);
+        assert_eq!(d.accept_at(&n("m1", "d1", 0), at(1)), Verdict::Accept);
+        assert_eq!(
+            d.accept_at(&n("m2", "d1", 0), at(2)),
+            Verdict::DuplicateData
+        );
+        // Up to the skew ahead is still a notification like any other.
+        assert_eq!(d.accept_at(&n("m3", "d1", skew), at(3)), Verdict::Accept);
     }
 
     #[test]
@@ -275,11 +367,11 @@ mod tests {
         d.accept_at(&n("m2", "data-1", 30), at(1)); // re-queues data-1
         d.accept_at(&n("m3", "data-22", 0), at(2));
         // Each message id twice; data-1 in the map once and in two expiry
-        // records, data-22 twice.
-        assert_eq!(d.string_bytes, 3 * 2 * 2 + 3 * 6 + 2 * 7);
+        // records, data-22 twice; every one scoped to centre "x" ("x/").
+        assert_eq!(d.string_bytes, 3 * 2 * 4 + 3 * 8 + 2 * 9);
         assert!(d.heap_bytes() > d.string_bytes as u64);
         d.accept_at(&n("m4", "d4", 0), at(700));
-        assert_eq!(d.string_bytes, 2 * 2 + 2 * 2);
+        assert_eq!(d.string_bytes, 2 * 4 + 2 * 4);
         assert_eq!(d.len(), 1);
     }
 

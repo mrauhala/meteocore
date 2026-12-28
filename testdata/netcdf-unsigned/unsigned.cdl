@@ -1,0 +1,64 @@
+netcdf unsigned {
+dimensions:
+	time = 1 ;
+	lat = 3 ;
+	lon = 4 ;
+variables:
+	double time(time) ;
+		time:standard_name = "time" ;
+		time:units = "hours since 2026-01-01 00:00:00" ;
+	float lat(lat) ;
+		lat:standard_name = "latitude" ;
+		lat:units = "degrees_north" ;
+	short lon(lon) ;
+		lon:standard_name = "longitude" ;
+		lon:units = "degrees_east" ;
+		lon:_Unsigned = "true" ;
+		lon:scale_factor = 0.01 ;
+	short u_short(time, lat, lon) ;
+		u_short:units = "1" ;
+		u_short:_Unsigned = "true" ;
+		u_short:scale_factor = 0.01 ;
+		u_short:_FillValue = -1s ;
+	byte u_byte(time, lat, lon) ;
+		u_byte:units = "1" ;
+		u_byte:_Unsigned = "true" ;
+		u_byte:scale_factor = 0.5 ;
+		u_byte:add_offset = -10. ;
+		u_byte:_FillValue = -1b ;
+	int u_int(time, lat, lon) ;
+		u_int:units = "1" ;
+		u_int:_Unsigned = "true" ;
+		u_int:scale_factor = 1.e-07 ;
+		u_int:missing_value = -1 ;
+	short s_short(time, lat, lon) ;
+		s_short:units = "1" ;
+		s_short:scale_factor = 0.01 ;
+		s_short:_FillValue = -1s ;
+	short f_short(time, lat, lon) ;
+		f_short:units = "1" ;
+		f_short:_Unsigned = "false" ;
+		f_short:scale_factor = 0.01 ;
+		f_short:_FillValue = -1s ;
+
+// global attributes:
+		:Conventions = "CF-1.8" ;
+		:title = "Synthetic unsigned integers in signed types, MeteoCore test fixture" ;
+data:
+
+ time = 0 ;
+
+ lat = 62.0, 61.0, 60.0 ;
+
+ lon = -32536s, -32036s, -31536s, -31036s ;
+
+ u_short = 0s, 1s, 100s, 32767s, -32768s, -25536s, -15536s, -5536s, -536s, -3s, -2s, -1s ;
+
+ u_byte = 0b, 1b, 100b, 127b, -128b, -106b, -76b, -56b, -36b, -3b, -2b, -1b ;
+
+ u_int = 0, 1, 100, 2147483647, -2147483648, -1294967296, -794967296, -294967296, -194967296, -3, -2, -1 ;
+
+ s_short = 0s, 1s, 100s, 32767s, -32768s, -25536s, -15536s, -5536s, -536s, -3s, -2s, -1s ;
+
+ f_short = 0s, 1s, 100s, 32767s, -32768s, -25536s, -15536s, -5536s, -536s, -3s, -2s, -1s ;
+}

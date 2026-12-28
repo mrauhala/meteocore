@@ -1,18 +1,19 @@
 //! The crate's only `unsafe`: a safe wrapper over the libaec decoder that
-//! the `grib` crate links (`libaec-sys` 0.1.3, vendoring libaec 1.1.4), for
-//! the two things `grib` does not expose (#1300): the bit offset at which
-//! each reference sample interval (RSI) starts, recorded during a decode,
-//! and a decode that starts at one of them.
+//! the `grib` crate links (`libaec-sys`, building libaec 1.1.8 from
+//! `third-party/libaec-sys`), for the two things `grib` does not expose
+//! (#1300): the bit offset at which each reference sample interval (RSI)
+//! starts, recorded during a decode, and a decode that starts at one of
+//! them.
 //!
 //! Every parameter, length and offset is checked here before libaec sees
 //! it, and `avail_in` / `avail_out` bound libaec to the input and output
 //! slices. Failures are [`AecError`] values, never panics.
 //!
-//! libaec's own `aec_decode_range` is not used: when the input ends before
-//! the requested samples it copies them from an uninitialized buffer
-//! without reporting it, and it leaks that buffer on errors. [`decode_rsi`]
-//! does the same seek and decode on a caller-owned buffer and checks that
-//! every requested byte was written.
+//! libaec's own `aec_decode_range` is not used: it allocates a buffer per
+//! call, and before libaec 1.1.8 it copied samples the input did not reach
+//! from that buffer uninitialized, without reporting it, and leaked the
+//! buffer on errors. [`decode_rsi`] does the same seek and decode on a
+//! caller-owned buffer and checks that every requested byte was written.
 
 use std::marker::PhantomData;
 
@@ -45,11 +46,23 @@ pub(crate) enum AecError {
 
 impl Params {
     /// Whether libaec can decode these parameters, and an RSI's start can be
-    /// sought: a block size of 8, 16, 32 or 64 samples (libaec's decoder does
-    /// not check it, and a zero would loop), an RSI of 1 to 4096 blocks,
-    /// 1 to 32 bits, and no `AEC_PAD_RSI`, whose recorded offsets point
-    /// before the padding rather than at the next RSI.
+    /// sought: [`Self::check_coding`], and no `AEC_PAD_RSI`, whose recorded
+    /// offsets point before the padding rather than at the next RSI.
     pub(crate) fn check(&self) -> Result<(), AecError> {
+        self.check_coding()?;
+        if self.flags & sys::AEC_PAD_RSI != 0 {
+            return Err(AecError::Params("padded RSIs"));
+        }
+        Ok(())
+    }
+
+    /// Whether these are parameters libaec's encoder produces, which its
+    /// decoder takes on trust: 1 to 32 bits, a block size of 8, 16, 32 or
+    /// 64 samples (the decoder does not check it, and a zero would loop),
+    /// an RSI of 1 to 4096 blocks, and `AEC_RESTRICTED` only up to 4 bits,
+    /// as the decoder requires. The full decode checks these too
+    /// ([`crate::ccsds::check_coding`]).
+    pub(crate) fn check_coding(&self) -> Result<(), AecError> {
         if !(1..=32).contains(&self.bits_per_sample) {
             return Err(AecError::Params("bits per sample outside 1..=32"));
         }
@@ -61,10 +74,17 @@ impl Params {
                 "reference sample interval outside 1..=4096",
             ));
         }
-        if self.flags & sys::AEC_PAD_RSI != 0 {
-            return Err(AecError::Params("padded RSIs"));
+        if self.flags & sys::AEC_RESTRICTED != 0 && (5..=8).contains(&self.bits_per_sample) {
+            return Err(AecError::Params("restricted coding of 5 to 8 bits"));
         }
         Ok(())
+    }
+
+    /// Whether libaec writes each sample in as many bytes as `grib` reads
+    /// it from, `ceil(bits / 8)`: not 17 to 24 bits without
+    /// `AEC_DATA_3BYTE`, which libaec writes in 4.
+    pub(crate) fn writes_grib_width(&self) -> bool {
+        self.bytes_per_sample() == (self.bits_per_sample as usize).div_ceil(8)
     }
 
     /// Bytes libaec writes per sample: 1, 2, 3 (up to 24 bits with

@@ -215,7 +215,7 @@ fn router() -> axum::Router {
         collections,
         styles: HashMap::new(),
         base_url: "https://example.test".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
         discovery: Default::default(),
     })))
 }
@@ -433,6 +433,12 @@ async fn bbox_and_datetime_filter_and_ride_along_on_the_links() {
     let (_, page) = get(next.strip_prefix("https://example.test/edr").unwrap()).await;
     assert_eq!(ids(&page), ["s6"]);
 
+    // The open side may be left empty.
+    let (status, doc) =
+        get("/collections/stations/items?bbox=21,59,23,61&datetime=2026-01-01T04:00:00Z/").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(ids(&doc), ["s4", "s5", "s6"]);
+
     // An antimeridian-crossing box is a box, not an error; it holds none here.
     let (status, doc) = get("/collections/stations/items?bbox=170,-10,-170,10").await;
     assert_eq!(status, StatusCode::OK);
@@ -488,6 +494,26 @@ async fn unknown_repeated_and_malformed_parameters_are_400() {
     for f in ["GeoJSON", "geojson", "application/geo%2Bjson", "json"] {
         let (status, _) = get(&format!("/collections/stations/items?f={f}")).await;
         assert_eq!(status, StatusCode::OK, "f={f}");
+    }
+}
+
+/// A blank `datetime`, as a form submits an empty field, is absent
+/// (#1500): the whole list, links without it, and no 400 on a collection
+/// without time.
+#[tokio::test]
+async fn a_blank_datetime_is_absent() {
+    let (_, all) = get("/collections/stations/items?limit=2").await;
+    for blank in ["", "%20"] {
+        let (status, doc) = get(&format!(
+            "/collections/stations/items?datetime={blank}&limit=2"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{blank:?}: {doc}");
+        assert_eq!(doc["numberMatched"], all["numberMatched"], "{blank:?}");
+        assert_eq!(ids(&doc), ids(&all), "{blank:?}");
+        assert_eq!(link(&doc, "next"), link(&all, "next"), "{blank:?}");
+        let (status, doc) = get(&format!("/collections/timeless/items?datetime={blank}")).await;
+        assert_eq!(status, StatusCode::OK, "{blank:?}: {doc}");
     }
 }
 

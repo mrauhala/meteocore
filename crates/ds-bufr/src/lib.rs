@@ -6,7 +6,10 @@ pub mod sections;
 pub mod tables;
 
 pub use descriptor::*;
-pub use reader::{DataEvent, DataReader, DataSpec};
+pub use reader::{
+    BASE_BUDGET, DataEvent, DataReader, DataSpec, EVENTS_PER_BYTE, Limits,
+    MAX_ASSOCIATED_FIELD_BITS, VALUES_PER_BYTE,
+};
 pub use sections::{HeaderSections, ensure_end_section};
 pub use tables::{TableBEntry, TableDEntry, Tables};
 

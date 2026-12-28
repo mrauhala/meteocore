@@ -58,9 +58,12 @@ injection risk.**
   GetMap refuses gets a legend or value (the style lookup falls back to
   the collection's styles for any `collection/…`).
 - A `LAYERS` list is checked name by name before `LAYER_LIMIT` (5)
-  refuses more: `resolve_map_layer` runs on every `(layer, style)` pair
-  (`GetMapParams::layers`), so an undefined one is `LayerNotDefined` /
-  `StyleNotDefined`. Several layers pair with `STYLES` values one to one
+  refuses more: `resolve_map_layer` runs on every distinct `(layer, style)`
+  pair (`GetMapParams::layers`), once, in list order, so an undefined one is
+  `LayerNotDefined` / `StyleNotDefined` and a repeat costs a lookup. A list
+  longer than `MAX_LISTED_LAYERS` (100) gets `LAYER_LIMIT`'s answer before
+  any name is resolved: the per-request work a list causes is bounded,
+  whatever its length. Several layers pair with `STYLES` values one to one
   (§7.3.3.4), an empty `STYLES` or one of commas only meaning every
   default; a single layer takes the whole `STYLES` value, as it always has.
 
@@ -87,6 +90,21 @@ path can leave the WMS symptom unchanged (#448 vs #452).
   coordinate map; it must stay consistent with `OutputCrs`/`ProjectionGrid`.
 - Viewport/bbox conversions are UNCLAMPED (`ds_core::web_mercator`); clamp to
   `LAT_LIMIT_DEG` only for tile-index selection (#452).
+- An EPSG:3857 view a whole turn of longitude away, a world copy, assembles
+  the view's pixels byte for byte where the engine draws the copy alike
+  (#1189). An odd half-octave step's turn is not a whole number of tiles
+  (5792.619 texels at level 9), so its grid is anchored to the copy holding
+  the view's centre (`Grid::world_copy`, `TileKey.copy`) and continues
+  across ±180° within the view; even steps and views centred in the world
+  in place keep the world's grid. A copy's tiles are its own cache entries,
+  never the world in place's, since an engine may draw a copy otherwise.
+  The seam a non-whole turn needs lies at ±180° + k·360°: on an odd step, a
+  view whose centre crosses it moves to the next copy's grid and shifts by
+  up to a texel, and views centred just east and just west of it render and
+  cache their overlapping tiles separately. A view centred exactly on 180°
+  takes copy 1; on −180° rounding decides.
+  Pinned by `server/tests/wms_world_copies.rs` and ds-render's
+  `a_world_copy_assembles_the_pixels_of_the_view_in_place`.
 - EPSG:3067/3035 use separate internal metre grids: origin (0,0),
   half-octave ladder from 128000 m/px (including 1000/500/250 m/px).
   These are not advertised OGC tile matrix sets. The grid identity is part
@@ -115,7 +133,9 @@ path can leave the WMS symptom unchanged (#448 vs #452).
   `wgs84_envelope`, which samples the box's edges and adds a pole the box
   holds and, for EPSG:3067, where its area's edges enter and leave it
   (`geo::area_edge_points`). Wholly outside is the empty image, with read
-  window `NO_READ_WINDOW` (NaN, never read). An envelope of `None` for any
+  window `NO_READ_WINDOW` (NaN, never read), which `api_common::map_frame`
+  holds: OGC API Maps answers such a frame with the empty map too, through
+  `Frame::render_target` (#1101). An envelope of `None` for any
   other box means the edges miss a valid area inside it: an EPSG:3035 box
   wider than the disk, or a tall one crossing the disk between samples.
   That stays `InvalidParameterValue`: there is no read window, and a global
@@ -208,9 +228,11 @@ error images never are. Measured on a day of a live deployment's GetMaps
 ## Dimensions
 
 - **TIME** — valid-time axis from `RasterInfo.times`. A TIME-less GetMap
-  resolves through `ds_core::map_engine::default_request_time`: the engine's
+  without `DIM_REFERENCE_TIME` resolves through
+  `ds_core::map_engine::default_request_time`: the engine's
   `default_time()` when supplied, else the parameter's latest time, else
-  `times.last()`. GetCapabilities advertises the same default. CAP advertises
+  `times.last()`. GetCapabilities advertises the same default. With a
+  `DIM_REFERENCE_TIME`, the run's own latest step (#1451, below). CAP advertises
   future warnings while keeping its snapshot's `as_of` as the "active now"
   default.
 - **Per-parameter TIME (#819).** When `MapEngine::parameter_times(param)` is
@@ -224,8 +246,29 @@ error images never are. Measured on a day of a live deployment's GetMaps
   #1005) and snaps with `resolve_parameter_time`, so the caches key the
   parameter's own run and timestep.
 - **ELEVATION** — advertised when the collection has a vertical extent
-  (`RasterInfo.vertical`); rejected with 400 `InvalidDimensionValue`
-  otherwise.
+  (`RasterInfo.vertical`), `nearestValue="1"`; rejected with 400
+  `InvalidDimensionValue` otherwise. **Nearest, resolved by the engine
+  (#1477)**, the level-axis twin of #507: `resolve_layer` asks
+  `MapEngine::resolve_elevation(parameter, ELEVATION, time, run)` after
+  the run and time, for every layer with the axis, `ELEVATION` or not,
+  and `ResolvedLayer::elevation` is that level: passed to
+  `get_raster_tile(s)` (direct, meta-tile, contour and composite paths
+  alike) and `content_version_for`, and keyed as `CacheKey.z` and
+  `TileKeyPrefix.z`. So every `ELEVATION` drawing one level, and the
+  default, share one rendered entry and its meta-tiles. Maps and Tiles
+  resolve `elevation` the same way (`api_common::subset::resolve_frame`),
+  so a WMS view and a Maps map whose keys match still share an entry. Never snap onto
+  `RasterInfo.vertical.levels` here: what is drawable is the engine's
+  (GRIB: the parameter's own levels in the selected run; ODIM PVOL: the
+  sweeps carrying the quantity; a derived parameter: its first input's
+  level, which every input must have). The tie rule (midway: the level nearer the ground) is
+  `ds_core::vertical::nearest`'s, which the engines share. An `ELEVATION`
+  the engine resolves to `None` (no level to draw) is
+  `InvalidDimensionValue` in GetMap and GetFeatureInfo, before any read,
+  never the red tile. No `Warning: 99` header (RFC 9111 obsoletes it).
+  Pinned by `tests/elevation.rs` (counting mock: one render for 850 and
+  851, meta-tiles shared, layer lists, the exception) and
+  `crates/server/tests/wms_elevation.rs` (NetCDF, GRIB, PVOL).
 - **`reference_time` (forecast model run, #337/#345):** forecast layers
   (non-empty `RasterInfo.reference_times`) advertise a custom
   `<Dimension name="reference_time">` alongside `time`, defaulting to the
@@ -237,6 +280,25 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `get_raster_tile` and into the rendered + meta-tile cache keys
   (`CacheKey.reference_time`, `TileKeyPrefix.reference_time`) so distinct
   runs don't collide.
+  **Time and run resolve through `api_common::subset::resolve_time_and_run`
+  (#1451)**, the rule Maps and map tiles draw by (`resolve_frame`), with
+  `TIME` as an instant not from a subset. Never resolve them by hand here.
+  A named run, the latest included, is passed as itself and drawn exactly:
+  without `TIME` its own latest step (`MapEngine::run_times`), a `TIME`
+  inside it snapped within it, never another run's step. Never normalise a
+  named latest run to `None`: that gave it GRIB's cross-run fallback, so
+  the URL changed meaning once a newer run landed. The fallback (#1005)
+  stays for requests naming no run. A `NoTimeStep` (a `TIME` outside the
+  run, a run whose `run_times` for the layer are empty) is
+  `InvalidDimensionValue` in GetMap and GetFeatureInfo, before any read:
+  WMS 1.3.0 C.3.4 ("cannot comply with the dimensional parameters as
+  specified"); C.4.3's nearest value is for a value imprecise on the axis,
+  not a valid time another run has. Never the red error tile. The
+  advertised `time` default stays the latest over every run (one default
+  per `<Dimension>`). Pinned by `tests/integration.rs`
+  `a_named_run_draws_its_own_steps` (mock) and, on real data,
+  `crates/server/tests/grib_reference_time.rs` and
+  `wms_get_feature_info.rs` `a_netcdf_named_run_draws_and_reads_its_own_steps`.
 - **Long axes (#1006).** `time` and `reference_time` values come from
   `ds_core::time_axis::wms_extent`: up to `MAX_LISTED_VALUES` (500) values
   the comma-separated list, byte-identical to before; past it, Annex C
@@ -250,8 +312,8 @@ error images never are. Measured on a day of a live deployment's GetMaps
 - **Content version.** Both keys also carry the frame's
   `MapEngine::content_version_for(parameter, time, reference_time,
   elevation)` (`CacheKey.content_version`, `TileKeyPrefix.content_version`),
-  read in `resolve_layer` right after the time and run resolved, with the
-  arguments the render gets. It is `0` for immutable-timestep engines (the
+  read in `resolve_layer` right after the time, run and level resolved,
+  with the arguments the render gets. It is `0` for immutable-timestep engines (the
   default forwards `content_version()`); an engine whose content for a
   fixed instant is revised in place (engine-cap) bumps it, so an explicit
   `TIME=` render can't be served stale forever from the no-TTL caches.
@@ -274,13 +336,14 @@ error images never are. Measured on a day of a live deployment's GetMaps
   compared as `DateTime<Utc>` so `...+02:00` naming a step stays pinned, AND
   `api_common::subset::is_fixed_run(info.reference_times,
   DIM_REFERENCE_TIME, resolve_parameter_reference_time(..))`: a layer
-  without runs, or one drawing the run the request named. A snapped `TIME`
+  without runs, or one drawing the run the request named; AND an
+  `ELEVATION`, if any, drawn exactly (#1477): one drawn at the nearest
+  level revalidates, as a GRIB run still filling in may gain the level. A snapped `TIME`
   keeps its frame but gets the short header: its URL draws another frame
   once one lands or the window slides. So does a `TIME` on a layer with runs
   and no `DIM_REFERENCE_TIME`: a newer run or nowcast generation re-covers
-  the valid time. The run is compared as named, before the latest is
-  normalised to `None`, so a named latest run the engine draws stays pinned
-  and one it falls back from (GRIB's cross-run fallback) does not.
+  the valid time. A named run, the latest included, is drawn exactly
+  (#1451), so it is fixed whenever it is drawn.
   `resolve_layer` computes it per request and nothing stores it: the caches
   key on the resolved time and run, so a snapped and an exact request share
   one entry and each sends its own header, on a hit and a 304 too.
@@ -437,14 +500,77 @@ parent layer). They have no `StyleInfo`: `composite_layer` in
   fails the suite), and `EXCEPTIONS` is ignored. Honouring
   `INIMAGE`/`BLANK` is open (#1027); add a format there only together with
   the code that serves it.
+- The root `Layer` states an `EX_GeographicBoundingBox` and a `CRS:84`
+  `BoundingBox` of the whole globe after its `CRS`s (#1480): every named
+  layer needs both, stated or inherited, and a collection whose engine has
+  no extent yet states none. A layer with an extent states its own, which
+  replace the root's; both go through `write_bounding_boxes`.
 - `<LegendURL width height>` holds `<Format>` then `<OnlineResource>`. Its
   size is `params::legend_size(None, None)`, the function GetLegendGraphic
   sizes a legend with, so the advertised size is the size the link returns;
-  never hard-code it.
+  never hard-code it. Its href comes from `capabilities::legend_url`, which
+  percent-encodes each query value (#1481): style names are free text and
+  layer names carry parameter names from the data. A new href with a name
+  in it encodes it the same way.
 - Collection `keywords` → `<KeywordList>` (after `<Abstract>`, WMS 1.3.0
   schema order); license → `<Attribution>` (after `<Dimension>` elements).
 - ODIM per-site layers: `<Title>` is prefixed with the site place name via
   `RasterInfo.layer_subtitle` so flat clients can tell per-site layers apart.
+
+## Capabilities cache (#1482)
+
+`capabilities_cache::CapabilitiesCache`, one per router (`router`), which
+outlives the states a reload swaps in. GetCapabilities never builds on the
+handler's task.
+
+- **Key: the base URL only.** `request_base_url` is the one input besides
+  the state: the handler reads no other parameter for GetCapabilities. A
+  parameter that changes the document (`UPDATESEQUENCE`, a format, a
+  language) must join the key, or the cache must refuse that variant.
+  Keying on the base URL keeps links from crossing hosts with
+  `trust_proxy_headers`.
+- **Bounds: documents and builds, not bytes.** At most `MAX_BASE_URLS` (4)
+  documents, the oldest dropped first but never the static base URL's
+  (#1609), and `BUILD_PERMITS` (2) builds at once, a permit taken
+  asynchronously inside the fill. Forged forwarding headers cycle the other
+  slots and queue for the permits. Every link repeats the base URL, so a
+  long forged host makes a long document: the bound is four of them, never a
+  byte count.
+- **Reload: at once.** A slot holds a `Weak<WmsState>` of the state it was
+  built from, and the first lookup under another state drops every other
+  state's slots. Compare through the `Weak` (`Weak::as_ptr`), whose
+  allocation no later state can reuse; never by a stored address alone.
+- **New data: within `CAPABILITIES_TTL` (5 s)** of the slot's making, at
+  or before the build's start, on tokio's clock (tests pause it). An
+  engine adds time steps, a PVOL site its layers, without a reload. A test
+  that changes an engine and asks again at once builds per request:
+  `router_with_capabilities_ttl(state, Duration::ZERO)`.
+- **Single flight, no parked worker.** Concurrent misses wait on one
+  `tokio::sync::OnceCell`, asynchronously, while the build and its gzip run
+  on `spawn_blocking`. Not `ds_cache`'s `get_or_insert_with_until`: its wait
+  parks the thread, a request worker here (root Critical Rule 7, #1200).
+- **The fill is a task of its own** (`tokio::spawn`), and a request awaits
+  its `JoinHandle`. A client that disconnects drops only its wait; were the
+  fill in the request's future, the cell would hand the init to the next
+  waiter while the first build ran on, and every disconnect would start
+  another build.
+- **Gzip once.** Level 6, the server `CompressionLayer`'s. Bytes the
+  handler gzipped carry `Content-Encoding`, which tower-http never
+  recompresses, so they pass it as they are. The handler sets
+  `Vary: Accept-Encoding` on every answer, 304 included: the layer adds it
+  to a response its predicate would compress, identity ones too, but never
+  to one that already has a `Content-Encoding`, nor to a 304's empty body,
+  and the router must be right without the layer. `accepts_gzip` follows
+  tower-http 0.7.1's negotiation (without `*` a coding's best listing,
+  with `*` its first), pinned by the server's
+  `getcapabilities_passes_the_layer_as_the_handler_encoded_it`; a server
+  that compresses another coding must revisit it.
+- **ETag**: weak, `ds_core::http_cache::weak_etag_of` of the document, so
+  it changes with the bytes and names the plain and gzipped forms alike; a
+  matching `If-None-Match` is 304. No `Cache-Control`.
+- Not in the memory plan and no `/metrics` family: at most four documents,
+  each the size its layers and base URL give it (about 1 MB plain and
+  gzipped for 443 layers), no byte budget for the plan to size.
 
 ## GetFeatureInfo (#1064)
 
@@ -501,7 +627,9 @@ compares them). Never unwrap it to `f64` on the way out.
   the frame GetMap draws and keys its caches on. `QUERY_LAYERS` must be
   layers of `LAYERS` (`LayerNotDefined`, Table E.1's "a layer not shown on
   the map"), each named once; a layer `LAYERS` lists twice is queried as
-  its first listing draws it. Every query layer is checked queryable before
+  its first listing draws it. `validate_get_feature_info` keeps at most
+  `LAYER_LIMIT` + 1 distinct names and reads no further: one of them is
+  not in `LAYERS`, and the first such is the answer, as for the whole list. Every query layer is checked queryable before
   any is read, and the answers come in `QUERY_LAYERS` order (#1181).
 - **Point.** `OutputCrs::position_on_earth` at `((I+0.5)/WIDTH,
   (J+0.5)/HEIGHT)`: `project_node`, the mapping every engine renders with
@@ -519,13 +647,14 @@ compares them). Never unwrap it to `f64` on the way out.
   the image, negative or non-integer is
   `InvalidPoint`.
 - **Dimensions.** The resolved time as `datetime` `(t, t)`, the resolved run
-  as `reference_time`, and as `z` the level GetMap draws:
-  `MapEngine::resolve_elevation(parameter, ELEVATION, time, run)`, with the
-  `ELEVATION` the layer takes (`ResolvedLayer::elevation`), from the
-  parameter, time and run GetMap passes `get_raster_tile`. Never pass
-  `ELEVATION` or `vertical.levels[0]` as such: GRIB draws the run's own
-  first level, and an ODIM volume the nearest sweep carrying the quantity,
-  where the position query matches `z` to one sweep exactly. The response
+  as `reference_time`, and as `z` the level GetMap draws,
+  `ResolvedLayer::elevation`: `resolve_layers` resolved it through
+  `MapEngine::resolve_elevation(parameter, ELEVATION, time, run)` (#1477),
+  and GetFeatureInfo never resolves it a second way. A feature pick gets
+  the same level. Never pass `ELEVATION` or `vertical.levels[0]` as such:
+  an `ELEVATION` between levels reads the nearest, GRIB draws the run's
+  own first level, and an ODIM volume the nearest sweep carrying the
+  quantity, where the position query matches `z` to one sweep exactly. The response
   reports the time, the run and the level when the layer has them.
 - **Execution.** `RenderJob::acquire_feature_info` (the render slots and
   queue GetMap uses, no memory reservation: one point) and `job.run_query`,

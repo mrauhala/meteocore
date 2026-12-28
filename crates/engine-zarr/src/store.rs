@@ -50,7 +50,17 @@ struct Key {
 }
 
 fn weigh_bytes(key: &Key, val: &Option<Bytes>) -> u64 {
-    val.as_ref().map_or(0, |bytes| bytes.len() as u64) + key.path.len() as u64 + 80
+    object_weight(
+        val.as_ref().map_or(0, |bytes| bytes.len() as u64),
+        &key.path,
+    )
+}
+
+/// The weight of an object of `bytes` at `path` in the object cache: what
+/// a keep floor counts it at (#1314). An Icechunk payload weighs the same
+/// (`icechunk::metered`).
+pub(crate) fn object_weight(bytes: u64, path: &str) -> u64 {
+    bytes + path.len() as u64 + 80
 }
 
 /// Shared across catalog generations: refresh must not multiply cache budgets
@@ -123,7 +133,7 @@ impl DsStore {
             shared: Arc::new(Shared {
                 store,
                 root: root.into().trim_matches('/').to_string(),
-                cache: ByteBoundedCache::new(max_bytes, ds_cache::MIB, weigh_bytes),
+                cache: ByteBoundedCache::new(max_bytes, ds_cache::MIB, weigh_bytes).with_ghosts(),
             }),
             generation: Arc::new(Generation::new()),
         }
@@ -133,6 +143,13 @@ impl DsStore {
     /// generation.
     pub(crate) fn cache_metrics(&self) -> ds_cache::CacheMetrics {
         self.shared.cache.metrics()
+    }
+
+    /// The weight of the objects held whose path `select` picks, as the
+    /// cache weighs them.
+    #[cfg(test)]
+    pub(crate) fn cached_weight(&self, select: impl Fn(&str) -> bool) -> u64 {
+        self.shared.cache.weight_where(|key, _| select(&key.path))
     }
 
     /// Resize the object cache in place, keeping the objects that fit; the
@@ -181,7 +198,9 @@ impl DsStore {
     fn get_full(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
         ds_core::deadline::check().map_err(io_err)?;
         let encoded = crate::encoded::current();
+        let cap = crate::encoded::object_cap();
         let admit = |size| {
+            crate::encoded::within_cap(cap, key.as_str(), size)?;
             encoded
                 .as_ref()
                 .map_or(Ok(()), |context| context.object(key.as_str(), size))
@@ -214,7 +233,9 @@ impl DsStore {
                     ds_core::deadline::check().map_err(io_err)?;
                     self.generation.check_active()?;
                     let path = self.object_path(key.as_str());
-                    let bytes = if encoded.is_some() {
+                    // The size the GET advertises is admitted, and checked
+                    // against a cap, before its body is read.
+                    let bytes = if encoded.is_some() || cap.is_some() {
                         self.shared.store.get_opt_admitted(&path, admit)
                     } else {
                         self.shared.store.get_opt(&path)

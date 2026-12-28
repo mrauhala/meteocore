@@ -15,9 +15,7 @@ use std::borrow::Cow;
 
 use chrono::{DateTime, TimeZone, Utc};
 
-/// Maximum plausible GRIB2 message length. Anything larger indicates a
-/// corrupted index or overflowing offsets, so we reject the whole file.
-const MAX_MESSAGE_LEN: u64 = 1 << 30; // 1 GiB
+use crate::catalog::{MAX_MESSAGE_LEN, MAX_STEP_HOURS};
 
 /// Forecast statistic and its source window in hours after reference time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -216,7 +214,17 @@ pub fn parse_wgrib2_ref_time(token: &str) -> Option<DateTime<Utc>> {
 /// Parse a wgrib2 time descriptor.
 ///
 /// Returns `Some((nominal_step_hours, StepKind))` for instantaneous and
-/// supported hour-window statistics; `None` for unsupported descriptors.
+/// supported windowed statistics; `None` for unsupported descriptors.
+///
+/// wgrib2 (`print_ftime2` in its `src/Ftime2.c`) prints an instantaneous
+/// forecast in the unit the message encodes, `24 hour fcst` or, encoded in
+/// days, `1 day fcst`. A window it reduces to days when its start and its
+/// length are both whole days, whatever the message encodes: GFS prints
+/// `0-6 hour acc fcst` at f006, `0-30 hour acc fcst` at f030 and `0-1 day
+/// acc fcst` at f024. Minutes, seconds, months, years and longer units, and
+/// a start and a length in different units (`1 day-(1 day+6 hour)`), are
+/// refused for windows: wgrib2 prints a window of whole hours in hours, and
+/// a month has no fixed length.
 pub fn parse_wgrib2_step(desc: &str) -> Option<(u32, StepKind)> {
     let lower = desc.trim().to_ascii_lowercase();
 
@@ -224,51 +232,41 @@ pub fn parse_wgrib2_step(desc: &str) -> Option<(u32, StepKind)> {
         return Some((0, StepKind::Instant));
     }
 
-    // Check longer/more-specific suffixes first so that e.g.
-    // "0-6 hour min fcst" doesn't accidentally match " min fcst".
+    for (unit, unit_hours) in [("hour", 1), ("day", 24)] {
+        let hours = |n: &str| n.trim().parse::<u32>().ok()?.checked_mul(unit_hours);
+        // What precedes "{unit} {statistic} fcst", so that "min" as a
+        // statistic is never taken for minutes.
+        let window = |statistic: &str| {
+            let rest = lower.strip_suffix(" fcst")?.strip_suffix(statistic)?;
+            let (start, end) = rest.trim_end().strip_suffix(unit)?.split_once('-')?;
+            Some((hours(start)?, hours(end)?))
+        };
+        // A window of no length, as HRRR's analysis prints for its maxima
+        // (`0-0 day max fcst`), aggregated nothing.
+        let not_empty = |&(start, end): &(u32, u32)| start < end;
 
-    // "{M}-{N} hour max fcst"
-    if let Some(rest) = lower.strip_suffix(" hour max fcst") {
-        let (m_str, n_str) = rest.split_once('-')?;
-        let m: u32 = m_str.trim().parse().ok()?;
-        let n: u32 = n_str.trim().parse().ok()?;
-        return Some((n, StepKind::MaxOverWindow { start: m, end: n }));
-    }
-
-    // "{M}-{N} hour min fcst"
-    if let Some(rest) = lower.strip_suffix(" hour min fcst") {
-        let (m_str, n_str) = rest.split_once('-')?;
-        let m: u32 = m_str.trim().parse().ok()?;
-        let n: u32 = n_str.trim().parse().ok()?;
-        return Some((n, StepKind::MinOverWindow { start: m, end: n }));
-    }
-
-    for (suffix, average) in [(" hour acc fcst", false), (" hour ave fcst", true)] {
-        if let Some(rest) = lower.strip_suffix(suffix) {
-            let (start, end) = rest.split_once('-')?;
-            let start: u32 = start.trim().parse().ok()?;
-            let end: u32 = end.trim().parse().ok()?;
-            if start >= end {
-                return None;
-            }
-            return Some((
-                end,
-                if average {
-                    StepKind::Average { start, end }
-                } else {
-                    StepKind::Accumulation { start, end }
-                },
-            ));
+        if let Some((start, end)) = window(" acc").filter(not_empty) {
+            return Some((end, StepKind::Accumulation { start, end }));
         }
-    }
-
-    // "{N} hour fcst"
-    if let Some(rest) = lower.strip_suffix(" hour fcst") {
-        if rest.contains('-') {
-            return None;
+        if let Some((start, end)) = window(" ave").filter(not_empty) {
+            return Some((end, StepKind::Average { start, end }));
         }
-        let n: u32 = rest.trim().parse().ok()?;
-        return Some((n, StepKind::Instant));
+        // The extrema of an hour window are taken as printed.
+        let extremum = |w: &(u32, u32)| unit == "hour" || not_empty(w);
+        if let Some((start, end)) = window(" max").filter(extremum) {
+            return Some((end, StepKind::MaxOverWindow { start, end }));
+        }
+        if let Some((start, end)) = window(" min").filter(extremum) {
+            return Some((end, StepKind::MinOverWindow { start, end }));
+        }
+
+        // "{N} hour fcst", "{N} day fcst"
+        if let Some(n) = lower
+            .strip_suffix(" fcst")
+            .and_then(|rest| rest.strip_suffix(unit)?.strip_suffix(' '))
+        {
+            return Some((hours(n)?, StepKind::Instant));
+        }
     }
 
     // "{N} min fcst" — only matches when "min" is not preceded by another word.
@@ -299,6 +297,9 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
     // message followed by skipped ones spans them too: GFS GUST:surface,
     // followed by the fractional-mb levels, became 65 MB instead of 0.6 MB.
     let mut starts: Vec<u64> = Vec::new();
+    // Records skipped for a step past MAX_STEP_HOURS, with the first's time
+    // descriptor: one warning per file, not one per record.
+    let mut implausible: Option<(usize, &str)> = None;
 
     for (line_no, raw) in content.lines().enumerate() {
         let line = raw.trim();
@@ -407,6 +408,11 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
             }
         };
 
+        if nominal_step > MAX_STEP_HOURS {
+            implausible.get_or_insert((0, time_desc)).0 += 1;
+            continue;
+        }
+
         records.push((
             record_num,
             ParsedMessage {
@@ -419,6 +425,13 @@ pub fn parse_wgrib2(content: &str) -> Option<WgribIndexResult> {
                 nominal_step,
             },
         ));
+    }
+
+    if let Some((count, first)) = implausible {
+        tracing::warn!(
+            "wgrib2_index: skipping {count} record(s) with a step past {MAX_STEP_HOURS} h, \
+             longer than any forecast, first {first:?}"
+        );
     }
 
     let reference_time = reference_time?;
@@ -724,7 +737,66 @@ mod tests {
     fn step_unknown_dropped() {
         assert_eq!(parse_wgrib2_step(""), None);
         assert_eq!(parse_wgrib2_step("gibberish"), None);
-        assert_eq!(parse_wgrib2_step("7 day fcst"), None);
+        // Units of no whole number of hours or no fixed length, the forms
+        // wgrib2 prints for a start and a length in different units or for
+        // several forecasts, and days that overflow the step in hours.
+        for desc in [
+            "1 month fcst",
+            "0-1 month ave fcst",
+            "0-1 year acc fcst",
+            "0-30 min acc fcst",
+            "90 sec fcst",
+            "1 day-(1 day+6 hour) acc fcst",
+            "9@1 day max(0-1 day max fcst)++,missing=0",
+            "0-1 day last-first fcst",
+            "0-1.5 day acc fcst",
+            "0-1 day fcst",
+            "-1 day fcst",
+            "day fcst",
+            "4000000000 day fcst",
+            "0-4000000000 day acc fcst",
+        ] {
+            assert_eq!(parse_wgrib2_step(desc), None, "{desc}");
+        }
+    }
+
+    /// wgrib2 prints a window whose start and length are both whole days in
+    /// days, such as GFS APCP at f024, f048 and on to f384.
+    #[test]
+    fn step_in_days_is_the_same_step_in_hours() {
+        assert_eq!(
+            parse_wgrib2_step("7 day fcst"),
+            Some((168, StepKind::Instant))
+        );
+        for (days, hours) in [
+            ("0-16 day acc fcst", "0-384 hour acc fcst"),
+            ("1-2 day acc fcst", "24-48 hour acc fcst"),
+            ("0-1 day ave fcst", "0-24 hour ave fcst"),
+            ("0-1 day max fcst", "0-24 hour max fcst"),
+            ("9-10 day min fcst", "216-240 hour min fcst"),
+        ] {
+            let parsed = parse_wgrib2_step(days);
+            assert!(parsed.is_some(), "{days}");
+            assert_eq!(parsed, parse_wgrib2_step(hours), "{days}");
+        }
+        let (step, kind) = parse_wgrib2_step("0-16 day acc fcst").unwrap();
+        assert_eq!(step, 384);
+        assert_eq!(kind.parameter_name("APCP"), "APCP_acc_384h");
+    }
+
+    /// HRRR's analysis prints its maxima and averages over the empty window
+    /// `0-0 day`: no hour was aggregated.
+    #[test]
+    fn empty_day_windows_are_dropped() {
+        for desc in [
+            "0-0 day max fcst",
+            "0-0 day min fcst",
+            "0-0 day acc fcst",
+            "0-0 day ave fcst",
+            "2-1 day max fcst",
+        ] {
+            assert_eq!(parse_wgrib2_step(desc), None, "{desc}");
+        }
     }
 
     // ---------- Full-file happy-path tests ----------
@@ -833,13 +905,29 @@ mod tests {
         // the same way.
         let input = "\
 1:0:d=2026040800:TMP:2 m above ground:6 hour fcst:
-2:1000:d=2026040800:TMP:2 m above ground:7 day fcst:
+2:1000:d=2026040800:TMP:2 m above ground:1 month fcst:
 3:5000:d=2026040800:RH:2 m above ground:6 hour fcst:
 ";
         let result = parse_wgrib2(input).expect("should parse");
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.messages[0].length, Some(1000));
         assert_eq!(result.messages[1].length, None);
+    }
+
+    #[test]
+    fn records_with_a_step_longer_than_any_forecast_are_skipped() {
+        let past = MAX_STEP_HOURS + 1;
+        let input = format!(
+            "1:0:d=2026040800:TMP:surface:{MAX_STEP_HOURS} hour fcst:\n\
+             2:1000:d=2026040800:RH:surface:{past} hour fcst:\n\
+             3:3000:d=2026040800:APCP:surface:0-{past} hour acc fcst:\n"
+        );
+        let result = parse_wgrib2(&input).expect("should parse");
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].nominal_step, MAX_STEP_HOURS);
+        // The skipped record still ends the message before it.
+        assert_eq!(result.messages[0].length, Some(1000));
+        assert!(parse_wgrib2("1:0:d=2026040800:RH:surface:4000000000 hour fcst:\n").is_none());
     }
 
     // ---------- Aggregate mixing ----------

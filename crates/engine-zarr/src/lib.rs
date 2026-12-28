@@ -17,6 +17,8 @@
 //! OGC domain mapping, and the poll-and-swap lifecycle shared by the other
 //! engines.
 
+#[cfg(test)]
+mod alloc_meter;
 mod catalog;
 mod cf;
 mod codec_limits;
@@ -54,7 +56,7 @@ const MAX_AREA_VARIABLES: usize = 8;
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult,
+    ParameterDescriptions, QueryResult,
 };
 use ds_core::resample::ProjectionGrid;
 
@@ -78,6 +80,9 @@ pub struct ZarrEngine {
     /// What the collection needs of its decoded-chunk cache (#1309),
     /// published with each catalog.
     demand: ds_cache::plan::DemandSlot,
+    /// The least elastic memory leaves the cache of its stored chunks
+    /// (#1314): the default variable at the default time of the newest run.
+    keep: ds_cache::plan::DemandSlot,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
     /// How long a catalog build may spend loading manifests and shard
@@ -147,6 +152,7 @@ impl ZarrEngine {
 
         log_loaded(collection_id, &catalog);
 
+        let keep_cache = source.chunk_cache_id();
         let engine = Self {
             collection_id: collection_id.to_string(),
             source,
@@ -156,6 +162,14 @@ impl ZarrEngine {
             poll_interval: Duration::from_secs(config.poll_interval_secs.max(1)),
             demand: ds_cache::plan::DemandSlot::new(
                 "zarr_decoded_cache",
+                ds_cache::plan::Scope::Collection {
+                    engine: "zarr",
+                    id: collection_id.to_string(),
+                },
+                collection_id,
+            ),
+            keep: ds_cache::plan::DemandSlot::keep(
+                keep_cache,
                 ds_cache::plan::Scope::Collection {
                     engine: "zarr",
                     id: collection_id.to_string(),
@@ -173,9 +187,26 @@ impl ZarrEngine {
     /// Publish the catalog's demand on the decoded-chunk cache (#1309),
     /// and log the plan's WARN when the cache has just fallen below it.
     fn publish_demand(&self) {
-        if let Some(short) = self.demand.publish(self.catalog.load().decoded_demand()) {
+        let catalog = self.catalog.load();
+        if let Some(short) = self.demand.publish(catalog.decoded_demand()) {
             tracing::warn!("{short}");
         }
+        match catalog.chunk_keep() {
+            Some((bytes, chunks)) => {
+                self.keep.publish(
+                    ds_cache::plan::CacheDemand::keep(bytes, CHUNK_KEEP_RULE)
+                        .when_quiet(0)
+                        .input("chunks", chunks),
+                );
+            }
+            None => self.keep.clear(),
+        }
+    }
+
+    /// What the collection last published as the keep floor of the cache
+    /// of its stored chunks (#1314).
+    pub fn chunk_cache_keep(&self) -> Option<ds_cache::plan::CacheDemand> {
+        self.keep.get()
     }
 
     /// What the collection last published as its decoded-chunk cache's
@@ -352,6 +383,24 @@ impl ZarrEngine {
     }
 }
 
+impl ds_poll::PollLoop for ZarrEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// The variables an EDR query addresses: every one when `parameters` is
 /// absent, else exactly the named ones (case-insensitive; an unknown name
 /// is a 400, `select_parameters`), in request order. Shared by position
@@ -372,6 +421,11 @@ fn select_vars<'a>(
         .filter_map(|name| cat.vars.iter().find(|v| v.name == name))
         .collect())
 }
+
+/// How the keep floor on a store's chunk cache is computed (#1314).
+const CHUNK_KEEP_RULE: &str = "the first variable's chunks at the default time of the newest \
+                               run, decoded size: at least their stored one; none after a day \
+                               without a lookup";
 
 /// The time-axis indices an EDR query addresses: every step when
 /// `datetime` is absent, else the closed interval; none has no data → 404,
@@ -423,6 +477,10 @@ impl EdrEngine for ZarrEngine {
         self.catalog.load().runs.keys().copied().collect()
     }
 
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.catalog.load().runs.keys().next_back().copied()
+    }
+
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
         let cat = self.catalog.load();
         cat.runs.get(&reference_time).map(|&idx| RunInfo {
@@ -457,23 +515,9 @@ impl EdrEngine for ZarrEngine {
             .collect()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        self.catalog
-            .load()
-            .vars
-            .iter()
-            .map(|v| {
-                (
-                    v.name.clone(),
-                    ParameterDescription {
-                        label: v.label.clone(),
-                        unit: v.units.clone(),
-                        observed_property: v.name.clone(),
-                        standard_name: v.standard_name.clone(),
-                    },
-                )
-            })
-            .collect()
+    /// The catalog's snapshot, built with it (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.catalog.load().descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -541,7 +585,7 @@ impl EdrEngine for ZarrEngine {
         let polygon = parse_area_coords(coords)?;
         let cat = self.catalog.load();
         if cat.times.is_empty() {
-            return Err(DataServerError::Engine("No Zarr data available".into()));
+            return Err(DataServerError::no_data_yet());
         }
 
         let run = cat.resolve_run(reference_time)?;
@@ -761,7 +805,7 @@ impl EdrEngine for ZarrEngine {
             .collect::<Result<_, _>>()?;
         let cat = self.catalog.load();
         if cat.times.is_empty() {
-            return Err(DataServerError::Engine("No Zarr data available".into()));
+            return Err(DataServerError::no_data_yet());
         }
 
         let run = cat.resolve_run(reference_time)?;
@@ -770,23 +814,18 @@ impl EdrEngine for ZarrEngine {
 
         let selected = select_vars(&cat, parameters)?;
 
-        // A response the API will refuse for its size reads nothing ahead:
-        // its points are read in turn until the refusal, as before.
-        let values = points
-            .len()
-            .saturating_mul(selected.len())
-            .saturating_mul(time_idx.len());
-        if values <= ds_core::feature::MAX_POSITION_VALUES {
-            let mut reads = Vec::new();
-            for &(lon, lat) in &points {
-                for &v in &selected {
-                    if let Some(read) = cat.position_read(v, run, lon, lat, &time_idx)? {
-                        reads.push((v, read.subset));
-                    }
+        // A response the API will refuse for its size reads nothing: every
+        // point carries a value per variable and step (#1500).
+        ds_core::feature::check_position_budget(points.len(), selected.len(), time_idx.len())?;
+        let mut reads = Vec::new();
+        for &(lon, lat) in &points {
+            for &v in &selected {
+                if let Some(read) = cat.position_read(v, run, lon, lat, &time_idx)? {
+                    reads.push((v, read.subset));
                 }
             }
-            cat.prefetch(&reads);
         }
+        cat.prefetch(&reads);
 
         for (lon, lat) in points {
             ds_core::deadline::check()?;
@@ -917,7 +956,7 @@ impl MapEngine for ZarrEngine {
         })?;
 
         let time_idx = nearest_time_idx(cat.valid_times(run), time)
-            .ok_or_else(|| DataServerError::Engine("No Zarr data available".into()))?;
+            .ok_or_else(DataServerError::no_data_yet)?;
 
         let n = (width as usize) * (height as usize);
         let Some(window) = cat.read_window(var, run, time_idx, bbox)? else {
@@ -1133,6 +1172,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod empty_tests;
+#[cfg(test)]
+mod keep_tests;
 #[cfg(test)]
 mod moisture_tests;
 #[cfg(test)]

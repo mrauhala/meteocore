@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ds_core::error::DataServerError;
+use ds_core::redact;
 use url::Url;
+
+use crate::reader;
 
 /// Maximum items per page when querying the STAC API.
 pub(crate) const STAC_PAGE_LIMIT: u32 = 100;
@@ -25,6 +28,38 @@ const STAC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Generous for initial bootstrap; incremental polls finish quickly.
 const STAC_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long a request's listing waits for its first page, before the
+/// request's deadline stops it, for the host to count as stalled
+/// ([`HostAnswer::Stalled`]). A request that queued for most of its deadline
+/// leaves a page less, which says nothing of the host.
+const STAC_STALLED_PAGE: Duration = Duration::from_secs(10);
+
+/// The most bytes one STAC collection document or `/items` page may hold.
+/// A page of [`STAC_PAGE_LIMIT`] items takes a few KiB per item, so this
+/// leaves room for items with many assets and links while keeping what one
+/// page holds in memory before it parses proportional to a page. A longer
+/// body is an invalid answer, as one that does not parse is.
+pub(crate) const STAC_MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The caps on the bodies a [`StacClient`] reads, on the bytes read
+/// whatever the answer states of its length.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyLimits {
+    /// A whole asset download ([`StacClient::get_asset_async`]).
+    pub(crate) asset_bytes: u64,
+    /// A collection document or an `/items` page.
+    pub(crate) page_bytes: usize,
+}
+
+impl Default for BodyLimits {
+    fn default() -> Self {
+        Self {
+            asset_bytes: crate::catalog::MAX_REMOTE_FILE_SIZE,
+            page_bytes: STAC_MAX_PAGE_BYTES,
+        }
+    }
+}
+
 /// A single item discovered from a STAC catalog.
 #[derive(Debug, Clone)]
 pub struct StacItem {
@@ -40,6 +75,8 @@ pub struct StacItem {
 pub(crate) struct ListingLimits {
     pub(crate) max_pages: u32,
     pub(crate) total_timeout: Duration,
+    /// [`STAC_STALLED_PAGE`].
+    pub(crate) stalled_page: Duration,
 }
 
 impl Default for ListingLimits {
@@ -47,8 +84,60 @@ impl Default for ListingLimits {
         Self {
             max_pages: STAC_MAX_PAGES,
             total_timeout: STAC_TOTAL_TIMEOUT,
+            stalled_page: STAC_STALLED_PAGE,
         }
     }
+}
+
+/// How far a listing has read: where it starts, or where a request's
+/// deadline stopped it ([`StacListing::Paused`]) and a later request goes on
+/// (#1418). The page and time caps count over all of its requests.
+#[derive(Debug)]
+pub struct ListingProgress {
+    /// The items read so far, in the host's order.
+    items: Vec<StacItem>,
+    /// The page to read next.
+    next: Url,
+    /// The pages read so far.
+    pages: u32,
+    /// The time spent listing so far, not counting the time between requests.
+    spent: Duration,
+}
+
+impl ListingProgress {
+    /// The items read so far.
+    pub(crate) fn items(&self) -> &[StacItem] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(items: usize) -> Self {
+        let item = StacItem {
+            datetime: DateTime::UNIX_EPOCH,
+            asset_url: String::new(),
+            file_size: None,
+            item_id: String::new(),
+            bbox: None,
+        };
+        Self {
+            items: vec![item; items],
+            next: Url::parse("http://localhost/items").unwrap(),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+/// What a listing its request's deadline stopped learned of the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAnswer {
+    /// It answered at least one page of this request.
+    Answered,
+    /// It answered none, and the first was waited for `STAC_STALLED_PAGE`
+    /// or longer.
+    Stalled,
+    /// It answered none in the little time the request had left.
+    Unknown,
 }
 
 /// How a [`StacClient::fetch_items_until`] listing ended.
@@ -71,6 +160,10 @@ pub enum StacListing {
     /// request path counts no circuit-breaker failure for it: a client
     /// shapes the window. No items are returned.
     Refused,
+    /// The instant given to [`StacClient::list_within`] came with pages
+    /// still left. A page in flight then is dropped, for the listing that
+    /// goes on from the progress to ask for again.
+    Paused(ListingProgress, HostAnswer),
 }
 
 /// The error of a listing the host refused ([`StacListing::Refused`]): the
@@ -147,6 +240,7 @@ pub struct StacClient {
     asset_allowlist: Vec<Url>,
     http: Arc<reqwest::Client>,
     limits: ListingLimits,
+    body_limits: BodyLimits,
 }
 
 impl StacClient {
@@ -160,7 +254,11 @@ impl StacClient {
         asset_allowlist: Vec<String>,
     ) -> Result<Self, DataServerError> {
         let parsed_url = Url::parse(items_url).map_err(|e| {
-            DataServerError::Engine(format!("Invalid STAC URL '{}': {}", items_url, e))
+            DataServerError::Engine(format!(
+                "Invalid STAC URL '{}': {}",
+                redact::url(items_url),
+                e
+            ))
         })?;
 
         if parsed_url.scheme() != "https" && parsed_url.scheme() != "http" {
@@ -181,13 +279,26 @@ impl StacClient {
         let mut parsed_allowlist = Vec::with_capacity(asset_allowlist.len());
         for entry in &asset_allowlist {
             let parsed = Url::parse(entry).map_err(|e| {
-                DataServerError::Engine(format!("Invalid allowlist URL '{}': {}", entry, e))
+                DataServerError::Engine(format!(
+                    "Invalid allowlist URL '{}': {}",
+                    redact::url(entry),
+                    e
+                ))
             })?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(DataServerError::Engine(format!(
                     "Allowlist URL must use http or https scheme, got '{}' in '{}'",
                     parsed.scheme(),
-                    entry
+                    redact::url(entry)
+                )));
+            }
+            // As CAP's `feed_allowlist`: `https://host/data` would also
+            // admit `https://host/data-staging/…`. A bare host's path is `/`.
+            if !parsed.path().ends_with('/') {
+                return Err(DataServerError::Engine(format!(
+                    "'stac_asset_allowlist' entry '{}' must end with '/' (a path prefix) \
+                     to avoid unintended prefix widening",
+                    redact::url(entry)
                 )));
             }
             parsed_allowlist.push(parsed);
@@ -210,6 +321,7 @@ impl StacClient {
             asset_allowlist: parsed_allowlist,
             http: Arc::new(http),
             limits: ListingLimits::default(),
+            body_limits: BodyLimits::default(),
         })
     }
 
@@ -218,6 +330,19 @@ impl StacClient {
     #[cfg(test)]
     pub(crate) fn set_listing_limits(&mut self, limits: ListingLimits) {
         self.limits = limits;
+    }
+
+    /// Replace the body caps, so a test can reach them with small bodies.
+    #[cfg(test)]
+    pub(crate) fn set_body_limits(&mut self, limits: BodyLimits) {
+        self.body_limits = limits;
+    }
+
+    /// The most bytes a whole asset download reads
+    /// ([`get_asset_async`](Self::get_asset_async)): an asset that states
+    /// more is not fetched at all.
+    pub fn max_asset_bytes(&self) -> u64 {
+        self.body_limits.asset_bytes
     }
 
     /// Get a clone of the Arc-wrapped HTTP client for use in DataSource::HttpDirect.
@@ -247,19 +372,25 @@ impl StacClient {
     /// Returns spatial bbox and temporal interval without fetching any items.
     /// This is used at startup to seed the catalog with extent information.
     pub fn fetch_extent(&self) -> Result<StacExtent, DataServerError> {
-        tracing::debug!("STAC collection fetch: {}", self.collection_url);
         let url = self.collection_url.as_str().to_string();
+        let shown = redact::url(&url);
+        tracing::debug!("STAC collection fetch: {shown}");
         let http = self.http.clone();
+        let page_bytes = self.body_limits.page_bytes;
         let body: serde_json::Value = self.block_on(async {
             let response = http.get(&url).send().await.map_err(|e| {
-                tracing::warn!("STAC collection request to {} failed: {}", url, e);
+                tracing::warn!(
+                    "STAC collection request to {} failed: {}",
+                    shown,
+                    e.without_url()
+                );
                 DataServerError::Engine("STAC collection request failed".into())
             })?;
 
             if !response.status().is_success() {
                 tracing::warn!(
                     "STAC collection {} returned HTTP {}",
-                    url,
+                    shown,
                     response.status()
                 );
                 return Err(DataServerError::Engine(
@@ -267,8 +398,8 @@ impl StacClient {
                 ));
             }
 
-            response.json().await.map_err(|e| {
-                tracing::warn!("STAC collection response from {} invalid JSON: {}", url, e);
+            read_json(response, page_bytes).await.map_err(|e| {
+                tracing::warn!("STAC collection response from {} invalid: {}", shown, e);
                 DataServerError::Engine("STAC collection response invalid".into())
             })
         })?;
@@ -334,7 +465,9 @@ impl StacClient {
         match self.fetch_items_until(time_filter, max_items, |_| false)? {
             StacListing::Complete(items) | StacListing::Cut(items) => Ok(items),
             StacListing::Refused => Err(listing_refused()),
-            StacListing::Stopped => unreachable!("a listing that never has enough is not stopped"),
+            StacListing::Stopped | StacListing::Paused(..) => {
+                unreachable!("a listing with no end of its own is not stopped")
+            }
         }
     }
 
@@ -347,21 +480,57 @@ impl StacClient {
     /// it as [`StacListing::Cut`] (#1400). A page the host refuses with a
     /// 4xx other than 408 or 429 ends it as [`StacListing::Refused`].
     ///
-    /// On a request path, under its `ds_core::deadline` (#18), a listing does
-    /// not start once the deadline has passed: `DeadlineExceeded`. One that
-    /// started pages to its end within the limits above, as a load in flight
-    /// does, so the caller installs it for the retry: cut at the deadline,
-    /// every retry would list from the first page again and never get past
-    /// it. A poll has no deadline and lists as before.
+    /// For a render, whose listing does not start once its
+    /// `ds_core::deadline` has passed (#18, `DeadlineExceeded`) and otherwise
+    /// pages to its end within the limits above, so the render installs it
+    /// for the retry, and for a poll, which has no deadline. An EDR query,
+    /// which holds a query slot while it lists, takes
+    /// [`list_within`](Self::list_within).
     pub fn fetch_items_until(
         &self,
         time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
         max_items: Option<usize>,
+        enough: impl FnMut(&[StacItem]) -> bool,
+    ) -> Result<StacListing, DataServerError> {
+        let start = self.start_listing(time_filter, max_items);
+        self.list_within(start, max_items, None, enough)
+    }
+
+    /// A listing over `time_filter` with nothing read yet, for
+    /// [`list_within`](Self::list_within).
+    pub fn start_listing(
+        &self,
+        time_filter: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        max_items: Option<usize>,
+    ) -> ListingProgress {
+        ListingProgress {
+            items: Vec::new(),
+            next: self.build_initial_url(time_filter, max_items),
+            pages: 0,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Go on with a listing until `stop`, the request's deadline: with a page
+    /// left then it is [`StacListing::Paused`], whose progress a later
+    /// request passes back in (#1418). Otherwise as
+    /// [`fetch_items_until`](Self::fetch_items_until), with the limits
+    /// counted over all of the listing's requests. `enough` is not called
+    /// for the items `progress` holds already.
+    pub fn list_within(
+        &self,
+        progress: ListingProgress,
+        max_items: Option<usize>,
+        stop: Option<Instant>,
         mut enough: impl FnMut(&[StacItem]) -> bool,
     ) -> Result<StacListing, DataServerError> {
-        let mut items: Vec<StacItem> = Vec::new();
-        let mut url = self.build_initial_url(time_filter, max_items);
-        let mut pages = 0;
+        let ListingProgress {
+            mut items,
+            next: mut url,
+            mut pages,
+            spent,
+        } = progress;
+        let pages_before = pages;
         let start_time = Instant::now();
         ds_core::deadline::check()?;
 
@@ -374,7 +543,7 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            if start_time.elapsed() > self.limits.total_timeout {
+            if spent + start_time.elapsed() > self.limits.total_timeout {
                 tracing::warn!(
                     "STAC total timeout reached ({:?}), stopping after {} pages",
                     self.limits.total_timeout,
@@ -384,10 +553,12 @@ impl StacClient {
                 return Ok(StacListing::Cut(items));
             }
 
-            tracing::debug!("STAC fetch: {}", url);
             let url_str = url.as_str().to_string();
+            let shown = redact::url(&url_str);
+            tracing::debug!("STAC fetch: {shown}");
             let http = self.http.clone();
-            let body: Option<serde_json::Value> = self.block_on(async {
+            let page_bytes = self.body_limits.page_bytes;
+            let page = async {
                 let retry_delays = [
                     Duration::from_millis(100),
                     Duration::from_millis(200),
@@ -402,20 +573,22 @@ impl StacClient {
                         Ok(response) => {
                             let status = response.status();
                             if status.is_success() {
-                                return response.json().await.map(Some).map_err(|e| {
-                                    tracing::warn!(
-                                        "STAC response from {} is not valid JSON: {}",
-                                        url_str,
-                                        e
-                                    );
-                                    DataServerError::Engine("STAC response invalid".into())
-                                });
+                                return read_json(response, page_bytes).await.map(Some).map_err(
+                                    |e| {
+                                        tracing::warn!(
+                                            "STAC response from {} is invalid: {}",
+                                            shown,
+                                            e
+                                        );
+                                        DataServerError::Engine("STAC response invalid".into())
+                                    },
+                                );
                             }
                             // 4xx: do not retry (client error)
                             if status.is_client_error() {
                                 tracing::warn!(
                                     "STAC API {} returned HTTP {} (not retrying)",
-                                    url_str,
+                                    shown,
                                     status
                                 );
                                 // A timeout or throttle is the host's state.
@@ -433,7 +606,7 @@ impl StacClient {
                             // 5xx: retry
                             tracing::warn!(
                                 "STAC API {} returned HTTP {} (attempt {}/{})",
-                                url_str,
+                                shown,
                                 status,
                                 attempt + 1,
                                 max_attempts
@@ -445,8 +618,8 @@ impl StacClient {
                         Err(e) => {
                             tracing::warn!(
                                 "STAC request to {} failed: {} (attempt {}/{})",
-                                url_str,
-                                e,
+                                shown,
+                                e.without_url(),
                                 attempt + 1,
                                 max_attempts
                             );
@@ -465,9 +638,36 @@ impl StacClient {
                 Err(last_err.unwrap_or_else(|| {
                     DataServerError::Engine("STAC metadata request failed".into())
                 }))
+            };
+            // The outer `None`: `stop` came before the page's answer.
+            let answer: Option<Option<serde_json::Value>> = self.block_on(async {
+                match stop {
+                    None => page.await.map(Some),
+                    Some(stop) => match tokio::time::timeout_at(stop.into(), page).await {
+                        Ok(body) => body.map(Some),
+                        Err(_) => Ok(None),
+                    },
+                }
             })?;
-            let Some(body) = body else {
-                return Ok(StacListing::Refused);
+            let body = match answer {
+                Some(Some(body)) => body,
+                Some(None) => return Ok(StacListing::Refused),
+                None => {
+                    let host = if pages > pages_before {
+                        HostAnswer::Answered
+                    } else if start_time.elapsed() >= self.limits.stalled_page {
+                        HostAnswer::Stalled
+                    } else {
+                        HostAnswer::Unknown
+                    };
+                    let progress = ListingProgress {
+                        items,
+                        next: url,
+                        pages,
+                        spent: spent + start_time.elapsed(),
+                    };
+                    return Ok(StacListing::Paused(progress, host));
+                }
             };
 
             // Parse features array
@@ -624,7 +824,7 @@ impl StacClient {
                 if !self.is_same_origin(&next_url) {
                     tracing::warn!(
                         "STAC pagination: next link '{}' is cross-origin, stopping",
-                        href
+                        redact::url(href)
                     );
                     return None;
                 }
@@ -641,10 +841,9 @@ impl StacClient {
     /// starts with the allowlist entry's path. This prevents hostname confusion
     /// (e.g., allowlist "example.com" matching "example.comevil").
     ///
-    /// Path handling: if the allowlist entry has an empty path (e.g., "https://host.com"),
-    /// it is normalized to "/" so that it matches all paths on that host (since all valid
-    /// URLs have paths starting with "/"). To restrict to a specific prefix, include it
-    /// in the allowlist entry (e.g., "https://host.com/data/").
+    /// Path handling: every entry's path ends in "/" ([`Self::new`] refuses others), so a
+    /// prefix never admits a sibling path. An entry without a path (e.g.,
+    /// "https://host.com") has the path "/" and matches all paths on that host.
     fn is_url_allowed(&self, url: &str) -> bool {
         let parsed = match Url::parse(url) {
             Ok(u) => u,
@@ -652,15 +851,10 @@ impl StacClient {
         };
 
         self.asset_allowlist.iter().any(|allowed| {
-            let allowed_path = if allowed.path().is_empty() {
-                "/"
-            } else {
-                allowed.path()
-            };
             parsed.scheme() == allowed.scheme()
                 && parsed.host() == allowed.host()
                 && parsed.port() == allowed.port()
-                && parsed.path().starts_with(allowed_path)
+                && parsed.path().starts_with(allowed.path())
         })
     }
 
@@ -682,26 +876,32 @@ impl StacClient {
 
     /// Async [`head_asset`](Self::head_asset), for callers already on a
     /// runtime (the poll-cycle metadata preload, #90). A HEAD that gets no
-    /// answer, or a server error, is an `Err`: a full download would go to
-    /// the same failing host (#1025). 501 Not Implemented is no failure: the
-    /// origin does not serve HEAD.
+    /// answer, a server error or a 429 is an `Err`: a full download would go
+    /// to the same failing host (#1025). A 429, 502, 503 or 504 is
+    /// `Unavailable`, as a store that kept answering so is
+    /// ([`reader::http_status_error`], #1523). 501 Not Implemented is no
+    /// failure: the origin does not serve HEAD.
     pub async fn head_asset_async(&self, url: &str) -> Result<AssetHead, DataServerError> {
         let resp = self.http.head(url).send().await.map_err(|e| {
-            tracing::warn!("HEAD failed for '{}': {}", url, e);
+            tracing::warn!(
+                "HEAD failed for '{}': {}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to fetch remote file metadata".into())
         })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(AssetHead::NotFound);
         }
-        if status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
-            return Err(DataServerError::Engine(
-                "Failed to fetch remote file metadata".into(),
-            ));
+        if ds_storage::is_unavailable_status(status.as_u16())
+            || (status.is_server_error() && status != reqwest::StatusCode::NOT_IMPLEMENTED)
+        {
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
+            return Err(reader::http_status_error("STAC asset HEAD", status));
         }
         if !status.is_success() {
-            tracing::warn!("HEAD returned {} for '{}'", status, url);
+            tracing::warn!("HEAD returned {} for '{}'", status, redact::url(url));
             return Ok(AssetHead::Size(0));
         }
         let size = resp
@@ -713,62 +913,79 @@ impl StacClient {
         Ok(AssetHead::Size(size))
     }
 
-    /// Fetch a byte range from an asset URL.
-    pub fn get_range(
-        &self,
-        url: &str,
-        start: u64,
-        end: u64,
-    ) -> Result<bytes::Bytes, DataServerError> {
-        let range_header = format!("bytes={}-{}", start, end);
-        let url_owned = url.to_string();
-        let http = self.http.clone();
-        self.block_on(async {
-            let resp = http
-                .get(&url_owned)
-                .header(reqwest::header::RANGE, &range_header)
-                .send()
-                .await
-                .map_err(|e| {
-                    tracing::warn!("Range read failed for '{}': {}", url_owned, e);
-                    DataServerError::Engine("Failed to read remote file".into())
-                })?;
-            if !resp.status().is_success() {
-                tracing::warn!("Range read returned {} for '{}'", resp.status(), url_owned);
-                return Err(DataServerError::Engine("Failed to read remote file".into()));
-            }
-            let data = resp.bytes().await.map_err(|e| {
-                tracing::warn!("Failed to read body from '{}': {}", url_owned, e);
-                DataServerError::Engine("Failed to read remote file".into())
-            })?;
-            Ok(data)
-        })
-    }
-
     /// Download an entire asset.
     pub fn get_asset(&self, url: &str) -> Result<bytes::Bytes, DataServerError> {
         self.block_on(self.get_asset_async(url))
     }
 
     /// Async [`get_asset`](Self::get_asset), for callers already on a runtime
-    /// (the poll-cycle metadata preload, #90).
+    /// (the poll-cycle metadata preload, #90). A 429, 502, 503 or 504 is
+    /// `Unavailable`, which every API answers 503 `SourceUnavailable`
+    /// ([`reader::http_status_error`], #1523).
+    ///
+    /// Reads at most [`max_asset_bytes`](Self::max_asset_bytes): an answer
+    /// whose `Content-Length` states more is refused before its body is read,
+    /// and a body that runs past the cap, stated or not, is refused as soon
+    /// as it does. The item's `file:size` and a HEAD only decide whether to
+    /// start the download; they do not bound it.
     pub async fn get_asset_async(&self, url: &str) -> Result<bytes::Bytes, DataServerError> {
+        let limit = self.body_limits.asset_bytes;
         let resp = self.http.get(url).send().await.map_err(|e| {
-            tracing::warn!("Download failed for '{}': {:?}", url, e);
+            tracing::warn!(
+                "Download failed for '{}': {:?}",
+                redact::url(url),
+                e.without_url()
+            );
             DataServerError::Engine("Failed to download remote file".into())
         })?;
         if !resp.status().is_success() {
-            tracing::warn!("Download returned {} for '{}'", resp.status(), url);
-            return Err(DataServerError::Engine(
-                "Failed to download remote file".into(),
+            tracing::warn!(
+                "Download returned {} for '{}'",
+                resp.status(),
+                redact::url(url)
+            );
+            return Err(reader::http_status_error(
+                "STAC asset download",
+                resp.status(),
             ));
         }
-        let data = resp.bytes().await.map_err(|e| {
-            tracing::warn!("Failed to read download body from '{}': {}", url, e);
-            DataServerError::Engine("Failed to download remote file".into())
-        })?;
-        Ok(data)
+        let within = usize::try_from(limit).unwrap_or(usize::MAX);
+        match reader::read_body_within(resp, within).await {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => {
+                tracing::warn!(
+                    "STAC asset '{}' holds more than {} bytes, not downloading it",
+                    redact::url(url),
+                    limit
+                );
+                Err(DataServerError::Engine(format!(
+                    "File too large (over {limit} bytes max)"
+                )))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read download body from '{}': {}",
+                    redact::url(url),
+                    e
+                );
+                Err(DataServerError::Engine(
+                    "Failed to download remote file".into(),
+                ))
+            }
+        }
     }
+}
+
+/// The JSON document of a STAC answer of at most `limit` bytes, read with
+/// that cap whatever its `Content-Length` states
+/// ([`reader::read_body_within`]). A longer, unreadable or invalid body is
+/// an `Err` with the detail for the caller to log.
+async fn read_json(resp: reqwest::Response, limit: usize) -> Result<serde_json::Value, String> {
+    let body = reader::read_body_within(resp, limit)
+        .await
+        .map_err(|e| format!("body: {e}"))?
+        .ok_or_else(|| format!("holds more than {limit} bytes"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("not valid JSON: {e}"))
 }
 
 #[cfg(test)]
@@ -1128,6 +1345,31 @@ mod tests {
             vec!["not-a-url".to_string()],
         );
         assert!(result.is_err());
+    }
+
+    /// An entry whose path does not end in `/` would also admit sibling
+    /// paths that start with it (#1613); a bare host admits all its paths.
+    #[test]
+    fn an_allowlist_entry_must_be_a_path_prefix() {
+        let client = |entry: &str| {
+            StacClient::new(
+                "https://api.example.com/items",
+                "data",
+                vec![entry.to_string()],
+            )
+        };
+        let error = client("https://cdn.example.com/data?token=s3cret")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entry 'https://cdn.example.com/data' must end with '/'"),
+            "{error}"
+        );
+        let data = client("https://cdn.example.com/data/").unwrap();
+        assert!(data.is_url_allowed("https://cdn.example.com/data/a.tif"));
+        assert!(!data.is_url_allowed("https://cdn.example.com/data-staging/a.tif"));
+        let host = client("https://cdn.example.com").unwrap();
+        assert!(host.is_url_allowed("https://cdn.example.com/data/a.tif"));
     }
 
     #[test]

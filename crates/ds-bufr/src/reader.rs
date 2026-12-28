@@ -1,6 +1,6 @@
 //! Reader for the data section of BUFR files
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 use bitstream_io::{BigEndian, BitRead, BitReader};
 
@@ -10,11 +10,98 @@ use crate::{
     tables::{TableBEntry, TableDEntry, Tables},
 };
 
+/// Every message's allowance of events and of decoded values on top of
+/// what its data section earns, so a message with a short section 4 still
+/// decodes. The largest real SYNOP message takes 456 events and 426 values.
+pub const BASE_BUDGET: u64 = 1024;
+
+/// Events [`DataReader::read_event`] may return per byte of section 4.
+/// Replications and operators expand without reading data, so this keeps
+/// the reader's work proportional to the message. Real SYNOP messages take
+/// at most 1.31 events per byte; even 1-bit elements replicated one at a
+/// time take about 24.
+pub const EVENTS_PER_BYTE: u64 = 64;
+
+/// Decoded values per byte of section 4. A compressed element yields one
+/// value per subset from a few bits, so this keeps the values a message
+/// decodes to, and whatever a caller builds from them, proportional to the
+/// message. A string counts one value per eight bytes. Real SYNOP messages
+/// decode to at most 0.93 values per byte; uncompressed data reaches 8 only
+/// with 1-bit elements, and a compressed bulletin of mostly constant columns
+/// an estimated 20. A caller bounds what a whole payload may decode to.
+pub const VALUES_PER_BYTE: u64 = 64;
+
+/// The most bits the open associated fields (`204YYY`) may add up to: the
+/// widest field the reader reads in front of an element. Real messages
+/// open one field of at most 18 bits.
+pub const MAX_ASSOCIATED_FIELD_BITS: u32 = 64;
+
+/// The most element references one subset may redefine with `203YYY`. A
+/// redefinition of an element replaces its earlier one, so this bounds the
+/// list every numeric element looks its reference up in. The real message
+/// using 203 redefines 2.
+pub const MAX_REDEFINED_REFERENCES: usize = 64;
+
+/// The budgets of one message's data section: so many events and decoded
+/// values per byte of the section, plus a base. [`Default`] is
+/// [`BASE_BUDGET`], [`EVENTS_PER_BYTE`] and [`VALUES_PER_BYTE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub base: u64,
+    pub events_per_byte: u64,
+    pub values_per_byte: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            base: BASE_BUDGET,
+            events_per_byte: EVENTS_PER_BYTE,
+            values_per_byte: VALUES_PER_BYTE,
+        }
+    }
+}
+
+/// One budget of a message: what it allows and what has been used.
+struct Allowance {
+    limit: u64,
+    used: u64,
+}
+
+impl Allowance {
+    fn new(base: u64, per_byte: u64, bytes: u64) -> Self {
+        Self {
+            limit: base.saturating_add(per_byte.saturating_mul(bytes)),
+            used: 0,
+        }
+    }
+
+    fn take(&mut self, n: u64) -> bool {
+        if n > self.limit - self.used {
+            return false;
+        }
+        self.used += n;
+        true
+    }
+}
+
+/// The values a string of `bytes` bytes counts as: one per eight bytes.
+fn string_values(bytes: u32) -> u64 {
+    u64::from(bytes.div_ceil(8).max(1))
+}
+
 /// A reader for parsing BUFR data sections.
 pub struct DataReader<'a, R: Read> {
     data_spec: &'a DataSpec<'a>,
     current_subset_index: u16,
-    reader: BitReader<std::io::Take<R>, BigEndian>,
+    /// The underlying reader, past section 4.
+    inner: R,
+    /// Section 4, read whole: its budgets are earned by the bytes that are
+    /// there, not by the length its header states.
+    reader: BitReader<Cursor<Vec<u8>>, BigEndian>,
+    data_bytes: u64,
+    events: Allowance,
+    values: Allowance,
     /// Stack for parsing nested data
     stack: smallvec::SmallVec<[StackEntry<'a>; 8]>,
     /// Current offset set by the "Change data width" operator
@@ -28,7 +115,8 @@ pub struct DataReader<'a, R: Read> {
     /// `203YYY` (YYY in 1..=254) is open: each following element descriptor
     /// reads a YYY-bit new reference value until `203255`.
     reference_definition_width: Option<u8>,
-    /// Reference values redefined by `203YYY`, until `203000` cancels them.
+    /// Reference values redefined by `203YYY`, until `203000` cancels them:
+    /// one per element, at most [`MAX_REDEFINED_REFERENCES`].
     new_references: smallvec::SmallVec<[(XY, i32); 4]>,
 }
 
@@ -57,16 +145,37 @@ impl<'a> DataSpec<'a> {
 }
 
 impl<'a, R: Read> DataReader<'a, R> {
-    pub fn new(mut reader: R, spec: &'a DataSpec<'a>) -> Result<DataReader<'a, R>, Error> {
+    pub fn new(reader: R, spec: &'a DataSpec<'a>) -> Result<DataReader<'a, R>, Error> {
+        Self::with_limits(reader, spec, Limits::default())
+    }
+
+    /// [`Self::new`] with other budgets than the default [`Limits`].
+    pub fn with_limits(
+        mut reader: R,
+        spec: &'a DataSpec<'a>,
+        limits: Limits,
+    ) -> Result<DataReader<'a, R>, Error> {
         let data_section_header = DataSectionHeader::read(&mut reader)?;
         let data_length = data_section_header
             .section_length
             .checked_sub(4)
             .ok_or_else(|| Error::Invalid("Data section is shorter than its header".into()))?;
+        // A short section is read as far as it goes; reading past its end
+        // fails as before.
+        let mut data = Vec::new();
+        reader
+            .by_ref()
+            .take(u64::from(data_length))
+            .read_to_end(&mut data)?;
+        let data_bytes = data.len() as u64;
         Ok(DataReader {
             data_spec: spec,
             current_subset_index: 0,
-            reader: BitReader::endian(reader.take(u64::from(data_length)), BigEndian),
+            inner: reader,
+            reader: BitReader::endian(Cursor::new(data), BigEndian),
+            data_bytes,
+            events: Allowance::new(limits.base, limits.events_per_byte, data_bytes),
+            values: Allowance::new(limits.base, limits.values_per_byte, data_bytes),
             stack: smallvec::SmallVec::new(),
             scale_offset: 0,
             width_offset: 0,
@@ -79,7 +188,28 @@ impl<'a, R: Read> DataReader<'a, R> {
 
     /// Unwraps this `DataReader`, returning the underlying reader.
     pub fn into_inner(self) -> R {
-        self.reader.into_reader().into_inner()
+        self.inner
+    }
+
+    fn count_event(&mut self) -> Result<(), Error> {
+        if self.events.take(1) {
+            return Ok(());
+        }
+        Err(Error::NotSupported(format!(
+            "Data section of {} bytes expands to more than {} events",
+            self.data_bytes, self.events.limit
+        )))
+    }
+
+    /// Count `n` values against the budget before they are built.
+    fn count_values(&mut self, n: u64) -> Result<(), Error> {
+        if self.values.take(n) {
+            return Ok(());
+        }
+        Err(Error::NotSupported(format!(
+            "Data section of {} bytes decodes to more than {} values",
+            self.data_bytes, self.values.limit
+        )))
     }
 }
 
@@ -164,8 +294,11 @@ pub enum DataEvent {
 }
 
 impl<'a, R: Read> DataReader<'a, R> {
-    /// Reads the next data event.
+    /// Reads the next data event. Every call counts against the message's
+    /// event budget, and the values an event carries against its value
+    /// budget (see [`Limits`]); past either it is an error.
     pub fn read_event(&mut self) -> Result<DataEvent, Error> {
+        self.count_event()?;
         if self.stack.is_empty() {
             if self.data_spec.is_compressed {
                 if self.current_subset_index > 0 {
@@ -264,6 +397,14 @@ impl<'a, R: Read> DataReader<'a, R> {
                 // The six-bit field is a BYTE count for strings, not a numeric
                 // increment width. Zero repeats the reference for every subset.
                 let bytes = self.reader.read::<6, u8>()?;
+                let each = if bytes == 0 {
+                    width / 8
+                } else {
+                    u32::from(bytes)
+                };
+                self.count_values(
+                    u64::from(self.data_spec.number_of_subsets) * string_values(each),
+                )?;
                 let values = if bytes == 0 {
                     vec![reference; usize::from(self.data_spec.number_of_subsets)]
                 } else {
@@ -277,6 +418,7 @@ impl<'a, R: Read> DataReader<'a, R> {
                     values,
                 });
             }
+            self.count_values(string_values(width / 8))?;
             return Ok(DataEvent::Data {
                 idx,
                 xy: b.xy,
@@ -306,7 +448,6 @@ impl<'a, R: Read> DataReader<'a, R> {
         let reference_value = self
             .new_references
             .iter()
-            .rev()
             .find(|(xy, _)| *xy == b.xy)
             .map_or(b.reference_value, |&(_, r)| r);
         let value = |raw: u128| {
@@ -320,6 +461,7 @@ impl<'a, R: Read> DataReader<'a, R> {
         let reference: u64 = self.reader.read_var(bit_width)?;
         if self.data_spec.is_compressed {
             let increment_width = self.reader.read::<6, u8>()?;
+            self.count_values(u64::from(self.data_spec.number_of_subsets))?;
             let values = if increment_width == 0 {
                 let v = if reference == all_ones(bit_width) {
                     Value::Missing
@@ -347,6 +489,7 @@ impl<'a, R: Read> DataReader<'a, R> {
                 values,
             })
         } else {
+            self.count_values(1)?;
             let value = if reference == all_ones(bit_width) {
                 Value::Missing
             } else {
@@ -390,7 +533,17 @@ impl<'a, R: Read> DataReader<'a, R> {
         };
         let reference = i32::try_from(reference)
             .map_err(|_| Error::Invalid("Redefined reference value out of range".into()))?;
-        self.new_references.push((b.xy, reference));
+        // A later definition of the same element replaces the earlier one.
+        let defined = self.new_references.iter().position(|(xy, _)| *xy == b.xy);
+        match defined {
+            Some(i) => self.new_references[i].1 = reference,
+            None if self.new_references.len() >= MAX_REDEFINED_REFERENCES => {
+                return Err(Error::NotSupported(format!(
+                    "More than {MAX_REDEFINED_REFERENCES} reference values redefined"
+                )));
+            }
+            None => self.new_references.push((b.xy, reference)),
+        }
         Ok(DataEvent::OperatorHandled {
             idx,
             x: 3,
@@ -404,9 +557,9 @@ impl<'a, R: Read> DataReader<'a, R> {
     /// compressed data it is compressed like a numeric element.
     fn skip_associated_field(&mut self) -> Result<(), Error> {
         let width: u32 = self.associated_widths.iter().map(|&w| u32::from(w)).sum();
-        if width > 64 {
+        if width > MAX_ASSOCIATED_FIELD_BITS {
             return Err(Error::NotSupported(format!(
-                "Associated field width {width} exceeds 64 bits"
+                "Associated field width {width} exceeds {MAX_ASSOCIATED_FIELD_BITS} bits"
             )));
         }
         let _reference: u64 = self.reader.read_var(width)?;
@@ -498,11 +651,21 @@ impl<'a, R: Read> DataReader<'a, R> {
             }
             (3, 255) => self.reference_definition_width = None,
             (3, y) => self.reference_definition_width = Some(y),
-            // Add associated field; zero cancels the most recent one.
+            // Add associated field; zero cancels the most recent one. The
+            // open fields add up, so their sum is bounded where they open.
             (4, 0) => {
                 self.associated_widths.pop();
             }
-            (4, y) => self.associated_widths.push(y),
+            (4, y) => {
+                let open: u32 = self.associated_widths.iter().map(|&w| u32::from(w)).sum();
+                let width = open + u32::from(y);
+                if width > MAX_ASSOCIATED_FIELD_BITS {
+                    return Err(Error::NotSupported(format!(
+                        "Associated field width {width} exceeds {MAX_ASSOCIATED_FIELD_BITS} bits"
+                    )));
+                }
+                self.associated_widths.push(y);
+            }
             // All local descriptors must already have resolved Table B entries.
             // Their widths come from those entries; 206 does not let this reader
             // skip unknown local descriptors (resolution rejects those first).
@@ -600,7 +763,15 @@ mod format_regressions {
     }
 
     fn values(bytes: &[u8], spec: &DataSpec<'_>) -> Result<Vec<Vec<Value>>, Error> {
-        let mut reader = DataReader::new(bytes, spec)?;
+        values_with(bytes, spec, Limits::default())
+    }
+
+    fn values_with(
+        bytes: &[u8],
+        spec: &DataSpec<'_>,
+        limits: Limits,
+    ) -> Result<Vec<Vec<Value>>, Error> {
+        let mut reader = DataReader::with_limits(bytes, spec, limits)?;
         let mut out = Vec::new();
         loop {
             match reader.read_event()? {
@@ -942,6 +1113,52 @@ mod format_regressions {
         assert!(matches!(values(&bytes, &spec), Err(Error::NotSupported(_))));
     }
 
+    /// `203010`, a definition for each of `elements`, `203255`, a height.
+    fn defining<'a>(elements: &[&'a TableBEntry]) -> DataSpec<'a> {
+        let mut root = vec![ResolvedDescriptor::Operator(XY { x: 3, y: 10 })];
+        root.extend(elements.iter().map(|&b| ResolvedDescriptor::Data(b)));
+        root.push(ResolvedDescriptor::Operator(XY { x: 3, y: 255 }));
+        root.push(ResolvedDescriptor::Data(&HEIGHT));
+        DataSpec {
+            number_of_subsets: 1,
+            is_compressed: false,
+            root_descriptors: root,
+        }
+    }
+
+    #[test]
+    fn redefined_references_replace_earlier_ones_up_to_a_cap() {
+        // References 0, 1, … for `definitions` elements, then a height of 50.
+        let bytes = |definitions: usize| {
+            section(|w| {
+                for reference in 0..definitions {
+                    w.write::<10, u16>(reference as u16).unwrap();
+                }
+                w.write::<8, u8>(50).unwrap();
+            })
+        };
+        // One element redefined past the cap: the last definition holds.
+        let n = MAX_REDEFINED_REFERENCES + 1;
+        assert_eq!(
+            values(&bytes(n), &defining(&vec![&HEIGHT; n])).unwrap(),
+            vec![vec![Value::Integer(50 + MAX_REDEFINED_REFERENCES as i128)]]
+        );
+        // As many different elements as the cap allows, then one more.
+        let others: Vec<TableBEntry> = (0..n)
+            .map(|y| TableBEntry {
+                xy: XY { x: 7, y: y as u8 },
+                ..HEIGHT
+            })
+            .collect();
+        let others: Vec<&TableBEntry> = others.iter().collect();
+        let at_cap = defining(&others[..MAX_REDEFINED_REFERENCES]);
+        assert!(values(&bytes(MAX_REDEFINED_REFERENCES), &at_cap).is_ok());
+        assert!(matches!(
+            values(&bytes(n), &defining(&others)),
+            Err(Error::NotSupported(_))
+        ));
+    }
+
     #[test]
     fn nul_padded_missing_and_non_ascii_strings_decode() {
         const NAME: TableBEntry = TableBEntry { bits: 32, ..STRING };
@@ -970,5 +1187,120 @@ mod format_regressions {
                 vec![Value::String("AB\0\0".into())],
             ]
         );
+    }
+
+    // Decoding work and output are bounded by the size of section 4.
+
+    /// `per_byte` events or values for each byte of section 4, no base.
+    fn per_byte(events_per_byte: u64, values_per_byte: u64) -> Limits {
+        Limits {
+            base: 0,
+            events_per_byte,
+            values_per_byte,
+        }
+    }
+
+    #[test]
+    fn events_past_the_budget_are_refused() {
+        // A fixed replication of an operator reads no data: only the event
+        // budget bounds it. This subset takes 15 events with one data byte.
+        let spec = DataSpec {
+            number_of_subsets: 1,
+            is_compressed: false,
+            root_descriptors: vec![
+                ResolvedDescriptor::Replication {
+                    y: 3,
+                    delayed_bits: 0,
+                    descriptors: vec![ResolvedDescriptor::Operator(XY { x: 1, y: 0 })],
+                },
+                ResolvedDescriptor::Data(&CODE),
+            ],
+        };
+        let bytes = section(|w| w.write::<8, u8>(7).unwrap());
+        assert_eq!(
+            values_with(&bytes, &spec, per_byte(15, 1)).unwrap(),
+            vec![vec![Value::Integer(7)]]
+        );
+        assert!(matches!(
+            values_with(&bytes, &spec, per_byte(14, 1)),
+            Err(Error::NotSupported(_))
+        ));
+        // The default budget allows a base on top of the per-byte one.
+        let limits = Limits {
+            base: 15,
+            ..per_byte(0, 1)
+        };
+        assert!(values_with(&bytes, &spec, limits).is_ok());
+    }
+
+    #[test]
+    fn compressed_values_past_the_budget_are_refused() {
+        // One element constant over every subset: two data bytes decode to
+        // one value per subset.
+        let numbers = |subsets| DataSpec {
+            number_of_subsets: subsets,
+            is_compressed: true,
+            root_descriptors: vec![ResolvedDescriptor::Data(&CODE)],
+        };
+        let bytes = section(|w| {
+            w.write::<8, u8>(7).unwrap();
+            w.write::<6, u8>(0).unwrap();
+        });
+        assert_eq!(
+            values_with(&bytes, &numbers(8), per_byte(64, 4)).unwrap(),
+            vec![vec![Value::Integer(7); 8]]
+        );
+        assert!(matches!(
+            values_with(&bytes, &numbers(9), per_byte(64, 4)),
+            Err(Error::NotSupported(_))
+        ));
+
+        // A string counts one value per eight bytes: 16 bytes count two.
+        const WIDE: TableBEntry = TableBEntry {
+            bits: 128,
+            ..STRING
+        };
+        let strings = |subsets| DataSpec {
+            number_of_subsets: subsets,
+            is_compressed: true,
+            root_descriptors: vec![ResolvedDescriptor::Data(&WIDE)],
+        };
+        let bytes = section(|w| {
+            w.write_bytes(b"0123456789abcdef").unwrap();
+            w.write::<6, u8>(0).unwrap();
+        });
+        let limits = Limits {
+            base: 8,
+            ..per_byte(64, 0)
+        };
+        let name = Value::String("0123456789abcdef".into());
+        assert_eq!(
+            values_with(&bytes, &strings(4), limits).unwrap(),
+            vec![vec![name; 4]]
+        );
+        assert!(matches!(
+            values_with(&bytes, &strings(5), limits),
+            Err(Error::NotSupported(_))
+        ));
+    }
+
+    #[test]
+    fn associated_fields_wider_than_the_reader_reads_are_refused() {
+        let opened = |widths: &[u8]| DataSpec {
+            number_of_subsets: 1,
+            is_compressed: false,
+            root_descriptors: widths
+                .iter()
+                .map(|&y| ResolvedDescriptor::Operator(XY { x: 4, y }))
+                .collect(),
+        };
+        let bytes = section(|_| {});
+        assert!(values(&bytes, &opened(&[32, 32])).is_ok());
+        // Cancelling one makes room for another.
+        assert!(values(&bytes, &opened(&[32, 32, 0, 32])).is_ok());
+        assert!(matches!(
+            values(&bytes, &opened(&[32, 32, 1])),
+            Err(Error::NotSupported(_))
+        ));
     }
 }

@@ -158,6 +158,11 @@ pub enum ReadError {
     UnsupportedPixelType,
     #[error("dataset read failed: {0}")]
     DatasetRead(String),
+    /// A data array whose dataspace is larger than an ODIM grid may be
+    /// ([`MAX_GRID_DIM`], [`MAX_GRID_CELLS`], [`MAX_DECODED_BYTES`]),
+    /// refused before anything is decoded.
+    #[error("grid too large: {0}")]
+    GridTooLarge(String),
     #[error("attribute read failed: {0}")]
     AttributeRead(String),
     #[error("polar volume contains no `/datasetN` elevation sweeps")]
@@ -350,6 +355,55 @@ impl RawPixels {
     }
 }
 
+/// The most cells an ODIM grid may have along one axis, in `/where`
+/// (`xsize`, `ysize`, a polar sweep's `nrays`, `nbins`) or in its data
+/// array's dataspace. The largest real grid, DWD's national composite, has
+/// 4 800 rows; OPERA's pan-European one 4 400.
+pub(crate) const MAX_GRID_DIM: u64 = 100_000;
+
+/// The most cells one ODIM data array may hold, counted from its dataspace
+/// before it is decoded. DWD's national composite holds 21.1 M (4 800 ×
+/// 4 400), OPERA's 16.7 M (4 400 × 3 800); the widest polar sweep seen,
+/// 0.49 M (360 × 1 355).
+pub(crate) const MAX_GRID_CELLS: u64 = 100_000_000;
+
+/// The most bytes a whole read of one ODIM data array may take: its cells
+/// times its stored element size, counted from the dataspace and datatype
+/// before it is decoded. OPERA's f64 composite takes 133.8 MB, DWD's u16
+/// composite 42.2 MB.
+pub(crate) const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The `(rows, cols)` of the 2-D data array `ds` at `path`, from its
+/// dataspace, refused ([`ReadError::GridTooLarge`]) when an axis, its
+/// cells or their bytes at its stored element size exceed what an ODIM
+/// grid may be. Read from the metadata alone, before anything is decoded:
+/// hdf5-reader allocates a whole read from the dataspace, unwritten chunks
+/// included.
+pub(crate) fn grid_shape(ds: &Dataset, path: &str) -> Result<(usize, usize), ReadError> {
+    let shape = ds.shape();
+    let &[rows, cols] = shape else {
+        return Err(ReadError::UnsupportedRank(shape.len()));
+    };
+    let too_large =
+        |what: String| ReadError::GridTooLarge(format!("{path}: {rows}x{cols}: {what}"));
+    if rows > MAX_GRID_DIM || cols > MAX_GRID_DIM {
+        return Err(too_large(format!("an axis exceeds {MAX_GRID_DIM} cells")));
+    }
+    // At most MAX_GRID_DIM² cells, so neither product overflows.
+    let cells = rows * cols;
+    if cells > MAX_GRID_CELLS {
+        return Err(too_large(format!("{cells} cells exceed {MAX_GRID_CELLS}")));
+    }
+    // A type that cannot be sized is refused by the decode's type check.
+    let bytes = cells * ds.raw_element_size().map_or(1, |size| size as u64);
+    if bytes > MAX_DECODED_BYTES {
+        return Err(too_large(format!(
+            "{bytes} bytes exceed {MAX_DECODED_BYTES}"
+        )));
+    }
+    Ok((rows as usize, cols as usize))
+}
+
 /// Decode a 2-D ODIM pixel array into [`RawPixels`], selecting the storage
 /// variant from the dataset's **actual** HDF5 datatype rather than probing
 /// reader types in fallback order.
@@ -366,15 +420,20 @@ impl RawPixels {
 /// float widths are stored as [`RawPixels::F32`] (f64 is downcast at decode,
 /// #464). Anything else (i8, i32, …) is [`ReadError::UnsupportedPixelType`].
 /// `path` only labels error messages.
+///
+/// The dataspace must be the `rows × cols` the metadata declares and within
+/// [`grid_shape`]'s caps, both checked before anything is decoded.
 pub(crate) fn read_raw_pixels_2d(
     ds: &Dataset,
     rows: usize,
     cols: usize,
     path: &str,
 ) -> Result<RawPixels, ReadError> {
-    let shape = ds.shape();
-    if shape.len() != 2 {
-        return Err(ReadError::UnsupportedRank(shape.len()));
+    let shape = grid_shape(ds, path)?;
+    if shape != (rows, cols) {
+        return Err(ReadError::DatasetRead(format!(
+            "{path}: array shape {shape:?} doesn't match metadata {rows}x{cols}"
+        )));
     }
 
     macro_rules! read_2d {
@@ -706,51 +765,32 @@ pub fn read_composite(bytes: &Bytes) -> Result<OdimComposite, ReadError> {
         }
     };
 
-    // /dataset1/data1/data — read shape early so xsize/ysize can fall
-    // back to the data array dimensions for producers (e.g. DMI) that
-    // don't ship `/where/xsize`/`ysize`. We re-open the dataset for the
-    // pixel-array read below; the cost is negligible.
+    // /dataset1/data1/data — its shape, from the dataspace, within what an
+    // ODIM grid may be ([`grid_shape`]: checked here, before anything is
+    // decoded). We re-open the dataset for the pixel-array read below; the
+    // cost is negligible.
     let ds = file
         .dataset("/dataset1/data1/data")
         .map_err(|_| ReadError::MissingGroup("/dataset1/data1/data".into()))?;
-    let shape = ds.shape();
-    if shape.len() != 2 {
-        return Err(ReadError::UnsupportedRank(shape.len()));
-    }
-    let rows = shape[0] as usize;
-    let cols = shape[1] as usize;
+    let (rows, cols) = grid_shape(&ds, "/dataset1/data1/data")?;
 
-    // Prefer explicit `/where/xsize`/`ysize` when present (SMHI v2.2
-    // ships them); fall back to the data-array shape (DMI v2.0
-    // doesn't). If both exist and disagree, trust /where — the spec
-    // wins over what could be a transposed array on the producer
-    // side.
-    //
-    // Range-check the f64 → u32 cast: a negative xsize wraps to a
-    // huge u32, an out-of-range value silently truncates, and a NaN
-    // becomes 0. All would silently corrupt the bbox computation
-    // downstream. Reject them rather than fall back — we'd rather
-    // refuse a bad file than render with a wrong extent.
-    //
-    // The cap is `MAX_GRID_DIM`, not `u32::MAX`: a malformed file
-    // declaring `xsize = 4e9` would otherwise pass a `u32::MAX`
-    // check and reach `hdf5-reader`'s allocation path, attempting a
-    // multi-gigabyte allocation before any controlled error fires.
-    // 100 000 is comfortably larger than any real ODIM composite
-    // (OPERA's pan-European grid is ~4400 wide) so a legitimate
-    // file is never rejected.
-    const MAX_GRID_DIM: f64 = 100_000.0;
-    let read_grid_dim = |name: &str, fallback: u32| -> Result<u32, ReadError> {
+    // `/where/xsize`/`ysize`, when present (SMHI v2.2 ships them; DMI
+    // v2.0 doesn't), must state the data array's shape. The bbox is built
+    // from them and the samplers index the array, so a file where they
+    // disagree (a transposed array, a negative, NaN or out-of-range size)
+    // would draw at a wrong extent: refuse it rather than render it.
+    let grid_dim = |name: &str, cells: usize| -> Result<u32, ReadError> {
         match read_f64_attr("/where", name) {
-            Ok(v) if v.is_finite() && (1.0..=MAX_GRID_DIM).contains(&v) => Ok(v as u32),
+            // `cells` is at most MAX_GRID_DIM, so both conversions are exact.
+            Ok(v) if v == cells as f64 => Ok(cells as u32),
             Ok(v) => Err(ReadError::DatasetRead(format!(
-                "/where/{name} is not a finite integer-valued f64 in [1, {MAX_GRID_DIM}]: {v}"
+                "/where/{name} = {v} doesn't match the data array's {cells}"
             ))),
-            Err(_) => Ok(fallback),
+            Err(_) => Ok(cells as u32),
         }
     };
-    let xsize = read_grid_dim("xsize", cols as u32)?;
-    let ysize = read_grid_dim("ysize", rows as u32)?;
+    let xsize = grid_dim("xsize", cols)?;
+    let ysize = grid_dim("ysize", rows)?;
 
     // Native bbox: build from `/where/xscale` + `/where/yscale` +
     // xsize/ysize (definitional grid dimensions in projected metres,
@@ -906,7 +946,7 @@ fn parse_odim_timestamp(date: &str, time: &str) -> Result<DateTime<Utc>, ReadErr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `wgs84_envelope` must capture the lon/lat bow of a projected
@@ -1313,6 +1353,123 @@ mod tests {
                 let before = read_array_pixels(&file, moment);
                 assert!(same_pixels(px, &before), "{path:?}: {moment}");
             }
+        }
+    }
+
+    /// `bytes` with every occurrence of `from` replaced by `to`, of the
+    /// same length: how many there were.
+    pub(crate) fn replace_all(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+        assert_eq!(from.len(), to.len());
+        let mut count = 0;
+        let mut at = 0;
+        while let Some(i) = bytes[at..].windows(from.len()).position(|w| w == from) {
+            bytes[at + i..at + i + to.len()].copy_from_slice(to);
+            at += i + to.len();
+            count += 1;
+        }
+        count
+    }
+
+    /// The little-endian `u64` pair a dataspace stores a 2-D shape as.
+    pub(crate) fn dims(rows: u64, cols: u64) -> Vec<u8> {
+        [rows.to_le_bytes(), cols.to_le_bytes()].concat()
+    }
+
+    /// The DMI composite fixture with its data array's dataspace declaring
+    /// `rows × cols` cells instead of 1 728 × 1 984; the chunks it stores
+    /// are unchanged.
+    fn comp_declaring(rows: u64, cols: u64) -> Vec<u8> {
+        let mut bytes = crate::layout::tests::COMP.to_vec();
+        assert_eq!(
+            replace_all(&mut bytes, &dims(1728, 1984), &dims(rows, cols)),
+            1
+        );
+        bytes
+    }
+
+    /// A dataspace larger than an ODIM grid may be is refused from the
+    /// metadata, before anything is decoded: an axis past `MAX_GRID_DIM`,
+    /// more cells than `MAX_GRID_CELLS`, and more bytes at its stored
+    /// element size than `MAX_DECODED_BYTES` (an 8-byte type, as OPERA's
+    /// f64, at 90 M cells). Both a composite's read and the decode a polar
+    /// moment goes through refuse it.
+    #[test]
+    fn a_dataspace_past_the_grid_caps_is_refused_before_its_decode() {
+        // The data array's u8 type, made an 8-byte one.
+        const U8: &[u8] = &[0x10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0];
+        const U64: &[u8] = &[0x10, 0, 0, 0, 8, 0, 0, 0, 0, 0, 64, 0];
+        let wide = |rows, cols| {
+            let mut bytes = comp_declaring(rows, cols);
+            assert_eq!(replace_all(&mut bytes, U8, U64), 1);
+            bytes
+        };
+        for (bytes, rows, cols) in [
+            (comp_declaring(MAX_GRID_DIM + 1, 1), MAX_GRID_DIM + 1, 1_u64),
+            (comp_declaring(1, 1 << 40), 1, 1 << 40),
+            (comp_declaring(20_000, 20_000), 20_000, 20_000),
+            (wide(10_000, 9_000), 10_000, 9_000),
+        ] {
+            let bytes = Bytes::from(bytes);
+            let refused = |result: Result<RawPixels, ReadError>| match result {
+                Err(ReadError::GridTooLarge(_)) => {}
+                Err(e) => panic!("{rows}x{cols}: {e}"),
+                Ok(_) => panic!("{rows}x{cols}: decoded"),
+            };
+            refused(read_composite(&bytes).map(|composite| composite.pixels));
+            let path = crate::layout::tests::COMP_DATA;
+            refused(crate::pvol::read_moment_pixels(
+                &bytes,
+                path,
+                rows as usize,
+                cols as usize,
+            ));
+        }
+        // The fixture as it is reads.
+        assert!(read_composite(&Bytes::from_static(crate::layout::tests::COMP)).is_ok());
+    }
+
+    /// `/where/xsize` and `ysize` must state the data array's shape: the
+    /// fixture, which has none, with two of its unused corner attributes
+    /// renamed to them. Values other than 1 984 × 1 728 are refused before
+    /// the decode; those read as the shape.
+    #[test]
+    fn where_sizes_must_match_the_data_array() {
+        let comp = crate::layout::tests::COMP;
+        let where_attr = |name: &str| {
+            open_bytes(&Bytes::from_static(comp))
+                .unwrap()
+                .group("/where")
+                .unwrap()
+                .attribute(name)
+                .unwrap()
+                .read_as_f64()
+                .unwrap()
+        };
+        let (lr_lon, lr_lat) = (where_attr("LR_lon"), where_attr("LR_lat"));
+        let sized = |xsize: f64, ysize: f64| {
+            let mut bytes = comp.to_vec();
+            for (from, to, old, new) in [
+                (b"LR_lon\0", b"xsize\0\0", lr_lon, xsize),
+                (b"LR_lat\0", b"ysize\0\0", lr_lat, ysize),
+            ] {
+                assert_eq!(replace_all(&mut bytes, from, to), 1);
+                // The value follows the name within its attribute message.
+                let at = bytes.windows(to.len()).position(|w| w == to).unwrap();
+                let message = &mut bytes[at..at + 64];
+                assert_eq!(
+                    replace_all(message, &old.to_le_bytes(), &new.to_le_bytes()),
+                    1
+                );
+            }
+            read_composite(&Bytes::from(bytes))
+        };
+        let composite = sized(1984.0, 1728.0).unwrap();
+        assert_eq!((composite.xsize, composite.ysize), (1984, 1728));
+        for (xsize, ysize) in [(lr_lon, lr_lat), (1728.0, 1984.0), (1984.0, f64::NAN)] {
+            assert!(
+                matches!(sized(xsize, ysize), Err(ReadError::DatasetRead(_))),
+                "{xsize} x {ysize}"
+            );
         }
     }
 }

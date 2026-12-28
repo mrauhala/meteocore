@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -40,7 +40,7 @@ pub struct LocationSnapshot {
     /// order.
     id_order: Vec<usize>,
     /// Index into `locations` of the one location at each point, `None` for
-    /// a point several share; built by the first [`Self::at`].
+    /// a point several share; built by the first lookup.
     by_point: OnceLock<HashMap<(u64, u64), Option<usize>>>,
 }
 
@@ -96,7 +96,18 @@ impl LocationSnapshot {
     /// the first call, O(n), and kept for the snapshot's life, so later
     /// calls, from any request, are O(1).
     pub fn at(&self, x: f64, y: f64) -> Option<&Location> {
-        let by_point = self.by_point.get_or_init(|| {
+        let i = (*self.by_point().get(&point_key(x, y))?)?;
+        self.locations.get(i)
+    }
+
+    /// Whether more than one location is at exactly longitude `x`, latitude
+    /// `y`, where [`Self::at`] names none. The same index, O(1).
+    pub fn is_shared(&self, x: f64, y: f64) -> bool {
+        matches!(self.by_point().get(&point_key(x, y)), Some(None))
+    }
+
+    fn by_point(&self) -> &HashMap<(u64, u64), Option<usize>> {
+        self.by_point.get_or_init(|| {
             let mut by_point: HashMap<(u64, u64), Option<usize>> =
                 HashMap::with_capacity(self.locations.len());
             for (i, loc) in self.locations.iter().enumerate() {
@@ -109,9 +120,7 @@ impl LocationSnapshot {
                     .or_insert(Some(i));
             }
             by_point
-        });
-        let i = (*by_point.get(&point_key(x, y))?)?;
-        self.locations.get(i)
+        })
     }
 }
 
@@ -242,6 +251,15 @@ pub struct ParameterDescription {
     /// publishes it as the NERC vocabulary URI in `observedProperty.id`.
     pub standard_name: Option<String>,
 }
+
+/// An EDR engine's parameter descriptions by name, iterated in name order:
+/// the map [`EdrEngine::get_parameter_descriptions`] shares behind an `Arc`
+/// (#1500). An engine builds it when its parameters change and every
+/// request reads that one map, so collection metadata neither copies nor
+/// sorts it.
+///
+/// [`EdrEngine::get_parameter_descriptions`]: crate::edr_engine::EdrEngine::get_parameter_descriptions
+pub type ParameterDescriptions = BTreeMap<String, ParameterDescription>;
 
 #[derive(Debug, Clone)]
 pub struct NdArray {
@@ -396,6 +414,9 @@ mod tests {
         assert_eq!(snapshot.at(-0.0, 0.0).map(|l| l.id.as_str()), Some("b"));
         assert!(snapshot.at(24.5, 61.0).is_none(), "two share the point");
         assert!(snapshot.at(60.0, 25.0).is_none(), "axes are not swapped");
+        assert!(snapshot.is_shared(24.5, 61.0));
+        assert!(!snapshot.is_shared(25.0, 60.0), "one location");
+        assert!(!snapshot.is_shared(60.0, 25.0), "no location");
         assert!(snapshot.at(f64::NAN, 61.0).is_none());
         let index = snapshot.by_point.get().expect("built by the first call");
         assert!(std::ptr::eq(

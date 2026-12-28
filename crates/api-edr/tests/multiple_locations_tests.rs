@@ -209,7 +209,7 @@ fn app() -> App {
         styles: HashMap::new(),
         feature_engines: HashMap::new(),
         base_url: "https://example.test".into(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     App {
         router: api_edr::router(state),

@@ -9,6 +9,7 @@ use zarrs::array::{Array, ArrayBytes, ArrayShardedExt, ArraySubset, ChunkGrid, C
 use zarrs::storage::StoreKey;
 
 use crate::{
+    codec_limits::headroom::Estimate,
     read_budget::{workspace_bytes, Budget, Permit},
     store::EngineStore,
 };
@@ -53,9 +54,12 @@ pub(crate) struct ColdRange {
 
 impl DecodedCache {
     pub(crate) fn new(capacity: u64) -> Self {
-        Self(ByteBoundedCache::new(capacity, 16 * MIB, |key, value| {
-            overhead(key).saturating_add(value.capacity() as u64)
-        }))
+        Self(
+            ByteBoundedCache::new(capacity, 16 * MIB, |key: &Key, value: &Arc<Vec<u8>>| {
+                overhead(key).saturating_add(value.capacity() as u64)
+            })
+            .with_ghosts(),
+        )
     }
 
     pub(crate) fn metrics(&self) -> CacheMetrics {
@@ -291,21 +295,25 @@ impl DecodedArray {
                         err => err,
                     })?;
                     let headroom = if chunk.cached.is_some() {
-                        Some(0)
+                        Some(Estimate::default())
                     } else {
-                        self.headroom.bytes(array, &chunk.source)
+                        let encoded = self.stored_length(array, next, &chunk.source);
+                        self.headroom.bytes(array, &chunk.source, encoded)
                     };
                     serial = headroom.is_none();
                     if serial && !batch.is_empty() {
                         break;
                     }
-                    let total = bytes.checked_add(headroom.unwrap_or(0));
+                    let total = headroom
+                        .unwrap_or_default()
+                        .total()
+                        .and_then(|n| bytes.checked_add(n));
                     let permit = total
                         .map(|total| budget.try_reserve_bytes(total))
                         .transpose()?
                         .flatten();
                     if let Some(permit) = permit {
-                        chunk.credit = headroom.unwrap_or(0);
+                        chunk.credit = headroom.unwrap_or_default().credit;
                         Some(permit)
                     } else if !batch.is_empty() {
                         // Drop this unadmitted Arc before I/O. Retry its index
@@ -314,11 +322,15 @@ impl DecodedArray {
                     } else {
                         // Encoder bounds can greatly exceed actual compressed
                         // sizes. If only the native workspace fits, run one
-                        // chunk and admit its actual storage/codec sizes later.
+                        // chunk and admit its actual storage/codec sizes later;
+                        // the decoder's own state is never admitted there.
                         serial = true;
                         Some(
-                            budget
-                                .try_reserve_bytes(bytes)?
+                            bytes
+                                .checked_add(headroom.unwrap_or_default().context)
+                                .map(|bytes| budget.try_reserve_bytes(bytes))
+                                .transpose()?
+                                .flatten()
                                 .ok_or_else(|| budget.reject())?,
                         )
                     }
@@ -365,6 +377,21 @@ impl DecodedArray {
         }
         deadline::check()?;
         Ok(ArrayBytes::new_flen(output))
+    }
+
+    /// The stored bytes a cold read of `source`, in the inner chunk at
+    /// `indices`, fetches, when its shard's index is resident. Admission
+    /// prepays them in place of the encoder's bound; storage still admits
+    /// what it reads. `None` for a read of a whole shard object, which holds
+    /// more than its inner chunks.
+    fn stored_length(
+        &self,
+        array: &Array<EngineStore>,
+        indices: &[u64],
+        source: &ArraySubset,
+    ) -> Option<u64> {
+        let range = self.shards.as_ref()?.inner_range(indices)?;
+        (array.chunk_subset(&range.shard).ok()? != *source).then_some(range.length)
     }
 
     /// Whether `key` is neither cached nor being filled: the read of it
@@ -464,8 +491,10 @@ impl DecodedArray {
             self.cache.0.record_hit();
             bytes
         } else {
-            if chunk.fill.is_some() {
-                self.cache.0.record_miss();
+            if let Some(fill) = chunk.fill.as_mut() {
+                self.cache.0.record_claimed_miss(fill);
+                // Claimed before admission: the fill's time starts here.
+                fill.restart();
             }
             let result = {
                 let _encoded =

@@ -25,6 +25,52 @@ const MAX_POLYGON_VERTICES: usize = 50_000;
 /// Cap on `<alert>` elements parsed from one document.
 const MAX_ALERTS_PER_DOC: usize = 10_000;
 
+// ----- Per-document budget -----
+//
+// `Catalog::build` makes one record of every `<area>` and copies the alert-
+// and info-level fields into each, so what a document costs there grows as
+// areas × shared text, not with the document. [`check_budget`] rejects —
+// never truncates — a document whose catalog form would not stay
+// proportional to it. Every source parses through [`parse_document`], and a
+// state snapshot's alerts pass the same check when they are restored.
+
+/// Most `<area>` elements one document may carry, over all its alerts and
+/// infos: one catalog record each. As many as [`MAX_ALERTS_PER_DOC`] alerts
+/// of one area.
+const MAX_AREAS_PER_DOC: usize = 10_000;
+/// Most `<polygon>` and `<circle>` elements one document may carry.
+const MAX_SHAPES_PER_DOC: usize = 10_000;
+/// Most vertices one document's polygons and circles may carry: twenty
+/// polygons at [`MAX_POLYGON_VERTICES`], more than an 8 MiB document holds
+/// at the precision producers write. A circle counts as
+/// [`CIRCLE_RING_VERTICES`].
+const MAX_VERTICES_PER_DOC: usize = 1_000_000;
+/// The ring the catalog draws a `<circle>` as at the default
+/// `circle_segments` (64 + the closing vertex).
+const CIRCLE_RING_VERTICES: usize = 65;
+/// Longest `<identifier>` or `<sender>`: every record id, id index key and
+/// property map of the alert's areas repeats them.
+const MAX_IDENTITY_BYTES: usize = 1024;
+/// Area-record bytes any document may derive, however small: as many as
+/// the largest document a source reads may hold (`source::MAX_DOC_BYTES`,
+/// the default WIS2 `max_download_bytes`). A MeteoAlarm or NWS alert
+/// derives a few kB.
+const DERIVED_FLOOR_BYTES: usize = 8 * 1024 * 1024;
+/// Area-record bytes a document may derive per byte its parsed form holds,
+/// past [`DERIVED_FLOOR_BYTES`]. A geocode-only area parses to about 200
+/// bytes, so up to [`MAX_AREAS_PER_DOC`] of them still fit when each info
+/// carries about 5 kB of text copied into every area.
+const DERIVED_BYTES_PER_PARSED_BYTE: usize = 32;
+/// What one area record holds besides the text it copies: its property
+/// map with the times, the record, its id index entries and its R-tree node
+/// (the catalog's own estimate is about 900 bytes for a near-empty area).
+const RECORD_BYTES: usize = 1024;
+/// One property map entry or list item, besides its text.
+const PROPERTY_BYTES: usize = 64;
+/// How many copies of the identifier and sender one area record holds: its
+/// id, the id index key, the legacy alias key and the properties.
+const IDENTITY_COPIES: usize = 4;
+
 /// A parsed CAP `<alert>` (one emergency message).
 ///
 /// The serde derives (here and on [`CapInfo`], [`CapArea`], [`CapCircle`])
@@ -209,6 +255,9 @@ pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
     // they never nest, so the closing tag knows which list it belongs to.
     let mut pair_name: Option<String> = None;
     let mut pair_value: Option<String> = None;
+    // Counted as the document is read, so one over its caps stops here
+    // rather than after every area is held; `check_budget` counts again.
+    let mut tally = Tally::default();
 
     loop {
         match reader.read_event() {
@@ -275,11 +324,13 @@ pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
                     ("area", "areaDesc") => set(&mut area, |a| a.area_desc = some(&leaf)),
                     ("area", "polygon") => {
                         if let (Some(a), Some(ring)) = (area.as_mut(), parse_polygon(&leaf)) {
+                            tally.polygon(ring.len()).map_err(DataServerError::Engine)?;
                             a.polygons.push(ring);
                         }
                     }
                     ("area", "circle") => {
                         if let (Some(a), Some(c)) = (area.as_mut(), parse_circle(&leaf)) {
+                            tally.circle().map_err(DataServerError::Engine)?;
                             a.circles.push(c);
                         }
                     }
@@ -310,6 +361,7 @@ pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
                     }
                     "area" => {
                         if let (Some(i), Some(a)) = (info.as_mut(), area.take()) {
+                            tally.area().map_err(DataServerError::Engine)?;
                             i.areas.push(a);
                         }
                     }
@@ -348,7 +400,208 @@ pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
         }
     }
 
+    check_budget(&alerts).map_err(DataServerError::Engine)?;
     Ok(alerts)
+}
+
+/// The areas, shapes and vertices of one document, against their caps.
+#[derive(Default)]
+struct Tally {
+    areas: usize,
+    shapes: usize,
+    vertices: usize,
+}
+
+impl Tally {
+    fn area(&mut self) -> Result<(), String> {
+        self.areas += 1;
+        if self.areas > MAX_AREAS_PER_DOC {
+            return Err(format!(
+                "CAP document has more than {MAX_AREAS_PER_DOC} <area> elements"
+            ));
+        }
+        Ok(())
+    }
+
+    fn polygon(&mut self, vertices: usize) -> Result<(), String> {
+        self.shape(vertices)
+    }
+
+    fn circle(&mut self) -> Result<(), String> {
+        self.shape(CIRCLE_RING_VERTICES)
+    }
+
+    fn shape(&mut self, vertices: usize) -> Result<(), String> {
+        self.shapes += 1;
+        self.vertices = self.vertices.saturating_add(vertices);
+        if self.shapes > MAX_SHAPES_PER_DOC {
+            return Err(format!(
+                "CAP document has more than {MAX_SHAPES_PER_DOC} <polygon> and <circle> elements"
+            ));
+        }
+        if self.vertices > MAX_VERTICES_PER_DOC {
+            return Err(format!(
+                "CAP document has more than {MAX_VERTICES_PER_DOC} vertices, a <circle> \
+                 counted as {CIRCLE_RING_VERTICES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Check `alerts`, one document's, against the per-document budget: the
+/// area, shape and vertex caps, the identity length, and the bytes
+/// `Catalog::build` would derive from them, at most
+/// [`DERIVED_FLOOR_BYTES`] or [`DERIVED_BYTES_PER_PARSED_BYTE`] times what
+/// their parsed form holds. Each alert must also fit that budget on its
+/// own, so an alert restored from a state snapshot, which is checked alone,
+/// passes whenever its document did.
+///
+/// Every info counts, a superset of the languages the catalog keeps.
+/// Geometry a source attaches later (`hint_geometry`) is not the document's
+/// and does not count.
+pub(crate) fn check_budget(alerts: &[CapAlert]) -> Result<(), String> {
+    let (derived, parsed) = measure(alerts)?;
+    check_derived(derived, parsed)
+}
+
+/// The bytes `alerts` would derive and their parsed form holds, after
+/// the area, shape, vertex and identity caps and each alert's own budget.
+fn measure(alerts: &[CapAlert]) -> Result<(usize, usize), String> {
+    let mut tally = Tally::default();
+    let (mut derived, mut parsed) = (0usize, 0usize);
+    for alert in alerts {
+        if alert.identifier.len() > MAX_IDENTITY_BYTES
+            || opt_len(&alert.sender) > MAX_IDENTITY_BYTES
+        {
+            return Err(format!(
+                "CAP <identifier> or <sender> longer than {MAX_IDENTITY_BYTES} bytes"
+            ));
+        }
+        let mut own = 0usize;
+        for info in &alert.infos {
+            let copied = per_area_copy_bytes(alert, info);
+            for area in &info.areas {
+                tally.area()?;
+                for ring in &area.polygons {
+                    tally.polygon(ring.len())?;
+                }
+                for _ in &area.circles {
+                    tally.circle()?;
+                }
+                own = own.saturating_add(copied + opt_len(&area.area_desc));
+            }
+        }
+        let own_parsed = parsed_bytes(alert);
+        check_derived(own, own_parsed)?;
+        derived = derived.saturating_add(own);
+        parsed = parsed.saturating_add(own_parsed);
+    }
+    Ok((derived, parsed))
+}
+
+/// The area-record bytes a document whose parsed form holds `parsed` bytes
+/// may derive.
+fn derived_budget(parsed: usize) -> usize {
+    DERIVED_FLOOR_BYTES.max(DERIVED_BYTES_PER_PARSED_BYTE.saturating_mul(parsed))
+}
+
+fn check_derived(derived: usize, parsed: usize) -> Result<(), String> {
+    let budget = derived_budget(parsed);
+    if derived > budget {
+        return Err(format!(
+            "CAP document would derive {derived} bytes of area records, over its budget of \
+             {budget}: its alert and info text is copied into each of its areas"
+        ));
+    }
+    Ok(())
+}
+
+fn opt_len(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, String::len)
+}
+
+/// What `Catalog::build` copies from `alert` and `info` into each area
+/// record of `info`, besides the area's own `areaDesc`: the identity
+/// ([`IDENTITY_COPIES`] times), every alert- and info-level string
+/// `build_properties` puts in the map, each list item and producer pair as
+/// a map entry of its own, and the record itself.
+fn per_area_copy_bytes(alert: &CapAlert, info: &CapInfo) -> usize {
+    let items = |v: &[String]| -> usize { v.iter().map(|s| PROPERTY_BYTES + s.len()).sum() };
+    let pairs = |v: &[(String, String)]| -> usize {
+        v.iter()
+            .map(|(name, value)| PROPERTY_BYTES + name.len() + value.len())
+            .sum()
+    };
+    RECORD_BYTES
+        + IDENTITY_COPIES * (alert.identifier.len() + opt_len(&alert.sender))
+        + opt_len(&alert.status)
+        + opt_len(&alert.msg_type)
+        + opt_len(&alert.scope)
+        + opt_len(&info.language)
+        + opt_len(&info.event)
+        + opt_len(&info.urgency)
+        + opt_len(&info.severity)
+        + opt_len(&info.certainty)
+        + opt_len(&info.sender_name)
+        + opt_len(&info.headline)
+        + opt_len(&info.description)
+        + opt_len(&info.instruction)
+        + opt_len(&info.web)
+        + items(&info.categories)
+        + items(&info.response_types)
+        + pairs(&info.parameters)
+        + pairs(&info.event_codes)
+}
+
+/// The bytes `alert`'s parsed form holds: every string once, and each info,
+/// area, list item, pair, polygon, vertex and circle at its in-memory size.
+/// Lengths rather than capacities, so an alert read back from a snapshot
+/// measures what it measured when it was parsed.
+fn parsed_bytes(alert: &CapAlert) -> usize {
+    use std::mem::size_of;
+    let items = |v: &[String]| -> usize { v.iter().map(|s| size_of::<String>() + s.len()).sum() };
+    let pairs = |v: &[(String, String)]| -> usize {
+        v.iter()
+            .map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len())
+            .sum()
+    };
+    let area = |a: &CapArea| -> usize {
+        size_of::<CapArea>()
+            + opt_len(&a.area_desc)
+            + a.polygons
+                .iter()
+                .map(|r| size_of::<Vec<[f64; 2]>>() + r.len() * size_of::<[f64; 2]>())
+                .sum::<usize>()
+            + a.circles.len() * size_of::<CapCircle>()
+            + pairs(&a.geocodes)
+    };
+    let info = |i: &CapInfo| -> usize {
+        size_of::<CapInfo>()
+            + opt_len(&i.language)
+            + items(&i.categories)
+            + opt_len(&i.event)
+            + items(&i.response_types)
+            + opt_len(&i.urgency)
+            + opt_len(&i.severity)
+            + opt_len(&i.certainty)
+            + opt_len(&i.sender_name)
+            + opt_len(&i.headline)
+            + opt_len(&i.description)
+            + opt_len(&i.instruction)
+            + opt_len(&i.web)
+            + pairs(&i.event_codes)
+            + pairs(&i.parameters)
+            + i.areas.iter().map(area).sum::<usize>()
+    };
+    size_of::<CapAlert>()
+        + alert.identifier.len()
+        + opt_len(&alert.sender)
+        + opt_len(&alert.status)
+        + opt_len(&alert.msg_type)
+        + opt_len(&alert.scope)
+        + opt_len(&alert.references)
+        + alert.infos.iter().map(info).sum::<usize>()
 }
 
 /// An already-namespace-stripped element name (`quick_xml`'s `local_name()`
@@ -721,5 +974,177 @@ mod tests {
         let atom =
             r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>x</title></entry></feed>"#;
         assert!(parse_document(atom).unwrap().is_empty());
+    }
+
+    /// One alert of one info: `identifier`, `sender`, a `description` and
+    /// `areas` copies of `area`.
+    fn doc(identifier: &str, sender: &str, description: &str, area: &str, areas: usize) -> String {
+        format!(
+            "<alert xmlns=\"urn:oasis:names:tc:emergency:cap:1.2\"><identifier>{identifier}\
+             </identifier><sender>{sender}</sender><status>Actual</status><info><language>en\
+             </language><event>Wind</event><description>{description}</description>{}</info>\
+             </alert>",
+            area.repeat(areas)
+        )
+    }
+
+    fn rejected(xml: &str) -> String {
+        match parse_document(xml) {
+            Ok(alerts) => panic!("accepted a document of {} alert(s)", alerts.len()),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_long_description_copied_into_many_areas_is_rejected() {
+        let long = "x".repeat(16 * 1024);
+        // Every area record copies the description, so its areas multiply
+        // it far past what the document holds.
+        let err = rejected(&doc("A1", "s@x", &long, "<area></area>", 1_600));
+        assert!(err.contains("budget"), "{err}");
+        // The same text over a few areas, and as many areas with little
+        // text, stay well inside the budget.
+        assert_eq!(
+            parse_document(&doc("A1", "s@x", &long, "<area></area>", 10)).unwrap()[0].infos[0]
+                .areas
+                .len(),
+            10
+        );
+        assert_eq!(
+            parse_document(&doc("A1", "s@x", "Gusts.", "<area></area>", 1_600)).unwrap()[0].infos
+                [0]
+            .areas
+            .len(),
+            1_600
+        );
+    }
+
+    #[test]
+    fn a_long_identity_is_rejected_and_charged_to_every_area() {
+        let long = "x".repeat(16 * 1024);
+        let err = rejected(&doc(&long, "s@x", "Gusts.", "<area></area>", 1));
+        assert!(err.contains("<identifier> or <sender>"), "{err}");
+        let err = rejected(&doc("A1", &long, "Gusts.", "<area></area>", 1));
+        assert!(err.contains("<identifier> or <sender>"), "{err}");
+        // An identity within its cap is still copied into every area
+        // record's id, index keys and properties.
+        let longest = "x".repeat(MAX_IDENTITY_BYTES);
+        assert!(parse_document(&doc(&longest, "s@x", "Gusts.", "<area></area>", 10)).is_ok());
+        let err = rejected(&doc(&longest, &longest, "Gusts.", "<area></area>", 3_000));
+        assert!(err.contains("budget"), "{err}");
+    }
+
+    #[test]
+    fn many_circles_are_rejected() {
+        let circle = "<circle>60.1,24.9 5</circle>";
+        let area = |circles: usize| format!("<area>{}</area>", circle.repeat(circles));
+        let err = rejected(&doc(
+            "C1",
+            "s@x",
+            "Gusts.",
+            &area(MAX_SHAPES_PER_DOC + 1),
+            1,
+        ));
+        assert!(err.contains("<circle>"), "{err}");
+        // Spread over several areas they count the same.
+        let err = rejected(&doc("C1", "s@x", "Gusts.", &area(1_001), 10));
+        assert!(err.contains("<circle>"), "{err}");
+        let alerts = parse_document(&doc("C1", "s@x", "Gusts.", &area(100), 2)).unwrap();
+        assert_eq!(alerts[0].infos[0].areas[1].circles.len(), 100);
+    }
+
+    #[test]
+    fn many_areas_are_rejected() {
+        let err = rejected(&doc(
+            "A1",
+            "s@x",
+            "",
+            "<area></area>",
+            MAX_AREAS_PER_DOC + 1,
+        ));
+        assert!(err.contains("<area>"), "{err}");
+        // Over all the document's alerts, not per alert.
+        let half = doc("A1", "s@x", "", "<area></area>", MAX_AREAS_PER_DOC / 2 + 1);
+        let err = rejected(&format!("<feed>{half}{}</feed>", half.replace("A1", "A2")));
+        assert!(err.contains("<area>"), "{err}");
+    }
+
+    #[test]
+    fn vertices_count_circles_as_their_ring() {
+        let mut tally = Tally::default();
+        for _ in 0..MAX_VERTICES_PER_DOC / MAX_POLYGON_VERTICES {
+            tally.polygon(MAX_POLYGON_VERTICES).unwrap();
+        }
+        let err = tally.circle().unwrap_err();
+        assert!(err.contains("vertices"), "{err}");
+        let mut tally = Tally::default();
+        tally
+            .polygon(MAX_VERTICES_PER_DOC - CIRCLE_RING_VERTICES)
+            .unwrap();
+        tally.circle().unwrap();
+        assert!(tally.polygon(4).is_err());
+    }
+
+    /// Each alert of a document fits the budget on its own too, so one
+    /// restored alone from a state snapshot is kept whenever its document
+    /// was accepted.
+    #[test]
+    fn each_alert_of_a_document_is_held_to_its_own_budget() {
+        // `small` parses to a lot (its references are held, never copied),
+        // `big` copies its description into 1 100 areas.
+        let refs = format!(
+            "<status>Actual</status><references>{}</references>",
+            "r".repeat(200_000)
+        );
+        let small_xml = doc("S1", "s@x", "Gusts.", "<area></area>", 1)
+            .replace("<status>Actual</status>", &refs);
+        let big_xml = doc("B1", "s@x", &"x".repeat(8 * 1024), "<area></area>", 1_100);
+        let small = parse_document(&small_xml).unwrap().remove(0);
+        let mut big = parse_document(&doc("B1", "s@x", &"x".repeat(8 * 1024), "<area></area>", 1))
+            .unwrap()
+            .remove(0);
+        big.infos[0].areas = vec![CapArea::default(); 1_100];
+        // Together they would fit the document's budget, but `big` is over
+        // its own.
+        let derived = per_area_copy_bytes(&small, &small.infos[0])
+            + 1_100 * per_area_copy_bytes(&big, &big.infos[0]);
+        assert!(check_derived(derived, parsed_bytes(&small) + parsed_bytes(&big)).is_ok());
+        assert!(check_budget(std::slice::from_ref(&small)).is_ok());
+        let err = check_budget(&[small, big]).unwrap_err();
+        assert!(err.contains("budget"), "{err}");
+        let err = rejected(&format!("<feed>{small_xml}{big_xml}</feed>"));
+        assert!(err.contains("budget"), "{err}");
+    }
+
+    /// Every shipped CAP document parses, deriving well under 1 % of its
+    /// budget.
+    #[test]
+    fn shipped_documents_stay_far_inside_the_budget() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut seen = 0;
+        for dir in [
+            "tests/fixtures",
+            "tests/wis2-fixtures",
+            "../../testdata/cap",
+        ] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "xml") {
+                    continue;
+                }
+                let xml = std::fs::read_to_string(&path).unwrap();
+                let alerts =
+                    parse_document(&xml).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert!(!alerts.is_empty(), "{}", path.display());
+                let (derived, parsed) = measure(&alerts).unwrap();
+                assert!(
+                    derived * 100 < derived_budget(parsed),
+                    "{}: {derived} derived bytes",
+                    path.display()
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 10, "found {seen} CAP documents");
     }
 }

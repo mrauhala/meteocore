@@ -9,6 +9,10 @@
 //! * **Projection** of WGS84 feature coords into a tile's local 4096-grid,
 //!   honouring whichever tile-matrix set the caller specified.
 //! * **Property filtering** through a [`PropertyAllowlist`].
+//! * **Tag tables**: each layer's keys and values are interned in hash maps
+//!   and written next to mvt's geometry, since mvt's own tag and id calls
+//!   search the whole layer per call. The bytes are the ones those calls
+//!   produce.
 //! * A small per-collection [`VectorTileCache`] keyed by the encoded inputs.
 //!
 //! Polygon clipping at tile edges is implemented via Sutherland-Hodgman with a

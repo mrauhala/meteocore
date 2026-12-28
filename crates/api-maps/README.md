@@ -36,7 +36,10 @@ engine type: it looks up the `MapEngine` by the collection id in the URL.
 
 Paths are relative to `/maps`. The shared root serves the map, style and
 legend routes too; api-common builds its other resources from this crate's
-collection fields, links, conformance classes and OpenAPI paths.
+collection fields, links, conformance classes and OpenAPI paths. The shared
+root's legend route also answers a raster collection only Tiles draws
+(`tiles` but not `maps` in its `apis`), from Tiles' engine and styles
+(`MapsBlock::with_style_fallback`, #792); its style list and maps do not.
 
 | Path | Returns |
 |---|---|
@@ -86,7 +89,7 @@ tiles, with the Scaling and Background parameters.
 |---|---|
 | `bbox`, `bbox-crs` | Area: four values in the CRS's axis order. West greater than east crosses the antimeridian. |
 | `subset`, `subset-crs` | Area by axis, e.g. `Lon(19:32),Lat(59:70)`, or `E`/`N` in a projected CRS. `*` or a left-out axis keeps the extent. Also `time(…)`, and `reference_time(…)` on a collection with model runs. |
-| `center`, `center-crs` | Area around a point, at the native resolution or `scale-denominator`. |
+| `center`, `center-crs` | Area around a point, at the native resolution there (see below) or `scale-denominator`. |
 | `width`, `height` | Output size in pixels (see below). |
 | `scale-denominator` | One pixel spans scale × 0.28 mm on the ground at the map centre. |
 | `crs` | Output CRS: `CRS:84`, `EPSG:4326`, `EPSG:3857`, `EPSG:3067`, `EPSG:3035`, as code, URI or safe CURIE. Default: the `storageCrs` if it is one of these, else CRS84. |
@@ -94,7 +97,7 @@ tiles, with the Scaling and Background parameters.
 | `f` | `image/png` (default; 8-bit indexed at up to 256 colours, else RGBA), `image/jpeg` or `image/webp`. |
 | `quality` | 1–100 for JPEG (default 85) and WebP (100 is lossless; default `[wms] webp_quality`, else lossless). A 400 with PNG. |
 | `parameter-name` | A parameter or RGB composite from `parameter_names`. An unknown name is a 400 listing the valid ones; a collection without a parameter list ignores it. |
-| `elevation` | One vertical level. A 400 on a collection without a vertical dimension. |
+| `elevation` | One vertical level: a value between levels draws the nearest level the engine can draw, midway the one nearer the ground, and shares that level's cached map; such a map is not `immutable` (#1477). Without it, the engine's default level. A 400 on a collection without a vertical dimension. |
 | `bgcolor` | Background colour: `0xRRGGBB`, `#RRGGBB` or a W3C web colour name, any case. Default white. |
 | `transparent` | `true` or `false`, any case. Default `true` without `bgcolor`, else `false`. |
 | `void-color`, `void-transparent` | The same for the parts of the map outside its CRS. Default `bgcolor` and `transparent`. |
@@ -108,10 +111,23 @@ tiles, with the Scaling and Background parameters.
   `center`, or `scale-denominator` and no area, the size sets the extent; an
   omitted side takes the other's value, else 1024. Every size, given or
   derived, is capped at 8000 a side and 64 000 000 pixels.
+- **Native resolution.** A `center` map without `scale-denominator` spans
+  one native cell a pixel. In the storage CRS (or CRS84 and EPSG:4326, one
+  plane) that is the extent over the grid. In another CRS it is the cell of
+  the native grid at `center`, its corners projected once (#962): a pixel
+  is the distance along its axis that crosses one cell, so x and y can
+  differ, and a 0.01° lat/lon cell at 60°N is 1113 m wide and 2226 m tall
+  in EPSG:3857. A centre outside the grid takes the grid's cell size there.
+  Where the cell has no drawing in the output CRS (past a pole, past Web
+  Mercator's ±85.05° square world, outside EPSG:3067's or EPSG:3035's area)
+  or the collection reports no native grid, the extent over the grid is
+  used, an average right at no single point.
 - **Time.** `datetime` or `subset=time(…)`, not both. The engine snaps an
   instant to one of its time steps (a parameter's own axis when it has one).
-  An interval renders the latest step inside it, and is a 404 when it holds
-  none. Without a time, the engine's default time is used, else the latest.
+  An interval renders the latest step inside it, with a model run named or
+  without, and is a 404 when it holds none, or when the step drawn for it
+  lies outside it (a derived parameter whose inputs have different
+  steps). Without a time, the engine's default time is used, else the latest.
 - **Model run.** `subset=reference_time("2026-10-01T06:00:00Z")` on a
   collection whose extent has a `reference_time` dimension. The value is the
   run's EDR instance id; the compact `20261001T0600Z` ids from before #947
@@ -122,10 +138,11 @@ tiles, with the Scaling and Background parameters.
   times (`MapEngine::run_times`), by default its latest: an instant inside
   the run snaps to one of its steps, an interval, a partial date or `*`
   draws the latest step inside it, and an instant outside the run, or an
-  interval holding none of its steps, is a 404. WMS `DIM_REFERENCE_TIME`
-  differs for the latest run: there it falls back like no run, since WMS
-  clients echo the advertised default. A run the collection does not have
-  is a 404. An interval of runs is a 400: a map draws one run. On a
+  interval holding none of its steps, is a 404. So is a run without the
+  parameter, with a time or without: a GRIB run without it, or without one
+  input of a derived parameter such as a wind speed. WMS
+  `DIM_REFERENCE_TIME` draws a run by the same rule, the latest included.
+  A run the collection does not have is a 404. An interval of runs is a 400: a map draws one run. On a
   collection without runs the axis is a 400 naming the valid axes. The run
   drawn keys the rendered cache.
 - **Background.** Transparent, the map keeps its alpha: areas with no data
@@ -173,6 +190,11 @@ read a pixel or two past the map's edges so they meet the next map's; its
 legend is a line swatch and `every 4 hPa`, and the JSON carries a `contour`
 member (`interval`, `base`, `color`, `width`, `fill`, `description`) and,
 for lines alone, no stops.
+
+Nothing restricts a style name, so a style link percent-encodes the style
+name and the collection id as path segments (#1517): the style `a/b` is
+`…/styles/a%2Fb/map`, and its route reads the segment back as `a/b`. A name
+of letters, digits, `-`, `.`, `_` and `~` is its own segment.
 
 The legend takes `f` (`json`, the default, or `png`; media types work too) and
 `parameter-name`. JSON gives the palette stops, value range and interpolation

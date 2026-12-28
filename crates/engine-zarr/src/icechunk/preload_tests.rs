@@ -380,3 +380,45 @@ async fn catalog_build_loads_the_default_runs_shard_indexes() {
         "both longitude halves of run 1, none of run 0"
     );
 }
+
+/// Preload's shard index reads are admitted to the catalog's read budget as
+/// a request's reads are: with no room, none is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preload_admits_its_shard_index_reads_to_the_read_budget() {
+    use crate::read_budget::Budget;
+    let dir = tempfile::tempdir().unwrap();
+    forecast_repository(dir.path()).await;
+    let source = Source::open("preload-budget", &config(dir.path())).unwrap();
+    let store = source.snapshot(None).unwrap().unwrap();
+    let build = || {
+        crate::catalog::build(
+            store.clone(),
+            "preload-budget",
+            None,
+            Arc::new(crate::decoded::DecodedCache::new(4 * ds_cache::MIB)),
+        )
+        .unwrap()
+    };
+
+    let budget = Arc::new(Budget::new(0));
+    let catalog = build().with_read_budget(budget.clone());
+    source.meter().take_log();
+    assert!(!catalog.preload("preload-budget", crate::catalog::PRELOAD_BOUND));
+    assert_eq!(
+        catalog.preloaded_shards(),
+        vec![Vec::<Vec<u64>>::new(); VARIABLES.len()]
+    );
+    let log = source.meter().take_log();
+    assert!(
+        log.iter().all(|(path, _)| !path.starts_with("chunks/")),
+        "no index read: {log:?}"
+    );
+    assert!(budget.metrics().2 > 0, "the index reads were refused");
+
+    let catalog = build();
+    assert!(!catalog.preload("preload-budget", crate::catalog::PRELOAD_BOUND));
+    assert_eq!(
+        catalog.preloaded_shards(),
+        vec![vec![vec![1, 0, 0, 0], vec![1, 0, 0, 1]]; VARIABLES.len()]
+    );
+}

@@ -66,10 +66,106 @@ disk, no TOML needed.
   and each folder; the root itself is never judged. A hidden `.name.geojson`
   would otherwise clash with `name.geojson`'s id and fail the config.
 
+## Startup load (#317, `src/startup.rs`)
+
+The server serves HTTP once its socket binds and its config validates. The
+collections load behind it, each published to the live registries the
+moment it is built, so a slow source holds only its own collection.
+
+- `main` builds the registries empty (`load_collections(&[], ..)`, which
+  builds the render caches), lists every configured collection `loading` in
+  `ServerState::health` (`startup::loading_health`), starts the server's
+  own loops and the watcher, and spawns `startup::load` on `poll_runtime`.
+- Each configured collection is one task on `poll_runtime` that runs
+  `admin::load_for_startup`, a `load_collections` of that collection alone
+  over the live render caches, inside `block_in_place`: off the request
+  runtime (Critical Rules 6 and 7), as a reload, without holding a poll
+  worker while it blocks. At most `[server] startup_concurrency` (default
+  4, 1..=64) build at once; the module doc says why.
+- A derived collection waits for the collections of lower load passes its
+  sources name (`startup::dependencies`, over `admin::load_pass`: base,
+  nowcast, station grid, period), by id or, for a GRIB level view or a
+  radar site, by the `{id}-` prefix of the config that registers it. Its
+  load reads their engines from `admin::BuiltSources` through
+  `LoadScope::built`, the map and Features engines of non-derived
+  collections only, as the passes of one load see them, and checks names
+  against the whole config (`LoadScope::all`). A failed source fails it with
+  the error one load gives. PostGIS collections share one `PoolRegistry`
+  across the loads (`LoadScope::pools`), as within one load.
+- A polar-volume source and a collection named like one of its radar sites
+  (`{base}-{nod}`) load in the order one load registers them, a higher pass
+  after a lower, else the later declared after the earlier, so the same one
+  keeps the id whichever load ends first. The other's id is dropped and its
+  entry fails: a site "derived id collides …", a collection "id collides
+  with radar site '{nod}' of network '{base}', registered first"
+  (`admin::id_taken_error`). One load decides it the same way
+  (`id_taken!` at the top of each pass's collection), so a reload of the
+  boot config, a watched change or a recovery pass among them, keeps what
+  the boot decided. A load whose every id collided publishes no engine or
+  poll loop, and nothing to `BuiltSources`. Any `{network}-{alphanumeric}`
+  id counts as a possible site, so a collection named so after a
+  polar-volume network (`radar-composite` after `radar`) waits for the
+  network's bootstrap: name site-like collections only `<network>-<site>`,
+  and others so that no network's id and a dash begin them.
+- `admin::publish_load` adds a load's engines to the engine lists and spawns
+  their poll loops, then swaps each registry once with `rcu` (the MCP state
+  follows Features), then replaces the collection's `loading` entry with its
+  health entries, in place. A collection is never listed ready before every
+  API serves it; `effective_health`'s live overrides leave `loading`
+  entries alone. Each publish holds `reload_lock`, briefly; between them
+  the load holds nothing.
+- A load that panics fails its collection; a load that ends without a
+  result leaves none `loading`.
+- Reloads wait for the load (`StartupLoad::is_loading`, true until `main`
+  has run the steps after it): the admin endpoint answers 409 at once, the
+  `collections_dir` watcher, running from boot, waits for it to settle and
+  then applies every change it saw once (`do_reload` diffs against the boot
+  config, reusing what the load built), and the recovery loop skips its
+  passes (each registers the whole accepted config again).
+- The memory plan: each publish fits it again without applying it
+  (`memory_plan::refit_during_load`), so the pressure valve finds a grant
+  and floor for every cache registered so far. At boot, before any
+  collection is built,
+  `memory_plan::lower_at_boot` fits it over what is registered then and,
+  in `auto`, applies only the sizes it lowers (every cache is empty, so a
+  shrink keeps nothing; a partial set's larger grant is never applied). The
+  governor runs from boot; its pressure valve steps throughout, its
+  re-plan tick skips until the load settles: a plan fitted over the
+  collections built so far would give their caches the shares of those
+  still loading, which the planner keeps once requests warm them. Once the
+  load settles, `main` runs the empty-start guard (`startup::verdict`, exit
+  1 when every configured collection failed, except an all-remote-radar
+  config), then the boot plan over every collection under `reload_lock`
+  (`cache_plan::log(Boot)`, its INFO block). The delivery-delay loop starts
+  at boot: an engine first seen later is a baseline.
+- `/health?loaded`, the chart's readiness probe, is 503 while collections
+  load until `[server] startup_readiness_grace_secs` (default 300, 0: none)
+  after the load started (`StartupLoad::grace_elapsed`) with some
+  collection ready or degraded: a pod whose first loads are all slow, or
+  failed, serves only 404s and takes no traffic. Its `loaded` member says
+  which: `settled`, `N still loading`, `N loading, none ready`, `grace
+  elapsed, N still loading`.
+- A load that never ends has no remedy short of a restart: reloads keep
+  answering 409, and a watched change, the recovery loop and the full plan
+  wait. The server serves what it built meanwhile, and `CollectionsLoading`
+  fires after 15 minutes.
+- While collections load, `admin::loading_cache_control` turns a 200 or
+  304 with the short metadata policy or none into `no-cache`: catalogs
+  grow during the load. Data policies are kept.
+- Shutdown during the load: `startup::load` returns at the signal. A load
+  still running cannot be stopped; once `main` holds `reload_lock` for good
+  it publishes nothing.
+- A collection still loading is unknown to every API (404, absent from
+  `/collections`, no WMS layer).
+- `startup_tests.rs` gates chosen loads with a test hook (`Loader`) over
+  real fixture loads and compares the outcomes with one load of the same
+  config.
+
 ## Reload & the collections_dir watcher
 
 - `POST /admin/collections/reload` re-reads config and atomically swaps
-  engines. Shared core: `admin::do_reload`.
+  engines. Shared core: `admin::do_reload`. It answers 409 while the startup
+  load runs.
 - **Reloads never overlap (#1402).** Whoever runs one holds
   `ServerState::reload_lock` until it ends: the handler (409 when busy), the
   watcher (waits), the recovery loop (skips a cycle); shutdown takes it for
@@ -203,8 +299,15 @@ GetCapabilities OnlineResource/legend URLs, 3D Tiles docs, …) are built from a
 base URL. By default it is resolved once at startup: `BASE_URL` env >
 `[server] base_url` > `http://{host}:{port}` — wrong behind a reverse proxy.
 
-With `[server] trust_proxy_headers = true`, the base's origin is resolved per
-request:
+`[server] trust_proxy_headers` names the header family the proxy manages
+(`ds_core::proxy::TrustedProxyHeaders`, #1609): `"x-forwarded"` (steps 2 and
+the prefix below) or `"forwarded"` (step 1 only: RFC 7239 has no prefix
+parameter). The other family is ignored, since a proxy that overwrites one
+usually passes a client's own headers of the other through. `true` honours
+both in the order below, as before #1609, and is deprecated: a WARN at boot
+and on every reload (`ServerConfig::security_warnings`, in `from_file`'s
+warnings). `false` is the default. With a family named, the base's origin is
+resolved per request:
 
 1. RFC 7239 `Forwarded` — `proto=`/`host=` of the **last** element across
    **all** header lines (the closest trusted proxy; proxies append, RFC 7239
@@ -255,7 +358,8 @@ keep new link builders inside that crawl.
 
 **Security:** default false because forwarding headers are
 client-controllable. Even when enabled: host values are sanitised
-(whitespace/slashes/`@`/non-ASCII rejected), scheme restricted to
+(whitespace/slashes/`@`/non-ASCII rejected, at most `MAX_HOST_LEN`, 260
+bytes: a DNS name, a trailing dot and a port, #1532), scheme restricted to
 http/https; malformed headers fall through to the next source. Enable only
 when a trusted proxy sets/overwrites these headers, the proxy strips
 `Forwarded`/`X-Forwarded-*` on untrusted client requests, and clients cannot
@@ -263,19 +367,23 @@ reach the backend directly — otherwise a client could spoof the emitted
 self-links (open-redirect risk downstream). `X-Forwarded-Prefix` is one of
 these headers: the proxy must set it, or remove a client's own, on every
 route, as for `Forwarded`. **Upgrade note:** a deployment that already had
-`trust_proxy_headers = true` starts honouring it, and many proxies pass a
-client's value through by default — nginx `proxy_pass`, ingress-nginx
-without its annotation, Caddy, Traefik before 2.11.14 / 3.2.1 (which then
-started dropping an untrusted one). There is no separate flag. A client
-value that passes through changes only the links in that client's own
-response: no MeteoCore cache stores a link-bearing document. The
-server-side caches hold rendered images, MVT tiles and 3D Tiles binaries
-(tileset JSON links its content relatively and is rebuilt per request);
-metadata, HTML and GetCapabilities are built per request, and
-`caching::conditional_get` only hashes. Responses do carry
+`trust_proxy_headers = true` honours it, as `"x-forwarded"` does, and many
+proxies pass a client's value through by default — nginx `proxy_pass`,
+ingress-nginx without its annotation, Caddy, Traefik before 2.11.14 / 3.2.1
+(which then started dropping an untrusted one). A client value that passes
+through changes only the links in that client's own response. The one
+MeteoCore cache that stores a link-bearing document, WMS GetCapabilities
+(#1482), keys it on the resolved base URL, so it is served only to requests
+whose headers resolve to the same links. It holds at most four documents and
+builds two at a time: forged values cycle the documents, never the static
+base URL's (#1609), and queue for the builds. That bounds documents, not
+bytes, since every link repeats the host. The other server-side caches hold
+rendered images, MVT tiles and 3D Tiles binaries (tileset JSON links its
+content relatively and is rebuilt per request); metadata and HTML are built
+per request, and `caching::conditional_get` only hashes. Responses do carry
 `Cache-Control: public`, so a URL-keyed shared HTTP cache that sees
-unsanitised headers could hand one client's links to others — the proxy
-must own the header.
+unsanitised headers could hand one client's links to others — the proxy must
+own the header.
 
 ## Request log (`request_logging_middleware`)
 
@@ -288,6 +396,20 @@ the first `?` or `#`, since the query and fragment can carry tokens. Both stay
 log-body fields: `docker/alloy/config.alloy` must never promote them to Loki
 labels (unbounded cardinality). The client IP is deliberately not logged
 pending a privacy decision (#995).
+
+## Secrets in logs and `Debug` output (#1609)
+
+- A configured location (`data_path`, `endpoint`, a feed or STAC URL) is
+  logged, or put in an error, through `ds_core::redact::url`: scheme, host,
+  port and path, never userinfo or query. A reqwest error names its URL, so
+  log it `.without_url()`.
+- A struct holding a secret has a hand-written `Debug` that destructures
+  `Self` exhaustively (`ServerSettings`, `PostgisConfig`, `Wis2Config`,
+  `engine_postgis::PostgisEngineConfig`, whose DSN goes through
+  `redact_db_url`): a new field does not compile until it is shown or
+  redacted. The engine source tables (`GribConfig`, `CollectionConfig`, …)
+  still derive it and print their URLs as written: never log one with
+  `{:?}`.
 
 ## Render admission and deadlines
 
@@ -302,8 +424,8 @@ A reload cannot resize the slots: a changed value logs a restart WARN, and
 full queues shed immediately with 503 + Retry-After, and cached bytes bypass it.
 `MC_RENDER_TIMEOUT_MS` defaults to 3000 for raster work and MVT encoding. The
 absolute deadline includes memory and semaphore waits, blocking-pool dispatch, engine
-read and normal encoding. 3D points/meshes share the queue with a 30 s compute
-budget; dedicated voxel execution stays separate. Synchronous CPU work cannot
+read and normal encoding. 3D points, meshes and voxels share the queue with a
+30 s compute budget, on the 3D Tiles content pool. Synchronous CPU work cannot
 be preempted: it retains its CPU/memory permits after timeout/disconnect until
 completion. Pending blocking jobs are aborted before they start.
 
@@ -323,6 +445,78 @@ served render ran. No `collection` label: queue wait belongs to the shared
 slots, the per-collection tail is `render_duration_seconds`, and fixed labels
 need no reload pruning.
 
+## Request layers
+
+`admin::with_request_layers` wraps the whole router, innermost first: a
+caught handler panic (`CatchPanicLayer`), `metrics_middleware`,
+`request_logging_middleware`, `correlation_id_middleware`, CORS and
+compression. The panic layer must stay inside metrics and logging: a panic
+then answers the generic JSON 500, counted in `http_requests_total` and in
+the request log, and logged at ERROR inside the request's `http_request`
+span, which carries its request id. Outside them, a panic unwinds past both
+and the client's connection just closes (#1500 M5). A new layer that should
+see every answer goes outside the panic layer.
+
+## Listener (`src/listener.rs`)
+
+`main` serves the router through `listener::serve`, never `axum::serve`:
+axum builds hyper-util's connection builder without a timer, and hyper then
+runs none of its timeouts. `listener::serve` is axum's accept loop and
+graceful shutdown, HTTP/1 and h2c by prior knowledge side by side, with
+upgrades, plus a `TokioTimer` and these bounds (`ConnectionLimits`, whose
+`Default` is the constants):
+
+- `HEADER_READ_TIMEOUT` (130 s): an HTTP/1 request head, and the wait for
+  the next one on a keep-alive connection (hyper runs one timer for both,
+  so it is also the idle limit). `ProtocolDeadline` applies it to the first
+  bytes, which hyper-util reads before hyper's timers start to choose the
+  protocol. It is above the idle-upstream defaults of common proxies (60 s
+  nginx and cloud load balancers, 90 s Go-based proxies such as Traefik,
+  2 min Caddy), so a proxy closes its own idle connections first.
+- `HTTP2_KEEP_ALIVE_INTERVAL` (30 s) and `HTTP2_KEEP_ALIVE_TIMEOUT` (30 s):
+  a connection nothing has been read from for the interval is pinged, and
+  closed when the ping goes unanswered for the timeout, which also ends one
+  whose peer stopped reading the socket. Closing a connection drops the
+  responses it holds, and with them their EDR response budget.
+- `WRITE_STALL_TIMEOUT` (60 s, nginx's `send_timeout`): `WriteStall`, an
+  IO wrapper around `ProtocolDeadline`, fails a write still pending with no
+  byte of it taken after that long, and hyper closes the connection: a
+  response its client stopped reading, over HTTP/1 or HTTP/2 (hyper has no
+  write timeout). A write is pending only once the socket's send buffer is
+  full; any byte written stops the timer, so a slow download that keeps
+  progressing is never cut, however long it takes.
+- `HTTP2_MAX_CONCURRENT_STREAMS` (100, hyper's default 200): an HTTP/2
+  stream whose peer answers pings but grants it no flow-control window
+  holds its response until the connection closes, since hyper has no
+  per-stream send deadline (it holds the body's chunk while it waits for
+  window). The cap bounds how many such responses one connection holds.
+  100 is the least RFC 9113 recommends; browsers reach this h2c listener
+  only through a proxy, which opens another connection when it needs more.
+- `BODY_READ_TIMEOUT` (60 s): `request_body` wraps a non-empty request
+  body in tower-http's `DeadlineBody`, counted from the head, so a handler
+  reads its body first. A read past it fails: axum's extractors answer 400,
+  rmcp 500. Only `/mcp` reads bodies (behind its bearer guard; rmcp caps
+  them at 4 MiB); `/admin/collections/reload` and every GET answer without
+  reading one, and hyper then closes a connection whose body it cannot
+  drain at once. axum's `DefaultBodyLimit` (2 MB) bounds its extractors'
+  bodies; no route uses one today.
+- `MAX_CONNECTIONS` (4096, half `fd_limit::MIN_OPEN_FILES`): one semaphore
+  permit per connection task; at the cap the accept loop waits for one to
+  close, new connections queue in the kernel's accept queue, and a WARN
+  says so at most once a minute. A proxy pools tens of connections, so the
+  cap is reached only by a flood or a leak; at the open-file floor it
+  leaves the engines' files half the descriptors.
+
+No timer runs while a response is computed, nor while it is written and its
+client takes it, so a slow EDR query, a large map or MCP's SSE streams
+(`legacy_session_mode`, 15 s SSE pings) are never cut by them. The tests
+drive `serve_connection` over `tokio::io::duplex` on paused time, so they
+run the production limits: a pipe small enough that a response fills it,
+and a client that stops reading, or reads just inside the timeout. Nothing
+reads `ConnectInfo`; a handler that needs the peer address gets an
+extension inserted in `serve_connection`. A reverse proxy in front keeps
+its own header, idle and response timeouts.
+
 ## Memory plan (#1306)
 
 - `cache_plan.rs` owns `/admin/cache-plan`, the INFO block and the plan
@@ -330,7 +524,9 @@ need no reload pruning.
   call `admin::refresh_metrics` first: a process-wide cache exists only
   once read. The snapshot drops collection- and source-scoped entries whose
   id is not in `last_collections` (a replaced engine a request still holds).
-- `register_render_caches` runs after every accepted load (`main`,
+- `register_render_caches` runs after every accepted load (`main`, at boot
+  before `memory_plan::lower_at_boot` and once the startup load settles,
+  when it logs the boot block,
   `apply_load`, the test `build_state`). Per-collection caches register in
   `load_collections` right after their engine is pushed, reused engines
   too, except a reused GRIB or GeoTIFF engine, which registers in its
@@ -375,6 +571,114 @@ need no reload pruning.
   `jemalloc::purge` (`arena.4096.purge`, a void mallctl called through
   tikv-jemalloc-sys: the ctl crate's typed write passes a value, which
   jemalloc refuses with EPERM).
+  Elastic memory (#1314) is one more step of the tick, as `[memory]
+  elastic` says (`governor::elastic_mode`: `AcceptedLoad::memory_elastic`,
+  off outside `auto` and wherever the gate is closed). After `apply_tick`
+  the tick snapshots the rows again and `run_elastic` weighs them
+  (`elastic_inputs`: a borrower's value at its best depth,
+  `decide::best_depth`, from window ghost hits × miss cost ÷ the depth's
+  bytes, ghost hits being cumulative by depth and never summed; a lender's
+  `decide::lend_value`, the higher of that and hits × cost ÷ capacity;
+  borrowing only with fills timed in the window; floor = `floor_of` and
+  `least_bytes`, ceiling = `Grant::ceiling_bytes`, need = the grant's
+  expected use when under its size; grant, offset, used, idle; `decays`
+  false for a spared cache and a `Churn::prewarmed` one) and
+  `decide::elastic` decides the moves in order: reclaims (a cache below
+  its grant, from the lowest-valued borrower, at 1 ×), borrows (the pool's
+  headroom first, a lender at value 0, then caches at 2 ×; none unless
+  `Rules::may_borrow`, resident under 90 % of the total) and, applied
+  only, idle decays to the pool. Rules and parameters are
+  `decide::ELASTIC_*` and `DECAY_*`. Under `report` nothing is applied
+  and the ledger stays empty; under `off` nothing is weighed.
+  Applied, `apply_move` resizes the lender then the borrower through
+  `ds_cache::plan::apply`, gives the lender back what the borrower could
+  not take, and books what the borrower gained in `Governor::ledger`
+  (`governor/ledger.rs`, pure: a list of `Loan { borrower, lender, bytes
+  }`, either side a cache `Party` or the pool, `None`), in place, a move at
+  a time, through a `WithLedger` closure, never with the lock held over a
+  resize. A cache's offset, borrowed less lent, is what the tick
+  (`elastic_grant` in its `wanted`) and a reload's `capped` add to the
+  grant, so the 10 %/64 MiB re-plan never pulls a moved cache back.
+  `keep_ledger` runs at every tick and before a reload's plan
+  (`reconcile`): outside `apply` it clears the ledger; in `apply`
+  `reconcile_ledger` ends the loans of a cache whose source or configured
+  size changed, `forget_elastic` (from `do_reload`'s stale list) those of
+  a rebuilt or removed collection, `bound_ledger` holds each offset to
+  floor and ceiling and the loans' expected use to the pool, the
+  lowest-valued counterparts shedding first, and `ledger_holds` checks
+  the invariant (borrowed = lent, no empty or self loan, expected use
+  within the pool), clearing the ledger with a WARN should it ever break.
+  Ending a cache's loans always ends both sides (`Ledger::drop_cache`).
+  The valve's `relief` first takes loans back (`take_back`: each
+  borrower, lowest-valued first, shrinks by the excess still uncovered,
+  in whole MiB, plus the capacity it holds nothing in, at most what it
+  borrowed; after the resize `Ledger::release_part` gives back what the
+  shrink took off, pool loans first, its lenders' share becoming their
+  loans to the pool; a refused shrink keeps its loans and lands in
+  `Relief::refused`), and lowers the others to 90 % only when that does
+  not cover the excess, ending the loans of each cache it lowers
+  (`Ledger::end`): the restore climbs to the planned size, and elastic
+  memory borrows above it again by its steps once no ceiling holds. A
+  take-back sets `Governor::borrow_held`: `tick_rules` keeps borrowing
+  off (`decide::borrowing`) until `Pressure::may_restore`, the restore's
+  10 minutes under 90 %; returns (`MoveKind::Return`, a cache no longer
+  idle taking back its `Ledger::lent_to_pool` at the restore's pace,
+  never past its owed `-offset`) and recalls (below) need only under
+  90 % and no hold. The tick lifts every cache with a loan before or
+  after `keep_ledger`, so `tick_target` applies its grant plus offset
+  exactly; elastic headroom is `held_use`, each cache at the larger of
+  its capacity and its target, while `bound_ledger` and `ledger_holds`
+  keep `expected_use` at the targets. A reload's `memory_plan::replan`
+  bounds the ledger against its own plan (`governor::bound_to`) before
+  `capped` applies offsets. `apply_move` books what a lender's regrow
+  did not get back as its loan to the pool. `show_offsets` publishes
+  `cache_elastic_offset_bytes{cache,role}` after each tick, relief and
+  reload. A cache filled ahead of its reads (`decide::spared` or
+  `Churn::prewarmed`) neither lends nor decays. The ledger is in memory
+  only. The simulations in `governor/tests.rs` run the real tick over
+  planned rows (`real_tick_with` / `real_tick_ruled`: `grant::plan`,
+  `keep_ledger`, the lifting, the valve's ceilings and restore,
+  `tick_target` with the ledger, `run_elastic` applying under the tick's
+  rules, then the floors and `ledger_holds` checked), and `relief`
+  itself. `record_elastic` keeps the proposal for
+  `/admin/cache-plan` (`governor.elastic`, with the loans and offsets;
+  `governor.elastic_mode` is the setting now), sets
+  `cache_elastic_proposed_bytes{cache,role}` and counts
+  `cache_elastic_moves_total{cache,role,mode}` (report: a recurring move
+  once; applied: each, logged with its reason; the valve's `give_back`).
+  The valve comes first: no proposal while it is over the total or holds
+  a ceiling.
+  Keep floors (#1314 C2): `keep_of(row)` is the least elastic memory
+  leaves a cache, the largest of `FIXED_KEEP_BYTES` (64 MiB: meta-tile,
+  rendered, vector-tile), a demand cache's demand or a floor demand, and
+  the keep its engines publish (`Row::keep`, `Keep::floor(quiet_for)`:
+  the quiet floor once `Row::quiet_for` reaches `QUIET_FOR`). It is in
+  `Elastic::floor` (lending, decay, both reclaim tiers), in
+  `bound_ledger`'s floor as far as the grant reaches, and in
+  `take_back`'s target. The valve's 90 % relief is the one deliberate
+  exception to "keep floors are never taken": it keeps the plan's floors
+  only, because process safety comes first.
+  Tier 2 (`MoveKind::ReclaimPrewarmed`): with no borrower left to take
+  from and no free headroom in the pool (or while borrowing is held off),
+  a reclaimer takes from an idle `Elastic::ahead` cache (prewarmed or a
+  demand filled ahead) above its floor, at 1 ×: the only move that takes
+  from a cache filled ahead of its reads. A reclaimer makes one move a
+  tick, a return or recall included. A reclaimer takes back only what it
+  lent (`room` ≤ `-offset`, every tier): a cache below its grant only by
+  the tick's dead band takes nothing, or its next target, grant plus the
+  offset the move booked, would end above its grant (#1475 review).
+  Recall (`MoveKind::Recall`, before returns): an `ahead` cache no longer
+  idle takes back its largest loan to a cache
+  (`Ledger::largest_loan_to_a_cache`, `Elastic::recall`) at the restore's
+  pace with no ghost gate, its borrower shedding as much down to its
+  floor; booked as an ordinary move, it repays that loan. Roles: `return`
+  and `repay`. A borrower that decays releases what it
+  borrowed first (`Ledger::release_part` in `apply_move`), its lenders'
+  share becoming their pool loans, which `MoveKind::Return` brings back. `decays` stays false
+  for a prewarmed cache: its keep floor is a first view's, smaller than
+  its pre-warm, and GRIB's pre-warm budget is a share of the message
+  cache's capacity. `/admin/cache-plan` rows carry `keep_bytes`, `keep`
+  and `quiet_secs`; the weighed caches `keep_bytes` and `ahead`.
 - `memory_plan.rs` (#1312) fits every row to the memory total in
   `cache_plan::log`, so at boot, after every accepted reload and on a
   recovery reload: `ds_cache::plan::grant::plan` over the snapshot rows,
@@ -484,6 +788,16 @@ need no reload pruning.
   the first). `zarr_icechunk_staged_bytes` is one: ranges fetched ahead
   and held outside the payload cache.
 - Without `ADMIN_TOKEN` every admin route answers 403 (`require_admin_token`).
+  With it, a missing or wrong token is 401 and spends
+  `ServerState::admin_failures`, api-mcp's `RateLimiter` at
+  `FAILED_AUTH_PER_MIN` (60) a minute for all admin routes together; past it
+  the answer is 429 with `Retry-After` (#1609). The bucket is read only
+  after a failed comparison, never before it, or a stranger could lock the
+  operator out. `admin_auth_failures_total{outcome}` counts both. A token in
+  `[server] admin_token` logs a WARN at load recommending the variable.
+  An empty or whitespace-only token, from the variable or `[server]
+  admin_token`, counts as none: `resolve_admin_token` warns and skips it,
+  and the guard refuses it again.
 - `metrics_handler` takes the budgets' high-water marks after
   `refresh_metrics` (`update_budget_peaks`); the plan endpoint and log block
   do not, or a burst would vanish before the next scrape (#1307).
@@ -498,6 +812,8 @@ need no reload pruning.
   in-flight request cannot re-create its series, and `prune_collection_series`
   also calls `ds_storage::forget_retryable_responses`. Each series follows the
   cumulative count (`inc_by(count - series.get())`) under the counter-state lock.
+  `storage_failovers_total{collection,store,fallback,reason}` (#1560) is fed and
+  pruned the same way, from `ds_storage::failovers`.
 - `process_start_time_seconds` comes from `admin::record_process_start`,
   the first call in `main`.
 - Churn families (#1308) come from `ChurnMetricSet`, a field of
@@ -508,8 +824,19 @@ need no reload pruning.
   ring has no `*_ghost_hits_total` series. A new churn family goes in
   `CHURN_PARTS`/`CHURN_FAMILIES` in `scripts/check_grafana_dashboard.py`.
 
-## Health: data age and poll age (#1007)
+## Health: status, data age and poll age (#1007)
 
+- `/health` lists every configured collection from the first request:
+  `loading` until the startup load builds it (#317), then `ready`,
+  `degraded` or `failed`, and the overall `status` is `loading` while any
+  is. It answers 200 while collections load, so a container health check
+  (`curl -f /health`) passes during a long boot, and 503 only once none is
+  loading and every collection failed. `/health?loaded` (or `loaded=true`)
+  also answers 503 while collections load, within the readiness grace
+  (`[server] startup_readiness_grace_secs`, above): the readiness check.
+  Other parameters are ignored, as they always were. `collections_loading`
+  counts the `loading` entries; `CollectionsLoading` alerts when it stays
+  above 0 for 15 minutes, and `collections_failed` never counts them.
 - `/health` `data_age_secs` and the `/metrics` gauge
   `collection_data_age_seconds{collection}` are one number from one source,
   `admin::collection_data_ages`: now minus the newest data the collection
@@ -604,22 +931,49 @@ need no reload pruning.
 - WMS GetMap's red error tile (HTTP 200, #280) carries an `api_wms::ErrorTile`;
   `metrics_middleware` counts it as `wms_error_tiles_total{collection,reason}`
   and `prune_render_duration` drops a removed WMS collection's series.
+  The `WmsErrorTiles` alert counts only `reason=~"storage|internal"`, the
+  class-`Internal` errors (#1476). `not_found` and `invalid_request` are
+  mostly a client's request; an engine may report a data fault with them
+  too (a GeoTIFF source over its pixel cap), which `WmsRefusedTiles`
+  counts: over half of a collection's GetMaps, at least one a minute, for
+  an hour (#1506). The reason is `DataServerError::failure_reason` in
+  ds-core, from the error's class (#1484). A new reason goes there, in the
+  rule whose side it is on (`WmsErrorTiles` server-side, `WmsRefusedTiles`
+  client-side), its test and that rule's dashboard ratio panel.
 
 ## Operational notes
 
-- A brief "no images" period right after a deploy is the expected readiness
-  blip: the port binds before collections finish loading (#247). Not a code
-  bug.
-- Engine poll loops are spawned on `poll_runtime()` at boot (`main.rs`) and
-  on reload (`admin.rs`), with `shutdown()` called on the old engines at
-  reload. When adding an engine with a poll loop, wire ALL THREE places:
-  the boot spawn block in `main.rs`, `rotate_poll_loops!` in `admin.rs`,
+- Right after a deploy a collection still loading answers 404, and
+  `/health` lists it `loading` (#317): each is served once built. Not a code
+  bug (#247).
+- Engine poll loops are spawned on `poll_runtime()` at boot and on reload
+  (`admin.rs`), with `shutdown()` called on the old engines at reload.
+  `poll_loops::spawn` is the one way to spawn one: it takes an engine that
+  implements `ds_poll::PollLoop` and runs it under `ds_poll::supervise`.
+  When adding an engine with a poll loop, wire ALL FOUR places:
+  `publish_engines!` in `admin::publish_load` (boot), `rotate_poll_loops!` in `admin.rs`,
+  `collect!` in `poll_loops::degrade_panicking` (`/health`),
   and the graceful-shutdown lists at the end of `main` (`signal_shutdown!`, or `flush_state!` for an engine whose `shutdown()` flushes state) (bug #442 was a
   missing boot-path spawn for `cap_engines`; the shutdown block had also
   silently skipped cap, postgis and nowcast). An engine whose push-fed
   state must survive its collection's rebuild implements
   `take_over(&self, predecessor: &Self)` and is rotated with
   `rotate_poll_loops!(<field>, take_over)`, as CAP and BUFR are (#1036).
+- A panic in a poll loop ends that run of it only: `ds_poll::supervise` logs
+  it at ERROR with the collection and the panic's message, counts it in
+  `poll_loop_panics_total{collection}` and starts the loop again on the same
+  engine after 5 s, doubling with each panic in a row up to 5 minutes.
+  A bare spawn ended the collection's polling for good, as a reload reuses
+  the engine of an unchanged collection. The count of panics in a row lives
+  in the engine's `Shutdown` (`consecutive_panics`) and goes back to 0 once
+  a restarted loop has run for two poll intervals and ten minutes; while it
+  is above 0, `effective_health` lists every collection the engine serves,
+  level collections and radar sites included, `degraded`. The load snapshot
+  never holds it, so no reload guard or recovery pass counts it. `/health`
+  is public: its reason names the count, never the message. The catch needs
+  `panic = "unwind"`, the default: set no other in a profile. Panics in a
+  `spawn_blocking` or pool task a poll starts reach the engine as errors,
+  not the supervisor.
 
 - Raster memory admission uses the process-wide `ds_executor::budget::RENDER_MEMORY`,
   configured by `[memory.caches] render_budget` (default 1024 MiB; a reload resizes it in place).
@@ -687,15 +1041,18 @@ server's state store and restore it when the collection is built: the WIS2
 CAP accumulator under `<collection id>.cap` (see
 `crates/engine-cap/CLAUDE.md`) and the WIS2 BUFR report store under
 `<collection id>.bufr` (gzip-compressed JSON, ~7.7 MB for a global 270k-
-report store; see `crates/engine-bufr/CLAUDE.md`). File-fed collections
-re-read their source and ignore the store. The plumbing is
-`ds_core::state` (std only):
+report store; see `crates/engine-bufr/CLAUDE.md`). A GRIB source keeps its
+catalog's index files under `<collection id>.grib` (#1559, ~1.2 MB for
+three IFS runs), written by its poll loop and flushed at shutdown, so a
+restart fetches no index file it lists unchanged (see
+`crates/engine-grib/CLAUDE.md`). Other file-fed collections re-read their
+source and ignore the store. The plumbing is `ds_core::state` (std only):
 
 - `StateStore`, the object-safe backend trait: `load(key)`, `save(key,
   bytes)` (an atomic whole-blob replace), `describe(key)` for log lines.
   Engines receive an `Option<Arc<dyn StateStore>>` and form their key with
   `state::collection_key(id, kind)` = `<collection id>.<kind>` (`cap`,
-  `bufr`); they never see a path. **Snapshots are whole blobs per
+  `bufr`, `grib`); they never see a path. **Snapshots are whole blobs per
   collection key**: loaded once at build, rewritten whole, never appended
   to or patched — a backend needs nothing beyond get/set of one value.
 - `FileStateStore`, the only backend: `<state_dir>/<escaped key>.state`
@@ -748,8 +1105,8 @@ Wiring:
   taken over. The new engine is a new broker session, so what is
   published between the shutdown and its subscription is missed, as on a
   restart. No state store is needed for any of this.
-- Graceful shutdown: at the end of `main`, `flush_state!` runs each CAP
-  and BUFR engine's `shutdown()` concurrently on the blocking pool (each
+- Graceful shutdown: at the end of `main`, `flush_state!` runs each CAP,
+  BUFR and GRIB engine's `shutdown()` concurrently on the blocking pool (each
   flushes its own key, so the slowest flush, not the sum, sets the stop
   time) while `signal_shutdown!` stops the other engines; then it waits
   for every flush, bounded only by the container's stop timeout. Each
@@ -757,7 +1114,9 @@ Wiring:
   the snapshot records when the server went down; a crash, or a flush the
   stop timeout kills, loses at most the last five minutes (the previous
   snapshot stays). A large BUFR store takes seconds to encode: size
-  `stop_grace_period` / `docker stop -t` from that INFO line (#1043).
+  `stop_grace_period` / `docker stop -t` from that INFO line (#1043). A
+  GRIB catalog takes about 40 ms for three IFS runs, and its flush never
+  waits for a scan in progress: it writes the catalog last published.
 - Deployment: the directory needs a writable mount (the image's `/data` is
   the config mount, often read-only). The image creates
   `/var/lib/meteocore` owned by its non-root `dataserver` user, so a named
@@ -767,16 +1126,18 @@ Wiring:
   persistence. A removed collection's snapshot stays on disk; delete it by
   hand. Never point two replicas at one `state_dir`.
 - In the server's unit tests the state store is process-global: a test
-  that needs it runs in a child process (`state_dir_reaches_wis2_engines`,
-  which covers both engines).
+  that needs it runs in a child process
+  (`state_dir_reaches_the_engines_that_snapshot`, which covers CAP, BUFR
+  and GRIB).
 
 ## Remote radar startup recovery (#190)
 
 Remote COMP/PVOL sources whose startup scan fails keep `failed` health (503
 when every collection failed) but no longer require a manual reload to recover.
-A serialized background task retries after 30 seconds, backing off to five
-minutes while failures persist. An initially empty remote PVOL catalog also
-gets its per-site routes registered once polling discovers sites. Rebuilding
+A serialized background task, whose passes wait for the startup load to
+settle, retries after 30 seconds, backing off to five
+minutes while failures persist. PVOL sites a poll adds are registered by the
+same loop, local or remote (PVOL site registration below). Rebuilding
 registration also retries failed dependent nowcasts. Healthy engines, static
 CSV/GeoJSON snapshots and warm render caches are reused; ordinary explicit
 reloads still rebuild static sources as before.
@@ -804,6 +1165,81 @@ within 30 s of the poll that reads its first files, and `apply_load` evicts
 that collection's rendered and meta-tile entries, drawn meanwhile with the
 collection's style. The layout is fixed for an engine's life, so this
 happens at most once per engine.
+
+## PVOL site registration (#1462)
+
+A PVOL source registers a collection per radar site its catalog holds when
+it loads (`{base}-{nod}`). `LoadResult::pvol_sites` records each source's
+sites with the label and quantities each was registered with, a site whose
+id collides with another collection included, so it is not retried every
+pass. The recovery loop's `pvol_registration_changed` registers the source
+again (accepted config, engine and caches reused) once a live engine's
+`sites()` holds a site missing there: within 30 s of the poll that finds it,
+or the loop's back-off while a remote radar source keeps failing. Local and
+remote alike: a local drop directory that is empty at a restart is
+`Degraded`, its poll keeps scanning, and its sites appear without a reload.
+`has_pending_radar` and local fail-fast are unchanged: a missing local
+`data_path` still fails the load and is never retried.
+
+Only an added site counts, and a recovery pass never drops one, or an
+outage would remove collections one by one at whatever pass came next. The
+pass hands the live `pvol_sites` to `load_collections`
+(`EngineReuse::pvol_sites`), which registers a reused source's sites that
+left the catalog again with their recorded label and quantities, so titles
+and layer styles stay. An explicit reload or the watcher hands none over:
+it registers what the catalog holds and lists a vanished site `Degraded`,
+as before, and the loop registers the site again once it returns.
+
+A site the catalog does not hold is `Degraded` in `/health` with one
+message, `RADAR_SITE_ABSENT`, on every path (#1511):
+
+- Kept, with or without a pass: `effective_health` demotes its `Ready`
+  entry live, from the engine's `sites()` and `pvol_sites`, and it is
+  `Ready` again as soon as a poll finds its volumes, with no pass.
+- Dropped by an explicit reload: `apply_load` lists it with the same
+  entry, `absent_radar_site`. Recovery passes carry that entry until one
+  serves the site again; the next explicit reload drops it.
+- The load snapshot keeps a kept site `Ready`, so the zero-`Ready` reload
+  guard never counts it. The loop's back-off (`RecoveryOutcome::Pending`)
+  skips absent-site entries (`is_absent_radar_site`): a poll brings the
+  site back, and backing off would only delay the next site's pass.
+  `has_pending_radar` matches configured source ids only, so the site
+  starts no pass.
+- No alert changes: none reads `collections_degraded`, radar sites'
+  series are `alerting="false"`, and the site stays out of
+  `collections_failed`.
+
+Until its volumes return, a kept site serves this, pinned by
+`a_kept_site_serves_one_layer_until_its_volumes_return`:
+
+- WMS: one layer named after the site, with the default style only, no
+  bounding box, no dimensions and no quantity children (`…/DBZH`,
+  `…/CELLS`).
+- An empty map (#1516): WMS GetMap of the site or of a quantity child's
+  name, CELLS included, Maps maps and Tiles map tiles answer HTTP 200 with
+  the empty image of a view without data (`x-cache: EMPTY`), at a `TIME` or
+  `datetime` or without one. The response is never `immutable`:
+  `public, max-age=60, must-revalidate`.
+- How the caches stay safe: the site view resolves every time to `None`,
+  the one key its empty map is drawn under, and no volume draws under it.
+  So a volume that comes back at a time asked for meanwhile, a backfill,
+  draws, through the meta-tiles of a projected GetMap too. A request keyed
+  while the site was kept that renders after its volumes came back is a
+  503 with `Retry-After: 1`, never their map under the kept key, which the
+  next outage would serve as current; the retry draws them.
+- Known limitation: an `ELEVATION` or `elevation` is still refused, as on
+  any layer without that dimension. A Maps map without `bbox` is a 404,
+  the site having no extent to draw.
+- No alert fires: its maps draw no error tile, and only that race answers
+  a 5xx.
+- EDR: its metadata and an empty `/locations`; `position` and
+  `/locations/{nod}` are 404.
+- `collection_has_data` 0.
+
+Its quantity layers, their time dimension and its data come back with its
+volumes. WMS GetCapabilities shows either change within its cache window,
+`api_wms::CAPABILITIES_TTL` (5 s, #1482); the test builds it per request
+(`router_with_capabilities_ttl`, zero).
 
 ## GRIB level collections
 
@@ -854,13 +1290,29 @@ PR:
 - **Required keys:** `[server] host` and `port`, and a collection's `title`
   and `description`. The chart's default config and sample collection
   carry them.
-- **Health:** the startup and readiness probes read `/health` (503 only
-  when every collection failed; 200 with no collections), and the startup
-  probe allows 10 minutes for the load between binding the port and
-  serving. Liveness is a TCP check.
+- **Health:** the startup probe reads `/health`, which answers from boot
+  (#317): 200 while collections load, 503 only once loading settled and
+  every collection failed, 200 with no collections. It passes within
+  seconds of the bind, so a load longer than its 10 minutes never restarts
+  the pod. The readiness probe reads `/health?loaded`: 503 while
+  collections load, until `[server] startup_readiness_grace_secs` (300 s)
+  after the load started with some collection served, so a rolling update
+  keeps the old pod serving.
+  Liveness is a TCP check.
 - **Metrics:** `/metrics` on the main port, for the ServiceMonitor.
 - **Shutdown:** the SIGTERM flush of `state_dir` snapshots must finish
   within `terminationGracePeriodSeconds`, 60 s.
+- **Open files:** engines keep local files open while they serve them,
+  one descriptor per catalogued local GeoTIFF file (never mapped) and per
+  catalogued local NetCDF file (`max_files`, 1024 by default). At boot,
+  before any engine loads, `fd_limit::raise` lifts the soft
+  `RLIMIT_NOFILE` to the hard limit (on macOS within
+  `kern.maxfilesperproc`), logs `Open-file limit` at INFO, and WARNs when
+  the result is below `fd_limit::MIN_OPEN_FILES` (8192). The chart sets
+  no limit: the container runtime's hard limit (524288 or more under
+  common containerd and Docker defaults) is what the server reaches; a
+  runtime whose hard limit is 1024 needs `--ulimit nofile` or its
+  equivalent. Past the limit the listener cannot accept connections.
 - **Dashboard:** the chart ships `docker/grafana/dashboards/
   meteocore-overview.json` compacted in a ConfigMap, at most 1 MiB;
   `helm.yml` fails above 900 KB rendered.

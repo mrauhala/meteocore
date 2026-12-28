@@ -13,15 +13,15 @@ use ds_core::config::{BufrConfig, Wis2Config};
 use ds_core::datetime::parse_iso8601_duration;
 use ds_core::error::DataServerError;
 use ds_core::feature::{
-    check_mask_budget, parse_area_coords, parse_point_coords, sort_features, DatetimeInterval,
-    Feature, FeaturePage, FeatureQuery,
+    check_area_station_count, check_mask_budget, parse_area_coords, parse_point_coords,
+    sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, MAX_AREA_POINT_COVERAGES,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::great_circle_distance_m;
 use ds_core::health::{LiveStatus, WarmupCause};
 use ds_core::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, ValuePrecision,
+    ParameterDescriptions, QueryResult, ValuePrecision,
 };
 use ds_core::state::{
     collection_key, hours_minutes, StateError, StateStore, StateWriter, WriteOutcome, WritePolicy,
@@ -39,10 +39,12 @@ use crate::wis2::{WarmupClock, Wis2Source};
 use ds_core::station_map::StationMapSettings;
 use ds_render::station_symbols::{StationLayers, StationSymbols};
 
-/// Values (stations × parameters × timesteps) one response may carry. The
-/// only bound on an `area` query's size (#1062): the stations it may touch
-/// are those of the in-memory store, itself bounded by `max_stations`, so a
-/// whole-network instant fits however many stations report.
+/// Values (stations × parameters × timesteps) one response may carry. An
+/// `area` query is bounded by this and by its stations: a polygon matching
+/// more than `ds_core::feature::MAX_AREA_POINT_COVERAGES` (100 000) is
+/// refused before any coverage is built (#1501), since each station's
+/// coverage may hold a single value. A whole-network instant of a
+/// 20 000-station network fits both (#1062).
 pub const MAX_RESPONSE_VALUES: usize = 500_000;
 /// How often the metadata snapshot is rebuilt when the store changed.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10);
@@ -64,6 +66,10 @@ pub struct IngestOutcome {
     pub decoded_reports: usize,
     /// Per-message decode failures (a concatenated bulletin keeps going).
     pub failed: Vec<DecodeError>,
+    /// The decoder's per-payload value ceiling when this payload reached
+    /// it; its remaining messages are in `failed`. The caller WARNs once,
+    /// naming the file or topic.
+    pub value_ceiling: Option<u64>,
 }
 
 /// Estimated heap the collection holds outside every cache (#1307), for the
@@ -562,11 +568,20 @@ impl BufrEngine {
 
     /// Decode one BUFR byte stream and ingest its reports. Returns the number
     /// of reports inserted or replaced. Shared by the local scan and the
-    /// WIS2 source.
+    /// WIS2 source. WARNs naming `label` when the stream reaches the
+    /// decoder's per-payload value ceiling.
     pub fn ingest_bytes(&self, bytes: &[u8], label: &str, now: DateTime<Utc>) -> usize {
-        self.ingest_bytes_keyed(bytes, label, now)
-            .map(|o| o.keys.len())
-            .unwrap_or(0)
+        let Ok(outcome) = self.ingest_bytes_keyed(bytes, label, now) else {
+            return 0;
+        };
+        if let Some(ceiling) = outcome.value_ceiling {
+            tracing::warn!(
+                "[{}] bufr: '{label}' decodes to more than {ceiling} values; its remaining \
+                 messages are counted as failed",
+                self.collection_id
+            );
+        }
+        outcome.keys.len()
     }
 
     /// [`Self::ingest_bytes`] with the full outcome: the `(station_id, time)`
@@ -648,6 +663,9 @@ impl BufrEngine {
             keys,
             decoded_reports: decoded.reports.len(),
             failed: decoded.failed,
+            value_ceiling: decoded
+                .values_capped
+                .then(|| self.decoder.max_payload_values()),
         })
     }
 
@@ -671,7 +689,8 @@ impl BufrEngine {
     }
 
     /// Remember the rows `data_id` produced in the WIS2 deletion index, as
-    /// an accepted notification's are; a no-op for a `data_path` source.
+    /// an accepted notification's are (whose key is its centre-scoped
+    /// `data_id`, `Notification::scoped`); a no-op for a `data_path` source.
     /// For the heap-gauge test (#1307); not part of the engine's API.
     #[doc(hidden)]
     pub fn record_deletion_keys(&self, data_id: String, keys: Vec<(String, DateTime<Utc>)>) {
@@ -748,8 +767,19 @@ impl BufrEngine {
     /// Public for the heap-gauge test (#1307) only.
     #[doc(hidden)]
     pub fn snapshot_if_dirty(&self) {
+        /// Marks the store changed again unless forgotten: a rebuild that
+        /// panicked is due still, or the restarted loop would leave the old
+        /// snapshot in place until the next report.
+        struct StillDue<'a>(&'a AtomicBool);
+        impl Drop for StillDue<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
         if self.dirty.swap(false, Ordering::AcqRel) {
+            let due = StillDue(&self.dirty);
             self.rebuild_snapshot();
+            std::mem::forget(due);
         }
     }
 
@@ -827,11 +857,15 @@ impl BufrEngine {
         let mut descs = HashMap::with_capacity(params.len());
         for &pi in params {
             let p = &self.table.params[pi];
+            // The store's `f32`, widened exactly and tagged `F32` (#1341,
+            // #1497): every body writes it as its shortest `f32` text,
+            // `1013.4`, where an `f64` tag would write the binary expansion
+            // (`1013.40002` after rounding to 1e-5).
             let values: Vec<Option<f64>> = rows
                 .iter()
                 .map(|(_, r)| {
                     let v = r[pi];
-                    (!v.is_nan()).then_some(round_stored(v))
+                    (!v.is_nan()).then_some(f64::from(v))
                 })
                 .collect();
             ranges.insert(
@@ -840,7 +874,7 @@ impl BufrEngine {
                     shape: vec![times.len()],
                     axis_names: vec!["t".to_string()],
                     values,
-                    precision: ValuePrecision::F64,
+                    precision: ValuePrecision::F32,
                 },
             );
             descs.insert(
@@ -863,6 +897,24 @@ impl BufrEngine {
             parameters: descs,
             ranges,
         }))
+    }
+}
+
+impl ds_poll::PollLoop for BufrEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -919,13 +971,6 @@ fn has_report_in(store: &ObsStore, station: &StationInfo, interval: &DatetimeInt
             let hi = interval.end.map_or(Bound::Unbounded, Bound::Included);
             series.rows.range((lo, hi)).next().is_some()
         })
-}
-
-/// Rows are `f32` (BUFR values carry at most ~7 significant digits); widen
-/// back to the decimal the producer encoded rather than the binary
-/// expansion (`290.12`, not `290.1199951171875`).
-pub(crate) fn round_stored(v: f32) -> f64 {
-    ((v as f64) * 1e5).round() / 1e5
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,12 +1066,18 @@ impl ds_core::edr_engine::EdrEngine for BufrEngine {
         let polygon = parse_area_coords(coords)?;
         let snap = self.snapshot.load();
         check_mask_budget(snap.stations.len(), &polygon)?;
+        // A coverage per station: more stations inside the polygon than an
+        // answer may hold coverages is the 400 before any is built (#1501).
+        // Every matched station counts, reports in the window or not, and
+        // the count stops one past the cap.
         let inside: Vec<&str> = snap
             .stations
             .iter()
             .filter(|s| polygon.contains(s.lon, s.lat))
             .map(|s| &*s.id)
+            .take(MAX_AREA_POINT_COVERAGES + 1)
             .collect();
+        check_area_station_count(inside.len())?;
         let params = self.selected_params(parameters)?;
         let store = self.store.read().unwrap_or_else(|e| e.into_inner());
         let mut budget = MAX_RESPONSE_VALUES;
@@ -1043,7 +1094,7 @@ impl ds_core::edr_engine::EdrEngine for BufrEngine {
         self.table.names()
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
         self.table.descriptions()
     }
 
@@ -1105,6 +1156,7 @@ impl FeatureEngine for BufrEngine {
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
         let snap = self.snapshot.load();
+        let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
         // `datetime`: a station matches when it has at least one report
         // inside the interval (`has_report_in`). One read lock for the whole
         // filter.
@@ -1124,7 +1176,7 @@ impl FeatureEngine for BufrEngine {
                 (Some(dt), Some(store)) => has_report_in(store, s, dt),
                 _ => true,
             })
-            .filter(|(f, _)| ds_core::feature::matches_property_filters(f, &query.property_filters))
+            .filter(|(f, _)| filters.matches_feature(f))
             .map(|(f, _)| f.clone())
             .collect();
         drop(store);
@@ -1360,19 +1412,29 @@ mod tests {
         assert!(e.store_memory().store_bytes < held.store_bytes);
     }
 
-    // ---- area: the value budget is the only bound (#1062) ------------------
+    // ---- area: the value budget and the coverage cap (#1062, #1501) -------
 
     /// 20 000 stations on a 200 × 100 grid (in the South Pacific, clear of
     /// the fixtures), each reporting air temperature and station pressure at
     /// `times`, in an engine whose `data_path` is an empty directory.
     fn network(times: &[DateTime<Utc>]) -> (BufrEngine, tempfile::TempDir) {
+        network_of(20_000, 0.1, times)
+    }
+
+    /// `stations` stations on a grid of 200 columns `step` degrees apart from
+    /// (170° W, 60° S), northwards, reporting as [`network`]'s do.
+    fn network_of(
+        stations: u32,
+        step: f64,
+        times: &[DateTime<Utc>],
+    ) -> (BufrEngine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = BufrConfig {
             data_path: Some(dir.path().to_string_lossy().into_owned()),
             wis2: None,
             poll_interval_secs: 60,
             retention: "P36500D".to_string(),
-            max_stations: 50_000,
+            max_stations: (stations as usize).max(50_000),
             stale_after: "PT2H".to_string(),
             position_radius_km: 25.0,
             builtin_parameters: true,
@@ -1382,11 +1444,11 @@ mod tests {
         let e = BufrEngine::new(&cfg, "bufr-network").unwrap();
         {
             let mut store = e.store.write().unwrap();
-            for n in 0..20_000u32 {
+            for n in 0..stations {
                 for &time in times {
                     let report = crate::decode::ObsReport {
-                        lon: -170.0 + f64::from(n % 200) * 0.1,
-                        lat: -60.0 + f64::from(n / 200) * 0.1,
+                        lon: -170.0 + f64::from(n % 200) * step,
+                        lat: -60.0 + f64::from(n / 200) * step,
                         elements: vec![
                             crate::decode::Element {
                                 xy: crate::decode::XY { x: 12, y: 101 },
@@ -1453,6 +1515,70 @@ mod tests {
             }
             other => panic!("expected the value budget's QueryTooLarge, got {other:?}"),
         }
+    }
+
+    /// #1501: an area answers a coverage per station, so a polygon matching
+    /// more stations than `MAX_AREA_POINT_COVERAGES` is the 400 naming the
+    /// cap before any coverage is built, whatever the window holds; one
+    /// matching exactly the cap is answered. A radius query is the area
+    /// query over its circle, so it is bounded the same way.
+    #[test]
+    fn area_over_the_coverage_cap_of_stations_is_a_400_naming_it() {
+        let t0 = Utc.with_ymd_and_hms(2026, 9, 12, 6, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 9, 12, 7, 0, 0).unwrap();
+        // Ten stations past the cap: rows 0..=499 of the 0.01° grid hold
+        // the cap, the ten of row 500 lie at 55° S.
+        let held = MAX_AREA_POINT_COVERAGES as u32 + 10;
+        let (e, _dir) = network_of(held, 0.01, &[t0]);
+        // A second report at `t1` from every 10 000th station, so a window
+        // over `t1` answers ten coverages however many stations match.
+        {
+            let mut store = e.store.write().unwrap();
+            for n in (0..MAX_AREA_POINT_COVERAGES as u32).step_by(10_000) {
+                let report = crate::decode::ObsReport {
+                    lon: -170.0 + f64::from(n % 200) * 0.01,
+                    lat: -60.0 + f64::from(n / 200) * 0.01,
+                    ..report(&format!("0-20000-0-{n:05}"), t1)
+                };
+                assert_ne!(store.ingest(&report, &e.table, t1), Ingest::OutOfWindow);
+            }
+        }
+        e.rebuild_snapshot();
+        let params = ["air_temperature".to_string()];
+        let refused = |result: Result<CoverageResponse, DataServerError>| match result {
+            Err(DataServerError::QueryTooLarge(msg)) => {
+                assert!(msg.contains("100000 stations"), "message: {msg}");
+                assert!(msg.contains("narrow the polygon"), "message: {msg}");
+            }
+            Err(other) => panic!("expected the coverage cap's QueryTooLarge, got {other:?}"),
+            Ok(_) => panic!("expected the coverage cap's QueryTooLarge, got an answer"),
+        };
+
+        let every = "POLYGON((-170.005 -60.005,-167.995 -60.005,-167.995 -54.995,\
+                     -170.005 -54.995,-170.005 -60.005))";
+        refused(e.query_area(every, Some((t1, t1)), Some(&params), None, None));
+        refused(e.query_area(every, Some((t0, t0)), Some(&params), None, None));
+        // A circle around every station.
+        refused(e.query_radius(
+            "POINT(-169 -57.5)",
+            300_000.0,
+            Some((t1, t1)),
+            Some(&params),
+            None,
+            None,
+        ));
+
+        // Without row 500: exactly the cap, answered with the stations that
+        // report in the window.
+        let at_cap = "POLYGON((-170.005 -60.005,-167.995 -60.005,-167.995 -55.005,\
+                      -170.005 -55.005,-170.005 -60.005))";
+        let CoverageResponse::Collection(coverages) = e
+            .query_area(at_cap, Some((t1, t1)), Some(&params), None, None)
+            .unwrap()
+        else {
+            panic!("an area query answers a collection");
+        };
+        assert_eq!(coverages.len(), 10);
     }
 
     // ---- state snapshots and warm-up (#1002) -----------------------------

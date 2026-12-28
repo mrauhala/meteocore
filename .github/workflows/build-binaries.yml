@@ -5,10 +5,11 @@
 # upload job attaches the archives to the GitHub release. Every other run
 # only uploads workflow artifacts (7-day retention, downloadable from the
 # run page): pull requests that change the release build or Cargo.lock, a
-# weekly schedule, and manual dispatch. CI (ci.yml) builds on Linux only,
-# so these runs are what show a macOS or Windows break, and a new native
-# dependency most often arrives through Cargo.lock, before a release
-# rather than at one.
+# weekly schedule, and manual dispatch. CI (ci.yml) checks every pull
+# request on macOS and Windows too, in debug and without the release
+# features; these runs are what show a break in the release build itself,
+# and a new native dependency most often arrives through Cargo.lock, before
+# a release rather than at one.
 #
 # Not a required check: a path-filtered workflow that does not run would
 # leave its required check pending forever.
@@ -157,6 +158,62 @@ jobs:
           minos=$(otool -l "${BIN}" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
           echo "LC_BUILD_VERSION minos: ${minos}"
           [ "${minos}" = "11.0" ]
+
+      # The runner has Visual Studio installed, so the boot smoke above
+      # cannot show a DLL that a stock Windows lacks (#1049). The README
+      # says the exe needs only the VC++ 2015-2022 redistributable: fail on
+      # any DLL it imports, delay-loaded ones included, other than that
+      # runtime, the Universal CRT and Windows' own. Add a system DLL here
+      # only once it is known to ship with every supported Windows.
+      - name: Check the Windows DLL imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BIN: target/${{ matrix.target }}/release/server.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $found = @(& $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe')
+          if ($found.Count -eq 0) { throw 'dumpbin.exe not found through vswhere' }
+          $dumpbin = $found[0]
+          "dumpbin: $dumpbin"
+          $output = & $dumpbin /nologo /dependents (Resolve-Path $env:BIN).Path
+          if ($LASTEXITCODE -ne 0) { $output; throw "dumpbin exited with $LASTEXITCODE" }
+          # One DLL name per line, under "Image has the following
+          # dependencies" and "... delay load dependencies".
+          $dlls = @($output | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' } |
+            Sort-Object -Unique)
+          $allowed = @(
+            # The VC++ 2015-2022 redistributable.
+            'vcruntime140', 'vcruntime140_1', 'vcruntime140_threads',
+            'msvcp140', 'msvcp140_1', 'msvcp140_2', 'msvcp140_atomic_wait', 'msvcp140_codecvt_ids',
+            'concrt140', 'vcomp140',
+            # The Universal CRT, part of Windows 10 and later.
+            'ucrtbase', 'api-ms-win-crt-[a-z0-9-]+',
+            # Windows: API sets, which the loader resolves, and system DLLs.
+            'api-ms-win-[a-z0-9-]+',
+            'kernel32', 'kernelbase', 'ntdll', 'advapi32', 'bcrypt', 'bcryptprimitives',
+            'crypt32', 'ncrypt', 'secur32', 'sspicli', 'ws2_32', 'mswsock', 'iphlpapi',
+            'dnsapi', 'userenv', 'user32', 'gdi32', 'shell32', 'shlwapi', 'ole32',
+            'oleaut32', 'rpcrt4', 'psapi', 'dbghelp', 'powrprof', 'pdh', 'netapi32',
+            'version', 'winmm'
+          )
+          # -match ignores case: dumpbin prints KERNEL32.dll, VCRUNTIME140.dll.
+          $pattern = '^(' + ($allowed -join '|') + ')\.dll$'
+          $others = @($dlls | Where-Object { $_ -notmatch $pattern })
+          'Imported DLLs:'
+          $dlls | ForEach-Object { "  $_" }
+          if ($dlls -notcontains 'kernel32.dll') {
+            $output
+            throw 'dumpbin listed no DLLs, or none named KERNEL32.dll: its output was not read'
+          }
+          if ($others.Count -gt 0) {
+            $others | ForEach-Object {
+              "::error::server.exe imports $_, which is not part of the VC++ redistributable, the Universal CRT or Windows"
+            }
+            exit 1
+          }
+          'Every import is the VC++ runtime, the Universal CRT or Windows.'
 
       # MIT, BSD and Apache-2.0 require their notices to travel with a binary
       # (#1081). Generated from Cargo.lock here rather than committed, so a

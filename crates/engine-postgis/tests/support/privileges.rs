@@ -2,8 +2,28 @@
 use super::*;
 use futures::FutureExt;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use tracing::instrument::WithSubscriber;
+
+/// Installs a global subscriber that enables nothing, once.
+///
+/// tracing decides whether an event is wanted once per callsite, when a
+/// thread first reaches it. While the process has one subscriber it asks
+/// only that thread's default, so a test with none reaching a callsite first
+/// during a capture on another thread turns the callsite off for the
+/// capture. With two it asks them all. This subscriber is that second one
+/// for good (as `ds-storage`'s `JsonLog`, #1414).
+fn install_second_subscriber() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                .finish(),
+        )
+        .expect("nothing else sets a global subscriber in these tests");
+    });
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
@@ -23,6 +43,7 @@ impl Logs {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
     pub(super) async fn capture<F: std::future::Future>(&self, future: F) -> F::Output {
+        install_second_subscriber();
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -34,6 +55,22 @@ impl Logs {
     pub(super) fn count(&self, message: &str) -> usize {
         self.text().matches(message).count()
     }
+}
+
+/// A callsite another thread, with no subscriber, reaches first during a
+/// capture is still captured. Needs no database.
+#[tokio::test]
+async fn a_callsite_another_thread_reaches_first_is_captured() {
+    fn log() {
+        tracing::info!("reached");
+    }
+    let logs = Logs::default();
+    logs.capture(async {
+        std::thread::spawn(log).join().unwrap();
+        log();
+    })
+    .await;
+    assert_eq!(logs.count("reached"), 1, "{}", logs.text());
 }
 
 pub(super) async fn fixture(schema: &str, roles: &[&str]) -> Option<tokio_postgres::Client> {

@@ -6,6 +6,10 @@ license.workspace = true
 
 [features]
 fuzz = []
+# `GeoTiffEngine::remote_for_test`: a remote engine over a store a test
+# brings, for the server's tests of how the APIs answer a failing store
+# (#1523) or a slow one (#1522). Enabled only on dev-dependencies.
+test-util = []
 
 [dependencies]
 ds-core = { path = "../core" }
@@ -16,7 +20,6 @@ arc-swap = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "fs"] }
 tracing = "0.1"
 bytes = "1"
-memmap2 = "0.9"
 ds-storage = { path = "../storage" }
 futures = "0.3"
 flate2 = "1"

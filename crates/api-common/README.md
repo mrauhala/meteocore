@@ -41,7 +41,7 @@ Engines never use this crate.
 | `JsonQuery`, `JsonError` | Query extraction and errors that answer with a JSON `{code, description}` body, with the reason recorded for the request log |
 | `Mount`, `mounts`, `rel`, `openapi_tags`, `ApiKind` | Link roots, per-API paths, registered OGC relations, OpenAPI tags, API label for logs and metrics |
 | `shared` | The shared OGC API root, composed from building blocks |
-| `caching` | `conditional_get` middleware: `Cache-Control`, ETag, 304 |
+| `caching` | `conditional_get` middleware: `Cache-Control`, weak ETag (`etag`), 304 on a weak `If-None-Match` match |
 | `errors` | HTML error pages for browsers, the 404 fallback, JSON-only routes |
 | `subset`, `map_frame` | Request rules that Maps and Tiles share |
 | `workbench` | Server-rendered HTML pages for all four APIs |
@@ -55,7 +55,7 @@ from `ds_core::collection_search::CollectionParameter`.
 |---|---|
 | `bbox` | 4 or 6 comma-separated CRS84 numbers. Matches on horizontal intersection; vertical bounds are ignored. `west > east` crosses the antimeridian |
 | `bbox-crs` | CRS84 only, as a URI, CURIE or short form |
-| `datetime` | An RFC 3339 instant or interval (`start/end`, `../end`, `start/..`) that must overlap the collection's temporal extent |
+| `datetime` | An RFC 3339 instant or interval (`start/end`, `../end`, `start/..`, the dots optional: `/end`, `start/`) that must overlap the collection's temporal extent |
 | `q`, `query` | Text search (see below) |
 | `sortby` | Comma-separated `title` and `id` keys, each with an optional `-` for descending order. Titles compare case-insensitively; ties sort by id |
 | `limit` | 1–1000; larger values are clamped. Default: 1000 for JSON, 24 for an HTML page |
@@ -103,6 +103,10 @@ punctuation, so `q=weather/prediction` matches the topic
 - `q`, `query`, `bbox` and `datetime` combine with AND.
 - An empty `query` alternative returns 400, and so does a `+` or `-` with no
   term attached.
+- `q` takes at most 32 terms, and `query` at most 32 terms and phrases over
+  all its alternatives (`ds_core::collection_search::MAX_SEARCH_TERMS`).
+  More return 400, which keeps one search's work proportional to the
+  catalog.
 
 | Decoded `query` | Meaning |
 |---|---|
@@ -307,19 +311,26 @@ way.
   is a 400. A route adds it to its axes only for a collection with runs, so
   elsewhere it is the unknown-axis 400. `named_run` checks the run against
   `RasterInfo.reference_times` (unknown: 404).
-- `resolve_frame` picks the frame to render, for Maps and map tiles alike:
+- `resolve_frame` picks the frame to render, for Maps and map tiles alike,
+  through `resolve_time_and_run`, which WMS GetMap and GetFeatureInfo
+  resolve `TIME` and `DIM_REFERENCE_TIME` with too:
   - the time. With no run named, `render_time`: no time is the engine's
     default, else the latest time; an instant is passed on for the engine
     to snap to a time step; an interval is the latest time step inside it.
     With one, `run_time`, on the run's own times (`MapEngine::run_times`):
     no time is the run's latest step, an instant outside the run selects
-    nothing, an interval the run's latest step inside it;
+    nothing, an interval the run's latest step inside it, and a run whose
+    times for the parameter are none (a GRIB run without it, a derived
+    parameter one of whose inputs the run lacks) nothing, whatever the
+    time;
   - the run the engine renders, `resolve_parameter_reference_time`: a
     named run exactly, the latest included, else the engine's pick with its
     fallback. Then the step in it, `resolve_parameter_time`. Both key the
-    rendered cache.
+    rendered cache. An interval whose step the engine snaps out of it
+    selects nothing, with a run named or without.
 
-  When no time matches, Maps returns 404 and map tiles return 204.
+  When no time matches, Maps returns 404, map tiles 204 and WMS
+  `InvalidDimensionValue`.
 - `is_exact_time` and `is_fixed_run` are the rule for `immutable` on Maps,
   Tiles and WMS: the engine draws exactly the instant requested, from a
   collection without runs or the run the request named. A snapped instant,
@@ -339,8 +350,34 @@ api-features wrap their data and item pages in the same shell (`Page`).
 Every page has a JSON link and a copyable URL and cURL command for the
 resource as currently filtered and paged.
 
+- **Shell.** One bar across the top holds the brand, the workspace's four
+  pages (Overview, Collections, API reference, Conformance), the API
+  switcher, the theme and the HTML/JSON switch. A breadcrumb row follows on
+  every page but the server's own landing page. Surfaces are neutral greys
+  in both themes; the accent marks actions and the active state.
 - **Workspaces.** The switcher offers the shared root and EDR. The per-API
   Maps, Tiles and Features services appear in it only on their own pages.
+- **Request bar.** Below the breadcrumbs on every page, one line: the
+  method and the request from the server's root, as sent, then Copy URL
+  and Copy cURL, which hold the whole address. The masthead's JSON link
+  opens the representation. It wraps on a narrow screen and never folds.
+- **Footer.** On every page: the software's name and what it is, links to
+  its source and its issue tracker on GitHub, and "Times in UTC". The
+  issue link is for the software; a deployment's data is its operator's.
+- **Landing page.** Centred, at most 1160 px wide. The title, a collection search and the developer's
+  entry points (API reference, OpenAPI definition, conformance and each
+  related service), then every link of the JSON document as a table. The
+  shared root also shows its catalog as one card per group
+  (`workbench::landing`): collections grouped by WIS2 topic, cut at the
+  second level (`weather/prediction`), and at the third below
+  `weather/surface-based-observations`, so radar and station reports are
+  groups of their own. A card has the group's count, the levels below it
+  that tell its collections apart, its newest data (or how far it reaches
+  past now) and the topic, and opens the catalog searched for that topic.
+  Titles come from the hierarchy's descriptions, with plain words for
+  three of them (Forecasts, Satellite, Warnings). Collections without a
+  topic are the last card, "Other". A per-site collection counts like any
+  other until collections have parents (#301).
 - **Catalog.** 24 collections per page, sorted by title, unless the request
   says otherwise. Each row has fixed slots for advertised time, cadence,
   area, vertical range, and parameters or styles. Feature collections also
@@ -408,7 +445,8 @@ resource as currently filtered and paged.
   mounts `workbench::assets::router()` at its root and serves them at
   `{base}/workbench/{hash}/{file}`, where the hash is the FNV-1a hash of
   the file's bytes. That URL is answered `public, max-age=31536000,
-  immutable` with a strong ETag, and `If-None-Match` gets a 304. Another
+  immutable` with a weak ETag (the server gzips the file), and
+  `If-None-Match` gets a 304, compared weakly. Another
   build's hash still gets the current bytes, but `no-cache`. Pages on
   every API mount and on the shared root link the same URLs, so the
   browser keeps one copy. Only `theme.js`, which sets the theme before the

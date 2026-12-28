@@ -29,7 +29,15 @@ as a property.
   below). The first two go through `ds-storage` from the background poll
   runtime only. The feed fetches the index then the linked
   docs with `DataStore::get_many` (bounded concurrency, per-object timeout,
-  origin-grouped). Each source keeps its last successfully parsed copy per
+  origin-grouped). Both sources fetch their documents in chunks of
+  `FETCH_CHUNK` (8), each parsed and dropped before the next is fetched:
+  `get_many` holds a whole batch's bodies until it returns, so the chunk,
+  not the feed's or the directory's length, bounds the bytes held at once
+  (`fetch_in_chunks`). Links with a query string go the same way (#1613),
+  through `DataStore::get_query_documents`, grouped by origin, at most 64 a
+  poll (`MAX_QUERY_ENTRIES`); no chunk of them starts `QUERY_LINKS_BUDGET`
+  (120 s) after the first, and the rest count as failed documents. Never
+  fetch links one blocking call each. Each source keeps its last successfully parsed copy per
   document URL/path. Failed downloads/parses keep that copy while successful
   documents update normally; a document absent from a successfully read index
   is removed. Partial refreshes publish usable data and return an error, with
@@ -45,6 +53,20 @@ as a property.
 - Generic HTTP feed/index/document fetches through ds-storage reject redirects
   (#431), including same-origin redirects. Configure final URLs directly; a
   redirect is a refresh error and last-good documents follow normal retention.
+- **Per-document budget (`parser::check_budget`).** `parse_document`, the
+  one parser every source shares, rejects a document (an `Err`, counted
+  like any document that does not parse; never truncated) with more than
+  10 000 `<area>`s, 10 000 `<polygon>`s and `<circle>`s, 1 000 000 vertices
+  (a circle counted as its default 65-vertex ring), an `<identifier>` or
+  `<sender>` over 1 KiB (every record id, id index key and property map
+  repeats them), or more area-record bytes than it may derive:
+  `Catalog::build` copies the alert- and info-level fields into every area,
+  so the estimate charges them once per area, against max(8 MiB, 32 × the
+  document's parsed size), and each alert of a multi-alert document against
+  its own. Areas, shapes and vertices stop the read as soon as one is over.
+  A restored snapshot's alerts pass the same check one by one, so a restart
+  keeps whatever the parser accepted. A new field `build_properties` copies
+  goes into `per_area_copy_bytes`, a new parsed one into `parsed_bytes`.
 - Config (`CapConfig` in ds-core) validated at load: exactly one of
   `data_path` / `feed_url` / `[cap.wis2]`, `feed_url` http(s), non-empty
   `language`, `poll_interval_secs > 0`, positive ISO 8601 `default_ttl` /
@@ -115,6 +137,25 @@ memory. Things that differ from the pull sources:
   through `Accumulator::remove_alert`; `assert_index_consistent()` is the
   test oracle. `len()` is an atomic mirror — `/metrics` never takes the
   accumulator lock from a request worker.
+- **Every record is bound to its centre-id** (`Notification::centre`, the
+  topic's; read `crates/ds-wis2/CLAUDE.md`): a collection may subscribe
+  several centres or a `+` centre level, and `data_id`, `pubtime` and the
+  CAP `sender`/`identifier`/`sent` are all the producer's own statements.
+  `Entry::centre` is the centre whose notification holds the current
+  content, and both tombstone maps key on `(centre, key)`
+  (`wis2::Scoped`). A deletion withdraws only alerts its own centre
+  published under that `data_id`; an alert reusing a held `(sender,
+  identifier)` from another centre is ignored, neither replacing nor
+  re-homing it (its references still act on its own centre's alerts); an
+  Update/Cancel withdraws only alerts held from its own centre; and a
+  tombstone blocks only its own centre's later copies. A record without a
+  centre (`None`: restored from a snapshot written before centres were
+  recorded) belongs to every centre, as it did; a revision records the
+  centre. The `data_id_index` stays keyed by `data_id`: the centre check
+  is in `delete`. The pipeline drops a `pubtime` more than
+  `MAX_PUBTIME_SKEW` (1 h) past receipt, and `apply_with_hint` ignores one
+  past its `now` the same way, so no ordering decision here sees it.
+  Feed and directory sources have one origin and none of this applies.
 - **Supersede/Cancel is NOT WIS2-specific.** `supersede::resolve_references`
   runs in `refresh()` for directory/feed sources after status filtering:
   newest `<sent>` per `(sender, identifier)`, exact `(sender, identifier,
@@ -177,7 +218,9 @@ memory. Things that differ from the pull sources:
   `<id>.cap` through `ds_core::state` — an `Arc<dyn StateStore>`, never a
   path (the file backend writes `<state_dir>/<id>.cap.state`; see
   `crates/server/CLAUDE.md`): alerts with their hints, both tombstone maps,
-  `filling_since` and the warm-up cause; the `data_id` index is rebuilt.
+  each record's centre-id (`centre`, optional: an older snapshot decodes
+  with none), `filling_since` and the warm-up cause; the `data_id` index is
+  rebuilt.
   Written on the poll runtime from the 5 s rebuild tick when the source's
   `revision` moved (every ingest, deletion and eviction bumps it), at most
   every five minutes; an unchanged accumulator is rewritten every
@@ -191,9 +234,9 @@ memory. Things that differ from the pull sources:
   Restored by `new_with_state` BEFORE the first catalog build, and the
   restored catalog is published at once (still `connecting` until the
   session is up). Restore applies the CURRENT config: past validity + grace
-  at restore time, `status_filter` misses and hints `geometry_links` /
-  `bbox_fallback` no longer allow are dropped; tombstones are pruned as on a
-  rebuild. Anything wrong with the snapshot (unreadable, truncated, another
+  at restore time, `status_filter` misses, alerts over the parser's
+  per-document budget and hints `geometry_links` / `bbox_fallback` no longer
+  allow are dropped; tombstones are pruned as on a rebuild. Anything wrong with the snapshot (unreadable, truncated, another
   `format`/`version`/`collection`, a dangling geometry or area index) rejects
   the WHOLE snapshot: WARN + cold start, and the next write replaces it — a
   partially restored set would claim completeness. Directory/feed sources
@@ -370,6 +413,13 @@ memory. Things that differ from the pull sources:
   path costs nothing extra; `Combine::Max` keeps the pixels independent of
   drawing order either way. Never cut the candidates in storage order:
   that leaves out an arbitrary set, possibly a valid Extreme warning.
+- **Deadline.** `render` checks `ds_core::deadline` before it projects each
+  area (each world copy drawn), and `fill_polygon` checks it every
+  `DEADLINE_CHECK_ROWS` (16) rows of a fill. Past it the render is
+  `Err(DeadlineExceeded)`, a 503, never a partly drawn `Ok` tile, which the
+  no-TTL caches would keep. The fill's active-edge sweep tests each edge
+  only on the rows it spans in view, so a fill costs its edges plus the
+  crossings it draws.
 - Style: the `cap_severity` builtin colormap (grey→green→yellow→orange→red
   with alpha; codes sit exactly on the 0–4 stops — no inter-code blending).
   Set `[wms] colormap = "cap_severity"`.

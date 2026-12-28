@@ -363,6 +363,46 @@ pub fn check_mask_budget(cells: usize, polygon: &QueryPolygon) -> Result<(), Dat
 /// `QueryTooLarge` as HTTP 400 `BadRequest`.
 pub const MAX_AREA_VALUES: usize = 1_000_000;
 
+/// Most coverages an EDR area or radius answer may hold when it answers a
+/// `Point` coverage per item, as an event table answers one per event. The
+/// value budgets do not bound such an answer, since a coverage may hold a
+/// single value.
+///
+/// Sized for whole-box windows: a lightning client asks for every strike
+/// in its map box over a window, a busy one holds tens of thousands, and
+/// a 400 leaves it with nothing to draw. A `Point` coverage writes its
+/// whole domain where a grid value writes one number, so this many make
+/// about five grid answers at [`MAX_AREA_VALUES`] as CoverageJSON (pinned
+/// by api-edr's `html_admission_tests`). That cost is bounded per answer
+/// here, and across answers by the EDR query admission, which builds a
+/// few at once; an HTML page of a large answer is admitted by the EDR
+/// response budget, which refuses one too large for it before its
+/// document is built. An engine
+/// reads at most one item past the limit, so a larger answer is refused
+/// after reading that many.
+///
+/// A station collection's area answers a `PointSeries` coverage per
+/// station, which an instant `datetime` leaves with one value each, so its
+/// engines bound it here too, by the stations the polygon matches
+/// ([`check_area_station_count`]).
+pub const MAX_AREA_POINT_COVERAGES: usize = 100_000;
+
+/// Refuse an EDR area or radius query whose polygon matched more stations
+/// than [`MAX_AREA_POINT_COVERAGES`]: a station collection answers a
+/// coverage per station, so this bounds its answer before any observation
+/// is read (engine-postgis, engine-bufr; #1501). `matched` counts every
+/// station inside the polygon, data or not, so an engine can stop counting
+/// one past the cap. `QueryTooLarge`, a 400 with its message.
+pub fn check_area_station_count(matched: usize) -> Result<(), DataServerError> {
+    if matched > MAX_AREA_POINT_COVERAGES {
+        return Err(DataServerError::QueryTooLarge(format!(
+            "area query matched more than {MAX_AREA_POINT_COVERAGES} stations, the most one \
+             answer may hold — narrow the polygon"
+        )));
+    }
+    Ok(())
+}
+
 /// The most area cells an engine places on a projected or curvilinear
 /// source one by one, each with its own forward transform or inverse
 /// lookup: the 256 × 256 the old per-axis cap allowed, so every answer of
@@ -378,9 +418,40 @@ pub const MAX_EXACT_AREA_CELLS: usize = OLD_AREA_AXIS * OLD_AREA_AXIS;
 
 /// Most values one EDR position response may carry, every MULTIPOINT point
 /// and parameter included. The API refuses a larger one; an engine that
-/// reads ahead for every point checks it first, so a response the API will
-/// refuse reads nothing ahead.
+/// knows its answer's size before reading checks it first
+/// ([`check_position_budget`]), so a response the API will refuse reads
+/// nothing.
 pub const MAX_POSITION_VALUES: usize = 1_000_000;
+
+/// The 400 refusing a position response past [`MAX_POSITION_VALUES`]: the
+/// API's, and an engine's that refuses before reading.
+pub fn position_too_large() -> DataServerError {
+    DataServerError::QueryTooLarge(format!(
+        "Position response exceeds {MAX_POSITION_VALUES} values"
+    ))
+}
+
+/// Refuse, before any read, a position query whose response holds more
+/// than [`MAX_POSITION_VALUES`] values, with the API's own 400
+/// ([`position_too_large`]): `points × ranges × steps`, the ranges being the
+/// engine's `parameters` as the [`AreaShare::derived`] scope in force turns
+/// them into the response's. A derived wind speed is queried as its two
+/// components but answers one range, so its inputs alone never refuse it.
+/// The instants of a `datetime` list are queried alone, and the API holds
+/// their sum to the budget.
+pub fn check_position_budget(
+    points: usize,
+    parameters: usize,
+    steps: usize,
+) -> Result<(), DataServerError> {
+    let (_, extra, fewer) = AREA_SHARE.get();
+    let ranges = parameters.saturating_add(extra).saturating_sub(fewer);
+    let values = points.saturating_mul(ranges).saturating_mul(steps);
+    if values > MAX_POSITION_VALUES {
+        return Err(position_too_large());
+    }
+    Ok(())
+}
 
 /// Enforce [`MAX_AREA_VALUES`] for a `timesteps × ny × nx × parameters`
 /// response, with the message every engine returns.
@@ -440,8 +511,9 @@ impl AreaGridAxes {
 }
 
 thread_local! {
-    /// `(answers, extra parameters)` of the [`AreaShare`] scope in force.
-    static AREA_SHARE: Cell<(usize, usize)> = const { Cell::new((1, 0)) };
+    /// `(answers, extra parameters, fewer parameters)` of the [`AreaShare`]
+    /// scope in force.
+    static AREA_SHARE: Cell<(usize, usize, usize)> = const { Cell::new((1, 0, 0)) };
 }
 
 /// A scope telling [`QueryPolygon::fit_grid`] that the area answers an
@@ -454,17 +526,21 @@ thread_local! {
 ///   gets that share of the budget and every instant the same grid;
 /// - [`AreaShare::extra_parameters`]: the response carries this many ranges
 ///   more than the engine is asked for (the derived parameters a wrapper
-///   adds after the engine answers, less the inputs it drops).
+///   adds after the engine answers, less the inputs it drops);
+/// - [`AreaShare::derived`]: a wrapper adds `added` ranges and drops
+///   `dropped` of the engine's. A grid is fitted for the ranges it adds
+///   beyond those it drops, as `extra_parameters`; [`check_position_budget`]
+///   counts the response's ranges exactly, fewer ones included.
 ///
 /// The scopes nest (answers multiply, parameters add) and restore the
 /// previous one on drop or unwind; like [`crate::deadline::enter`] the
 /// guard must stay on the thread that made it, which is the thread the
 /// engine's synchronous query runs on.
 pub struct AreaShare {
-    previous: (usize, usize),
+    previous: (usize, usize, usize),
     /// What this scope set, which its drop expects to find: a guard
     /// dropped before one made after it would restore a stale scope.
-    set: (usize, usize),
+    set: (usize, usize, usize),
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -474,20 +550,35 @@ impl AreaShare {
         let previous = AREA_SHARE.get();
         Self::enter(
             previous,
-            (previous.0.saturating_mul(answers.max(1)), previous.1),
+            (
+                previous.0.saturating_mul(answers.max(1)),
+                previous.1,
+                previous.2,
+            ),
         )
     }
 
     /// Each answer gains `parameters` ranges after the engine returns it.
     pub fn extra_parameters(parameters: usize) -> Self {
+        Self::derived(parameters, 0)
+    }
+
+    /// Each answer gains `added` ranges after the engine returns it and
+    /// loses `dropped` of those the engine answered: a wrapper's derived
+    /// parameters and the inputs only they asked for.
+    pub fn derived(added: usize, dropped: usize) -> Self {
         let previous = AREA_SHARE.get();
         Self::enter(
             previous,
-            (previous.0, previous.1.saturating_add(parameters)),
+            (
+                previous.0,
+                previous.1.saturating_add(added.saturating_sub(dropped)),
+                previous.2.saturating_add(dropped.saturating_sub(added)),
+            ),
         )
     }
 
-    fn enter(previous: (usize, usize), set: (usize, usize)) -> Self {
+    fn enter(previous: (usize, usize, usize), set: (usize, usize, usize)) -> Self {
         AREA_SHARE.set(set);
         Self {
             previous,
@@ -645,7 +736,7 @@ impl QueryPolygon {
         timesteps: usize,
         parameters: usize,
     ) -> Result<AreaGridAxes, DataServerError> {
-        let (answers, extra) = AREA_SHARE.get();
+        let (answers, extra, _) = AREA_SHARE.get();
         let timesteps = timesteps.max(1).saturating_mul(answers.max(1));
         let parameters = parameters.max(1).saturating_add(extra);
         // Even one cell costs a value per timestep and parameter.
@@ -950,12 +1041,46 @@ fn parse_wkt_ring(ring_str: &str) -> Result<Vec<[f64; 2]>, DataServerError> {
     Ok(coords)
 }
 
+/// The rings of a WKT `POLYGON`, from the text between its outer
+/// parentheses: each ring in its own parentheses, the rings separated by
+/// commas, whitespace optional around every token, as the Simple Feature
+/// Access grammar writes it (#1491). Each ring's text is its coordinate
+/// list, for [`parse_wkt_ring`]. Never empty on success.
+fn split_wkt_rings(text: &str) -> Result<Vec<&str>, DataServerError> {
+    let malformed = || {
+        DataServerError::InvalidParameter(
+            "Expected coords as POLYGON((lon1 lat1, lon2 lat2, ...)), \
+             each ring in parentheses and the rings separated by commas"
+                .into(),
+        )
+    };
+    let mut rings = Vec::new();
+    let mut rest = text;
+    loop {
+        let ring = rest.trim_start().strip_prefix('(').ok_or_else(malformed)?;
+        let end = ring.find(')').ok_or_else(malformed)?;
+        rings.push(&ring[..end]);
+        // `end` is the byte index of an ASCII `)`, so `end + 1` is a char
+        // boundary.
+        rest = ring[end + 1..].trim_start();
+        if rest.is_empty() {
+            return Ok(rings);
+        }
+        rest = rest.strip_prefix(',').ok_or_else(malformed)?;
+    }
+}
+
 /// Parse EDR area query coordinates into a polygon.
 ///
 /// Accepts:
 /// - `POLYGON((lon1 lat1, lon2 lat2, ...))` — single ring
 /// - `POLYGON((exterior), (hole1), (hole2), ...)` — with holes
 /// - `west,south,east,north` — bbox format (converted to rectangular polygon)
+///
+/// The `POLYGON` keyword matches in any case, and whitespace is optional
+/// between every token, as Simple Feature Access - Part 1 writes WKT:
+/// `POLYGON ((…))`, `polygon((…))`, `POLYGON( (…) , (…) )` (#1491).
+/// `MULTIPOLYGON` and the Z/M tags are not accepted (#1048).
 pub fn parse_area_coords(coords: &str) -> Result<QueryPolygon, DataServerError> {
     if coords.len() > MAX_WKT_LENGTH {
         return Err(DataServerError::InvalidParameter(format!(
@@ -965,30 +1090,18 @@ pub fn parse_area_coords(coords: &str) -> Result<QueryPolygon, DataServerError> 
         )));
     }
 
-    let trimmed = coords.trim().to_uppercase();
+    let trimmed = coords.trim();
 
-    // Try WKT POLYGON format
-    if let Some(inner) = trimmed
-        .strip_prefix("POLYGON((")
-        .or_else(|| trimmed.strip_prefix("POLYGON (("))
-        .and_then(|s| s.strip_suffix("))"))
-    {
-        // Re-parse from original (not uppercased) to preserve numeric precision
-        let original_trimmed = coords.trim();
-        let original_inner = original_trimmed
-            .get("POLYGON((".len()..original_trimmed.len() - "))".len())
-            .or_else(|| {
-                original_trimmed.get("POLYGON ((".len()..original_trimmed.len() - "))".len())
-            })
-            .unwrap_or(inner);
-        let original_rings: Vec<&str> = original_inner.split("),(").collect();
-
-        let exterior = parse_wkt_ring(original_rings[0])?;
-
-        let mut holes = Vec::new();
-        for ring_str in original_rings.iter().skip(1) {
-            holes.push(parse_wkt_ring(ring_str)?);
-        }
+    // WKT POLYGON: the keyword, matched by bytes, then `(`, the rings, `)`.
+    // The numbers are parsed from the client's own text.
+    if let Some(rings_text) = strip_wkt_prefix(trimmed, "POLYGON") {
+        let rings = split_wkt_rings(rings_text)?;
+        let exterior = parse_wkt_ring(rings[0])?;
+        let holes = rings[1..]
+            .iter()
+            .copied()
+            .map(parse_wkt_ring)
+            .collect::<Result<Vec<_>, _>>()?;
 
         let bb = ring_bbox(&exterior);
         let bbox = Bbox::new(bb[0], bb[1], bb[2], bb[3]).map_err(DataServerError::InvalidBbox)?;
@@ -1001,7 +1114,7 @@ pub fn parse_area_coords(coords: &str) -> Result<QueryPolygon, DataServerError> 
     }
 
     // Try simple bbox format: west,south,east,north
-    let parts: Vec<&str> = coords.trim().split(',').collect();
+    let parts: Vec<&str> = trimmed.split(',').collect();
     if parts.len() == 4 {
         let west: f64 = parts[0].trim().parse().map_err(|_| {
             DataServerError::InvalidParameter(format!("Invalid west: {}", parts[0]))
@@ -1384,43 +1497,107 @@ pub fn property_names<'a>(
     Arc::new(names.into_iter().map(String::from).collect())
 }
 
-/// Part 1 property filters are ANDed, including repeated names. Lists match
-/// any element; absent/null values never match. Scalars use exact strings
-/// (Rust's canonical Display form for finite numbers and booleans). Numeric
-/// values additionally accept comma-separated alternatives; commas stay literal
-/// for strings, and predicates (including repeated names) still combine by AND.
-pub fn matches_property_filters(feature: &Feature, filters: &[(String, String)]) -> bool {
-    matches_property_values(&feature.properties, filters)
+/// One Part 1 property equality predicate, its value read once when it is
+/// built, so matching a feature never splits or parses the value again.
+///
+/// Scalars use exact strings: a string property equals the whole value
+/// (commas stay literal), a boolean `true` or `false`, a finite number its
+/// canonical Rust `Display` form (`12`, `1.5`; never `012`, `1.50` or
+/// `+12`). A number also matches any of the value's comma-separated
+/// alternatives in that form: a numeric scalar could never have matched a
+/// comma. A list matches when any element does; an absent, null, non-finite
+/// or record value never matches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyFilter {
+    name: String,
+    expected: String,
+    /// The alternatives that are the canonical form of an `i64`, sorted.
+    integers: Vec<i64>,
+    /// The alternatives that are the canonical form of a finite `f64`, as
+    /// bits, sorted: bitwise equality is canonical-form equality, and keeps
+    /// `-0` apart from `0`.
+    floats: Vec<u64>,
 }
 
-/// The same predicate for engines that page stored properties before building
-/// Features, avoiding geometry/id allocations for rejected candidates.
-pub fn matches_property_values(
-    properties: &HashMap<String, PropertyValue>,
-    filters: &[(String, String)],
-) -> bool {
-    // Numeric alternatives are additive: a numeric scalar could never have
-    // matched a comma before. Text (including literal commas) stays exact.
-    fn numeric_matches(canonical: &str, expected: &str) -> bool {
-        expected
-            .split(',')
-            .any(|alternative| alternative == canonical)
+impl PropertyFilter {
+    pub fn new(name: impl Into<String>, expected: impl Into<String>) -> Self {
+        let expected = expected.into();
+        let mut integers = Vec::new();
+        let mut floats = Vec::new();
+        for alternative in expected.split(',') {
+            if let Ok(n) = alternative.parse::<i64>() {
+                if n.to_string() == alternative {
+                    integers.push(n);
+                }
+            }
+            if let Ok(x) = alternative.parse::<f64>() {
+                if x.is_finite() && x.to_string() == alternative {
+                    floats.push(x.to_bits());
+                }
+            }
+        }
+        integers.sort_unstable();
+        integers.dedup();
+        floats.sort_unstable();
+        floats.dedup();
+        Self {
+            name: name.into(),
+            expected,
+            integers,
+            floats,
+        }
     }
-    fn matches(value: &PropertyValue, expected: &str) -> bool {
+
+    /// Whether `properties` has the property with a matching value.
+    pub fn matches(&self, properties: &HashMap<String, PropertyValue>) -> bool {
+        properties
+            .get(&self.name)
+            .is_some_and(|value| self.matches_value(value))
+    }
+
+    /// Whether `value` matches, whatever property holds it.
+    pub fn matches_value(&self, value: &PropertyValue) -> bool {
         match value {
-            PropertyValue::String(s) => s == expected,
-            PropertyValue::Integer(n) => numeric_matches(&n.to_string(), expected),
-            PropertyValue::Float(n) => n.is_finite() && numeric_matches(&n.to_string(), expected),
-            PropertyValue::Bool(b) => b.to_string() == expected,
-            PropertyValue::List(values) => values.iter().any(|v| matches(v, expected)),
+            PropertyValue::String(s) => *s == self.expected,
+            PropertyValue::Integer(n) => self.integers.binary_search(n).is_ok(),
+            // Only finite values are listed, so NaN and ±∞ never match.
+            PropertyValue::Float(x) => self.floats.binary_search(&x.to_bits()).is_ok(),
+            PropertyValue::Bool(b) => self.expected == if *b { "true" } else { "false" },
+            PropertyValue::List(values) => values.iter().any(|v| self.matches_value(v)),
             // A record has no canonical string to compare against; engines
             // keep record-valued properties out of their filterables.
             PropertyValue::Null | PropertyValue::Object(_) => false,
         }
     }
-    filters
-        .iter()
-        .all(|(name, expected)| properties.get(name).is_some_and(|v| matches(v, expected)))
+}
+
+/// The Part 1 property filters of one query ([`FeatureQuery::
+/// property_filters`]), ANDed, repeated names included. An engine builds it
+/// once per query, before its loop over candidate features, and tests each
+/// candidate with [`matches`](Self::matches) (stored properties, before
+/// building a [`Feature`]) or [`matches_feature`](Self::matches_feature).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PropertyFilters(Vec<PropertyFilter>);
+
+impl PropertyFilters {
+    pub fn new(filters: &[(String, String)]) -> Self {
+        Self(
+            filters
+                .iter()
+                .map(|(name, expected)| PropertyFilter::new(name.as_str(), expected.as_str()))
+                .collect(),
+        )
+    }
+
+    /// Whether `properties` pass every filter (always, with none).
+    pub fn matches(&self, properties: &HashMap<String, PropertyValue>) -> bool {
+        self.0.iter().all(|filter| filter.matches(properties))
+    }
+
+    /// Whether `feature`'s properties pass every filter.
+    pub fn matches_feature(&self, feature: &Feature) -> bool {
+        self.matches(&feature.properties)
+    }
 }
 
 /// A page of features with pagination metadata.
@@ -1541,6 +1718,7 @@ pub struct FeatureQuery {
     /// [`sort_features`] does it correctly; call that rather than hand-rolling.
     pub sortby: Vec<SortKey>,
     /// Exact property predicates, applied before counting, sorting and paging.
+    /// An engine reads them through [`PropertyFilters::new`], once per query.
     pub property_filters: Vec<(String, String)>,
     /// Where a page starts for an engine that pages by cursor (#503): the
     /// previous page's [`FeaturePage::next_cursor`], opaque to the API layer;
@@ -1696,6 +1874,112 @@ impl Default for FeatureQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_property_filters(feature: &Feature, filters: &[(String, String)]) -> bool {
+        PropertyFilters::new(filters).matches_feature(feature)
+    }
+
+    /// A filter's numeric alternatives are parsed when it is built: matching
+    /// a number reads only the prepared sets, never the value text again.
+    #[test]
+    fn a_filter_reads_its_numeric_alternatives_once() {
+        let mut filter = PropertyFilter::new("code", "5,1,3,1.5,03,+4,1e3,-0,NaN,inf,3, 6,");
+        assert_eq!(filter.integers, [1, 3, 5]);
+        let mut floats: Vec<u64> = [-0.0_f64, 1.0, 1.5, 3.0, 5.0]
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        floats.sort_unstable();
+        assert_eq!(filter.floats, floats);
+        // With the text gone, numbers still match as the value read: the
+        // match no longer depends on splitting it per feature.
+        filter.expected.clear();
+        for (value, matched) in [
+            (PropertyValue::Integer(3), true),
+            (PropertyValue::Integer(4), false),
+            (PropertyValue::Integer(6), false),
+            (PropertyValue::Float(1.5), true),
+            (PropertyValue::Float(-0.0), true),
+            (PropertyValue::Float(0.0), false),
+            (PropertyValue::Float(1000.0), false),
+            (PropertyValue::Float(f64::NAN), false),
+            (PropertyValue::Float(f64::INFINITY), false),
+        ] {
+            assert_eq!(filter.matches_value(&value), matched, "{value:?}");
+        }
+    }
+
+    /// The prepared filter answers exactly as a comparison of the value
+    /// text with each feature value's canonical form, the rule it replaces.
+    #[test]
+    fn a_prepared_filter_matches_as_the_value_text_reads() {
+        fn by_text(value: &PropertyValue, expected: &str) -> bool {
+            let numeric = |canonical: String| expected.split(',').any(|a| a == canonical);
+            match value {
+                PropertyValue::String(s) => s == expected,
+                PropertyValue::Integer(n) => numeric(n.to_string()),
+                PropertyValue::Float(x) => x.is_finite() && numeric(x.to_string()),
+                PropertyValue::Bool(b) => b.to_string() == expected,
+                PropertyValue::List(values) => values.iter().any(|v| by_text(v, expected)),
+                PropertyValue::Null | PropertyValue::Object(_) => false,
+            }
+        }
+        let values = [
+            PropertyValue::Integer(0),
+            PropertyValue::Integer(3),
+            PropertyValue::Integer(-3),
+            PropertyValue::Integer(i64::MAX),
+            PropertyValue::Integer(i64::MIN),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(-0.0),
+            PropertyValue::Float(3.0),
+            PropertyValue::Float(1.5),
+            PropertyValue::Float(0.1),
+            PropertyValue::Float(1e21),
+            PropertyValue::Float(5e-324),
+            PropertyValue::Float(f64::MAX),
+            PropertyValue::Float(f64::NAN),
+            PropertyValue::Float(f64::NEG_INFINITY),
+            PropertyValue::Bool(true),
+            PropertyValue::Bool(false),
+            PropertyValue::String("3,4".into()),
+            PropertyValue::String(String::new()),
+            PropertyValue::String("true".into()),
+            PropertyValue::Null,
+            PropertyValue::List(vec![
+                PropertyValue::String("Met".into()),
+                PropertyValue::Integer(2),
+                PropertyValue::Float(1.5),
+            ]),
+            PropertyValue::Object(vec![("value".into(), PropertyValue::Integer(3))]),
+        ];
+        let mut texts: Vec<String> = [
+            "", ",", "0", "-0", "3", "-3", "03", "+3", " 3", "3.0", "1.5", "1.50", "0.1", "1e21",
+            "5e-324", "1,3,5", "1,,3", "3,4", "Met", "2", "true", "false", "True", "NaN", "inf",
+            "-inf", "null",
+        ]
+        .map(String::from)
+        .to_vec();
+        texts.extend([
+            i64::MAX.to_string(),
+            i64::MIN.to_string(),
+            1e21_f64.to_string(),
+            5e-324_f64.to_string(),
+            f64::MAX.to_string(),
+            format!("7,{},8", i64::MIN),
+            format!("{},1.5", 5e-324_f64),
+        ]);
+        for text in &texts {
+            let filter = PropertyFilter::new("p", text.as_str());
+            for value in &values {
+                assert_eq!(
+                    filter.matches_value(value),
+                    by_text(value, text),
+                    "{value:?} against {text:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn numeric_alternatives_preserve_text_commas_and_and_between_predicates() {
@@ -2037,6 +2321,121 @@ mod tests {
     #[test]
     fn parse_rejects_out_of_range_coords() {
         assert!(parse_area_coords("POLYGON((0 0, 200 0, 200 10, 0 10, 0 0))").is_err());
+    }
+
+    /// The exterior, holes and bbox of a parsed polygon.
+    type PolygonParts = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>, [f64; 4]);
+
+    /// [`PolygonParts`] of `coords`, for comparing two spellings
+    /// (`QueryPolygon` has no `PartialEq`).
+    fn polygon_parts(coords: &str) -> PolygonParts {
+        let poly = parse_area_coords(coords).unwrap_or_else(|e| panic!("{coords:?}: {e}"));
+        let b = poly.bbox;
+        (
+            poly.exterior,
+            poly.holes,
+            [b.west, b.south, b.east, b.north],
+        )
+    }
+
+    /// #1491: WKT allows whitespace between every token (Simple Feature
+    /// Access - Part 1), and the keyword in any case. Every spelling parses
+    /// to the compact form's polygon, numbers taken verbatim.
+    #[test]
+    fn spaced_polygon_spellings_parse_like_the_compact_form() {
+        let compact =
+            "POLYGON((24.123456789012345 60, 26 60, 26 61, 24 61, 24.123456789012345 60))";
+        let ring = "24.123456789012345 60, 26 60, 26 61, 24 61, 24.123456789012345 60";
+        let expected = polygon_parts(compact);
+        assert_eq!(expected.0[0], [24.123456789012345, 60.0]);
+        for spelling in [
+            format!("POLYGON (({ring}))"),
+            format!("polygon (({ring}))"),
+            format!("polygon(({ring}))"),
+            format!("Polygon(({ring}))"),
+            format!("POLYGON( ({ring}) )"),
+            format!("POLYGON ( ( {ring} ) )"),
+            format!("  POLYGON\t((\n{ring}\n))  "),
+            "POLYGON(( 24.123456789012345  60 ,26 60,  26 61 , 24 61,24.123456789012345 60 ))"
+                .to_string(),
+        ] {
+            assert_eq!(polygon_parts(&spelling), expected, "{spelling:?}");
+        }
+    }
+
+    /// #1491: rings separated by `), (` (with whitespace), the way shapely,
+    /// GEOS and QGIS write holes, parse like `),(`.
+    #[test]
+    fn spaced_polygon_holes_parse_like_the_compact_form() {
+        let outer = "0 0, 20 0, 20 20, 0 20, 0 0";
+        let hole1 = "5 5, 8 5, 8 8, 5 8, 5 5";
+        let hole2 = "12 12, 15 12, 15 15, 12 15, 12 12";
+        let expected = polygon_parts(&format!("POLYGON(({outer}),({hole1}),({hole2}))"));
+        assert_eq!(expected.1.len(), 2);
+        for spelling in [
+            format!("POLYGON (({outer}), ({hole1}), ({hole2}))"),
+            format!("POLYGON(({outer}), ({hole1}),({hole2}))"),
+            format!("POLYGON (({outer}) , ({hole1}) , ({hole2}))"),
+            format!("polygon ( ( {outer} ) ,( {hole1} ),\n( {hole2} ) )"),
+        ] {
+            assert_eq!(polygon_parts(&spelling), expected, "{spelling:?}");
+        }
+        let one_hole = polygon_parts(&format!("POLYGON (({outer}), ({hole1}))"));
+        assert_eq!(
+            one_hole,
+            polygon_parts(&format!("POLYGON(({outer}),({hole1}))"))
+        );
+        assert_eq!(one_hole.1.len(), 1);
+    }
+
+    /// #1491: malformed polygons stay a 400, never a panic, including a
+    /// non-ASCII character next to the keyword or straddling its end.
+    #[test]
+    fn malformed_polygons_are_bad_requests() {
+        let ring = "24 60, 26 60, 26 61, 24 60";
+        let hole = "25 60.2, 25.5 60.2, 25.5 60.5, 25 60.2";
+        for coords in [
+            format!("POLYGON(({ring})"),
+            format!("POLYGON ({ring})"),
+            format!("POLYGON({ring})"),
+            format!("POLYGON(({ring})) x"),
+            format!("POLYGON(({ring}) x)"),
+            format!("POLYGON(({ring}),)"),
+            format!("POLYGON(({ring}), )"),
+            format!("POLYGON(({ring}) ({hole}))"),
+            format!("POLYGON(({ring});({hole}))"),
+            format!("POLYGON((({ring})))"),
+            format!("POLYGON(({ring}), (25 60.2, 25.5 60.2))"),
+            format!("POLYGON(({ring}), {hole})"),
+            "POLYGON()".to_string(),
+            "POLYGON ( )".to_string(),
+            "POLYGON(())".to_string(),
+            "POLYGON ((), ())".to_string(),
+            "POLYGON".to_string(),
+            "POLYGON EMPTY".to_string(),
+            "POLYGON((24 60 26 60, 26 61, 24 60))".to_string(),
+            // Out of scope here, still refused (#1048).
+            "POLYGON Z((20 60 500, 21 60 500, 21 61 500, 20 60 500))".to_string(),
+            format!("MULTIPOLYGON((({ring})))"),
+            // Non-ASCII next to, inside, or straddling the keyword's end.
+            format!("POLYGON\u{e9}(({ring}))"),
+            format!("\u{e9}POLYGON(({ring}))"),
+            format!("POLYGO\u{e9}(({ring}))"),
+            format!("POLYGO\u{20ac}(({ring}))"),
+            format!("POLYG\u{e9}N(({ring}))"),
+            "POLYGON((24 60\u{e9}, 26 60, 26 61, 24 60))".to_string(),
+            format!("POLYGON(({ring})\u{e9})"),
+            "POLYGO\u{e9}".to_string(),
+        ] {
+            match parse_area_coords(&coords) {
+                Err(e) => assert_eq!(
+                    e.class(),
+                    crate::error::ErrorClass::BadRequest,
+                    "{coords:?}: {e}"
+                ),
+                Ok(poly) => panic!("{coords:?} parsed: {poly:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2736,6 +3135,21 @@ mod tests {
         ));
     }
 
+    /// #1501: a station area holds at most `MAX_AREA_POINT_COVERAGES`
+    /// stations; one more is the 400 naming the cap.
+    #[test]
+    fn area_station_count_is_bounded_by_the_coverage_cap() {
+        assert!(check_area_station_count(0).is_ok());
+        assert!(check_area_station_count(MAX_AREA_POINT_COVERAGES).is_ok());
+        match check_area_station_count(MAX_AREA_POINT_COVERAGES + 1) {
+            Err(DataServerError::QueryTooLarge(msg)) => {
+                assert!(msg.contains("100000 stations"), "{msg}");
+                assert!(msg.contains("narrow the polygon"), "{msg}");
+            }
+            other => panic!("expected QueryTooLarge, got {other:?}"),
+        }
+    }
+
     #[test]
     fn area_budget_rejects_over_limit() {
         assert!(check_area_budget(4, 256, 256, 3).is_ok());
@@ -3000,6 +3414,45 @@ mod tests {
             assert_eq!(cells(&rect), quarter, "the inner scope restored");
         }
         assert_eq!(cells(&rect), alone, "the outer scope restored");
+    }
+
+    /// A position response is refused past the budget before any read,
+    /// counted as the response holds it: a wrapper's derived ranges count,
+    /// the inputs it drops do not, and a `datetime` list's share of the
+    /// budget is the API's to hold (#1500).
+    #[test]
+    fn a_position_budget_counts_the_response_ranges() {
+        let half = MAX_POSITION_VALUES / 2;
+        let refused =
+            |points, parameters, steps| match check_position_budget(points, parameters, steps) {
+                Ok(()) => false,
+                Err(DataServerError::QueryTooLarge(message)) => {
+                    assert_eq!(
+                        message,
+                        format!("Position response exceeds {MAX_POSITION_VALUES} values")
+                    );
+                    true
+                }
+                Err(other) => panic!("{other}"),
+            };
+        assert!(!refused(1, 2, half));
+        assert!(refused(1, 2, half + 1));
+        assert!(refused(2, 1, half + 1));
+        assert!(refused(usize::MAX, 2, 2), "saturates");
+        {
+            // A wind speed alone: two components queried, one range served.
+            let _speed = AreaShare::derived(1, 2);
+            assert!(!refused(1, 2, half + 1));
+            assert!(refused(1, 2, MAX_POSITION_VALUES + 1));
+            {
+                // A height beside them: one range more.
+                let _height = AreaShare::derived(1, 0);
+                assert!(refused(1, 3, half + 1));
+            }
+            assert!(!refused(1, 2, half + 1), "the inner scope restored");
+        }
+        let _instants = AreaShare::answers(4);
+        assert!(!refused(1, 2, half), "the instants are the API's to sum");
     }
 
     #[test]

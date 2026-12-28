@@ -64,10 +64,10 @@ use ds_core::feature::{
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::geodetic_to_ecef;
-use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
+use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues};
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult, VerticalCoord,
+    ParameterDescriptions, QueryResult, VerticalCoord,
 };
 use ds_core::resample::ProjectionGrid;
 use ds_core::temp_files;
@@ -251,11 +251,13 @@ static VOXEL_GRID_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| {
     let (bytes, source) =
         ds_cache::plan::env_bytes("MC_PVOL_VOXEL_GRID_CACHE_MB", DEFAULT_VOXEL_GRID_CACHE_MB);
-    ds_cache::ByteBoundedCache::new(bytes, 21 * 1024 * 1024, weigh_voxel_grid).registered(
-        "pvol_voxel_grid_cache",
-        ds_cache::plan::Scope::Engine("odim-volume"),
-        source,
-    )
+    ds_cache::ByteBoundedCache::new(bytes, 21 * 1024 * 1024, weigh_voxel_grid)
+        .with_ghosts()
+        .registered(
+            "pvol_voxel_grid_cache",
+            ds_cache::plan::Scope::Engine("odim-volume"),
+            source,
+        )
 });
 
 /// Snapshot of the process-global voxel-grid cache for `/metrics`.
@@ -590,8 +592,9 @@ fn build_source(
             };
             validate_prefix_pattern(&prefix_pattern, time_window.as_ref())?;
             tracing::info!(
-                "[{collection_id}] PVOL S3 source: endpoint={endpoint} bucket={bucket} \
-                 prefix='{prefix_pattern}'"
+                "[{collection_id}] PVOL S3 source: endpoint={} bucket={bucket} \
+                 prefix='{prefix_pattern}'",
+                ds_core::redact::url(endpoint)
             );
             Ok(Source::Remote {
                 store,
@@ -626,7 +629,10 @@ fn source_label(source: &Source) -> String {
             bucket,
             prefix_pattern,
             ..
-        } => format!("s3 {endpoint}/{bucket}/{prefix_pattern}"),
+        } => format!(
+            "s3 {}/{bucket}/{prefix_pattern}",
+            ds_core::redact::url(endpoint)
+        ),
     }
 }
 
@@ -839,9 +845,10 @@ fn fetch_file_bytes<'a>(
             file_fetches::record(file_id);
             use ds_storage::object_store::path::Path as ObjectPath;
             let object = ObjectPath::from(file_id);
+            let cap = Some(MAX_REMOTE_FILE_SIZE);
             let bytes = match handle {
-                Some(h) => store.get_or_refusal_on(&object, h),
-                None => store.get_or_refusal(&object),
+                Some(h) => store.get_or_refusal_on(&object, cap, h),
+                None => store.get_or_refusal(&object, cap),
             };
             Ok((classify_remote_read(&cache_id, file_id, bytes)?, None))
         }
@@ -1086,7 +1093,7 @@ fn start_get(
     #[cfg(test)]
     file_fetches::record(file_id);
     let object = ds_storage::object_store::path::Path::from(file_id);
-    store.start_get_or_refusal(&object, runtime)
+    store.start_get_or_refusal(&object, Some(MAX_REMOTE_FILE_SIZE), runtime)
 }
 
 /// A remote whole-file read as the pixel reader sees it (#993, #1046): a
@@ -1238,7 +1245,8 @@ pub(crate) fn read_volume_files(
                 .iter()
                 .map(|id| ds_storage::object_store::path::Path::from(*id))
                 .collect();
-            match store.get_many_with_budget(
+            // Background work no request waits on (#1530).
+            match store.clone().for_background().get_many_with_budget(
                 &paths,
                 paths.len().max(1),
                 Some(MAX_REMOTE_FILE_SIZE),
@@ -2108,6 +2116,8 @@ impl<'a> Pixels<'a> {
                 return Ok(None);
             }
             PIXEL_CACHE.record_miss(&cache_id, &moment.dataset_path);
+            // The miss's cost (#1314): a failed read drops it.
+            let fill = PIXEL_CACHE.fill_timer();
             let path = moment.dataset_path.as_str();
             // A read the deadline cuts off is finished in the background,
             // for this moment (#1046).
@@ -2126,6 +2136,7 @@ impl<'a> Pixels<'a> {
                 if let Some(raw) = raw {
                     let pixels = Arc::new(raw);
                     PIXEL_CACHE.insert(&cache_id, path, pixels.clone());
+                    fill.finish();
                     return Ok(pixels);
                 }
                 // Held until the moment is decoded and cached (#1127).
@@ -2148,6 +2159,7 @@ impl<'a> Pixels<'a> {
                     );
                     let pixels = Arc::new(single_moment(path, opened, result)?);
                     PIXEL_CACHE.insert(&cache_id, path, pixels.clone());
+                    fill.finish();
                     let siblings = sibling_requests(volume, moment, nrays, nbins, &cache_id);
                     spawn_sibling_decode(background, &cache_id, &bytes, siblings);
                     Ok(pixels)
@@ -2264,12 +2276,19 @@ pub(crate) struct SiteMeta {
     wmo: Option<String>,
     /// Antenna height above mean sea level (metres).
     height_m: f64,
-    /// Map/WMS layer descriptors with units from this site's
-    /// lowest sweep. **No `<nod>:` prefix**: the site *is*
-    /// the collection, so the parameter is the bare quantity.
-    parameters: Vec<ds_core::map_engine::ParameterInfo>,
+    /// The site view's map metadata (#1485), built with this snapshot so
+    /// `MapEngine::raster_info_shared` is an `Arc` clone: its layer
+    /// descriptors (`parameters`, units from the dictionary, **no `<nod>:`
+    /// prefix**: the site *is* the collection, so the parameter is the bare
+    /// quantity), times, extent, elevation angles and subtitle. Rebuilt on
+    /// each catalog swap; one per site, whatever views read it.
+    raster_info: Arc<RasterInfo>,
     /// Bare EDR quantities (lowest sweep), sorted distinct.
     pub(crate) quantities: Vec<String>,
+    /// `quantities` described from the dictionary, so
+    /// `EdrEngine::get_parameter_descriptions` is an `Arc` clone (#1500).
+    /// Rebuilt on each catalog swap.
+    descriptions: Arc<ParameterDescriptions>,
     /// This site's distinct volume times, ascending.
     times: Vec<DateTime<Utc>>,
     /// This site's circular coverage bbox `[w, s, e, n]` (WGS84).
@@ -2334,21 +2353,19 @@ pub(crate) struct Catalog {
     /// The estimated heap this catalog and the engine's parse cache hold
     /// (#1307), computed in [`derive_catalog`]: `pvol_catalog_bytes`.
     pub(crate) heap_bytes: u64,
+    /// The part of `heap_bytes` that is the sites' map metadata snapshots
+    /// (#1485), each site's counted once however many views read it.
+    snapshot_bytes: u64,
     /// The volumes `by_site` holds, counted in [`derive_catalog`]:
     /// `pvol_catalog_volumes` (#193).
     volumes: usize,
 }
 
-/// The estimated heap of one site's derived metadata (#1307).
+/// The estimated heap of one site's derived metadata (#1307), without its
+/// map metadata snapshot, which [`derive_catalog`] counts on its own.
 fn site_meta_bytes(meta: &SiteMeta) -> usize {
     use ds_core::heap::{HeapSize, ARC_COUNTS};
     use std::mem::size_of;
-    let parameters = meta.parameters.capacity() * size_of::<ds_core::map_engine::ParameterInfo>()
-        + meta
-            .parameters
-            .iter()
-            .map(|p| p.name.heap_size() + p.title.heap_size() + p.unit.heap_size())
-            .sum::<usize>();
     let vertical = meta.vertical.as_ref().map_or(0, |v| v.levels.heap_size());
     let info = &meta.volume_info;
     let volume_info = ARC_COUNTS
@@ -2359,8 +2376,8 @@ fn site_meta_bytes(meta: &SiteMeta) -> usize {
         + info.default_unit.heap_size();
     meta.plc.heap_size()
         + meta.wmo.heap_size()
-        + parameters
         + meta.quantities.heap_size()
+        + meta.descriptions.heap_size()
         + meta.times.heap_size()
         + vertical
         + volume_info
@@ -3083,6 +3100,8 @@ fn build_catalog(
     // construction, never for a request, so each file gets the background
     // budget: a stalled attempt is retried instead of dropping the volume
     // until the next poll (#1011).
+    // Background work no request waits on (#1530).
+    let store = store.clone().for_background();
     for chunk in remote_fetch.chunks(FETCH_CONCURRENCY) {
         let paths: Vec<ObjectPath> = chunk.iter().map(|(_, p, _)| p.clone()).collect();
         let results = match store.get_many_with_budget(
@@ -3497,9 +3516,15 @@ fn derive_catalog(
     let features_time = features_time_of(&by_site_meta);
     let feature_version = feature_version_of(&sorted_nods, &by_site_meta);
 
+    // Each site's snapshot `Arc`, once: every view of the site shares it.
+    let snapshot_bytes = by_site_meta
+        .values()
+        .map(|meta| ds_core::heap::HeapSize::heap_size(&meta.raster_info))
+        .sum::<usize>();
     let heap_bytes = cache_bytes
         + left_out_bytes
         + catalog_bytes(&by_site, &by_site_meta)
+        + snapshot_bytes
         + ds_core::heap::HeapSize::heap_size(&sorted_nods);
     let volumes = by_site.values().map(Vec::len).sum();
     Catalog {
@@ -3510,6 +3535,7 @@ fn derive_catalog(
         features_time,
         feature_version,
         heap_bytes: heap_bytes as u64,
+        snapshot_bytes: snapshot_bytes as u64,
         volumes,
     }
 }
@@ -3558,15 +3584,9 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
     // (`resolve_quantities` unions across sweeps) and renderable by WMS
     // (`polar_sample` searches every sweep that carries the quantity), so
     // the advertised list must include it — otherwise EDR and WMS would
-    // report contradictory parameter sets for the same collection.
-    let mut quantities: Vec<String> = latest
-        .volume
-        .sweeps
-        .iter()
-        .flat_map(|s| s.moments.iter().map(|m| m.quantity.clone()))
-        .collect();
-    quantities.sort();
-    quantities.dedup();
+    // report contradictory parameter sets for the same collection. EDR
+    // judges `parameter-name` against this list (`resolve_quantities`).
+    let quantities = quantities_of([&*latest.volume]);
     // A volume with sweep structs but no moment datasets in any of them
     // (a malformed file) yields no quantities. Exclude such a site rather
     // than register a zero-parameter collection whose default WMS layer is
@@ -3717,14 +3737,39 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
         latitude: site.lat,
         longitude: site.lon,
     }]));
+    // The site view's map metadata, from this snapshot only (no clock: a
+    // `time_window` was applied by the scan that found the volumes).
+    let raster_info = Arc::new(RasterInfo {
+        native_crs: "CRS:84".to_string(),
+        spatial_extent,
+        times: times.clone(),
+        parameter: volume_info.default_quantity.clone(),
+        unit: volume_info.default_unit.clone(),
+        parameters,
+        vertical: vertical.clone(),
+        grid_size: None,
+        // Site place name (ODIM `/what` PLC, falling back to NOD) — same
+        // value `get_locations` uses — so WMS can prefix each child
+        // layer's title and flat clients can tell the sites apart.
+        layer_subtitle: Some(site.plc.clone().unwrap_or_else(|| nod.to_owned())),
+        reference_times: Vec::new(),
+        native_grid: None,
+    });
+    let descriptions = Arc::new(
+        quantities
+            .iter()
+            .map(|q| (q.clone(), quantity_description(q)))
+            .collect(),
+    );
     Some(SiteMeta {
         lon: site.lon,
         lat: site.lat,
         plc: site.plc.clone(),
         wmo: site.wmo.clone(),
         height_m: site.height,
-        parameters,
+        raster_info,
         quantities,
+        descriptions,
         times,
         spatial_extent,
         coverage_radius_m,
@@ -3971,6 +4016,14 @@ impl PolarVolumeEngine {
         self.catalog.load().heap_bytes
     }
 
+    /// The part of [`Self::catalog_bytes`] that is the sites' map metadata
+    /// snapshots (#1485), for the heap test to measure against what one
+    /// snapshot holds.
+    #[doc(hidden)]
+    pub fn site_snapshot_bytes(&self) -> u64 {
+        self.catalog.load().snapshot_bytes
+    }
+
     /// What this engine's scans have done and the catalog they hold (#193):
     /// atomic loads and one catalog snapshot, for `/metrics`.
     pub fn scan_metrics(&self) -> ScanMetrics {
@@ -4104,6 +4157,24 @@ impl PolarVolumeEngine {
     }
 }
 
+impl ds_poll::PollLoop for PolarVolumeEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
 /// Sample one moment of a sweep at a WGS84 `(lon, lat)`.
 ///
 /// Computes ground distance + azimuth from the site, maps them to a
@@ -4179,8 +4250,11 @@ fn sample_sweep_moment_class(
 }
 
 /// Bilinearly read one moment at a *fractional* `(ray, bin)` position —
-/// the shared core of the anti-spoke sampler. Blends the four
-/// surrounding cells in the moment's stored physical units, wrapping the
+/// the shared core of the anti-spoke sampler. The position is measured
+/// from cell starts, as nearest sampling's `floor` takes it: cell `i` spans
+/// `[i, i + 1)`, and its value sits at the centre, `i + 0.5` (the
+/// composite's `sample_px` convention). Blends the four cells whose centres
+/// surround it in the moment's stored physical units, wrapping the
 /// azimuth axis at the 0°/360° ray seam (ray `nrays` ≡ ray 0) and
 /// dropping any `nodata`/`undetect` or out-of-range neighbour while
 /// renormalising the weights over the cells that remain — so a masked
@@ -4200,6 +4274,11 @@ fn bilinear_cell(
     ray_f: f64,
     bin_f: f64,
 ) -> Option<f64> {
+    // Relative to cell centres. In the half bin next to the radar `b0` is
+    // -1, dropped below, so bin 0 reads alone there; the same holds past the
+    // last bin's centre.
+    let bin_f = bin_f - 0.5;
+    let ray_f = ray_f - 0.5;
     let b0 = bin_f.floor() as i64;
     let r0 = ray_f.floor() as i64;
     let bf = bin_f - b0 as f64;
@@ -4211,7 +4290,7 @@ fn bilinear_cell(
         if wr <= 0.0 {
             continue;
         }
-        // Azimuth wraps at the seam; `rem_euclid` keeps `nrays-1 → 0`.
+        // Azimuth wraps at the seam, both ways: `nrays → 0`, `-1 → nrays-1`.
         let ray = (r0 + dr).rem_euclid(nrays as i64) as usize;
         for (db, wb) in [(0i64, 1.0 - bf), (1, bf)] {
             let w = wr * wb;
@@ -4235,7 +4314,7 @@ fn bilinear_cell(
             }
         }
     }
-    (wsum > 0.0).then(|| sum / wsum)
+    (wsum > 0.0).then_some(sum / wsum)
 }
 
 /// Per-point bilinear sampler — resolves one `(lon, lat)` to a fractional
@@ -4269,7 +4348,7 @@ fn sample_sweep_moment_bilinear(
 
     // Fractional bin (ground-range interim). Bin `i` starts at
     // `rstart + i*rscale`, matching the nearest-neighbour `floor` mapping;
-    // the fractional part blends toward the next bin.
+    // `bilinear_cell` blends between bin centres.
     let bin_f = (dist - sweep.rstart) / sweep.rscale;
     if bin_f < 0.0 || bin_f >= sweep.nbins as f64 {
         return None;
@@ -4307,22 +4386,21 @@ fn nearest_sweep_index(volume: &PolarVolume, target: f64) -> Option<usize> {
 /// sweep carries it. A blind lowest or nearest pick would 400 on a quantity
 /// only higher sweeps carry (split-cut scan strategies), though it is
 /// advertised: the parameter list unions across sweeps. `sweeps` is sorted
-/// ascending by elangle (M1), so the first candidate is the lowest.
+/// ascending by elangle (M1), so the first candidate is the lowest, and a
+/// `z` midway between two sweeps draws the lower one: the shared rule of
+/// every map level, `ds_core::vertical::nearest` (#1477).
 ///
 /// Shared by [`polar_sample`] and the site view's
-/// `MapEngine::resolve_elevation`, so WMS GetFeatureInfo asks the position
-/// query for the sweep GetMap draws (#1064).
+/// `MapEngine::resolve_elevation`, so WMS keys its caches on and
+/// GetFeatureInfo asks the position query for the sweep GetMap draws
+/// (#1064).
 fn drawn_sweep<'v>(volume: &'v PolarVolume, quantity: &str, z: Option<f64>) -> Option<&'v Sweep> {
     let mut candidates = volume
         .sweeps
         .iter()
         .filter(|s| s.moments.iter().any(|m| m.quantity == quantity));
     match z {
-        Some(target) => candidates.min_by(|a, b| {
-            (a.elangle - target)
-                .abs()
-                .total_cmp(&(b.elangle - target).abs())
-        }),
+        Some(target) => ds_core::vertical::nearest(candidates, target, |sweep| sweep.elangle),
         None => candidates.next(),
     }
 }
@@ -4344,8 +4422,8 @@ fn drawn_sweep<'v>(volume: &'v PolarVolume, quantity: &str, z: Option<f64>) -> O
 ///      falls in (`floor` of the fractional `(ray, bin)`). Cells tile the
 ///      output and widen with range, so the discrete bins stay visible with
 ///      every gate's value preserved.
-///    - [`ResamplingMethod::Bilinear`] — blends the four surrounding cells
-///      ([`bilinear_cell`]) across rays to smooth the radial bin/wedge
+///    - [`ResamplingMethod::Bilinear`] — blends the four cells whose centres
+///      surround the pixel ([`bilinear_cell`]) across rays to smooth the radial bin/wedge
 ///      structure that gets coarse far from the radar (#186), at the cost of
 ///      softening peaks/detail.
 ///
@@ -4534,43 +4612,67 @@ fn quantity_description(quantity: &str) -> ParameterDescription {
     }
 }
 
-/// Resolve the quantity set for a PVOL site query: the union of every
-/// sweep's moments across **all** selected volumes — a profile samples all
-/// sweeps, a quantity may be present only on higher elevations (e.g.
-/// dual-PRF `VRADH`/`WRADH`), and a quantity may drop out of the newest
-/// scan (firmware change / reduced strategy) while earlier volumes in the
-/// window still carry it — intersected with the optional `parameters`
-/// filter. `sample_profile`/`level_series` map a missing moment in any one
-/// timestep to `None`, so unioning here never fabricates data; it only
-/// keeps a quantity queryable for the timesteps that actually have it.
+/// The distinct quantities any sweep of `volumes` carries, sorted. A site
+/// advertises its latest volume's ([`derive_site_meta`]).
+fn quantities_of<'v>(volumes: impl IntoIterator<Item = &'v PolarVolume>) -> Vec<String> {
+    let mut quantities: Vec<String> = volumes
+        .into_iter()
+        .flat_map(|volume| &volume.sweeps)
+        .flat_map(|s| s.moments.iter().map(|m| m.quantity.clone()))
+        .collect();
+    quantities.sort();
+    quantities.dedup();
+    quantities
+}
+
+/// Resolve the quantity set for a PVOL site query over `site`, the site's
+/// volumes oldest first, of which the query reads `selected`.
+///
+/// Without `parameters`: the union of every sweep's moments across **all**
+/// selected volumes — a profile samples all sweeps, a quantity may be
+/// present only on higher elevations (e.g. dual-PRF `VRADH`/`WRADH`), and
+/// a quantity may drop out of the newest scan (firmware change / reduced
+/// strategy) while earlier volumes in the window still carry it.
+///
+/// With `parameters`, the shared EDR rule (`select_parameters`, #1493):
+/// each name matched case-insensitively against the site's advertised
+/// quantities (its latest volume's, as `get_parameters` lists them), then
+/// any other the selected volumes carry. A name in neither is a 400
+/// listing them. A known quantity the selected volumes lack stays, under
+/// its own name, and reads null: an instant of a `datetime` list whose
+/// volume lacks it does not fail the list.
+///
+/// The quantities come back sorted, as the union is. `sample_profile`,
+/// `level_series` and `sample_section` map a missing moment to `None`, so
+/// this never fabricates data; it only keeps a quantity queryable for the
+/// timesteps that actually have it.
 fn resolve_quantities(
+    site: &[VolumeEntry],
     selected: &[&VolumeEntry],
     parameters: Option<&[String]>,
 ) -> Result<Vec<String>, DataServerError> {
-    let mut available: Vec<String> = selected
-        .iter()
-        .flat_map(|e| {
-            e.volume
-                .sweeps
-                .iter()
-                .flat_map(|s| s.moments.iter().map(|m| m.quantity.clone()))
-        })
-        .collect();
-    available.sort();
-    available.dedup();
-    let quantities: Vec<String> = match parameters {
-        Some(req) => available
-            .into_iter()
-            .filter(|q| req.iter().any(|p| p == q))
-            .collect(),
-        None => available,
-    };
-    if quantities.is_empty() {
+    let available = quantities_of(selected.iter().map(|e| &*e.volume));
+    if available.is_empty() {
         return Err(DataServerError::InvalidParameter(
             "No requested parameter is available at this PVOL site".into(),
         ));
     }
-    Ok(quantities)
+    if parameters.is_none() {
+        return Ok(available);
+    }
+    let mut known = quantities_of(site.last().map(|e| &*e.volume));
+    for quantity in available {
+        if !known.contains(&quantity) {
+            known.push(quantity);
+        }
+    }
+    let names: Vec<&str> = known.iter().map(String::as_str).collect();
+    let mut chosen: Vec<String> = ds_core::edr_engine::select_parameters(parameters, &names)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    chosen.sort();
+    Ok(chosen)
 }
 
 /// How far (degrees) a requested elevation angle may lie from an advertised
@@ -5559,7 +5661,7 @@ fn site_coverages(
         ));
     }
 
-    let quantities = resolve_quantities(&selected, parameters)?;
+    let quantities = resolve_quantities(volumes, &selected, parameters)?;
 
     match levels {
         // `flatten` drops volumes that produced no plottable profile (every
@@ -5709,7 +5811,7 @@ fn site_trajectory(
         ));
     }
 
-    let quantities = resolve_quantities(&selected, parameters)?;
+    let quantities = resolve_quantities(volumes, &selected, parameters)?;
 
     // The selected sweep angles bound the angle window; derive it and the
     // matching height axis from the most recent volume. Selected angles
@@ -5818,9 +5920,10 @@ impl PolarVolumeEngine {
     /// registering it would yield a collection with no parameters/extent
     /// (every WMS GetMap then 400s). Returning `(nod, label)` from a single
     /// snapshot also keeps the registered id and title consistent even if a
-    /// background poll swaps the catalog mid-registration. Snapshot — sites
-    /// appearing or disappearing between polls surface on the next admin
-    /// reload, which re-runs the expansion.
+    /// background poll swaps the catalog mid-registration. Snapshot — the
+    /// server's recovery loop compares it with the sites it registered and
+    /// re-runs the expansion once a poll brings a new one (#1462); a site
+    /// that leaves the catalog keeps its collection until an admin reload.
     pub fn sites(&self) -> Vec<(String, String)> {
         let catalog = self.catalog.load();
         let mut sites: Vec<(String, String)> = catalog
@@ -6155,12 +6258,8 @@ impl FeatureEngine for PolarVolumeEngine {
             .collect();
 
         if !query.property_filters.is_empty() {
-            filtered.retain(|(nod, m)| {
-                ds_core::feature::matches_property_filters(
-                    &self.site_to_feature(nod, m),
-                    &query.property_filters,
-                )
-            });
+            let filters = ds_core::feature::PropertyFilters::new(&query.property_filters);
+            filtered.retain(|(nod, m)| filters.matches_feature(&self.site_to_feature(nod, m)));
         }
         let number_matched = filtered.len();
         let offset = query.offset.min(number_matched);
@@ -6256,6 +6355,40 @@ pub struct PolarVolumeSiteView {
     pub(crate) resampling: ResamplingMethod,
 }
 
+/// The metadata of a site view whose site has no metadata in the catalog
+/// (its volumes left it, or none has moments): no layers, no times, no
+/// extent. One process-wide snapshot, never rebuilt per call.
+static NO_SITE_INFO: std::sync::LazyLock<Arc<RasterInfo>> = std::sync::LazyLock::new(|| {
+    Arc::new(RasterInfo {
+        native_crs: "CRS:84".to_string(),
+        spatial_extent: None,
+        times: Vec::new(),
+        parameter: String::new(),
+        unit: String::new(),
+        parameters: Vec::new(),
+        vertical: None,
+        grid_size: None,
+        layer_subtitle: None,
+        reference_times: Vec::new(),
+        native_grid: None,
+    })
+});
+
+/// The map of a kept site (#1516): `width × height` of nodata, one byte a
+/// pixel, which every API serves as the empty image of a view without data.
+fn kept_site_tile(width: u32, height: u32) -> RasterTile {
+    RasterTile {
+        width,
+        height,
+        values: RasterValues::U8 {
+            data: vec![0; width as usize * height as usize],
+            nodata: Some(0),
+            gain: 1.0,
+            offset: 0.0,
+        },
+    }
+}
+
 /// The volume `get_raster_tile` renders for a requested time: nearest by
 /// absolute time difference, latest when `None`. The ONLY implementation of
 /// this selection — the render path and `MapEngine::resolve_time` (the
@@ -6272,7 +6405,34 @@ fn select_volume_entry(
     }
 }
 
+impl PolarVolumeSiteView {
+    /// The site's metadata and volumes, oldest first, while the catalog
+    /// lists the site: its `by_site_meta` entry, which `sites()`, `/health`
+    /// and the map metadata read. `None` for a kept site (#1516), whose
+    /// volumes left the catalog, or whose newest volume has no moments: its
+    /// collection stays until a reload.
+    fn listed<'c>(&self, catalog: &'c Catalog) -> Option<(&'c SiteMeta, &'c [VolumeEntry])> {
+        let meta = catalog.by_site_meta.get(&self.nod)?;
+        let volumes = catalog.by_site.get(&self.nod)?;
+        Some((meta, volumes))
+    }
+
+    /// The time of the volume a map of the site draws for `time`, through
+    /// [`select_volume_entry`]; `None` for a kept site.
+    fn drawn_time(&self, time: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let catalog = self.catalog.load();
+        let (_, volumes) = self.listed(&catalog)?;
+        select_volume_entry(volumes, time).map(|e| e.volume.time)
+    }
+}
+
 impl MapEngine for PolarVolumeSiteView {
+    /// The site's map at `time`, which must be what [`Self::resolve_time`]
+    /// returned (#1516): a volume's time while the catalog lists the site,
+    /// `None` for a kept site, whose map is empty. Each key draws one map
+    /// or fails, never another key's map, as the caches keep every map
+    /// under its key. A caller that wants the latest volume passes
+    /// `resolve_time(None, None)`: `None` itself never draws a volume.
     #[allow(clippy::too_many_arguments)]
     fn get_raster_tile(
         &self,
@@ -6285,16 +6445,44 @@ impl MapEngine for PolarVolumeSiteView {
         z: Option<f64>,
         _reference_time: Option<DateTime<Utc>>,
     ) -> Result<RasterTile, DataServerError> {
+        let catalog = self.catalog.load();
+        let Some((meta, site_volumes)) = self.listed(&catalog) else {
+            // A kept site (#1516). `resolve_time` keys its maps on no time,
+            // which no volume draws under, and a map without one is empty
+            // in every layer, the CELLS overlay's included: the empty image
+            // in every API, cached only under that key, so a volume that
+            // returns, a backfilled one at a time already asked for
+            // included, draws. A time names the volume a request resolved
+            // against an earlier catalog, which listed the site: that
+            // render fails, and no cache keeps a failure.
+            return match time {
+                None => Ok(kept_site_tile(width, height)),
+                Some(_) => Err(DataServerError::LocationNotFound(format!(
+                    "[{}] radar site `{}` has no current volumes",
+                    self.collection_id, self.nod
+                ))),
+            };
+        };
+        // A listed site resolves every request to a volume's time, so no
+        // time is the kept site's key: the request resolved while the site
+        // was kept, and its volumes came back before this render. Drawing
+        // them would cache a real map under that key, served as current in
+        // the site's next outage. A transient error instead, never cached:
+        // the client's retry resolves a volume's time.
+        let Some(time) = time else {
+            return Err(DataServerError::ResourceExhausted);
+        };
+
         // Derived storm-cell overlay (#367): outlines + centroid markers +
         // track polylines painted in output pixel space. Intercepted before
         // quantity resolution — CELLS is a layer, not a moment. `z` doesn't
         // apply (cells are 3-D objects, not per-sweep slices) and is
         // deliberately ignored, like the COMP engine ignores it for 2-D data.
         if parameter == Some(crate::cells::CELLS_PARAMETER) {
-            return self.cells_raster_tile(bbox, width, height, time, output_crs);
+            drop(catalog);
+            return self.cells_raster_tile(bbox, width, height, Some(time), output_crs);
         }
 
-        let catalog = self.catalog.load();
         // A per-site PVOL collection is still multi-parameter — one layer per
         // radar quantity (the bare quantity, no `<site>:` prefix). When no
         // quantity is named (a bare `LAYERS={site}` WMS request, or a Maps /
@@ -6304,10 +6492,7 @@ impl MapEngine for PolarVolumeSiteView {
         // matching the GRIB engine's default-parameter behaviour.
         let quantity = match parameter {
             Some(q) => q,
-            None => catalog
-                .by_site_meta
-                .get(&self.nod)
-                .map(|m| m.volume_info.default_quantity.as_str())
+            None => Some(meta.volume_info.default_quantity.as_str())
                 .filter(|q| !q.is_empty())
                 .ok_or_else(|| {
                     DataServerError::InvalidParameter(format!(
@@ -6317,18 +6502,8 @@ impl MapEngine for PolarVolumeSiteView {
                 })?,
         };
 
-        let site_volumes = catalog.by_site.get(&self.nod).ok_or_else(|| {
-            // The site aged out of the catalog since this view was
-            // registered (source change / `max_files`). A reload would
-            // drop the collection; until then report no data, not a 500.
-            DataServerError::LocationNotFound(format!(
-                "[{}] radar site `{}` has no current volumes",
-                self.collection_id, self.nod
-            ))
-        })?;
-
-        // Select the volume nearest `time` (latest if `None`).
-        let entry = select_volume_entry(site_volumes, time).ok_or_else(|| {
+        // Select the volume nearest `time`.
+        let entry = select_volume_entry(site_volumes, Some(time)).ok_or_else(|| {
             DataServerError::LocationNotFound(format!(
                 "[{}] radar site `{}` has no volumes",
                 self.collection_id, self.nod
@@ -6359,31 +6534,18 @@ impl MapEngine for PolarVolumeSiteView {
     }
 
     fn raster_info(&self) -> RasterInfo {
-        let catalog = self.catalog.load();
-        let meta = catalog.by_site_meta.get(&self.nod);
-        let parameters = meta.map(|m| m.parameters.clone()).unwrap_or_default();
-        let parameter = meta
-            .map(|m| m.volume_info.default_quantity.clone())
-            .unwrap_or_default();
+        (*self.raster_info_shared()).clone()
+    }
 
-        RasterInfo {
-            native_crs: "CRS:84".to_string(),
-            spatial_extent: meta.and_then(|m| m.spatial_extent),
-            times: meta.map(|m| m.times.clone()).unwrap_or_default(),
-            parameter,
-            unit: meta
-                .map(|m| m.volume_info.default_unit.clone())
-                .unwrap_or_default(),
-            parameters,
-            vertical: meta.and_then(|m| m.vertical.clone()),
-            grid_size: None,
-            // Site place name (ODIM `/what` PLC, falling back to NOD) — same
-            // value `get_locations` uses — so WMS can prefix each child
-            // layer's title and flat clients can tell the sites apart.
-            layer_subtitle: meta.map(|m| m.plc.clone().unwrap_or_else(|| self.nod.clone())),
-            reference_times: Vec::new(),
-            native_grid: None,
-        }
+    /// The site's metadata built with the catalog (#1485): an `Arc` clone
+    /// from one `ArcSwap` load. A site whose volumes left the catalog
+    /// answers with no layers until a reload drops its collection.
+    fn raster_info_shared(&self) -> Arc<RasterInfo> {
+        self.catalog
+            .load()
+            .by_site_meta
+            .get(&self.nod)
+            .map_or_else(|| NO_SITE_INFO.clone(), |m| m.raster_info.clone())
     }
 
     fn resolve_time(
@@ -6393,16 +6555,11 @@ impl MapEngine for PolarVolumeSiteView {
     ) -> Option<DateTime<Utc>> {
         // The cache-key authority (#507): the exact volume timestamp
         // `get_raster_tile` will render, via the SAME `select_volume_entry`
-        // the render path uses. A missing site / empty volume list falls
-        // back to the requested time — the render will error and cache
-        // nothing, so the key value is moot.
-        let catalog = self.catalog.load();
-        catalog
-            .by_site
-            .get(&self.nod)
-            .and_then(|volumes| select_volume_entry(volumes, time))
-            .map(|e| e.volume.time)
-            .or(time)
+        // the render path uses. A kept site (#1516) resolves every time to
+        // `None`, the one key its empty map is drawn under: no volume draws
+        // under it, so a volume that returns at a time already asked for is
+        // drawn, and no API pins a response to a time it did not draw.
+        self.drawn_time(time)
     }
 
     /// The CELLS overlay (#367) draws tracked storm cells, not a moment: no
@@ -6437,12 +6594,17 @@ impl MapEngine for PolarVolumeSiteView {
     /// The sweep angle `get_raster_tile` draws, through the SAME
     /// `select_volume_entry` and `drawn_sweep`, rounded as the advertised
     /// angles are: the sweep nearest `z`, else the lowest, among those that
-    /// carry the quantity. WMS GetFeatureInfo asks the position query for
-    /// it (#1064). The position query matches `z` to a sweep exactly and
-    /// reads only that one: on a split-cut scan whose lowest sweep lacks
-    /// the quantity, the advertised first angle has no value where the map
-    /// shows one, and an `ELEVATION` between sweeps would be a 400. CELLS
-    /// ignores `z`; a site without volumes echoes it.
+    /// carry the quantity. WMS keys its caches on it, so two `ELEVATION`s
+    /// drawing one sweep share their entries (#1477), and renders at it:
+    /// the rounded angle draws the same sweep, the advertised angles being
+    /// a tenth of a degree or more apart. GetFeatureInfo asks the position
+    /// query for it (#1064). The position query matches `z` to a sweep
+    /// exactly and reads only that one: on a split-cut scan whose lowest
+    /// sweep lacks the quantity, the advertised first angle has no value
+    /// where the map shows one, and an `ELEVATION` between sweeps would be
+    /// a 400. CELLS ignores `z`; a site without volumes echoes it, and a
+    /// volume none of whose sweeps carries the quantity has no sweep to
+    /// draw: `None`.
     fn resolve_elevation(
         &self,
         parameter: Option<&str>,
@@ -6460,15 +6622,18 @@ impl MapEngine for PolarVolumeSiteView {
                 .get(&self.nod)
                 .map(|m| m.volume_info.default_quantity.as_str())
         });
-        quantity
-            .zip(catalog.by_site.get(&self.nod))
-            .and_then(|(quantity, volumes)| {
-                let entry = select_volume_entry(volumes, time)?;
-                drawn_sweep(&entry.volume, quantity, z)
-            })
+        let Some((quantity, entry)) = quantity.zip(
+            catalog
+                .by_site
+                .get(&self.nod)
+                .and_then(|volumes| select_volume_entry(volumes, time)),
+        ) else {
+            // The render fails the same way.
+            return z;
+        };
+        drawn_sweep(&entry.volume, quantity, z)
             .map(|sweep| round_elevation(sweep.elangle))
             .filter(|angle| angle.is_finite())
-            .or(z)
     }
 }
 
@@ -7065,6 +7230,19 @@ impl VolumeEngine for PolarVolumeSiteView {
         Ok(grid)
     }
 
+    /// The volume both reads select (`select_entry_and_quantity`), through
+    /// the SAME `select_volume_entry` as `MapEngine::resolve_time`: the
+    /// nearest volume, the latest for `None`. For a kept site, `time` itself,
+    /// as the trait asks: its reads fail, where its map is drawn empty under
+    /// `None` (#1516). The 3D Tiles content cache keys on it.
+    fn resolve_volume_time(
+        &self,
+        time: Option<DateTime<Utc>>,
+        _reference_time: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        self.drawn_time(time).or(time)
+    }
+
     fn volume_info(&self) -> Arc<VolumeInfo> {
         // O(1): clone the pre-built snapshot's `Arc`, not its `Vec`s (#211).
         // An unknown NOD (site dropped from the catalog since registration —
@@ -7180,15 +7358,19 @@ impl EdrEngine for PolarVolumeSiteView {
     }
 
     /// The same label and unit the query results carry, so the collection's
-    /// `parameter_names` is not left with the bare code and no unit (#273).
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        self.get_parameters()
-            .into_iter()
-            .map(|q| {
-                let desc = quantity_description(&q);
-                (q, desc)
-            })
-            .collect()
+    /// `parameter_names` is not left with the bare code and no unit (#273):
+    /// the site's snapshot, built with the catalog (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        // A site that has dropped out of the catalog while its collection is
+        // still registered shares one empty map, never a new one per call
+        // (#1500 E18).
+        static NONE: std::sync::LazyLock<Arc<ParameterDescriptions>> =
+            std::sync::LazyLock::new(Arc::default);
+        self.catalog
+            .load()
+            .by_site_meta
+            .get(&self.nod)
+            .map_or_else(|| Arc::clone(&NONE), |m| Arc::clone(&m.descriptions))
     }
 
     fn get_vertical_extent(&self) -> Option<VerticalDimension> {
@@ -7386,9 +7568,10 @@ impl EdrEngine for PolarVolumeSiteView {
                 self.collection_id, self.nod
             ))
         })?;
-        // Runs inside `spawn_blocking` (api-edr dispatches `query_trajectory`
-        // there) — drive any S3 pixel fetch on the runtime handle, since
-        // `block_in_place` panics on a `spawn_blocking` thread.
+        // Runs outside the runtime's workers: on api-edr's `spawn_blocking`
+        // thread, or for a `datetime` list's instants on a query-runtime
+        // worker inside `block_in_place` (#1522). Both may `handle.block_on`,
+        // so drive any S3 pixel fetch on the runtime handle.
         let handle = blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
@@ -8485,13 +8668,14 @@ mod tests {
         let dlon =
             50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
         let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let latest = MapEngine::resolve_time(&view, None, None);
         let render = |parameter: Option<&str>| -> Vec<Option<f64>> {
             MapEngine::get_raster_tile(
                 &view,
                 bbox,
                 32,
                 4,
-                None,
+                latest,
                 &OutputCrs::Wgs84,
                 parameter,
                 None,
@@ -11406,12 +11590,12 @@ mod tests {
             (1, 10) => 40,
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).unwrap();
+        let v = bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).unwrap();
         assert!((v - 30.0).abs() < 1e-9, "ray blend (20+40)/2, got {v}");
     }
 
     /// The azimuth axis wraps at the 0°/360° seam: ray 359 and ray 0
-    /// blend for a point just inside the last ray.
+    /// blend for a point on either side of it.
     #[test]
     fn bilinear_cell_wraps_azimuth_seam() {
         let (m, px) = moment_with(360, 20, |r, b| match (r, b) {
@@ -11419,8 +11603,10 @@ mod tests {
             (0, 10) => 30,
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 359.5, 10.0).unwrap();
-        assert!((v - 20.0).abs() < 1e-9, "seam blend (10+30)/2, got {v}");
+        for (ray_f, expected) in [(359.75, 15.0), (0.0, 20.0), (0.25, 25.0)] {
+            let v = bilinear_cell(&px, &m, 360, 20, ray_f, 10.5).unwrap();
+            assert!((v - expected).abs() < 1e-9, "ray {ray_f}: got {v}");
+        }
     }
 
     /// A `nodata`/`undetect` neighbour is dropped and the weights are
@@ -11434,7 +11620,7 @@ mod tests {
             (1, 10) => 65_535, // nodata
             _ => 0,
         });
-        let v = bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).unwrap();
+        let v = bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).unwrap();
         assert!(
             (v - 20.0).abs() < 1e-9,
             "masked neighbour renormalised away, got {v}"
@@ -11445,29 +11631,98 @@ mod tests {
     #[test]
     fn bilinear_cell_all_masked_is_none() {
         let (m, px) = moment_with(360, 20, |_, b| if b == 10 { 65_535 } else { 0 });
-        assert!(bilinear_cell(&px, &m, 360, 20, 0.5, 10.0).is_none());
+        assert!(bilinear_cell(&px, &m, 360, 20, 1.0, 10.5).is_none());
     }
 
-    /// A range-edge neighbour (`bin + 1 == nbins`) is dropped, not read
-    /// out of bounds; the in-range cell still samples.
+    /// A range-edge neighbour (bin -1, or bin `nbins`) is dropped, not read
+    /// out of bounds: the half bin next to the radar reads bin 0 and the
+    /// outermost half bin the last one, blended across rays only.
     #[test]
     fn bilinear_cell_drops_range_edge_neighbour() {
-        let (m, px) = moment_with(360, 20, |_, b| if b == 19 { 42 } else { 0 });
-        let v = bilinear_cell(&px, &m, 360, 20, 5.0, 19.5).unwrap();
-        assert!((v - 42.0).abs() < 1e-9, "edge neighbour dropped, got {v}");
+        let (m, px) = moment_with(360, 20, |r, b| match b {
+            0 => 10 + r as u16,
+            19 => 40 + r as u16,
+            _ => 0,
+        });
+        for (bin_f, base) in [(0.0, 10.0), (0.25, 10.0), (19.75, 40.0), (19.999, 40.0)] {
+            let v = bilinear_cell(&px, &m, 360, 20, 5.5, bin_f).unwrap();
+            assert!((v - (base + 5.0)).abs() < 1e-9, "bin {bin_f}: got {v}");
+            let v = bilinear_cell(&px, &m, 360, 20, 6.0, bin_f).unwrap();
+            assert!((v - (base + 5.5)).abs() < 1e-9, "bin {bin_f}: got {v}");
+        }
+    }
+
+    /// The centre of a cell reads that cell's own value, on every ray and
+    /// bin, the seam and range edges included.
+    #[test]
+    fn bilinear_cell_centre_is_the_cell() {
+        let (m, px) = moment_with(36, 20, |r, b| (r * 100 + b) as u16);
+        for ray in 0..36 {
+            for bin in 0..20 {
+                let v = bilinear_cell(&px, &m, 36, 20, ray as f64 + 0.5, bin as f64 + 0.5);
+                assert_eq!(v, Some((ray * 100 + bin) as f64), "ray {ray} bin {bin}");
+            }
+        }
+    }
+
+    /// The bilinear render is registered as the nearest one: a pixel whose
+    /// centre is a cell's centre draws that cell's value under both.
+    #[test]
+    fn polar_sample_bilinear_and_nearest_agree_at_a_cell_centre() {
+        let (site_lon, site_lat) = (25.0, 60.0);
+        let vol = synthetic_volume(site_lon, site_lat); // 1° rays, 1 km bins
+        let (_, px) = moment_with(360, 100, |r, b| (r * 100 + b) as u16);
+        let file_id = unique_file_id();
+        pixel_cache().insert(&file_id, SYNTHETIC_DS, std::sync::Arc::new(px));
+        for (ray, bin) in [(0usize, 10usize), (90, 0), (200, 50), (359, 99)] {
+            // The great-circle destination at the cell's centre.
+            let az = (ray as f64 + 0.5).to_radians();
+            let d = (bin as f64 + 0.5) * 1_000.0 / EARTH_RADIUS_M;
+            let lat1 = site_lat.to_radians();
+            let lat = (lat1.sin() * d.cos() + lat1.cos() * d.sin() * az.cos()).asin();
+            let lon = site_lon
+                + (az.sin() * d.sin() * lat1.cos())
+                    .atan2(d.cos() - lat1.sin() * lat.sin())
+                    .to_degrees();
+            let lat = lat.to_degrees();
+            let bbox = [lon - 1e-6, lat - 1e-6, lon + 1e-6, lat + 1e-6];
+            for method in [ResamplingMethod::Nearest, ResamplingMethod::Bilinear] {
+                let tile = polar_sample(
+                    &vol,
+                    &file_id,
+                    test_pixels(),
+                    "DBZH",
+                    bbox,
+                    1,
+                    1,
+                    &OutputCrs::Wgs84,
+                    None,
+                    method,
+                )
+                .unwrap();
+                let v = tile.values.value_at(0).expect("in range");
+                let expected = (ray * 100 + bin) as f64;
+                assert!(
+                    (v - expected).abs() < 0.1,
+                    "{method:?} ray {ray} bin {bin}: expected {expected}, got {v}"
+                );
+            }
+        }
     }
 
     /// End-to-end: the bilinear sampler returns a *fractional* bin value
     /// where the nearest-neighbour sampler floors — confirming the
-    /// interpolation is wired into the render path.
+    /// interpolation is wired into the render path. A bin's value sits at
+    /// its centre: bin 10's at 10.5 km.
     #[test]
     fn sample_sweep_moment_bilinear_vs_nearest() {
         let (site_lon, site_lat) = (25.0, 60.0);
         let vol = synthetic_volume(site_lon, site_lat); // raw[ray][bin]=bin, 1 km bins
         let sweep = &vol.sweeps[0];
         let moment = &sweep.moments[0];
-        // ~10.5 km due east → fractional bin ≈ 10.5.
-        let dlon = 10_500.0 / (EARTH_RADIUS_M * site_lat.to_radians().cos()) * 180.0
+        // 10.75 km due east: a quarter of the way from bin 10's centre to
+        // bin 11's.
+        let dlon = 10_750.0 / (EARTH_RADIUS_M * site_lat.to_radians().cos()) * 180.0
             / std::f64::consts::PI;
         let (lon, lat) = (site_lon + dlon, site_lat);
         let bilinear = sample_sweep_moment_bilinear(
@@ -11490,8 +11745,8 @@ mod tests {
         )
         .expect("nn sample");
         assert!(
-            (bilinear - 10.5).abs() < 0.1,
-            "bilinear interpolates to ≈ 10.5, got {bilinear}"
+            (bilinear - 10.25).abs() < 0.05,
+            "bilinear interpolates to ≈ 10.25, got {bilinear}"
         );
         assert_eq!(nearest, 10.0, "nearest floors to bin 10");
     }
@@ -12402,6 +12657,121 @@ mod tests {
         });
     }
 
+    /// #1485: a site view's metadata is its site's snapshot, built with the
+    /// catalog: one `Arc` across calls and across the views of one site,
+    /// each site its own, and a new one in a catalog that replaces it, with
+    /// what the site's volumes say. A site the catalog lacks answers with
+    /// the one empty snapshot.
+    #[test]
+    fn site_views_share_their_sites_metadata_snapshot() {
+        let at = |minute: u32| -> DateTime<Utc> {
+            format!("2026-06-17T12:{minute:02}:00Z").parse().unwrap()
+        };
+        let volume = |lon: f64, lat: f64, minute: u32, id: &str| {
+            let mut volume = synthetic_volume(lon, lat);
+            volume.time = at(minute);
+            entry(volume, id)
+        };
+        let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
+        by_site.insert("fivih".into(), vec![volume(25.0, 60.0, 0, "snap-v0")]);
+        by_site.insert("fianj".into(), vec![volume(27.0, 60.9, 0, "snap-a0")]);
+        let view = site_view_for(by_site.clone(), "fivih");
+        let view_of = |nod: &str| PolarVolumeSiteView {
+            catalog: view.catalog.clone(),
+            source: view.source.clone(),
+            nod: nod.to_string(),
+            collection_id: format!("test-{nod}"),
+            resampling: view.resampling,
+        };
+
+        let first = view.raster_info_shared();
+        assert!(Arc::ptr_eq(&first, &view.raster_info_shared()));
+        assert!(
+            Arc::ptr_eq(&first, &view_of("fivih").raster_info_shared()),
+            "the views of one site share its snapshot"
+        );
+        assert!(!Arc::ptr_eq(&first, &view_of("fianj").raster_info_shared()));
+        let meta = view.catalog.load().by_site_meta["fivih"].clone();
+        assert_eq!(first.native_crs, "CRS:84");
+        assert_eq!(first.times, meta.times);
+        assert_eq!(first.times, [at(0)]);
+        assert_eq!(first.spatial_extent, meta.spatial_extent);
+        assert_eq!(first.vertical, meta.vertical);
+        assert_eq!(first.parameter, meta.volume_info.default_quantity);
+        assert_eq!(first.unit, meta.volume_info.default_unit);
+        assert_eq!(first.layer_subtitle.as_deref(), Some("Test Site"));
+        assert_eq!(first.grid_size, None);
+        assert!(first.reference_times.is_empty() && first.native_grid.is_none());
+        assert_eq!(
+            MapEngine::raster_info(&view).times,
+            first.times,
+            "raster_info clones the snapshot"
+        );
+
+        by_site
+            .get_mut("fivih")
+            .unwrap()
+            .push(volume(25.0, 60.0, 5, "snap-v1"));
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site.clone(),
+            &ParseCache::default(),
+            None,
+        )));
+        let next = view.raster_info_shared();
+        assert!(!Arc::ptr_eq(&first, &next), "a new catalog, a new snapshot");
+        assert!(Arc::ptr_eq(&next, &view.raster_info_shared()));
+        assert_eq!(next.times, [at(0), at(5)]);
+        assert_eq!(first.times, [at(0)], "a snapshot never changes");
+
+        by_site.remove("fivih");
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site,
+            &ParseCache::default(),
+            None,
+        )));
+        let gone = view.raster_info_shared();
+        assert!(Arc::ptr_eq(&gone, &view.raster_info_shared()));
+        assert!(Arc::ptr_eq(&gone, &NO_SITE_INFO));
+        assert_eq!(gone.native_crs, "CRS:84");
+        assert!(gone.parameters.is_empty() && gone.times.is_empty());
+        assert_eq!((gone.parameter.as_str(), gone.unit.as_str()), ("", ""));
+        assert!(gone.spatial_extent.is_none() && gone.vertical.is_none());
+        assert!(gone.layer_subtitle.is_none());
+    }
+
+    /// #1485: a poll publishes each site's snapshot in the catalog it
+    /// stores, every poll (its change check would miss a moment added at
+    /// a volume time already held); a view built by the engine reads it,
+    /// and a poll that finds the same file builds the same metadata again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poll_publishes_the_site_snapshot_with_its_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.h5"), COLD_BATCH).unwrap();
+        let config = ds_core::config::OdimConfig {
+            prewarm_sweeps: 0,
+            ..empty_config()
+        };
+        let engine =
+            PolarVolumeEngine::new("pvol-snapshot-1485", dir.path().to_str(), &config).unwrap();
+        let (nod, _) = engine.sites().into_iter().next().expect("one site");
+        let view = engine.site_view(&nod, "pvol-snapshot-1485-site");
+        let first = view.raster_info_shared();
+        assert!(Arc::ptr_eq(&first, &view.raster_info_shared()));
+        assert!(!first.parameters.is_empty() && !first.times.is_empty());
+
+        engine.poll_once().await;
+        let next = view.raster_info_shared();
+        assert!(Arc::ptr_eq(
+            &next,
+            &engine.catalog.load().by_site_meta[&nod].raster_info
+        ));
+        assert_eq!(format!("{first:?}"), format!("{next:?}"), "the same file");
+
+        std::fs::remove_file(dir.path().join("a.h5")).unwrap();
+        engine.poll_once().await;
+        assert!(Arc::ptr_eq(&view.raster_info_shared(), &NO_SITE_INFO));
+    }
+
     /// A per-site view advertises **bare** quantities (no
     /// `<nod>:` prefix), a single EDR location (the antenna), and the
     /// site's own coverage extent — even when the catalog holds other
@@ -12545,12 +12915,13 @@ mod tests {
         let dlon =
             50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
         let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let latest = MapEngine::resolve_time(&view, None, None);
         let tile = MapEngine::get_raster_tile(
             &view,
             bbox,
             32,
             4,
-            None,
+            latest,
             &OutputCrs::Wgs84,
             Some("DBZH"),
             None,
@@ -12571,7 +12942,7 @@ mod tests {
                 bbox,
                 32,
                 4,
-                None,
+                latest,
                 &OutputCrs::Wgs84,
                 None,
                 None,
@@ -12581,8 +12952,9 @@ mod tests {
             "a bare (no-parameter) render must default to the primary quantity"
         );
 
-        // A view over a site absent from the catalog reports no data, not
-        // a 500.
+        // A view over a site absent from the catalog reports no data at a
+        // time, not a 500; without one it draws an empty map (#1516,
+        // `a_kept_site_draws_an_empty_map_under_no_time`).
         let ghost = site_view_for(HashMap::new(), "ghost");
         assert!(matches!(
             MapEngine::get_raster_tile(
@@ -12590,7 +12962,7 @@ mod tests {
                 bbox,
                 4,
                 4,
-                None,
+                Some("2026-06-17T12:00:00Z".parse().unwrap()),
                 &OutputCrs::Wgs84,
                 Some("DBZH"),
                 None,
@@ -12598,6 +12970,132 @@ mod tests {
             ),
             Err(DataServerError::LocationNotFound(_))
         ));
+    }
+
+    /// #1516: a kept site, whose volumes left the catalog, resolves every
+    /// time to `None` and draws an empty map for it in every layer: the
+    /// default quantity, a named one, the CELLS overlay, at any level. A
+    /// render at a time, which a request resolved against a catalog that
+    /// still listed the site, fails instead: an empty map cached under a
+    /// time would be served for the volume that comes back at it. Once the
+    /// volume is back, that time resolves to it and draws it.
+    #[test]
+    fn a_kept_site_draws_an_empty_map_under_no_time() {
+        let at: DateTime<Utc> = "2026-06-17T12:00:00Z".parse().unwrap();
+        let mut volume = synthetic_volume(25.0, 60.0);
+        volume.time = at;
+        let by_site = HashMap::from([("fivih".to_string(), vec![entry(volume, "kept-1516")])]);
+        let view = site_view_for(by_site.clone(), "fivih");
+        let dlon =
+            50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
+        let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let render = |time, parameter, z| {
+            MapEngine::get_raster_tile(
+                &view,
+                bbox,
+                32,
+                4,
+                time,
+                &OutputCrs::Wgs84,
+                parameter,
+                z,
+                None,
+            )
+        };
+        let layers = [None, Some("DBZH"), Some(crate::cells::CELLS_PARAMETER)];
+
+        view.catalog.store(Arc::new(derive_catalog(
+            HashMap::new(),
+            &ParseCache::default(),
+            None,
+        )));
+        for requested in [None, Some(at), Some(at + chrono::Duration::minutes(5))] {
+            assert_eq!(MapEngine::resolve_time(&view, requested, None), None);
+        }
+        for parameter in layers {
+            for z in [None, Some(0.5)] {
+                let tile = render(None, parameter, z).expect("an empty map");
+                assert_eq!((tile.width, tile.height), (32, 4));
+                assert_eq!(tile.values.len(), 32 * 4);
+                assert!(tile.is_empty(), "{parameter:?} at {z:?}");
+            }
+            let error = render(Some(at), parameter, None).err();
+            assert!(
+                matches!(error, Some(DataServerError::LocationNotFound(_))),
+                "{parameter:?}: {error:?}"
+            );
+        }
+
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site,
+            &ParseCache::default(),
+            None,
+        )));
+        assert_eq!(MapEngine::resolve_time(&view, Some(at), None), Some(at));
+        assert_eq!(MapEngine::resolve_time(&view, None, None), Some(at));
+        let tile = render(Some(at), Some("DBZH"), None).expect("the volume back");
+        assert!(!tile.is_empty(), "the volume at the time asked for draws");
+    }
+
+    /// #1516: a map keyed while the site was kept, whose volumes come back
+    /// before it renders, never draws them under the kept site's key, or
+    /// the next outage would serve them as current. A listed site resolves
+    /// every time to a volume's, before every volume and past them
+    /// included, so no time reaches its render only in that race, which
+    /// answers the transient `ResourceExhausted`, never cached. The retry
+    /// resolves the volume's time and draws it.
+    #[test]
+    fn a_map_keyed_while_the_site_was_kept_never_draws_its_returning_volumes() {
+        let at: DateTime<Utc> = "2026-06-17T12:00:00Z".parse().unwrap();
+        let mut volume = synthetic_volume(25.0, 60.0);
+        volume.time = at;
+        let by_site = HashMap::from([("fivih".to_string(), vec![entry(volume, "kept-race-1516")])]);
+        let view = site_view_for(HashMap::new(), "fivih");
+        let dlon =
+            50_000.0 / (EARTH_RADIUS_M * 60f64.to_radians().cos()) * 180.0 / std::f64::consts::PI;
+        let bbox = [25.0, 59.999, 25.0 + dlon, 60.001];
+        let render = |time, parameter| {
+            MapEngine::get_raster_tile(
+                &view,
+                bbox,
+                32,
+                4,
+                time,
+                &OutputCrs::Wgs84,
+                parameter,
+                None,
+                None,
+            )
+        };
+
+        // Resolved while the site is kept; its volume comes back.
+        let key = MapEngine::resolve_time(&view, Some(at), None);
+        assert_eq!(key, None);
+        view.catalog.store(Arc::new(derive_catalog(
+            by_site,
+            &ParseCache::default(),
+            None,
+        )));
+        for parameter in [None, Some("DBZH"), Some(crate::cells::CELLS_PARAMETER)] {
+            let error = render(key, parameter).err();
+            assert!(
+                matches!(error, Some(DataServerError::ResourceExhausted)),
+                "{parameter:?}: {error:?}"
+            );
+        }
+        assert!(DataServerError::ResourceExhausted.class().is_transient());
+
+        let hour = chrono::Duration::hours(1);
+        for requested in [None, Some(at - hour), Some(at), Some(at + hour)] {
+            assert_eq!(
+                MapEngine::resolve_time(&view, requested, None),
+                Some(at),
+                "{requested:?}"
+            );
+        }
+        let retry = render(MapEngine::resolve_time(&view, Some(at), None), Some("DBZH"))
+            .expect("the retry draws");
+        assert!(!retry.is_empty());
     }
 
     /// The shared `time_window` filter: drops volumes outside the
@@ -12868,7 +13366,7 @@ mod tests {
             bbox,
             16,
             4,
-            None,
+            MapEngine::resolve_time(&view, None, None),
             &OutputCrs::Wgs84,
             Some("VRADH"),
             None,
@@ -12876,6 +13374,56 @@ mod tests {
         )
         .expect("a higher-sweep-only quantity must render, not 400");
         assert_eq!(tile.values.len(), 16 * 4);
+    }
+
+    /// The 3D Tiles content cache keys on `resolve_volume_time`: the volume
+    /// the point-cloud and voxel-grid reads select, nearest the requested
+    /// instant (the earlier one on a tie), the latest without one, and the
+    /// same volume again when read at the resolved time. A site without
+    /// volumes echoes the requested time.
+    #[test]
+    fn resolve_volume_time_is_the_volume_the_reads_select() {
+        let at = |minute: u32, second: u32| -> DateTime<Utc> {
+            format!("2026-06-17T12:{minute:02}:{second:02}Z")
+                .parse()
+                .unwrap()
+        };
+        let volume = |minute: u32, id: &str| {
+            let mut volume = synthetic_volume(25.0, 60.0);
+            volume.time = at(minute, 0);
+            entry(volume, id)
+        };
+        let by_site = HashMap::from([(
+            "fivih".to_string(),
+            vec![volume(0, "resolve-v0"), volume(5, "resolve-v1")],
+        )]);
+        let view = site_view_for(by_site, "fivih");
+        let catalog = view.catalog.load();
+        let read = |time| {
+            view.select_entry_and_quantity(&catalog, None, time)
+                .map(|(entry, _)| entry.volume.time)
+                .unwrap()
+        };
+        for (requested, selected) in [
+            (None, at(5, 0)),
+            (Some(at(0, 0)), at(0, 0)),
+            (Some(at(0, 10)), at(0, 0)),
+            (Some(at(2, 30)), at(0, 0)),
+            (Some(at(2, 31)), at(5, 0)),
+            (Some(at(59, 0)), at(5, 0)),
+        ] {
+            let resolved = VolumeEngine::resolve_volume_time(&view, requested, None);
+            assert_eq!(resolved, Some(selected), "{requested:?}");
+            assert_eq!(read(requested), selected, "{requested:?}");
+            assert_eq!(read(resolved), selected, "read at {resolved:?}");
+            assert_eq!(resolved, MapEngine::resolve_time(&view, requested, None));
+        }
+        let gone = site_view_for(HashMap::new(), "fivih");
+        assert_eq!(
+            VolumeEngine::resolve_volume_time(&gone, Some(at(1, 0)), None),
+            Some(at(1, 0))
+        );
+        assert_eq!(VolumeEngine::resolve_volume_time(&gone, None, None), None);
     }
 
     /// `resolve_elevation` names the sweep `get_raster_tile` draws, so WMS
@@ -12910,6 +13458,15 @@ mod tests {
             resolve(Some(crate::cells::CELLS_PARAMETER), Some(1.2)),
             Some(1.2)
         );
+        // No sweep carries the quantity: no level to draw (#1477), WMS's
+        // InvalidDimensionValue; a site without volumes echoes `z`.
+        assert_eq!(resolve(Some("TH"), Some(0.5)), None);
+        assert_eq!(resolve(Some("TH"), None), None);
+        let gone = site_view_for(HashMap::new(), "fivih");
+        assert_eq!(
+            MapEngine::resolve_elevation(&gone, Some("DBZH"), Some(0.7), time, None),
+            Some(0.7)
+        );
 
         let vradh = ["VRADH".to_string()];
         let position = |z: f64| {
@@ -12929,6 +13486,36 @@ mod tests {
         ));
     }
 
+    /// #1477: every `ELEVATION` that draws one sweep resolves to that
+    /// sweep's angle, so WMS keys them on one cache entry, and the angle
+    /// draws that same sweep again; midway between two sweeps the lower
+    /// is drawn, the shared tie rule of every map level.
+    #[test]
+    fn elevations_drawing_one_sweep_resolve_to_its_angle() {
+        let mut vol = synthetic_volume(25.0, 60.0);
+        let mut upper = vol.sweeps[0].clone();
+        upper.elangle = 1.5;
+        vol.sweeps.push(upper);
+        let by_site = HashMap::from([("fivih".to_string(), vec![entry(vol.clone(), "one-sweep")])]);
+        let view = site_view_for(by_site, "fivih");
+        let time = MapEngine::resolve_time(&view, None, None);
+        let resolve = |z| MapEngine::resolve_elevation(&view, Some("DBZH"), Some(z), time, None);
+        for (z, angle) in [
+            (0.3, 0.5),
+            (0.5, 0.5),
+            (0.9, 0.5),
+            (1.0, 0.5),
+            (1.01, 1.5),
+            (1.5, 1.5),
+            (4.0, 1.5),
+        ] {
+            assert_eq!(resolve(z), Some(angle), "{z}");
+            let drawn = drawn_sweep(&vol, "DBZH", Some(z)).unwrap();
+            let again = drawn_sweep(&vol, "DBZH", Some(angle)).unwrap();
+            assert!(std::ptr::eq(drawn, again), "{z}");
+        }
+    }
+
     /// `resolve_quantities` unions moments across **all** selected volumes,
     /// so a quantity that drops out of the newest scan is still queryable
     /// for the earlier timesteps that carry it.
@@ -12945,9 +13532,225 @@ mod tests {
         let selected: Vec<&VolumeEntry> = owned.iter().collect();
 
         // VRADH is absent from the newest volume but present in the union.
-        let q = resolve_quantities(&selected, Some(&["VRADH".to_string()]))
+        let q = resolve_quantities(&owned, &selected, Some(&["VRADH".to_string()]))
             .expect("VRADH is available in the window's union");
         assert_eq!(q, vec!["VRADH".to_string()]);
+    }
+
+    /// `parameter-name` follows the shared EDR rule (#1493): a name is
+    /// matched case-insensitively and served under the quantity's own
+    /// spelling, and a name the site does not have is a 400 listing the
+    /// ones it has. `DBZH,NOPE` used to answer DBZH alone, and `dbzh` was a
+    /// 400.
+    #[test]
+    fn resolve_quantities_follows_the_shared_parameter_rule() {
+        let mut volume = synthetic_volume(25.0, 60.0);
+        let mut vradh = volume.sweeps[0].moments[0].clone();
+        vradh.quantity = "VRADH".to_string();
+        volume.sweeps[0].moments.push(vradh);
+        let owned = [entry(volume, "a")];
+        let selected: Vec<&VolumeEntry> = owned.iter().collect();
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            resolve_quantities(&owned, &selected, Some(&names(&["dbzh"]))).unwrap(),
+            ["DBZH"]
+        );
+        // Sorted, as the union is, each quantity once, whatever the
+        // request's order.
+        assert_eq!(
+            resolve_quantities(&owned, &selected, Some(&names(&["vradh", "DBZH", "Dbzh"])))
+                .unwrap(),
+            ["DBZH", "VRADH"]
+        );
+        assert_eq!(
+            resolve_quantities(&owned, &selected, None).unwrap(),
+            ["DBZH", "VRADH"]
+        );
+        match resolve_quantities(&owned, &selected, Some(&names(&["DBZH", "NOPE"]))) {
+            Err(DataServerError::InvalidParameter(m)) => assert_eq!(
+                m, "Unknown parameter 'NOPE'; available: DBZH, VRADH",
+                "the shared rule's message, which the HTML error page recognises"
+            ),
+            other => panic!("expected a 400, got {other:?}"),
+        }
+    }
+
+    /// The per-site queries all resolve `parameter-name` through
+    /// [`resolve_quantities`] (#1493): `dbzh` answers DBZH under its own
+    /// name, and `DBZH,NOPE` is a 400 on position, location, area and the
+    /// cross-section, never DBZH alone.
+    #[test]
+    fn site_view_parameter_name_is_case_insensitive_and_exhaustive() {
+        let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
+        by_site.insert(
+            "fivih".to_string(),
+            vec![entry(synthetic_volume(25.0, 60.0), "v")],
+        );
+        let view = site_view_for(by_site, "fivih");
+        let point = "POINT(25.0 60.1)";
+
+        // The one profile a single volume answers, whichever wrapping.
+        let profile = |names: &[String]| {
+            let coverages =
+                match EdrEngine::query_position(&view, point, None, Some(names), None, None)
+                    .unwrap()
+                {
+                    CoverageResponse::Single(cov) => vec![cov],
+                    CoverageResponse::Collection(covs) => covs,
+                };
+            assert_eq!(coverages.len(), 1, "one volume, one profile");
+            coverages.into_iter().next().unwrap()
+        };
+        let cov = profile(&["dbzh".to_string()]);
+        assert_eq!(cov.ranges.keys().collect::<Vec<_>>(), ["DBZH"]);
+        assert_eq!(cov.parameters.keys().collect::<Vec<_>>(), ["DBZH"]);
+        let advertised = profile(&["DBZH".to_string()]);
+        // A case variant answers exactly what the advertised name does.
+        assert_eq!(cov.ranges["DBZH"].values, advertised.ranges["DBZH"].values);
+        assert!(cov.ranges["DBZH"].values.iter().any(Option::is_some));
+        assert_eq!(
+            format!("{:?}", cov.domain),
+            format!("{:?}", advertised.domain)
+        );
+
+        let unknown = ["DBZH".to_string(), "NOPE".to_string()];
+        for (query, result) in [
+            (
+                "position",
+                EdrEngine::query_position(&view, point, None, Some(&unknown), None, None),
+            ),
+            (
+                "location",
+                EdrEngine::query_location(&view, "fivih", None, Some(&unknown), None, None),
+            ),
+            (
+                "area",
+                EdrEngine::query_area(
+                    &view,
+                    "POLYGON((24 59, 26 59, 26 61, 24 61, 24 59))",
+                    None,
+                    Some(&unknown),
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "trajectory",
+                EdrEngine::query_trajectory(
+                    &view,
+                    "LINESTRING(24.5 60.3, 24.5 60.9)",
+                    None,
+                    Some(&unknown),
+                    None,
+                    None,
+                ),
+            ),
+        ] {
+            match result {
+                Err(DataServerError::InvalidParameter(m)) => assert!(
+                    m.contains("'NOPE'") && m.ends_with("available: DBZH"),
+                    "{query}: {m}"
+                ),
+                other => panic!("{query}: expected a 400, got {other:?}"),
+            }
+        }
+    }
+
+    /// A quantity the site advertises (its latest volume carries VRADH)
+    /// but the volumes a `datetime` selects lack (the older one carries
+    /// DBZH only) is known (#1493): it keeps its name and reads null, so an
+    /// instant of a `datetime` list does not fail the whole list. Before
+    /// #1493 it was dropped from the answer; judged against the selected
+    /// volumes alone it would be a 400.
+    #[test]
+    fn an_advertised_quantity_the_selected_volumes_lack_reads_null() {
+        let t0 = "2026-11-17T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let mut older = synthetic_volume(25.0, 60.0); // DBZH only
+        older.time = t0;
+        let mut newer = synthetic_volume(25.0, 60.0);
+        let mut vradh = newer.sweeps[0].moments[0].clone();
+        vradh.quantity = "VRADH".to_string();
+        newer.sweeps[0].moments.push(vradh);
+        newer.time = t1;
+        let owned = [entry(older, "lack-old"), entry(newer, "lack-new")];
+
+        // The rule alone: the older volume selected, VRADH still known.
+        let selected = [&owned[0]];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_quantities(&owned, &selected, Some(&names(&["vradh", "DBZH"]))).unwrap(),
+            ["DBZH", "VRADH"]
+        );
+        assert_eq!(
+            resolve_quantities(&owned, &selected, None).unwrap(),
+            ["DBZH"],
+            "without parameter-name, what the selected volumes carry"
+        );
+        match resolve_quantities(&owned, &selected, Some(&names(&["NOPE"]))) {
+            Err(DataServerError::InvalidParameter(m)) => {
+                assert_eq!(m, "Unknown parameter 'NOPE'; available: DBZH, VRADH")
+            }
+            other => panic!("expected a 400, got {other:?}"),
+        }
+
+        let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
+        by_site.insert("fivih".to_string(), owned.to_vec());
+        let view = site_view_for(by_site, "fivih");
+        assert_eq!(EdrEngine::get_parameters(&view), ["DBZH", "VRADH"]);
+        let point = "POINT(25.0 60.1)";
+        let both = names(&["DBZH", "VRADH"]);
+        let only_old = Some((t0, t0));
+
+        // A profile at the older volume: DBZH sampled, VRADH all null.
+        let coverages =
+            match EdrEngine::query_position(&view, point, only_old, Some(&both), None, None)
+                .unwrap()
+            {
+                CoverageResponse::Single(cov) => vec![cov],
+                CoverageResponse::Collection(covs) => covs,
+            };
+        assert_eq!(coverages.len(), 1, "one volume, one profile");
+        let profile = &coverages[0];
+        assert!(profile.ranges["DBZH"].values.iter().any(Option::is_some));
+        let vradh = &profile.ranges["VRADH"];
+        assert_eq!(vradh.shape, profile.ranges["DBZH"].shape);
+        assert!(vradh.values.iter().all(Option::is_none), "{vradh:?}");
+        assert_eq!(
+            profile.parameters["VRADH"].label,
+            quantity_description("VRADH").label
+        );
+
+        // A series at the sweep over both volumes: VRADH null where the
+        // older volume lacks it, sampled where the newer carries it.
+        let series =
+            EdrEngine::query_position(&view, point, None, Some(&both), Some(&[0.5]), None).unwrap();
+        let CoverageResponse::Single(series) = series else {
+            panic!("one level is a single PointSeries, got {series:?}");
+        };
+        let DomainDescription::PointSeries { t, .. } = &series.domain else {
+            panic!("expected a PointSeries, got {:?}", series.domain);
+        };
+        assert_eq!(t, &[t0, t1]);
+        let vradh = &series.ranges["VRADH"].values;
+        assert!(vradh[0].is_none() && vradh[1].is_some(), "{vradh:?}");
+
+        // The cross-section at the older volume: VRADH null throughout.
+        let section = EdrEngine::query_trajectory(
+            &view,
+            "LINESTRING(24.9 60.05, 25.1 60.05)",
+            only_old,
+            Some(&both),
+            None,
+            None,
+        )
+        .unwrap();
+        let CoverageResponse::Single(section) = section else {
+            panic!("one volume is one section, got {section:?}");
+        };
+        assert!(section.ranges["DBZH"].values.iter().any(Option::is_some));
+        assert!(section.ranges["VRADH"].values.iter().all(Option::is_none));
     }
 
     /// A position query for a point clearly outside the radar's coverage
@@ -13505,8 +14308,9 @@ mod tests {
                 plc: plc.map(String::from),
                 wmo: None,
                 height_m,
-                parameters: vec![],
+                raster_info: NO_SITE_INFO.clone(),
                 quantities: vec!["DBZH".to_string()],
+                descriptions: Arc::default(),
                 times: vec![],
                 spatial_extent: None,
                 coverage_radius_m: None,
@@ -14009,10 +14813,10 @@ mod tests {
         assert_eq!(scan().volumes, 2);
         let downloaded = store.bytes_read();
         assert_eq!(downloaded, 5 * COLD_BATCH.len() as u64, "each read once");
-        // A read is two store calls: the size check's HEAD and the GET.
+        // A read is one store call: the GET, which carries the size check.
         let calls = |key: &String| counted.gets(key);
         let after_first: Vec<usize> = keys.iter().map(calls).collect();
-        assert_eq!(after_first, [2; 5]);
+        assert_eq!(after_first, [1; 5]);
         for _ in 0..3 {
             assert_eq!(scan().volumes, 2);
         }
@@ -14370,9 +15174,9 @@ mod tests {
             .for_each(|key| rig.counted.forbid(key, true));
         assert!(rig.scan().is_empty(), "as a scan reading everything finds");
         assert_eq!(rig.remembered(), 5, "nothing forgotten");
-        // The HEAD that the failing store refuses, of the newest alone.
+        // The GET that the failing store refuses, of the newest alone.
         assert_eq!(rig.calls(&keys), read_all + 1);
-        assert_eq!(rig.counted.gets(&keys[4]), 2 + 1);
+        assert_eq!(rig.counted.gets(&keys[4]), 1 + 1);
         assert_eq!(rig.cache.counts.snapshot(0, 0).read_failures, 1);
 
         // The store recovers: one file read, and the catalog is whole again.
@@ -14381,11 +15185,7 @@ mod tests {
             .for_each(|key| rig.counted.forbid(key, false));
         assert_eq!(rig.scan(), [keys[4].clone()]);
         assert_eq!(rig.remembered(), 4);
-        assert_eq!(
-            rig.calls(&keys),
-            read_all + 1 + 2,
-            "HEAD and GET of that one"
-        );
+        assert_eq!(rig.calls(&keys), read_all + 1 + 1, "the GET of that one");
         assert_eq!(rig.cache.counts.snapshot(0, 0).parsed, 7);
     }
 

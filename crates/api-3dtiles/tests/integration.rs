@@ -235,7 +235,7 @@ fn router() -> axum::Router {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_3dtiles::router(state)
 }
@@ -289,24 +289,34 @@ async fn content_pnts_is_valid_and_etagged() {
     assert!(headers.contains_key(axum::http::header::ETAG));
 }
 
+/// The tag is weak, since the server's compression layer gzips the content
+/// after it was tagged, and revalidates in either form: `If-None-Match`
+/// compares weakly (RFC 9110 §13.1.2, #1500).
 #[tokio::test]
 async fn etag_round_trips_to_304() {
-    let (_s, _b, headers) = get("/collections/radar-fivih/content.pnts").await;
+    let (_s, body, headers) = get("/collections/radar-fivih/content.pnts").await;
     let etag = headers[axum::http::header::ETAG]
         .to_str()
         .unwrap()
         .to_string();
-    let resp = router()
-        .oneshot(
-            Request::builder()
-                .uri("/collections/radar-fivih/content.pnts")
-                .header(axum::http::header::IF_NONE_MATCH, &etag)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(etag, ds_core::http_cache::weak_etag_of(&body));
+    let strong = etag.trim_start_matches("W/").to_string();
+    for sent in [&etag, &strong] {
+        let resp = router()
+            .oneshot(
+                Request::builder()
+                    .uri("/collections/radar-fivih/content.pnts")
+                    .header(axum::http::header::IF_NONE_MATCH, sent)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "{sent}");
+        // The `Vary` the server's compression layer gives the 200, which
+        // it never adds to the empty 304 (RFC 9110 §15.4.5).
+        assert_eq!(resp.headers()[axum::http::header::VARY], "accept-encoding");
+    }
 }
 
 #[tokio::test]
@@ -686,7 +696,7 @@ async fn voxels_not_advertised_without_coverage() {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     let app = api_3dtiles::router(state);
     let send = |uri: &str| {
@@ -747,7 +757,7 @@ async fn isosurface_on_unsupported_collection_is_400() {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     let app = api_3dtiles::router(state);
 
@@ -1201,7 +1211,7 @@ fn router_with(id: &str, engine: Arc<dyn VolumeEngine>) -> axum::Router {
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     api_3dtiles::router(state)
 }
@@ -1532,7 +1542,7 @@ fn router_with_pool(
         collection_pages: HashMap::new(),
         content_semaphore: pool,
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 
@@ -1631,6 +1641,186 @@ async fn voxel_content_waits_on_the_shared_content_pool() {
         1
     );
     assert_eq!(semaphore.available_permits(), 1);
+}
+
+/// A volume engine whose voxel read takes `delay` and records the time it
+/// was asked for. It selects volumes as the PVOL engine does: the nearest of
+/// [`MockVolume`]'s two, the latest without a time.
+struct SlowVoxels {
+    delay: std::time::Duration,
+    voxel_reads: std::sync::Mutex<Vec<Option<chrono::DateTime<Utc>>>>,
+}
+
+impl SlowVoxels {
+    fn new(delay: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            voxel_reads: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The times of the voxel reads so far, in order.
+    fn voxel_reads(&self) -> Vec<Option<chrono::DateTime<Utc>>> {
+        self.voxel_reads.lock().unwrap().clone()
+    }
+}
+
+impl VolumeEngine for SlowVoxels {
+    fn volume_info(&self) -> Arc<VolumeInfo> {
+        MockVolume.volume_info()
+    }
+
+    fn read_point_cloud(
+        &self,
+        quantity: Option<&str>,
+        time: Option<chrono::DateTime<Utc>>,
+        min_value: Option<f64>,
+        reference_time: Option<chrono::DateTime<Utc>>,
+    ) -> Result<VolumePointCloud, DataServerError> {
+        MockVolume.read_point_cloud(quantity, time, min_value, reference_time)
+    }
+
+    fn read_voxel_grid(
+        &self,
+        quantity: Option<&str>,
+        time: Option<chrono::DateTime<Utc>>,
+        _dims: Option<[usize; 3]>,
+        reference_time: Option<chrono::DateTime<Utc>>,
+    ) -> Result<Arc<VoxelGrid>, DataServerError> {
+        self.voxel_reads.lock().unwrap().push(time);
+        std::thread::sleep(self.delay);
+        // A small grid whatever the tier: the test counts reads, not cells.
+        MockVolume.read_voxel_grid(quantity, time, Some([8, 16, 8]), reference_time)
+    }
+
+    fn resolve_volume_time(
+        &self,
+        time: Option<chrono::DateTime<Utc>>,
+        _reference_time: Option<chrono::DateTime<Utc>>,
+    ) -> Option<chrono::DateTime<Utc>> {
+        let times = MockVolume.volume_info().times.clone();
+        match time {
+            Some(t) => times
+                .iter()
+                .min_by_key(|v| (**v - t).num_seconds().abs())
+                .copied(),
+            None => times.last().copied(),
+        }
+    }
+}
+
+/// A voxel computation is admitted as points and meshes are: while it waits
+/// for a content slot it holds a place in the shared bounded render queue,
+/// and the 30 s volume deadline ends the wait with a 503 and ends the flight
+/// with it, so nothing computes later for a request nobody waits for. On a
+/// paused clock, so the deadline passes without real waiting.
+#[tokio::test(start_paused = true)]
+async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
+    let engine = SlowVoxels::new(std::time::Duration::ZERO);
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = pool.clone().try_acquire_owned().unwrap();
+    let app = router_with_pool("radar-voxel-deadline", engine.clone(), pool.clone());
+    let uri = "/collections/radar-voxel-deadline/voxel/content/0/0/0/0.glb\
+               ?resolution=low&datetime=2026-05-15T00:00:10Z";
+    let start = tokio::time::Instant::now();
+    let request = {
+        let app = app.clone();
+        tokio::spawn(async move { get_on(&app, uri).await })
+    };
+    // It waits in the bounded queue, not outside it. The queue is
+    // process-wide, so other tests' waiters may count too.
+    for _ in 0..10_000 {
+        if ds_executor::metrics().queued > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(ds_executor::metrics().queued > 0, "no place in the queue");
+    let (status, _, headers) = tokio::time::timeout(std::time::Duration::from_secs(120), request)
+        .await
+        .expect("a queued voxel computation waits no longer than its deadline")
+        .unwrap();
+    let waited = start.elapsed();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[axum::http::header::RETRY_AFTER], "1");
+    assert!(
+        waited >= std::time::Duration::from_secs(30) && waited < std::time::Duration::from_secs(31),
+        "{waited:?}"
+    );
+    // The flight ended with its deadline: a free slot starts nothing.
+    drop(held);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(engine.voxel_reads().is_empty());
+    assert_eq!(pool.available_permits(), 1);
+    // The next request computes. Let real time run from here: on a paused
+    // clock the runtime jumps to the next timer whenever it idles waiting on
+    // the blocking computation. The render queue is process-wide, so the
+    // waiters of tests running alongside can fill it for a moment, and a
+    // busy answer is retried a bounded number of times; under that load an
+    // attempt can compute and still answer busy, so the reads are counted as
+    // at least one.
+    tokio::time::resume();
+    let mut status = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..50 {
+        status = get_on(&app, uri).await.0;
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, StatusCode::OK);
+    assert!(!engine.voxel_reads().is_empty());
+}
+
+/// Voxel content keys the volume the engine selects, not the instant asked
+/// for: concurrent requests at instants nearest one volume share one
+/// computation, which reads at that volume's time, and one entry. An instant
+/// nearest the other volume computes its own.
+#[tokio::test]
+async fn voxel_instants_selecting_one_volume_share_one_computation() {
+    let engine = SlowVoxels::new(std::time::Duration::from_millis(150));
+    let app = router_with_pool(
+        "radar-voxel-nearest",
+        engine.clone(),
+        Arc::new(tokio::sync::Semaphore::new(4)),
+    );
+    let uri = |datetime: &str| {
+        format!(
+            "/collections/radar-voxel-nearest/voxel/content/0/0/0/0.glb\
+             ?resolution=low&datetime={datetime}"
+        )
+    };
+    let requests = [
+        "2026-05-15T00:00:10Z",
+        "2026-05-15T00:01:00Z",
+        "2026-05-15T00:02:00Z",
+    ]
+    .map(|datetime| {
+        let app = app.clone();
+        let uri = uri(datetime);
+        tokio::spawn(async move { get_on(&app, &uri).await })
+    });
+    let mut etags = Vec::new();
+    for request in requests {
+        let (status, _, headers) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        etags.push(headers[axum::http::header::ETAG].clone());
+    }
+    assert!(etags.windows(2).all(|pair| pair[0] == pair[1]), "{etags:?}");
+    let first = Utc.with_ymd_and_hms(2026, 5, 15, 0, 0, 0).unwrap();
+    assert_eq!(engine.voxel_reads(), [Some(first)]);
+
+    // Served from the entry the computation filled.
+    let (status, _, _) = get_on(&app, &uri("2026-05-15T00:00:30Z")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine.voxel_reads(), [Some(first)]);
+
+    let second = Utc.with_ymd_and_hms(2026, 5, 15, 0, 5, 0).unwrap();
+    let (status, _, _) = get_on(&app, &uri("2026-05-15T00:04:00Z")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine.voxel_reads(), [Some(first), Some(second)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1759,7 +1949,7 @@ fn moments_router(id: &str, velocity_top: &str) -> (axum::Router, api_3dtiles::Q
         collection_pages: HashMap::from([(id.to_string(), format!("/collections/{id}"))]),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     }));
     (api_3dtiles::router(state), styles)
 }
@@ -1951,7 +2141,7 @@ color = "#ff00ff"
         collection_pages: HashMap::new(),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })));
     let (status, body, _) = get_on(
         &app,

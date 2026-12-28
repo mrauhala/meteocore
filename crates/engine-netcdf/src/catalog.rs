@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use ds_core::error::DataServerError;
 use ds_core::geo::Crs;
 use ds_core::map_engine::{ParameterInfo, RasterInfo};
+use ds_core::model::ParameterDescriptions;
 use ds_core::native_grid::NativeGrid;
 use ds_core::resample::{CurvilinearGrid, SourceGrid};
 use ds_core::units::{cf_display_conversion, DisplayConversion};
@@ -232,29 +233,27 @@ impl Layout {
     }
 
     /// The level a map draws, as an index into the vertical axis's levels:
-    /// `z` (WMS `ELEVATION`, Maps/Tiles `elevation`), which must be one of
-    /// them exactly, else the first, the bottom level. 0 without a vertical
-    /// axis, where the API layers refuse a `z` before it gets here.
+    /// the one nearest `z` (WMS `ELEVATION`, Maps/Tiles `elevation`), else
+    /// the first, the bottom level (#1477). WMS declares the dimension
+    /// `nearestValue="1"`; a `z` midway between two levels draws the lower
+    /// one, nearer the ground, by `ds_core::vertical::nearest`'s tie rule.
+    /// 0 without a vertical axis, where the API layers refuse a `z` before
+    /// it gets here.
     ///
-    /// The render's one level selection, so the default
-    /// `MapEngine::resolve_elevation` (`z`, else the first advertised level)
-    /// names the level drawn: GetFeatureInfo queries that level, and the
-    /// rendered caches, which key on the requested `z`, hold one level per
-    /// key.
+    /// The render's one level selection, and the engine's
+    /// `MapEngine::resolve_elevation`, so the level WMS keys its caches on
+    /// and GetFeatureInfo queries is the level drawn. Only a `z` that is not
+    /// finite selects none.
     pub(crate) fn map_level(&self, z: Option<f64>) -> Result<usize, DataServerError> {
         let (Some(vertical), Some(z)) = (&self.vertical, z) else {
             return Ok(0);
         };
-        vertical
-            .levels
-            .iter()
-            .position(|&level| level == z)
-            .ok_or_else(|| {
-                DataServerError::InvalidParameter(format!(
-                    "Level {z} is not one of this collection's pressure levels: {} hPa",
-                    crate::ingest::list_levels(&vertical.levels)
-                ))
-            })
+        ds_core::vertical::nearest_level(&vertical.levels, z).ok_or_else(|| {
+            DataServerError::InvalidParameter(format!(
+                "Level {z} selects none of this collection's pressure levels: {} hPa",
+                crate::ingest::list_levels(&vertical.levels)
+            ))
+        })
     }
 
     /// The levels an EDR query reads, as indices into the vertical axis's
@@ -575,6 +574,10 @@ pub(crate) struct Catalog {
     /// catalog ([`run_times`]), so a request clones an `Arc`.
     pub run_times: BTreeMap<DateTime<Utc>, Arc<[DateTime<Utc>]>>,
     pub info: Arc<RasterInfo>,
+    /// Every served parameter's EDR description, built with the catalog
+    /// from `layout` and `info` (`NetcdfEngine::all_descriptions`), so
+    /// collection metadata reads an `Arc` (#1500).
+    pub descriptions: Arc<ParameterDescriptions>,
     /// [`ds_core::map_engine::MapEngine::content_version`]: moves when a
     /// catalogued file is replaced on disk.
     pub content_version: u64,
@@ -590,6 +593,7 @@ impl Catalog {
             runs: BTreeMap::new(),
             run_times: BTreeMap::new(),
             info: Arc::new(raster_info(None, &BTreeMap::new(), &BTreeMap::new())),
+            descriptions: Arc::default(),
             content_version,
             polled_at: None,
         }
@@ -603,7 +607,9 @@ impl Catalog {
     /// that covers it; without a time, the newest run. Within the run, the
     /// step nearest `time` (the earlier on a tie), or its last step without
     /// one. A time outside the chosen run is
-    /// [`DataServerError::InvalidParameter`].
+    /// [`DataServerError::InvalidParameter`]. No run at all is
+    /// [`DataServerError::no_data_yet`] (404, #1499), as an EDR query
+    /// answers it ([`Self::query_run`]).
     ///
     /// The render, `resolve_time` and `resolve_reference_time` all call
     /// this, so the cache keys name exactly what is drawn (#507, #521):
@@ -614,9 +620,7 @@ impl Catalog {
         time: Option<DateTime<Utc>>,
     ) -> Result<Selected<'_>, DataServerError> {
         if self.runs.is_empty() {
-            return Err(DataServerError::Engine(
-                "No NetCDF data available yet".to_string(),
-            ));
+            return Err(DataServerError::no_data_yet());
         }
         let run = self.covering_run(reference_time, time)?;
         let (valid, step) = match time {
@@ -668,7 +672,7 @@ impl Catalog {
                 .runs
                 .values()
                 .next_back()
-                .ok_or_else(|| DataServerError::Engine("No NetCDF data available yet".into())),
+                .ok_or_else(DataServerError::no_data_yet),
         }
     }
 
@@ -682,16 +686,15 @@ impl Catalog {
     /// `datetime` list skips the instant (#968). Without a window, the
     /// newest run. An instant `(t, t)` needs a step valid at exactly `t`,
     /// never the nearest: GetFeatureInfo asks for the step its map drew,
-    /// in the run the map drew it from.
+    /// in the run the map drew it from. No run at all is
+    /// [`DataServerError::no_data_yet`] (404), which a `datetime` list skips.
     pub(crate) fn query_run(
         &self,
         reference_time: Option<DateTime<Utc>>,
         window: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<&Run, DataServerError> {
         if self.runs.is_empty() {
-            return Err(DataServerError::LocationNotFound(
-                "No NetCDF data available yet".into(),
-            ));
+            return Err(DataServerError::no_data_yet());
         }
         if let Some(rt) = reference_time {
             return self.runs.get(&Some(rt)).ok_or_else(|| {

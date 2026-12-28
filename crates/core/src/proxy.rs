@@ -3,9 +3,10 @@
 //! When the server sits behind a reverse proxy, the address it bound to is not
 //! the address clients use, so absolute self-links generated from the static
 //! configured base URL are wrong (`http://0.0.0.0:8000/edr/...`). With
-//! `[server] trust_proxy_headers = true` each request's self-links are instead
-//! derived from the standard proxy forwarding headers, including the path
-//! prefix a gateway stripped before proxying (`X-Forwarded-Prefix`).
+//! `[server] trust_proxy_headers` naming a header family
+//! ([`TrustedProxyHeaders`]) each request's self-links are instead derived
+//! from that family, including the path prefix a gateway stripped before
+//! proxying (`X-Forwarded-Prefix`).
 //!
 //! This module is **framework-free**: the HTTP layer passes header values in
 //! through a closure, so ds-core never depends on `axum`/`http` (see the
@@ -18,7 +19,8 @@
 //!
 //! Forwarding headers are client-controllable, so resolution is **off by
 //! default** and only honoured when the operator opts in (the proxy is trusted
-//! to set/overwrite these headers). Even then, host values are sanitised
+//! to set/overwrite these headers), and only for the family the proxy manages
+//! (#1609). Even then, host values are sanitised
 //! (whitespace, slashes, `@`, non-ASCII and other authority-breaking characters
 //! are rejected), the scheme is restricted to `http`/`https`, and a prefix is
 //! one value of unreserved-character path segments (see [`sanitize_prefix`]). A
@@ -26,16 +28,85 @@
 //! URL: resolution simply falls through to the next source, ultimately the
 //! static fallback, and an invalid prefix is dropped.
 
+/// The forwarding headers a deployment's proxy manages, and so the only ones
+/// honoured: `[server] trust_proxy_headers` (#1609).
+///
+/// A proxy commonly overwrites one family and passes a client's own headers
+/// of the other through untouched, so trusting both lets the client choose
+/// the links through the family the operator never thought about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrustedProxyHeaders {
+    /// `false`, the default: every forwarding header is ignored.
+    #[default]
+    Off,
+    /// `"x-forwarded"`: `X-Forwarded-Proto`, `-Host`, `-Port` and `-Prefix`.
+    XForwarded,
+    /// `"forwarded"`: RFC 7239 `Forwarded` alone. It has no parameter for a
+    /// stripped prefix, and `X-Forwarded-Prefix` is of the other family.
+    Forwarded,
+    /// `true`, deprecated: both families, `Forwarded` first.
+    Any,
+}
+
+impl TrustedProxyHeaders {
+    fn x_forwarded(self) -> bool {
+        matches!(self, Self::XForwarded | Self::Any)
+    }
+
+    fn forwarded(self) -> bool {
+        matches!(self, Self::Forwarded | Self::Any)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TrustedProxyHeaders {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = TrustedProxyHeaders;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"x-forwarded\", \"forwarded\", true or false")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, trust: bool) -> Result<Self::Value, E> {
+                Ok(if trust {
+                    TrustedProxyHeaders::Any
+                } else {
+                    TrustedProxyHeaders::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, family: &str) -> Result<Self::Value, E> {
+                match family {
+                    "x-forwarded" => Ok(TrustedProxyHeaders::XForwarded),
+                    "forwarded" => Ok(TrustedProxyHeaders::Forwarded),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(family), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// Longest `X-Forwarded-Prefix` honoured, in bytes, before its trailing `/`
 /// is trimmed. A gateway's door prefix is a segment or two; every link of a
 /// response repeats it, so a longer value is dropped rather than echoed.
 pub const MAX_PREFIX_LEN: usize = 128;
 
+/// Longest forwarded host honoured, in bytes, after trimming: a 253-byte DNS
+/// name, its optional trailing dot and a `:65535` port. An IPv6 literal with
+/// brackets and a port is shorter. Every link of a response repeats the host,
+/// so a longer value, which no DNS name can be, falls through to the next
+/// source like any other rejected host (#1532).
+pub const MAX_HOST_LEN: usize = 253 + 1 + 6;
+
 /// Resolve the effective base URL for a single request, without a trailing
 /// slash.
 ///
-/// The base is an origin plus an optional path. Precedence for the origin
-/// when `trust` is `true`:
+/// Only the headers of the family `trust` names are read. The base is an
+/// origin plus an optional path. Precedence for the origin:
 ///   1. RFC 7239 `Forwarded` — `proto=` / `host=` of the **last** element (the
 ///      closest trusted proxy; see [`from_forwarded`] for why not the first).
 ///   2. `X-Forwarded-Proto` + `X-Forwarded-Host` (+ optional `X-Forwarded-Port`).
@@ -63,7 +134,7 @@ pub const MAX_PREFIX_LEN: usize = 128;
 /// invalid prefix is ignored, never an error; see [`sanitize_prefix`] for the
 /// rules.
 ///
-/// When `trust` is `false` (the default) `fallback` is returned unchanged and
+/// With `trust` [`TrustedProxyHeaders::Off`] (the default) `fallback` is returned unchanged and
 /// every forwarding header, `X-Forwarded-Prefix` included, is ignored, so
 /// there is no behaviour change without the flag.
 ///
@@ -79,16 +150,24 @@ pub const MAX_PREFIX_LEN: usize = 128;
 ///     [`sanitize_prefix`]).
 pub fn resolve_base_url<'h>(
     fallback: &str,
-    trust: bool,
+    trust: TrustedProxyHeaders,
     header: impl Fn(&str) -> Vec<&'h str>,
 ) -> String {
     let fallback = fallback.trim_end_matches('/');
-    if !trust {
+    if trust == TrustedProxyHeaders::Off {
         return fallback.to_string();
     }
-    let first = |name: &str| header(name).first().copied();
-    let prefix = sanitize_prefix(&header("x-forwarded-prefix"));
-    let origin = from_forwarded(header("forwarded").last().copied(), fallback).or_else(|| {
+    let forwarded = |name: &str| match trust.forwarded() {
+        true => header(name),
+        false => Vec::new(),
+    };
+    let x_forwarded = |name: &str| match trust.x_forwarded() {
+        true => header(name),
+        false => Vec::new(),
+    };
+    let first = |name: &str| x_forwarded(name).first().copied();
+    let prefix = sanitize_prefix(&x_forwarded("x-forwarded-prefix"));
+    let origin = from_forwarded(forwarded("forwarded").last().copied(), fallback).or_else(|| {
         from_x_forwarded(
             first("x-forwarded-proto"),
             first("x-forwarded-host"),
@@ -266,10 +345,11 @@ fn scheme_of(url: &str) -> String {
 /// Reject host values that contain whitespace, slashes, or any character that
 /// could break out of the authority component / inject another URL part
 /// (`@`, `?`, `#`, `%`, control bytes, non-ASCII, …). Returns the trimmed host
-/// when it is composed solely of safe host/IPv6-literal/port characters.
+/// when it is composed solely of safe host/IPv6-literal/port characters and
+/// is at most [`MAX_HOST_LEN`] bytes.
 fn sanitize_host(host: &str) -> Option<&str> {
     let host = host.trim();
-    if host.is_empty() {
+    if host.is_empty() || host.len() > MAX_HOST_LEN {
         return None;
     }
     let safe = host
@@ -332,6 +412,7 @@ fn is_default_port(scheme: &str, port: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::TrustedProxyHeaders::{Any, Forwarded, Off, XForwarded};
     use super::*;
 
     /// Build a closure mimicking the axum `HeaderMap` lookup from a static map.
@@ -357,7 +438,7 @@ mod tests {
     fn trust_disabled_returns_fallback_even_with_headers() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            false,
+            Off,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -368,13 +449,13 @@ mod tests {
 
     #[test]
     fn fallback_trailing_slash_trimmed() {
-        let url = resolve_base_url("http://127.0.0.1:8000/", true, hdrs(&[]));
+        let url = resolve_base_url("http://127.0.0.1:8000/", Any, hdrs(&[]));
         assert_eq!(url, "http://127.0.0.1:8000");
     }
 
     #[test]
     fn no_headers_falls_back() {
-        let url = resolve_base_url("http://127.0.0.1:8000", true, hdrs(&[]));
+        let url = resolve_base_url("http://127.0.0.1:8000", Any, hdrs(&[]));
         assert_eq!(url, "http://127.0.0.1:8000");
     }
 
@@ -382,7 +463,7 @@ mod tests {
     fn x_forwarded_host_and_proto() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -395,7 +476,7 @@ mod tests {
     fn x_forwarded_proto_missing_uses_fallback_scheme() {
         let url = resolve_base_url(
             "https://internal:8000",
-            true,
+            Any,
             hdrs(&[("x-forwarded-host", "api.example.com")]),
         );
         assert_eq!(url, "https://api.example.com");
@@ -405,7 +486,7 @@ mod tests {
     fn x_forwarded_port_appended_when_non_default() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -419,7 +500,7 @@ mod tests {
     fn x_forwarded_default_port_not_appended() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -433,7 +514,7 @@ mod tests {
     fn x_forwarded_host_with_explicit_port_ignores_forwarded_port() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com:9000"),
                 ("x-forwarded-proto", "https"),
@@ -447,7 +528,7 @@ mod tests {
     fn first_value_of_comma_list_used() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com, evil.example.org"),
                 ("x-forwarded-proto", "https, http"),
@@ -460,7 +541,7 @@ mod tests {
     fn forwarded_header_takes_precedence() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 (
                     "forwarded",
@@ -476,7 +557,7 @@ mod tests {
     fn forwarded_quoted_host_with_port() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[("forwarded", "host=\"api.example.com:8443\";proto=https")]),
         );
         assert_eq!(url, "https://api.example.com:8443");
@@ -490,7 +571,7 @@ mod tests {
         // trusted proxy's `trusted.example.com`.
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[(
                 "forwarded",
                 "host=evil.example.com;proto=https, host=trusted.example.com;proto=https",
@@ -504,7 +585,7 @@ mod tests {
         // X-Forwarded-Host with a slash is rejected; nothing else usable -> fallback.
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "evil.com/path"),
                 ("x-forwarded-proto", "https"),
@@ -524,7 +605,7 @@ mod tests {
         ] {
             let url = resolve_base_url(
                 "http://127.0.0.1:8000",
-                true,
+                Any,
                 hdrs(&[("x-forwarded-host", bad), ("x-forwarded-proto", "https")]),
             );
             assert_eq!(
@@ -535,10 +616,44 @@ mod tests {
     }
 
     #[test]
+    fn host_length_cap() {
+        // A dotted name of exactly MAX_HOST_LEN bytes, port included, is kept;
+        // the same host one byte longer, valid in every other way, falls
+        // through to the fallback, from either header.
+        let label = "a".repeat(63);
+        let name = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(name.len(), 253);
+        let at_cap = format!("{name}.:65535");
+        assert_eq!(at_cap.len(), MAX_HOST_LEN);
+        let over = format!("c{at_cap}");
+        let fallback = "http://127.0.0.1:8000";
+        for (host, want) in [
+            (at_cap.as_str(), format!("https://{at_cap}")),
+            (over.as_str(), fallback.to_string()),
+        ] {
+            let x = resolve_base_url(fallback, Any, |name: &str| match name {
+                "x-forwarded-host" => vec![host],
+                "x-forwarded-proto" => vec!["https"],
+                _ => vec![],
+            });
+            assert_eq!(x, want, "X-Forwarded-Host of {} bytes", host.len());
+            let forwarded = format!("proto=https;host=\"{host}\"");
+            let f = resolve_base_url(fallback, Any, |name: &str| match name {
+                "forwarded" => vec![forwarded.as_str()],
+                _ => vec![],
+            });
+            assert_eq!(f, want, "Forwarded host of {} bytes", host.len());
+        }
+        // The cap counts the trimmed value: surrounding whitespace is free.
+        let padded = format!("  {at_cap}  ");
+        assert_eq!(sanitize_host(&padded), Some(at_cap.as_str()));
+    }
+
+    #[test]
     fn invalid_proto_falls_back_to_fallback_scheme() {
         let url = resolve_base_url(
             "https://internal:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "ftp"),
@@ -551,7 +666,7 @@ mod tests {
     fn ipv6_literal_host() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "[2001:db8::1]:8443"),
                 ("x-forwarded-proto", "https"),
@@ -566,7 +681,7 @@ mod tests {
         // the port is appended after the closing bracket.
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "[2001:db8::1]"),
                 ("x-forwarded-proto", "https"),
@@ -583,7 +698,7 @@ mod tests {
         for bad in ["2001:db8::1", "::1", "[2001:db8::1", "2001:db8::1]", "[]"] {
             let url = resolve_base_url(
                 "http://127.0.0.1:8000",
-                true,
+                Any,
                 hdrs(&[("x-forwarded-host", bad), ("x-forwarded-proto", "https")]),
             );
             assert_eq!(
@@ -598,7 +713,7 @@ mod tests {
         for bad in [":8080", "example.com:"] {
             let url = resolve_base_url(
                 "http://127.0.0.1:8000",
-                true,
+                Any,
                 hdrs(&[("x-forwarded-host", bad), ("x-forwarded-proto", "https")]),
             );
             assert_eq!(
@@ -614,7 +729,7 @@ mod tests {
         // (no proto + http fallback).
         let url = resolve_base_url(
             "http://internal:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-port", "80"),
@@ -627,7 +742,7 @@ mod tests {
     fn invalid_port_ignored() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "api.example.com"),
                 ("x-forwarded-proto", "https"),
@@ -643,7 +758,7 @@ mod tests {
     fn prefix_appended_after_x_forwarded_origin() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "gw.example.org"),
                 ("x-forwarded-proto", "https"),
@@ -657,7 +772,7 @@ mod tests {
     fn prefix_appended_after_x_forwarded_origin_with_port() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "gw.example.org"),
                 ("x-forwarded-proto", "https"),
@@ -672,7 +787,7 @@ mod tests {
     fn prefix_appended_after_forwarded_origin() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 (
                     "forwarded",
@@ -690,14 +805,14 @@ mod tests {
         // origin.
         let url = resolve_base_url(
             "https://gw.example.org",
-            true,
+            Any,
             hdrs(&[("x-forwarded-prefix", "/open")]),
         );
         assert_eq!(url, "https://gw.example.org/open");
         // Also when the forwarded host is rejected and the origin falls back.
         let url = resolve_base_url(
             "http://127.0.0.1:8000/",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "evil.com/path"),
                 ("x-forwarded-prefix", "/open"),
@@ -717,7 +832,7 @@ mod tests {
             ("/a/b", "https://gw.example.org/a/b"),
         ] {
             let pairs = [("x-forwarded-prefix", prefix)];
-            let url = resolve_base_url(fallback, true, hdrs(&pairs));
+            let url = resolve_base_url(fallback, Any, hdrs(&pairs));
             assert_eq!(url, expected, "prefix {prefix:?}");
         }
     }
@@ -726,13 +841,13 @@ mod tests {
     fn fallback_path_kept_without_a_valid_prefix() {
         let fallback = "https://gw.example.org/open/";
         assert_eq!(
-            resolve_base_url(fallback, true, hdrs(&[])),
+            resolve_base_url(fallback, Any, hdrs(&[])),
             "https://gw.example.org/open"
         );
         for ignored in ["/../evil", "/", "open"] {
             let pairs = [("x-forwarded-prefix", ignored)];
             assert_eq!(
-                resolve_base_url(fallback, true, hdrs(&pairs)),
+                resolve_base_url(fallback, Any, hdrs(&pairs)),
                 "https://gw.example.org/open",
                 "prefix {ignored:?}"
             );
@@ -745,7 +860,7 @@ mod tests {
         // path.
         let url = resolve_base_url(
             "https://internal:8000/mc",
-            true,
+            Any,
             hdrs(&[("x-forwarded-host", "gw.example.org")]),
         );
         assert_eq!(url, "https://gw.example.org");
@@ -755,7 +870,7 @@ mod tests {
     fn prefix_ignored_when_trust_disabled() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            false,
+            Off,
             hdrs(&[
                 ("x-forwarded-host", "gw.example.org"),
                 ("x-forwarded-proto", "https"),
@@ -765,7 +880,7 @@ mod tests {
         assert_eq!(url, "http://127.0.0.1:8000");
         let url = resolve_base_url(
             "https://gw.example.org/static",
-            false,
+            Off,
             hdrs(&[("x-forwarded-prefix", "/open")]),
         );
         assert_eq!(url, "https://gw.example.org/static");
@@ -785,7 +900,7 @@ mod tests {
                 ("x-forwarded-prefix", bad),
             ];
             assert_eq!(
-                resolve_base_url("http://127.0.0.1:8000", true, hdrs(&pairs)),
+                resolve_base_url("http://127.0.0.1:8000", Any, hdrs(&pairs)),
                 "https://gw.example.org",
                 "prefix {bad:?} should be ignored"
             );
@@ -807,7 +922,7 @@ mod tests {
         ] {
             let url = resolve_base_url(
                 "http://127.0.0.1:8000",
-                true,
+                Any,
                 hdrs(&[
                     ("x-forwarded-host", "gw.example.org"),
                     ("x-forwarded-proto", "https"),
@@ -824,7 +939,7 @@ mod tests {
         for lines in [["/local", "/open"], ["/open", "/open"], ["/open", ""]] {
             let url = resolve_base_url(
                 "https://gw.example.org/static",
-                true,
+                Any,
                 hdrs(&[
                     ("x-forwarded-host", "gw.example.org"),
                     ("x-forwarded-proto", "https"),
@@ -837,7 +952,7 @@ mod tests {
         // With no forwarded origin the fallback keeps its own path.
         let url = resolve_base_url(
             "https://gw.example.org/static",
-            true,
+            Any,
             hdrs(&[("x-forwarded-prefix", "/a"), ("x-forwarded-prefix", "/b")]),
         );
         assert_eq!(url, "https://gw.example.org/static");
@@ -847,7 +962,7 @@ mod tests {
     fn single_prefix_value_is_trimmed_and_used() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "gw.example.org"),
                 ("x-forwarded-proto", "https"),
@@ -864,7 +979,7 @@ mod tests {
     fn forwarded_uses_the_last_element_across_lines() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 (
                     "forwarded",
@@ -878,7 +993,7 @@ mod tests {
         // to the client's line.
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("forwarded", "host=evil.example.com;proto=https"),
                 ("forwarded", ""),
@@ -894,7 +1009,7 @@ mod tests {
     fn x_forwarded_uses_the_first_line() {
         let url = resolve_base_url(
             "http://127.0.0.1:8000",
-            true,
+            Any,
             hdrs(&[
                 ("x-forwarded-host", "gw.example.org"),
                 ("x-forwarded-host", "other.example.org"),
@@ -987,9 +1102,61 @@ mod tests {
     fn forwarded_without_proto_uses_fallback_scheme() {
         let url = resolve_base_url(
             "https://internal:8000",
-            true,
+            Any,
             hdrs(&[("forwarded", "host=api.example.com")]),
         );
         assert_eq!(url, "https://api.example.com");
+    }
+
+    /// Only the named family is read (#1609): a client's headers of the other,
+    /// passed through by the proxy, change nothing. `true` reads both, with
+    /// `Forwarded` first, as before.
+    #[test]
+    fn only_the_trusted_family_is_honoured() {
+        const FALLBACK: &str = "http://127.0.0.1:8000";
+        const FORWARDED: (&str, &str) = ("forwarded", "host=f.example.com;proto=https");
+        const X: [(&str, &str); 4] = [
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "x.example.com"),
+            ("x-forwarded-port", "8443"),
+            ("x-forwarded-prefix", "/open"),
+        ];
+        let both: Vec<_> = X.into_iter().chain([FORWARDED]).collect();
+        for (trust, headers, expected) in [
+            (XForwarded, &both[..], "https://x.example.com:8443/open"),
+            (XForwarded, &[FORWARDED], FALLBACK),
+            (Forwarded, &both[..], "https://f.example.com"),
+            (Forwarded, &X, FALLBACK),
+            (Any, &both[..], "https://f.example.com/open"),
+            (Any, &X, "https://x.example.com:8443/open"),
+            (Off, &both[..], FALLBACK),
+        ] {
+            assert_eq!(
+                resolve_base_url(FALLBACK, trust, hdrs(headers)),
+                expected,
+                "{trust:?} over {headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_setting_is_a_family_or_a_bool() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Settings {
+            trust: TrustedProxyHeaders,
+        }
+        let parse = |value: &str| toml::from_str::<Settings>(&format!("trust = {value}"));
+        for (value, expected) in [
+            ("false", Off),
+            ("true", Any),
+            ("\"x-forwarded\"", XForwarded),
+            ("\"forwarded\"", Forwarded),
+        ] {
+            assert_eq!(parse(value).unwrap().trust, expected, "{value}");
+        }
+        for value in ["\"true\"", "\"X-Forwarded-Host\"", "1"] {
+            let error = parse(value).unwrap_err().to_string();
+            assert!(error.contains("\"x-forwarded\", \"forwarded\""), "{error}");
+        }
     }
 }

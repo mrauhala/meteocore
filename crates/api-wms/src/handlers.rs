@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use axum::extract::{Query, State};
+use axum::extract::{FromRef, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 
@@ -130,6 +130,7 @@ impl MapRender {
 }
 
 /// How a GetMap turns engine output into pixels.
+#[derive(Clone)]
 pub(crate) enum Paint {
     /// One parameter through its style's colormap.
     Colormap(Arc<dyn ColorMap>),
@@ -183,10 +184,30 @@ pub struct WmsState {
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
 }
 
 pub type AppState = Arc<ArcSwap<WmsState>>;
+
+/// What the WMS router's handler reads: the state a reload swaps, and the
+/// GetCapabilities documents, which outlive it (#1482).
+#[derive(Clone)]
+pub(crate) struct Services {
+    pub(crate) state: AppState,
+    pub(crate) capabilities: Arc<crate::capabilities_cache::CapabilitiesCache>,
+}
+
+impl FromRef<Services> for AppState {
+    fn from_ref(services: &Services) -> Self {
+        services.state.clone()
+    }
+}
+
+impl FromRef<Services> for Arc<crate::capabilities_cache::CapabilitiesCache> {
+    fn from_ref(services: &Services) -> Self {
+        services.capabilities.clone()
+    }
+}
 
 /// Resolve the absolute base URL for the current request, honouring reverse-proxy
 /// forwarding headers when `trust_proxy_headers` is enabled (#12).
@@ -229,35 +250,25 @@ pub struct ErrorTile {
     pub reason: &'static str,
 }
 
-/// Every [`ErrorTile::reason`], a bounded label set: the data a request
-/// named is gone (`not_found`), the engine refused the request
-/// (`invalid_request`, such as a source read over its pixel cap), a source
-/// read failed (`storage`), or anything else (`internal`).
-pub const ERROR_TILE_REASONS: [&str; 4] = ["not_found", "invalid_request", "storage", "internal"];
+/// Every [`ErrorTile::reason`], a bounded label set, the render error's
+/// [`DataServerError::failure_reason`] (#1484): the data a request named is
+/// gone (`not_found`), the engine refused the request (`invalid_request`,
+/// such as a source read over its pixel cap), a source read failed
+/// (`storage`), or anything else (`internal`). The last two are exactly the
+/// errors of [`ErrorClass::Internal`] that reach a tile, which the
+/// `WmsErrorTiles` alert counts (`docker/prometheus/rules/meteocore.yml`,
+/// #1476). The first two are mostly a client's request, but an engine may
+/// report a data fault with them too, such as a GeoTIFF source over its
+/// pixel cap. The `WmsRefusedTiles` alert counts those once they are most
+/// of a collection's GetMaps for an hour (#1506).
+pub const ERROR_TILE_REASONS: [&str; 4] = DataServerError::FAILURE_REASONS;
 
 impl ErrorTile {
+    /// `finish_render` answers a transient error (a shed, timed-out or
+    /// refused render) with the 503, never the tile, so `error` is never
+    /// one.
     fn new(collection: &str, error: &DataServerError) -> Self {
-        use DataServerError as E;
-        let reason = match error {
-            E::CollectionNotFound(_)
-            | E::LocationNotFound(_)
-            | E::FeatureNotFound(_)
-            | E::ReferenceTimeNotFound(_) => "not_found",
-            E::InvalidDatetime(_)
-            | E::InvalidBbox(_)
-            | E::InvalidParameter(_)
-            | E::QueryTooLarge(_) => "invalid_request",
-            E::Storage(_) | E::Io(_) => "storage",
-            // `finish_render` answers a shed, timed-out or refused render
-            // (`ResourceExhausted`, `DeadlineExceeded`, `Unavailable`) with
-            // the 503, never the tile: named only to keep the match whole.
-            E::Engine(_)
-            | E::Config(_)
-            | E::Render(_)
-            | E::ResourceExhausted
-            | E::DeadlineExceeded
-            | E::Unavailable(_) => "internal",
-        };
+        let reason = error.failure_reason();
         Self {
             collection: collection.to_owned(),
             reason,
@@ -343,6 +354,7 @@ pub(crate) fn cache_control_value(pinned: bool, content_version: u64) -> &'stati
 
 /// What a GetMap `(LAYERS, STYLES)` pair names: the engine, how its
 /// pixels are painted, and the metadata snapshot validation reads.
+#[derive(Clone)]
 struct MapLayer {
     collection_id: String,
     /// The style layer the style resolved on ([`ds_render::LayerStyle`]):
@@ -624,21 +636,27 @@ pub(crate) struct ResolvedLayer {
     /// takes it (a `TIME` was sent, and the layer has a time dimension or no
     /// listed layer has one, #1181) and the engine did not snap it; and from
     /// a fixed run ([`api_common::subset::is_fixed_run`], #1421), so its
-    /// engine retains no runs, or it draws the `DIM_REFERENCE_TIME` it takes.
-    /// Only such a layer can be `immutable`. The request's, never a cached
-    /// entry's.
+    /// engine retains no runs, or it draws the `DIM_REFERENCE_TIME` it takes;
+    /// and at the `ELEVATION` it takes, if any, not at the nearest level
+    /// to it (#1477). Only such a layer can be `immutable`. The request's,
+    /// never a cached entry's.
     pub pinned: bool,
-    /// The timestep drawn: `TIME`, or the layer's default, snapped by the
-    /// engine (#507). `None` when the engine has nothing to draw.
+    /// The timestep drawn: `TIME`, or the layer's default (with a
+    /// `DIM_REFERENCE_TIME`, that run's own latest step, #1451), snapped by
+    /// the engine (#507). `None` when the engine has nothing to draw.
     pub time: Option<DateTime<Utc>>,
     /// The model run drawn (#521); `None` for an engine without runs.
     pub reference_time: Option<DateTime<Utc>>,
-    /// The `ELEVATION` the layer is drawn at: the request's, for a layer
-    /// with an elevation dimension; `None` for one without, which ignores it
-    /// (#1181), and when none was sent.
+    /// The level drawn, for a layer with an elevation dimension: the one
+    /// the engine draws for the layer's `ELEVATION`, or without one its
+    /// default ([`MapEngine::resolve_elevation`], #1477), resolved after
+    /// the run and time. The render is passed it and every cache keys on
+    /// it, so `ELEVATION` values drawing one level share their entries.
+    /// `None` for a layer without the dimension, which ignores `ELEVATION`
+    /// (#1181), and for one whose engine names no default level.
     pub elevation: Option<f64>,
     /// [`MapEngine::content_version_for`] the frame drawn, read right after
-    /// the time resolved.
+    /// the time, run and level resolved.
     pub content_version: u64,
 }
 
@@ -651,30 +669,53 @@ pub(crate) struct ResolvedLayer {
 /// or style this server does not serve gets that error, WMS 1.3.0 Table
 /// E.1's `LayerNotDefined` / `StyleNotDefined`, whichever layer of the list
 /// it is (#1065), before more than [`LAYER_LIMIT`](crate::params::LAYER_LIMIT)
-/// layers are refused.
+/// layers are refused. Each distinct pair is resolved once, so a repeat
+/// costs a lookup and draws as its first listing does. A list longer than
+/// [`MAX_LISTED_LAYERS`](crate::params::MAX_LISTED_LAYERS) is refused as one
+/// over the limit before any name is resolved.
 ///
 /// `TIME`, `ELEVATION` and `DIM_REFERENCE_TIME` each apply to the listed
 /// layers that have that dimension, and the others ignore it (#1181). A
-/// value a layer with the dimension cannot take is that layer's error; a
-/// dimension no listed layer has is the request's, as for one layer:
-/// `ELEVATION` and `DIM_REFERENCE_TIME` are `InvalidDimensionValue`, while a
-/// `TIME` goes to every layer, as it always went to a layer without times.
+/// value a layer with the dimension cannot take is that layer's error (an
+/// `ELEVATION` its engine has no level to draw at, or a `TIME` the
+/// `DIM_REFERENCE_TIME` run has no step for, is `InvalidDimensionValue`,
+/// #1477, #1451); a dimension no listed layer has is the
+/// request's, as for one layer: `ELEVATION` and `DIM_REFERENCE_TIME` are
+/// `InvalidDimensionValue`, while a `TIME` goes to every layer, as it
+/// always went to a layer without times.
 pub(crate) fn resolve_layers(
     state: &WmsState,
     params: &GetMapParams,
 ) -> Result<Vec<ResolvedLayer>, WmsError> {
-    let layers = params
+    let listed = params.layers.len();
+    if listed > crate::params::MAX_LISTED_LAYERS {
+        return Err(crate::params::too_many_layers(listed));
+    }
+    // In list order, so the first pair this server does not serve is the
+    // error, whatever follows it.
+    let mut distinct: Vec<MapLayer> = Vec::new();
+    let mut index: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut listing = Vec::with_capacity(listed);
+    for (layer, style) in &params.layers {
+        let i = match index.get(&(layer.as_str(), style.as_str())) {
+            Some(&i) => i,
+            None => {
+                distinct.push(resolve_map_layer(state, layer, style)?);
+                index.insert((layer, style), distinct.len() - 1);
+                distinct.len() - 1
+            }
+        };
+        listing.push(i);
+    }
+    if listed > crate::params::LAYER_LIMIT {
+        return Err(crate::params::too_many_layers(listed));
+    }
+    let layers: Vec<(&str, MapLayer)> = params
         .layers
         .iter()
-        .map(|(layer, style)| Ok((layer.as_str(), resolve_map_layer(state, layer, style)?)))
-        .collect::<Result<Vec<_>, WmsError>>()?;
-    if layers.len() > crate::params::LAYER_LIMIT {
-        return Err(WmsError::invalid_parameter(&format!(
-            "LAYERS names {} layers; at most {} are drawn in one request",
-            layers.len(),
-            crate::params::LAYER_LIMIT
-        )));
-    }
+        .zip(listing)
+        .map(|((layer, _), i)| (layer.as_str(), distinct[i].clone()))
+        .collect();
 
     // Reject an `ELEVATION` no listed layer has a vertical axis for: a
     // sample dimension value the map cannot take, Table E.1's
@@ -722,7 +763,7 @@ pub(crate) fn resolve_layers(
     // advertises on it, or on the parent its child layer inherits it from.
     let has_time = |m: &MapLayer| !m.info.times.is_empty();
     let any_time = layers.iter().any(|(_, m)| has_time(m));
-    Ok(layers
+    layers
         .into_iter()
         .map(|(layer, m)| {
             let time = params.time.filter(|_| !any_time || has_time(&m));
@@ -732,7 +773,7 @@ pub(crate) fn resolve_layers(
                 .filter(|_| !m.info.reference_times.is_empty());
             resolve_layer(layer, m, time, elevation, run)
         })
-        .collect())
+        .collect()
 }
 
 /// The `InvalidDimensionValue` message for a `dimension` no layer of
@@ -751,16 +792,18 @@ fn no_dimension(layers: &[(&str, MapLayer)], dimension: &str) -> String {
     }
 }
 
-/// The timestep, model run and content version GetMap draws one layer at,
-/// from the `TIME`, `ELEVATION` and `DIM_REFERENCE_TIME` it takes
-/// ([`resolve_layers`]).
+/// The timestep, model run, level and content version GetMap draws one
+/// layer at, from the `TIME`, `ELEVATION` and `DIM_REFERENCE_TIME` it takes
+/// ([`resolve_layers`]). An `ELEVATION` the engine has no level to draw at
+/// is `InvalidDimensionValue` (#1477), as is a `TIME` outside the
+/// `DIM_REFERENCE_TIME` run, or a run without a step for the layer (#1451).
 fn resolve_layer(
     layer: &str,
     map_layer: MapLayer,
     requested_time: Option<DateTime<Utc>>,
-    elevation: Option<f64>,
+    requested_elevation: Option<f64>,
     requested_reference_time: Option<DateTime<Utc>>,
-) -> ResolvedLayer {
+) -> Result<ResolvedLayer, WmsError> {
     let MapLayer {
         collection_id,
         style_layer,
@@ -777,54 +820,84 @@ fn resolve_layer(
     // first: a parameter can have its own time axis, and so can a
     // composite, whose name the engine resolves like a parameter's.
 
-    // Engine-owned default first (CAP: active now), then the
-    // parameter's (else the collection's) latest time. Resolve before
-    // keying so an omitted TIME tracks catalog updates.
-    let time = requested_time.or_else(|| {
-        ds_core::map_engine::default_request_time(engine.as_ref(), &info, parameter.as_deref())
+    // The time step and run drawn, through the rule Maps and map tiles
+    // draw by (`api_common::subset::resolve_time_and_run`), so the three
+    // APIs draw one frame for one run and time, and resolved BEFORE any
+    // cache key is built:
+    //
+    // - Without `DIM_REFERENCE_TIME`, a `TIME` as sent, else the engine's
+    //   default (CAP: active now), else the parameter's (else the
+    //   collection's) latest time; the engine picks the run for it, its
+    //   cross-run fallback included (GRIB, #1005).
+    // - With one, the latest run included, that run drawn exactly (#1451):
+    //   without `TIME` its own latest step, a `TIME` inside it snapped
+    //   within it, never another run's step, so the URL keeps meaning that
+    //   run's frame once a newer run lands. A `TIME` outside the run, or a
+    //   run without a step for the layer, is `InvalidDimensionValue`: WMS
+    //   1.3.0 C.3.4 has the server issue it when it cannot comply with the
+    //   dimensional parameters as specified, and C.4.3's nearest value is
+    //   for a value imprecise on the axis, not for a valid time another run
+    //   has. Never the error tile: nothing failed.
+    //
+    // #521: the CONCRETE run the engine renders keys the no-TTL caches,
+    // never `None`, which would freeze the first-rendered run's pixels once
+    // a newer run re-covers the valid times. #507: so does the time step
+    // the engine snaps to, so a not-yet-ingested TIME never caches T−1's
+    // pixels under T's key, and one request draws one step.
+    let requested = requested_time.map(|t| api_common::subset::RequestedTime {
+        selection: api_common::subset::TimeSelection::Instant(t),
+        from_subset: false,
     });
-
-    // Normalise an explicit pin of the *current* latest run to `None`
-    // BEFORE resolution, so it gets the same fallback-tolerant run
-    // selection as an omitted dimension: the common client flow
-    // echoes the GetCapabilities `default=` (the latest run) on
-    // every request — including animation frames OLDER than that
-    // run's reference time, which an exact pin would refuse (GRIB's
-    // cross-run fallback applies only to `None`). A pin of an
-    // *older* run stays explicit/exact — that is user intent.
-    let requested_run =
-        requested_reference_time.filter(|&rt| info.reference_times.last().copied() != Some(rt));
-
-    // #521: resolve the run axis to the CONCRETE run the engine will
-    // render — the run-axis mirror of what #508 does for TIME below.
-    // The no-TTL caches keyed on `None` ("latest at render time")
-    // would freeze whichever run was latest at first render: when a
-    // newer run re-covers the same valid times with different pixels
-    // (every few hours for NWP, every ~5 min for a nowcast
-    // generation), the stale entries would keep serving forever.
-    // Asking the ENGINE (rather than picking
-    // `reference_times.last()` here) preserves engine-specific
-    // selection such as GRIB's cross-run fallback — a valid time the
-    // newest run doesn't cover resolves to (and keys) the older run
-    // actually rendered. Engines without runs keep the identity
-    // default (`None` stays `None`). The run is the parameter's:
-    // GRIB renders an aggregate the newest run lacks at that time
-    // from an older run that has it (#1005).
-    let reference_time =
-        engine.resolve_parameter_reference_time(parameter.as_deref(), time, requested_run);
-
-    // #507: snap that instant to the exact timestep the engine will
-    // actually render, BEFORE any cache key is built. Engines that
-    // select latest-not-after (geotiff) would otherwise render T−1
-    // pixels for a not-yet-ingested TIME=T and cache them under T's
-    // key — permanently poisoning frame T for the covered tiles once
-    // T's file lands (the partial one-step-behind animation regions
-    // seen under storm load). Resolving here also pins one timestep
-    // for the whole request, so a catalog swap mid-render can no
-    // longer mix timesteps within a single response. Exact-match
-    // engines keep the identity default; a parameter with its own
-    // time axis snaps on that axis.
-    let time = engine.resolve_parameter_time(parameter.as_deref(), time, reference_time);
+    let (time, reference_time) = api_common::subset::resolve_time_and_run(
+        requested.as_ref(),
+        requested_reference_time,
+        engine.as_ref(),
+        &info,
+        parameter.as_deref(),
+    )
+    .map_err(|none| WmsError::InvalidDimensionValue(format!("Layer '{layer}': {}", none.0)))?;
+    // #1477: the level the engine draws for that frame, the level-axis
+    // mirror of #507. Capabilities declare every elevation dimension
+    // `nearestValue="1"`, so an ELEVATION between levels draws the nearest
+    // level the engine can draw (WMS 1.3.0 C.4.3), which only the engine
+    // knows: GRIB's are the parameter's own in its run, a radar volume's
+    // the sweeps carrying the quantity. Resolved after the run and time it depends
+    // on, before any key is built, and drawn as resolved, so every
+    // ELEVATION drawing one level shares its rendered image and meta-tiles,
+    // and the default (no ELEVATION) shares them with its level. An
+    // ELEVATION the engine has no level for is the exception, never the
+    // error tile.
+    let elevation = info.vertical.as_ref().and_then(|_| {
+        engine.resolve_elevation(
+            parameter.as_deref(),
+            requested_elevation,
+            time,
+            reference_time,
+        )
+    });
+    if let (Some(requested), None) = (requested_elevation, elevation) {
+        // What has no level: the parameter, at the frame drawn. A radar
+        // volume of that time may lack the quantity at every sweep.
+        let what = parameter
+            .as_deref()
+            .map_or_else(|| "the layer".to_string(), |p| format!("'{p}'"));
+        let when = match (time, reference_time) {
+            (Some(t), Some(run)) => format!(
+                " at {} in model run {}",
+                t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                run.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            (Some(t), None) => format!(
+                " at {}",
+                t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            _ => String::new(),
+        };
+        return Err(WmsError::InvalidDimensionValue(format!(
+            "Layer '{layer}' has no level to draw at ELEVATION {requested}: \
+             {what} has none{when}"
+        )));
+    }
     // Content revised in place under the same instant (a push-fed
     // alert set, a late GRIB file that changes the message a frame draws)
     // must not hit a stale entry: the version of the frame drawn, at the
@@ -833,16 +906,21 @@ fn resolve_layer(
     // (#1334).
     let content_version =
         engine.content_version_for(parameter.as_deref(), time, reference_time, elevation);
-    // The run as named, not normalised: a named latest run the engine draws
-    // is as fixed as an older one, and one it falls back from is not (#1421).
+    // A named run, the latest included, is drawn exactly (#1451), so it is
+    // fixed: a newer run landing changes nothing this URL draws (#1421).
+    // Without one the engine picks the run, and a newer run re-covers the
+    // valid time later. An ELEVATION drawn at another level is no more
+    // fixed than a snapped TIME (#1477): a GRIB run still filling in gains
+    // the level asked for.
     let pinned = api_common::subset::is_exact_time(requested_time, time)
         && api_common::subset::is_fixed_run(
             &info.reference_times,
             requested_reference_time,
             reference_time,
-        );
+        )
+        && requested_elevation.is_none_or(|z| elevation == Some(z));
 
-    ResolvedLayer {
+    Ok(ResolvedLayer {
         layer: layer.to_string(),
         collection_id,
         engine,
@@ -856,7 +934,7 @@ fn resolve_layer(
         reference_time,
         elevation,
         content_version,
-    }
+    })
 }
 
 /// Main WMS handler — dispatches on REQUEST parameter. `WmsQuery` keys the
@@ -865,29 +943,19 @@ pub async fn wms_handler(
     headers: HeaderMap,
     Query(query): Query<WmsQuery>,
     State(state): State<AppState>,
+    State(capabilities): State<Arc<crate::capabilities_cache::CapabilitiesCache>>,
 ) -> Result<impl IntoResponse, WmsError> {
     let state = state.load_full();
 
     match query.request_type()? {
+        // The document of this state for this request's base URL, built
+        // within the cache's window, on the blocking pool (#1482). It
+        // depends on nothing else in the request.
         WmsRequestType::GetCapabilities => {
-            let xml = crate::capabilities::get_capabilities_xml(
-                &state.engines,
-                &state.collections,
-                &state.styles,
-                &state.point_engines,
-                &request_base_url(&state, &headers),
-            );
-            Ok((
-                [
-                    (header::CONTENT_TYPE, "text/xml"),
-                    (
-                        header::HeaderName::from_static("x-content-type-options"),
-                        "nosniff",
-                    ),
-                ],
-                xml,
-            )
-                .into_response())
+            let document = capabilities
+                .document(&state, request_base_url(&state, &headers))
+                .await?;
+            Ok(document.response(&headers))
         }
         // Every layer of `LAYERS` drawn with its style, time, level and run,
         // bottom first (WMS 1.3.0 §7.3.3.3), into one image encoded once.
@@ -973,10 +1041,8 @@ pub async fn wms_handler(
 
             // Read If-None-Match into an owned String so it survives the move
             // into spawn_blocking and the cache-hit/miss branches below.
-            let if_none_match = headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|h| h.to_str().ok())
-                .map(str::to_string);
+            // Every line of it (RFC 9110 §5.3), never only the first.
+            let if_none_match = api_common::caching::if_none_match_list(&headers);
 
             // Cache lookup runs BEFORE the If-None-Match check. The ETag is
             // content-derived (see `CachedRendered::new`), so a key-derived
@@ -992,7 +1058,7 @@ pub async fn wms_handler(
                 .and_then(|key| state.rendered_cache.get(key))
             {
                 if let Some(ref inm) = if_none_match {
-                    if ds_render::etag_matches(inm, cached.etag()) {
+                    if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
                         // 304 from the cache-HIT branch. The `x-cache: HIT`
                         // header lets the regression test (and curious
                         // clients) distinguish this from a post-render
@@ -1100,6 +1166,9 @@ pub async fn wms_handler(
                 })
                 .collect();
             let rendered_cache = state.rendered_cache.clone();
+            // The miss's cost, from admission to the insert (#1314): a
+            // failed or empty render drops it.
+            let fill = rendered_cache.fill_timer();
             let tile_cache = state.tile_cache.clone();
 
             // Spans spawn_blocking *dispatch* + execution, so `render_ms`
@@ -1170,12 +1239,15 @@ pub async fn wms_handler(
                 Ok(Finished::Image(cached, _)) => {
                     if let Some(cache_key) = cache_key {
                         rendered_cache.insert(cache_key, cached.clone());
+                        fill.finish();
                     }
                     (cached, "MISS", None)
                 }
                 Ok(Finished::Empty(tile, _)) => {
                     let cached = tile.map_err(|e| {
-                        WmsError::Internal(format!("Failed to encode empty tile: {e}"))
+                        WmsError::Internal(format!(
+                            "Failed to encode the empty image for layer '{layer_names}': {e}"
+                        ))
                     })?;
                     (cached, "EMPTY", None)
                 }
@@ -1191,7 +1263,9 @@ pub async fn wms_handler(
                 Ok(Finished::Error(tile, e)) => {
                     tracing::warn!("WMS render error for layer '{layer_names}': {e}");
                     let cached = tile.map_err(|e| {
-                        WmsError::Internal(format!("Failed to encode error tile: {e}"))
+                        WmsError::Internal(format!(
+                            "Failed to encode the error tile for layer '{layer_names}': {e}"
+                        ))
                     })?;
                     (cached, "ERROR", Some(ErrorTile::new(&collection_id, &e)))
                 }
@@ -1210,7 +1284,7 @@ pub async fn wms_handler(
             // miss → encode → revalidate against fresh ETag.
             let not_modified = if_none_match
                 .as_deref()
-                .is_some_and(|inm| ds_render::etag_matches(inm, cached.etag()));
+                .is_some_and(|inm| ds_core::http_cache::if_none_match_matches(inm, cached.etag()));
             let mut response = if not_modified {
                 // 304 from the post-render branch. Forward the same
                 // `x_cache` label the 200 response would carry — `"MISS"`,
@@ -1368,8 +1442,14 @@ pub async fn wms_handler(
                 )
             })
             .await
-            .map_err(|e| WmsError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| WmsError::Internal(format!("Legend render error: {e}")))?;
+            .map_err(|e| {
+                WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}"))
+            })?
+            .map_err(|e| {
+                WmsError::Internal(format!(
+                    "Legend render for layer '{layer_name}' failed: {e}"
+                ))
+            })?;
 
             Ok((
                 [
@@ -1421,7 +1501,8 @@ struct LayerRender {
     /// version are the ones the engine draws: the key of the layer drawn
     /// alone, so a layer list shares its layers' cached tiles.
     prefix: ds_render::TileKeyPrefix,
-    /// The `ELEVATION` it is drawn at (the prefix holds it quantized).
+    /// The level it is drawn at, [`ResolvedLayer::elevation`] (the prefix
+    /// holds it quantized).
     elevation: Option<f64>,
 }
 
@@ -1833,8 +1914,12 @@ async fn composite_legend(
         ds_render::render_composite_legend(&spec, &units, width, height, format)
     })
     .await
-    .map_err(|e| WmsError::Internal(format!("Legend render failed: {e}")))?
-    .map_err(|e| WmsError::Internal(format!("Legend render error: {e}")))?;
+    .map_err(|e| WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}")))?
+    .map_err(|e| {
+        WmsError::Internal(format!(
+            "Legend render for layer '{layer_name}' failed: {e}"
+        ))
+    })?;
     Ok((
         [
             (header::CONTENT_TYPE, format.content_type()),
@@ -1852,7 +1937,9 @@ async fn composite_legend(
 impl From<ds_executor::ExecutionError> for WmsError {
     fn from(error: ds_executor::ExecutionError) -> Self {
         match error {
-            ds_executor::ExecutionError::Task(e) => Self::Internal(e.to_string()),
+            // A render job's panic or cancellation: its detail is logged
+            // once, by `WmsError::into_response`.
+            error @ ds_executor::ExecutionError::Task(_) => Self::Internal(error.to_string()),
             _ => Self::ServiceUnavailable,
         }
     }
@@ -1903,21 +1990,35 @@ mod tests {
     }
 
     /// #1375: an error tile's metrics label names why the render failed,
-    /// from a bounded set, and the bottom layer's collection.
+    /// from a bounded set, and the bottom layer's collection. #1476: the
+    /// `WmsErrorTiles` alert counts `storage` and `internal`, so those two
+    /// are exactly the errors of class `Internal`. Every variant that
+    /// reaches a tile (none transient) is listed.
     #[test]
     fn error_tile_reasons_are_a_bounded_set() {
         use DataServerError as E;
         let cases = [
             (E::ReferenceTimeNotFound("run".into()), "not_found"),
             (E::CollectionNotFound("gone".into()), "not_found"),
+            (E::LocationNotFound("site".into()), "not_found"),
+            (E::FeatureNotFound("cell".into()), "not_found"),
             (E::InvalidParameter("source area".into()), "invalid_request"),
+            (E::InvalidDatetime("time".into()), "invalid_request"),
+            (E::InvalidBbox("bbox".into()), "invalid_request"),
             (E::QueryTooLarge("cells".into()), "invalid_request"),
             (E::Storage("reset".into()), "storage"),
             (E::Io(std::io::Error::other("eof")), "storage"),
             (E::Engine("decode".into()), "internal"),
+            (E::Config("style".into()), "internal"),
             (E::Render("encode".into()), "internal"),
         ];
         for (error, reason) in cases {
+            assert!(!error.class().is_transient(), "{error}: the 503, no tile");
+            assert_eq!(
+                matches!(reason, "storage" | "internal"),
+                error.class() == ErrorClass::Internal,
+                "{error}: the alert counts exactly the class-Internal errors"
+            );
             let tile = ErrorTile::new("radar", &error);
             assert_eq!(
                 tile,

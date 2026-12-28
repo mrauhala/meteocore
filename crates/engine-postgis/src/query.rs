@@ -46,20 +46,34 @@ pub const MAX_OBSERVATION_ROWS: usize = 10001;
 /// CoverageJSON. Breach ⇒ `QueryTooLarge` ⇒ HTTP 400.
 pub const MAX_RESPONSE_VALUES: usize = 500_000;
 
-/// Memory guard on the stations an area polygon matches: a ceiling of
-/// 200 000, one past it here because the prefilter fetches one extra row to
-/// detect the breach. NOT the gate on a request's size —
-/// [`MAX_RESPONSE_VALUES`] is (#1062) — but the value budget does not bound
-/// per-station memory, since one value a station still makes a coverage a
-/// station. Before any row, a request holds about 300 bytes a station: the
-/// prefilter's `Location` and, on the set-based path, the id list, its
-/// index and a series slot. That is ≈ 60 MB at this ceiling. The response
-/// then holds a coverage for each station with data, of the order of a
-/// kilobyte each before serialisation, so a request at the ceiling is a
-/// few hundred MB. Well above any station network (national networks hold
-/// thousands, global SYNOP about 20 000); the same figure as the default
-/// `[postgis] max_locations`.
-pub const MAX_STATIONS_IN_POLYGON: usize = 200_000 + 1;
+/// Most events one EDR area or radius answer of an events collection may
+/// hold when each event carries `values_per_row` values: every event is a
+/// `Point` coverage of its own, so the answer is bounded by events, `cap`
+/// ([`ds_core::feature::MAX_AREA_POINT_COVERAGES`] for every request; the
+/// database tests pass a smaller one), and by [`MAX_RESPONSE_VALUES`] where
+/// that binds first. The statement's `LIMIT` is one more, so a larger
+/// answer is refused after reading one row past it.
+pub fn events_area_allowed(values_per_row: usize, cap: usize) -> usize {
+    (MAX_RESPONSE_VALUES / values_per_row.max(1)).min(cap)
+}
+
+/// Rows the stations-in-polygon prefilter fetches, in SQL and in memory:
+/// one past [`ds_core::feature::MAX_AREA_POINT_COVERAGES`] (100 000), so a
+/// polygon matching more stations is refused before any observation is
+/// read (`check_area_station_count`, #1501). An area answers a
+/// `PointSeries` coverage per station with data, and an instant leaves each
+/// one value, so [`MAX_RESPONSE_VALUES`] alone would not bound it: the
+/// station count is bounded by coverages, as an events area is by its
+/// events. Counting matched stations, data or not, refuses some answers
+/// that would have fit, but reads nothing first. Before any row, a request
+/// holds about 300 bytes a station: the prefilter's `Location` and, on the
+/// set-based path, the id list, its index and a series slot, ≈ 30 MB at the
+/// cap; the response then holds a coverage for each station with data, of
+/// the order of a kilobyte each before serialisation. Well above any
+/// station network (national networks hold thousands, global SYNOP about
+/// 20 000). Area queries only: `/locations` is bounded by
+/// `[postgis] max_locations` (default 200 000).
+pub const MAX_STATIONS_IN_POLYGON: usize = ds_core::feature::MAX_AREA_POINT_COVERAGES + 1;
 
 /// Ceiling on SQL queries one area **fan-out** may run (stations ×
 /// requested parameters for the `per_parameter` shape; stations × 1 for
@@ -238,10 +252,8 @@ impl BuiltQuery {
 
 /// List all stations advertised by the collection.
 ///
-/// No bind parameters — the optional `where_clause` is a config-time
-/// constant the config loader already validated as a non-empty string
-/// (identifier whitelist is not applied to the WHERE body; see plan doc
-/// B3 "only pre-validated `stations.where`").
+/// No bind parameters: the optional `where_clause` is a config-time
+/// constant in the grammar the config loader checked.
 pub fn build_locations(cfg: &PostgisEngineConfig) -> Result<BuiltQuery, BuildError> {
     let s = cfg
         .location_source
@@ -267,20 +279,14 @@ pub fn build_locations(cfg: &PostgisEngineConfig) -> Result<BuiltQuery, BuildErr
          {coordinates}{props}, {geometry_check} AS mc_geometry_valid \
          FROM {table}"
     ));
-    // SAFETY: `where_clause` is inlined verbatim — it CANNOT be
-    // parameterised with `$N` because its role is to contribute SQL
-    // fragments (identifiers, operators), not values. The string is
-    // validated at config load time by
-    // `ds_core::config::validate_stations_where_clause`, which rejects
-    // `;`, comments (`--`/`/*`/`*/`), and whole-word DML/DDL/exfil
-    // verbs (`drop`/`delete`/`update`/`insert`/`truncate`/`alter`/
-    // `create`/`grant`/`revoke`/`copy`/`union`/`execute`/`call`/
-    // `perform`/`select`/`from`). The CI tripwire
-    // `scripts/check_sql_safety.sh` does NOT see this call site
-    // (`push_str(&format!(...))` with no verb in the template). For any
-    // filter logic beyond simple `col OP value AND col OP value`,
-    // create a Postgres VIEW and point `stations.table` at it —
-    // that's the documented extension path.
+    // SAFETY: `where_clause` is inlined verbatim: it holds columns and
+    // operators, which no `$N` can carry. Config load accepted it only in
+    // the grammar of `ds_core::config::validate_stations_where_clause`
+    // (comparisons of a column with a literal, IN, IS [NOT] NULL, AND/OR,
+    // parentheses), so it holds no function call, subquery, comment or
+    // second statement. `scripts/check_sql_safety.sh` does NOT see this
+    // call site (`push_str(&format!(...))` with no verb in the template).
+    // Any richer filter is a Postgres VIEW that `stations.table` names.
     if let Some(w) = s.where_clause.as_deref() {
         if !w.trim().is_empty() {
             sql.push_str(&format!(" WHERE {w}"));
@@ -488,8 +494,9 @@ pub fn build_position(
 /// Returned stations become the area query's station set: the set-based
 /// path binds their ids to one statement per observation table
 /// ([`build_area_set`]); the fan-out runs one [`build_location`] per station.
-/// Fetches at most [`MAX_STATIONS_IN_POLYGON`] rows, one past the memory
-/// guard, so the caller can tell a breach.
+/// Fetches at most [`MAX_STATIONS_IN_POLYGON`] rows, one past the coverage
+/// cap, so the caller can tell a breach. The `LIMIT` is an integer literal
+/// from that constant, never a bind or request data.
 pub fn build_stations_in_polygon(
     cfg: &PostgisEngineConfig,
     polygon_wkt: &str,
@@ -2497,12 +2504,20 @@ mod tests {
     }
 
     #[test]
-    fn stations_in_polygon_fetches_one_past_the_memory_guard() {
-        // #1062: the prefilter is a memory guard at 200 000 stations, far
-        // above station networks, not the old 10 001-station ceiling.
-        assert_eq!(MAX_STATIONS_IN_POLYGON, 200_001);
+    fn stations_in_polygon_fetches_one_past_the_coverage_cap() {
+        // #1501: an area answers a coverage per station, so the prefilter
+        // stops one past `MAX_AREA_POINT_COVERAGES`, as the events
+        // statement does; no longer #1062's 200 000-station memory guard.
+        assert_eq!(MAX_STATIONS_IN_POLYGON, 100_001);
+        assert_eq!(
+            MAX_STATIONS_IN_POLYGON,
+            ds_core::feature::MAX_AREA_POINT_COVERAGES + 1
+        );
         let q = build_stations_in_polygon(&long_cfg(), "POLYGON((0 0,1 0,1 1,0 1,0 0))").unwrap();
-        assert!(q.sql.ends_with(" LIMIT 200001"), "{}", q.sql);
+        // An integer literal, not a bind: the polygon is the only parameter.
+        assert!(q.sql.ends_with(" LIMIT 100001"), "{}", q.sql);
+        assert_eq!(q.params.len(), 1);
+        assert!(!q.sql.contains("$2"), "{}", q.sql);
     }
 
     // ---- value filters (#1210) ---------------------------------------------
@@ -2827,6 +2842,25 @@ mod tests {
         assert_eq!(q.params[3], SqlParam::Int(125_001));
         assert_eq!(q.limit_param_idx, Some(3));
         assert_eq!(q.values_per_row, 2);
+    }
+
+    /// An events answer is bounded by events, each a `Point` coverage, and
+    /// by the value budget only where an event carries so many parameters
+    /// that it binds first.
+    #[test]
+    fn events_area_answers_are_bounded_by_events() {
+        use ds_core::feature::MAX_AREA_POINT_COVERAGES as CAP;
+        // One parameter an event never makes the value budget bind.
+        const { assert!(MAX_RESPONSE_VALUES / CAP >= 1) };
+        let narrow = MAX_RESPONSE_VALUES / CAP;
+        for values_per_row in 0..=narrow {
+            assert_eq!(events_area_allowed(values_per_row, CAP), CAP);
+        }
+        let wide = narrow + 1;
+        assert_eq!(events_area_allowed(wide, CAP), MAX_RESPONSE_VALUES / wide);
+        assert!(events_area_allowed(wide, CAP) < CAP);
+        // A smaller cap, as the database tests pass, bounds the same way.
+        assert_eq!(events_area_allowed(1, 100), 100);
     }
 
     /// #1210: an event's filtered value is a CASE whose binds follow the
@@ -3398,7 +3432,7 @@ mod tests {
             unreachable!()
         };
         stations.id_col = "id".into();
-        stations.where_clause = Some("stations.active".into());
+        stations.where_clause = Some("stations.active = true".into());
         if let ObservationSchema::PerParameter(pp) = &mut cfg.observations {
             for table in &mut pp.tables {
                 table.station_fk_col = "id".into();

@@ -64,24 +64,9 @@ impl IndexAmbiguities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::log::capture;
     use crate::test_support::{message, TestSource};
     use crate::GribEngine;
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     #[test]
     fn scan_summarizes_real_ambiguities_after_parameter_and_family_filters() {
@@ -104,29 +89,14 @@ mod tests {
             (Some("TMP"), Some(GribLevelType::Pressure), 0),
             (Some("OTHER"), None, 0),
         ] {
-            let log = LogBuffer::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .json()
-                .flatten_event(true)
-                .without_time()
-                .with_max_level(tracing::Level::WARN)
-                .with_writer(move || writer.clone())
-                .finish();
             let mut config = source.config();
             config.parameters = parameter.map(|p| vec![p.into()]);
             config.level_types = family.map(|f| vec![f]);
-            tracing::subscriber::with_default(subscriber, || {
+            let ((), lines) = capture(tracing::Level::WARN, || {
                 let engine = GribEngine::new("diagnostics", &config).unwrap();
                 // Already-known files must not produce another summary.
                 engine.scan_once().unwrap();
             });
-            let bytes = log.0.lock().unwrap();
-            let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
             assert_eq!(lines.len(), usize::from(expected_records > 0), "{lines:?}");
             if let Some(warning) = lines.first() {
                 assert_eq!(warning["level"], "WARN");

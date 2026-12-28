@@ -18,17 +18,25 @@ unlike GeoTIFF's one band per collection.
   `ds_core::temp_files::is_temporary_below`.
 - **Data source (mutually exclusive):** remote
   `endpoint`+`bucket`+`prefix_pattern` (S3 with strftime/run-hour date
-  templating), or local `data_path` (a directory of `.grib2` + index
+  templating), `[grib.azure]`+`prefix_pattern` (an Azure Blob container read
+  with a SAS token, #1560: `ds_storage::build_azure_store` owns the token,
+  its renewal and its failures, `Unavailable`; the engine never sees it), or
+  local `data_path` (a directory of `.grib2` + index
   sidecars; also accepts an `s3://`/`http(s)://` fixed-prefix URL). For
   `data_path`, `prefix_pattern` is optional and literal (no date templating),
   appended to the URL's object prefix (or the local store root);
   index/data files must share a basename (`X.index` ↔ `X.grib2`).
+- `[grib.fallback]` (#1560) is a second remote source, joined to the first
+  by `DataStore::with_fallback`: the engine has one store and must not
+  choose between sources. With one, an index's listed version is its size
+  only, since the copies' modification times differ.
 - **Run prefixes** (remote) come from the shared
   `ds_storage::discovery::expand_run_prefixes` (#817), never a local copy:
   every run of today and yesterday (`SCAN_DAYS`) up to now, each day's
   strftime date formatted and each `run_hours` hour substituted into `{run}`
-  as two digits. Runs come newest first: the `max_runs` early stop and
-  `settle_completed_runs` depend on that order. A pattern without `{run}` is
+  as two digits. Runs come newest first: the `max_runs` early stop,
+  `settle_completed_runs` and the newest run's publishing grace (#1562,
+  "Model runs" below) depend on that order. A pattern without `{run}` is
   one prefix per day. A prefix repeated across runs (no day specifier) is
   listed once; a second copy would settle the newest run.
   `validate_run_prefix_pattern` runs at load: no `%H` (the run hour is
@@ -37,6 +45,18 @@ unlike GeoTIFF's one band per collection.
 - **Index formats** via `index_format`: `"ecmwf-json"` (default, JSON-lines
   as shipped by ECMWF open data) and `"wgrib2"` (colon-separated text as
   shipped by NOAA GFS).
+- An index is one forecast step (`IndexResult::step`). An ECMWF range step
+  (`"0-24"`) is its end; lines that disagree, or a step that cannot be read,
+  refuse the file with a WARN naming it, never step 0. The `enfo-ep` and
+  `waef-ep` files hold every step in one file and are refused: read by their
+  first line, 1480 fields of the 240 h one were served at 75 h.
+  A parser change that gives an index other entries must bump
+  `catalog_state::VERSION`, or restored files keep the old ones.
+- Both parsers refuse a step past `catalog::MAX_STEP_HOURS` (100 years):
+  wgrib2 skips the record, ECMWF JSON the file, with a WARN. Compute a
+  step's valid time with `catalog::step_time`, never `reference_time +
+  Duration::hours(step)`, which panics past chrono's last date, at every
+  poll that reads the index again.
 - Wgrib2 indexes carry only byte offsets. A message ends where the next
   record of the index starts, a record the parser skips (fractional-mb
   levels, PV surfaces) included: measured to the next record kept, GFS
@@ -44,14 +64,53 @@ unlike GeoTIFF's one band per collection.
   missed its deadline (#1390). The last record's length is
   resolved via `DataStore::head()` on a full-field fetch. A failed HEAD/read is not cached
   and remains retryable; scanning does not issue a HEAD per index.
+- No length is taken on trust (#1613). `catalog::MAX_MESSAGE_LEN` (1 GiB)
+  bounds every message: ECMWF JSON leaves the entry out with one WARN per
+  file, wgrib2 refuses the file, a catalog snapshot holding a longer one is
+  rejected whole, and `fetch_message_bytes` refuses a last record's length
+  after its HEAD, before the GET. A new way for a length to enter holds it
+  too. Sum lengths with `saturating_add`. `MAX_INDEX_BYTES` (16 MiB) bounds
+  an index file: one listed over it is never read and is remembered with its
+  listed version in `evicted_indexes` (not `passed_over`, whose files were
+  read and have a run and step), so one WARN per scan that first finds
+  some names the first and counts them; one the listing understates is
+  refused by `get_many`'s cap before its body, a failed read like any other,
+  tried again at the next listing.
 - Fetch new indexes through `DataStore::get_many` in chunks of at most eight.
   Bound the chunk as well as concurrency so raw sidecar bodies do not collect
-  for the entire scan. Merge in sorted path order, regardless of completion
-  order; mark only successfully parsed indexes as known. Failed reads/parses
+  for the entire scan. Read and merge the newest run's first (its prefix's
+  rank in the listing), each run's in natural path order (`natural_order`:
+  digits as numbers, so `-6h-` before `-12h-`; ties by bytes), regardless
+  of completion order; mark only successfully parsed indexes as known. A
+  fixed-prefix source (a local directory, a remote `data_path`) is one
+  prefix, so its indexes go in natural path order only: static data. Failed reads/parses
   remain eligible when their prefix is next listed. Do not add per-index HEADs.
   The ignored `scan_tests::index_scan_latency_replay` test compares one versus
   eight concurrent reads over 120 indexes with 150 ms simulated GET latency.
   Run with `--ignored --nocapture`; timings are measurements, not CI gates.
+- A bucket refusing GETs (`503 SlowDown`, #1530) is backed off in
+  ds-storage: its request limit, starting at 16 and cut by the `SlowDown`s,
+  bounds the reads in flight below the chunk. A scan's LISTs, index reads
+  and metadata probes, and the pre-warm (`prewarm::Reader::Prewarm`), read
+  through `store.for_background()`, at most half the limit; the read-ahead
+  does not, since the next frame's request may join its GET
+  (`scan_tests::a_scans_index_reads_are_background_work`). The indexes a
+  stopped scan left unread (`GribSource::deferred_indexes`) keep the
+  newest run publishing (`publication::Reads::deferred`) while scans list
+  them, however long the throttle outlasts `PUBLISHING_GRACE`; an index
+  that cannot be read still counts once
+  (`run_eviction_tests::indexes_a_throttle_left_unread_keep_the_newest_run_publishing`). Once a read of a chunk
+  failed, a timeout included, while the source backs off
+  (`source_backing_off`), the scan reads no more indexes: the collection
+  keeps what it read; that chunk's failed indexes and the later chunks are
+  unread, and the run prefixes holding them are not settled, so the next
+  poll lists them and reads the rest. Another collection's failures do not
+  stop this scan, nor does a failure while the bucket is calm
+  (`scan_tests::a_bucket_refusing_index_reads_stops_the_scan_until_the_next_poll`,
+  `a_scan_reads_the_newest_run_first_and_a_refused_one_leaves_the_older`,
+  `the_refused_chunks_failed_reads_leave_their_run_unsettled`). Never
+  retry a refused chunk in the same scan. The metadata probes wait for a
+  poll after the back-off too.
 - Parameter metadata populates lazily: `scan_once` probes ≤32 messages per
   scan, at most eight concurrently, each advertised parameter in the step
   files of the newest run that has it (#1026).
@@ -80,6 +139,11 @@ unlike GeoTIFF's one band per collection.
 - `GribSource` owns the single poll loop, storage and cache. Collection views
   share it; the server retains only the owner in `grib_engines`. Never spawn
   one poll loop or allocate a grid cache per view.
+- A scan marks its index files known before it publishes their messages;
+  `UnpublishedScan` undoes both when the scan panics in between, or the
+  restarted poll loop (`ds_poll::supervise`) would skip those files as read
+  and the collection would silently miss their steps
+  (`interrupted_scan_tests`).
 - Family catalogs, run-level lists and collection-level unions are built on
   the scan path and published with the source catalog. Drop empty steps/runs
   in each family: run selection and instances must reflect that family's data.
@@ -106,16 +170,26 @@ unlike GeoTIFF's one band per collection.
   images still revalidate. A failed selection returns the catalog's
   version. `map_message` runs on every map request, cache hits included:
   keep it free of key copies (no `ParameterKeys` clone; `map_level` reads
-  the run's first level directly without `z`).
-- Upper-air queries use exact levels, with no canonical-level fallback.
+  the parameter's levels in the run in place, its first without `z`).
+- Upper-air EDR queries use exact levels, with no canonical-level fallback.
   Missing parameter/level pairs are null in EDR and errors in Maps. Pressure/
   model labels omit a fixed-level qualifier. The shared vertical descriptor
   feeds both EDR and Maps; single-level fields retain their label qualifiers.
-- A map draws the requested level, else the selected run's own first level
-  (`map_level`), which need not be the first of the advertised union.
-  `render_field` and `MapEngine::resolve_elevation` share `map_level` and
-  `select_run_step`, so WMS GetFeatureInfo asks the position query for the
-  level the map shows (#1064).
+- A map draws the level nearest the requested one among the drawn
+  parameter's own levels in the selected run (#1477, WMS
+  `nearestValue="1"`; midway the one nearer the ground,
+  `ds_core::vertical::nearest`), else its own first level (`map_level`
+  over `Catalog::parameter_levels`, built per run and parameter at scan
+  time), never a level only other parameters, or only another run, have.
+  `render_field`, `content_version_for` (through `map_message`) and
+  `MapEngine::resolve_elevation` share `map_level` and `select_run_step`,
+  so WMS keys its caches on, and GetFeatureInfo asks the position query
+  for, the level the map shows (#1064). The run and step do not depend on
+  the level; the level is resolved after them. A parameter without levels
+  in the run is `None` from `resolve_elevation`, WMS's
+  `InvalidDimensionValue`. EDR `z` stays exact (`selected_levels`). Pinned
+  by `vertical.rs` `a_map_draws_the_selected_runs_nearest_level` and
+  `a_map_draws_the_nearest_of_the_parameters_own_levels`.
 - New families register through the server's background registration/recovery
   loop using the accepted config. Config reserves all enabled derived IDs.
 
@@ -165,6 +239,11 @@ unlike GeoTIFF's one band per collection.
 
 Catalog keeps a `runs` map (`BTreeMap` keyed by reference time) and
 implements the shared `ds_core::instances` contract (see root CLAUDE.md).
+A catalog without runs (an empty or unreachable source, a mistyped
+prefix) is `DataServerError::no_data_yet()` from `pinned_run`, before
+either selection: a not-found on every EDR query and map render (404,
+WMS GetMap's `not_found` error tile), which a `datetime` list skips,
+never an `Engine` 500 (#1499).
 Two selections, never mixed (#967):
 - **Maps** (`select_run_step`): without a parameter (the default layer;
   M trajectories use its `covering_run`) the newest run whose published
@@ -187,6 +266,67 @@ those with every named parameter first (#1026); an area, radius or cube
 then reads its last step carrying them all (`grid_steps`), else its last
 step.
 
+`max_runs` counts the runs that have finished publishing (#1562). The
+catalog's newest run is kept on top of them while it publishes
+(`Catalog::evict(max_runs, publishing)`), so its first steps add to the
+horizon instead of evicting the run that covers it. `publication.rs`
+tracks only that run, so the runs kept are always the newest
+`max_runs + 1`: back-to-back publication (hourly runs) keeps the run just
+below the newest throughout, never an older one. The grace runs on the
+engine's clock, never the store's: a run publishes from when the catalog
+first holds it until no scan has seen a new or rewritten index of it for
+`PUBLISHING_GRACE` (`ds_storage::discovery::DEFAULT_RUN_GRACE`, 30 min).
+A listed size and last-modified time only tell a rewritten file from its
+earlier listing. Of the first run prefix with files, newest first (a
+fixed-prefix source's one prefix), a file counts unless it was read into
+an older run, and one not read yet (failed or deferred) counts when first
+seen. Every listed file's version is remembered, read or not, for two
+days after it was last listed (`UNREAD_MEMORY`, the prefixes a scan
+lists), so an index that is never readable (not UTF-8, rejected by the
+parser, a GET that keeps failing) is new once, not after every listing
+that misses it. A failed or empty listing neither restarts nor ends the
+grace. A sync that rewrites every file on each pass (`rsync -r` without
+`-t`, a `cp` cron job) never lets the newest run finish: the collection
+keeps one extra run for good, always the one just below the newest. Keep
+modification times (`rsync -t` or `-a`) or move finished files into
+place by rename. Once judged
+finished a run stays finished until a newer run is catalogued: a rewrite
+or a stalled run's late step neither keeps an extra run again nor has the
+hourly re-list read back an evicted one. While it publishes, or on a
+restart (an empty catalog, which cannot tell), the scan lists one more run
+prefix, so a restart during publication finds the run being replaced; a
+restart afterwards reads one more run and keeps it for the grace. A scan
+without new indexes still evicts once the grace passes. A settled run
+prefix the scan skips counts toward that budget as when it was listed
+(#1567): without it, each poll after a restart listed, read and evicted
+the run below those the first scan settled, back through the scan
+window. The index files of a run `max_runs` evicted that the evicting
+scan listed are remembered with their listed version
+(`evicted_indexes`, memory only) and not read again while listed
+unchanged: a fixed-prefix source, or a remote day's prefix holding
+several runs, lists them on every poll, which read them all again. One
+written again is read again, since a sync may reuse a file name for a
+newer run. Each is forgotten `EVICTED_MEMORY` (`SCAN_DAYS`) after a scan
+last listed it. An index read and not catalogued is remembered apart, in
+`passed_over` (memory, `passed_over.rs`), by the version it was read at:
+one the `parameters` filter emptied (#1604), or one whose step was outside
+`time_window`, which is read again once that step enters the window. It is
+in neither the catalog nor `known_indexes`. An entry goes when a full
+listing of its prefix lacks the file, or `EVICTED_MEMORY` after a scan
+last listed it. A step gets its `StepFile` from its first file with a kept
+message, so one the filter empties is on no axis: it was advertised, and
+its default map was a 500. An emptied file read into the newest run still
+counts as that run publishing. Pinned by `passed_over_tests.rs`, and the
+quiet polls and evicted runs by
+`quiet_polls_after_a_restart_list_only_the_kept_runs` and
+`a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll`
+(`run_eviction_tests.rs`, over a `TestStore` counting LISTs and index
+GETs per poll). Every run
+accessor reads the catalog's `runs`, so instances, `run_times`, the map
+axes and defaults and both run selections include the run kept on top.
+The cache demands (#1309) count fields, not runs. Pinned by
+`run_eviction_tests.rs` and `publication.rs`'s tests.
+
 Each run also has canonical `(parameter, level type, level)` selectors,
 rebuilt with `Catalog::refresh_metadata` before publication. Metadata
 probes and all query paths share these selectors. A missing canonical level
@@ -199,6 +339,60 @@ parameter and level type until the exact level is decoded. Keep this fallback
 indexed alongside the exact cache under one lock; never scan all cached levels
 on the request path. Single-level and legacy views require exact metadata.
 
+## Catalog snapshot (#1559)
+
+With `[server] state_dir`, a source keeps its catalog's index files in the
+server's state store under `<collection id>.grib` (`catalog_state.rs`),
+through `ds_core::state` only: the `Arc<dyn StateStore>` the server hands
+`GribEngine::new_with_state`, `collection_key`, and a `StateWriter` with
+`WRITE_POLICY` (a changed catalog at most every 5 min, an unchanged one
+hourly, failures warned every 15 min). Never a path, never a writer of its
+own. The poll loop writes it after each scan, on the poll runtime, and
+`shutdown()` flushes it whatever the policy says (the server runs it in
+`flush_state!`, beside CAP and BUFR); nothing on a request path writes.
+The flush takes the catalog last published and `known_indexes` under its
+lock for the encode only, never waiting for a scan in progress, so it is
+one encode and save (about 40 ms for three IFS runs). A crash reads again
+at most the index files of the polls since the last write.
+The revision is the catalog's `content_version` with the restored
+entries' generation, so a quiet catalog is not rewritten every poll.
+
+- **Restore replaces reads, never listings.** `build` decodes the snapshot
+  into `GribSource::restored` before the first scan; the scan lists as a
+  cold start does, and an index file listed at the size and last-modified
+  time the snapshot holds (`known_indexes` keeps each file's listed
+  version) is taken from it instead of read (`Restored::take`). One
+  listed with another version is read; one a full listing of its prefix
+  lacks is dropped (`forget_below`). Taken and read files merge in the
+  cold start's sorted order, so the catalog is the cold start's (pinned
+  by `a_restart_reads_no_index_file_the_snapshot_holds`, which compares
+  `content_version`). Entries below a prefix no scan listed stay for
+  `RESTORED_MEMORY` (two days) after the first scan and are written back,
+  so a restart during a store outage keeps the snapshot.
+- **What a snapshot holds**: per index file its path, listed size and
+  last-modified time, run, step and messages after the `parameters`
+  filter, derived from the catalog and `known_indexes` at write time; no
+  copy of the entries is kept in memory. A file the filter emptied is an
+  entry without messages (#1604), from `passed_over`: a restart takes it
+  into `passed_over` again, never into the catalog. A snapshot is rejected whole,
+  logged at INFO, never a load error, when its format, version,
+  collection or source settings (`SourceRepr`: store, index format and
+  suffixes, `parameters`) differ, or it is malformed: the first scan then
+  reads every index file. Bump `VERSION` on any non-additive change.
+- **Not in it**: `evicted_indexes` (#1567), the files `time_window`
+  dropped (read once more after a restart; an entry without messages would
+  keep one unread when its step enters the window), the publication state (#1562),
+  the settled prefixes and the deferred reads (#1530). A restart rebuilds
+  them as a cold start does: it still lists, reads and keeps one run more
+  than `max_runs` for the grace when the snapshot lacks that run, and a
+  fixed-prefix source reads its evicted runs' index files once more
+  (`a_restart_reads_the_runs_max_runs_evicted_once`). Persisting the
+  evicted memory would make a restart skip older runs even when the runs
+  kept have left the store.
+- Size: three runs of 290 ECMWF index files of 164 messages are 1.2 MB
+  gzipped (the format notes in `catalog_state.rs`;
+  `snapshot_size_of_an_ecmwf_run`, `--ignored --nocapture`).
+
 ## v1 limitations (GFS)
 
 - Only regular lat/lon grids (Template 0) — gaussian-grid products
@@ -206,7 +400,12 @@ on the request path. Single-level and legacy views require exact metadata.
 - All rectangular scan orders are normalized to eastward columns and
   north-to-south rows using the decoder's grid-index iterator. Basic-angle
   units are honored; unsupported staggered scan flags are rejected.
-- Hour-window `acc fcst` and `ave fcst` records are preserved (#80).
+- `acc fcst` and `ave fcst` records over windows of whole hours or days are
+  preserved (#80). wgrib2 reduces a window to days when its start and length
+  are both whole days (GFS APCP: `0-30 hour` at f030, `0-1 day` at f024);
+  `parse_wgrib2_step` turns days into hours, so `0-16 day acc fcst` is
+  `APCP_acc_384h`. A parser change that gives an index other entries must
+  bump `catalog_state::VERSION`, or restored files keep the old ones.
   They use distinct keys (`APCP_acc_6h`, `DSWRF_avg_6h`), so two window
   lengths or an instantaneous field at the same valid time cannot collide.
   The `MessageEntry` retains the original start/end; EDR reports the window
@@ -233,6 +432,15 @@ on the request path. Single-level and legacy views require exact metadata.
 - Strongly advise a `parameters` filter with `index_format = "wgrib2"` — a
   single GFS 0.25° file has ~700 messages.
 - CCSDS/AEC compression needs the `libaec` C library (via `libaec-sys`).
+  libaec 1.1.8 is vendored with its `libaec-sys` crate in
+  `third-party/libaec-sys`, which the root manifest's `[patch.crates-io]`
+  puts in place of crates.io's (that bundles 1.1.4), so `grib` links it too.
+  Update it as its README says: the release tarball extracted as
+  `libaec-<version>/` without the autotools files, `LIBAEC_DIR` in
+  `build.rs`, the `+libaec-<version>` of its version, then
+  `cargo update -p libaec-sys` and the CCSDS tests;
+  `ccsds::tests::the_linked_libaec_is_at_least_1_1_8` fails if crates.io's
+  copy comes back.
 
 ## Decoded-grid memory
 
@@ -303,7 +511,12 @@ on the request path. Single-level and legacy views require exact metadata.
   admit bytes only after decoding succeeds, or, for a CCSDS point read, after
   the index build (through the query's points, #1337) or RSI decode succeeds
   (#1300). Reuse that cold decode;
-  failed reads, invalid payloads and expired fills must remain retryable.
+  failed reads, invalid payloads and expired fills must remain retryable
+  (#749, #757: a payload replaced in place, corrupt or cut short at first,
+  decodes on a later read). A payload whose full decode failed is retried
+  after `reader::UNDECODABLE_RETRY_AFTER` (10 minutes, the default poll
+  interval): until then `reader::Undecodable` (see "What `grib` takes on
+  trust" below) answers its error again with no fetch or decode.
 - The cache is one shard (`new_single_shard_with_hot_allocation`): a
   position query plans residency with `holds(messages, bytes)` (#1301),
   which counts each message's key and node overhead, not only its indexed
@@ -353,12 +566,20 @@ on the request path. Single-level and legacy views require exact metadata.
   goes to the cold ring and the next one evicts it
   (`prewarm::tests::a_prewarm_into_a_full_cache_keeps_every_message_it_fetched`
   fails without `keep`). Resident messages are not fetched; a fill counts no
-  hit or miss. With `prewarm` on, the cache is built `prewarmed()` (the
-  cache-plan caveat). `/metrics`: `grib_prewarm_{gets,bytes,hits}_total`;
+  hit or miss. With `prewarm` on, or the map read-ahead (`read_ahead`,
+  on by default), the cache is built `prewarmed()`: the cache-plan
+  caveat, and elastic memory neither lends nor decays it (#1314). `/metrics`: `grib_prewarm_{gets,bytes,hits}_total`;
   hits counts a pre-warmed message's first request read, from an unread set
   of at most 4096 keys pruned to resident ones before each pre-warm, and
   forgotten when a request fills the key itself.
   `[grib] prewarm = false` turns it off.
+  While the source backs off (`GribEngine::source_backing_off`, #1530) a
+  poll's pre-warm fetches nothing and one under way stops before its next
+  GET; the rest is kept (`Prewarm::deferred`, one run, dropped once a newer
+  run is the newest) and fetched first by the first poll after the back-off
+  clears, a poll with no new index included. Its bytes come off the share
+  the new plan may take. The map read-ahead plans no frame and drops
+  queued fetches meanwhile.
 - Map read-ahead (#1335, `readahead.rs`): after `get_raster_tile(s)` draws
   step k, `read_ahead_after` plans the messages `map_message` would draw at
   the run's next `[grib] read_ahead` steps carrying the parameters
@@ -467,6 +688,36 @@ cube) return `default_parameters` instead, every parameter of the view
 (EDR 1.2 `/req/edr/parameter-name-response` A, #966): every key of a
 pressure/model view, else the products of the selected steps, near-surface
 ones only in the legacy layout.
+A query with `parameter-name` passes it through `requested_parameters`
+first (#1493), on every layout: `select_parameters` over the view's
+advertised names (`Catalog::param_names`, the `get_parameters` order), so
+a case variant becomes the catalog's spelling and an unknown name is the
+shared 400, before `resolve_run`/`covering_run` and `grid_steps` see the
+names. Run selection then prefers runs by the canonical names. Pinned by
+`parameter_name_tests.rs` and `tests/local_source.rs`.
+
+## Keep floors (#1314)
+
+- `publish_keeps` (after each catalog publish) publishes the message
+  cache's keep floor through `discovery::keep_slot`, `message_keep`: the
+  default message of the step `select_run_step(catalog, &[], None, None)`
+  draws, weighed by `message_weight`, none after a quiet day
+  (`when_quiet(0)`); only with a message cache. Pinned by
+  `a_source_keeps_its_default_message` (against the cache's own weight
+  after a map read).
+- No other keeps. The grid cache holds decoded grids, which a first view
+  can rebuild from messages. The point-index cache is `Class::Fixed` in
+  the plan: no rule sizes it and elastic memory never moves it, so a keep
+  would only cost a per-poll walk of its entries.
+- A trade, by intent: the poll's pre-warm and a map's read-ahead are a
+  share of the message cache's *current* capacity (`SHARE_PERCENT`, 25 %).
+  While tier 2 has taken an idle message cache down to its keep, the next
+  run's pre-warm is a quarter of that smaller cache. Sizing it from the
+  configured size instead would pre-warm into a cache too small to hold
+  it, evicting the newest run's messages it just fetched. The source is
+  idle when tier 2 takes from it, so a smaller pre-warm costs a first view
+  at most; once read again, the cache recalls what tier 2 took at 5 % of
+  its grant a tick (`MoveKind::Recall`), and the pre-warm grows with it.
 
 ## Per-parameter time axes (#1005)
 
@@ -502,9 +753,17 @@ ones only in the legacy layout.
   a pin, rule 2 accepts a time outside the pinned run's own steps only when
   the unpinned selection chooses that run; any other pin outside its steps
   is the default layer's 400, never the pinned run's edge step.
-- `fetch_grid`: a parameter the run lacks is `InvalidParameter`; a step
-  without its field at the requested level (a pressure view's `z`) is
-  `LocationNotFound`.
+- A map's message (`map_message` → `canonical_message`) is looked up only
+  after `select_run_step` and `map_level` have checked the request, whose
+  errors stay the client's (an unadvertised parameter, a time outside the
+  data: 400; a pinned run without a carrying step: 404). So what is still
+  missing there is the data's fault, an `Engine` error (#1506): a run
+  selected for a parameter that lacks it, or a step without the field at
+  the level drawn (an incomplete step file, such as a pressure view's step
+  missing one of the parameter's levels). WMS draws the error tile the
+  `WmsErrorTiles` alert counts (`internal`); Maps and Tiles answer 500. A
+  503 would promise that a retry helps. EDR keeps its own rules (null in a
+  position series, 400 in an area naming the parameter).
 - Tests: `parameter_times_tests.rs` (two synthetic runs, and the real GFS
   2026-04-08 f000/f003/f006 sidecars in `testdata/gfs`), and
   `server/tests/grib_parameter_times.rs` (WMS capabilities and GetMap cache
@@ -635,6 +894,12 @@ ones only in the legacy layout.
   op (`(R + raw as f32 × 2^E) × 10^-D`; zero bits `R × 10^-D`), and one
   interpolation, `Lattice::bilinear_at` + `Bilinear::interpolate`, which
   `DecodedGrid` uses too. Change sampling there, never in one path.
+- `Lattice::bilinear` is the one lookup of an EDR longitude: it moves it
+  into the grid's frame (`Lattice::lon_in_frame`, which the CRS:84 and
+  EPSG:3857 map sampler shares), so a regional grid stored across the
+  antimeridian (160..200°E) answers 170°W on every read path and in
+  trajectories. Never call `lonlat_to_src_px` with a requester's raw
+  longitude. `seam_tests.rs` pins positions, trajectories, areas and cubes.
 - Readable: 5.42, bitmap indicator 255, template 3.0 scan mode 0, original
   field type 0, a byte layout `grib` reads alike (MSB, 24-bit samples in 3
   bytes, unsigned, no `AEC_PAD_RSI`), |E| ≤ 126. Template 5.3 goes to its
@@ -644,7 +909,9 @@ ones only in the legacy layout.
   fields of that run take `fetch_grid_by_entry` directly. `Invalid` (libaec
   error, short payload, offsets that do not match) also decodes in full from
   the same bytes, without marking: the full path's outcome, which may
-  succeed (`grib` zero-fills a short payload). Deadlines stay fatal.
+  succeed (`grib` zero-fills a short payload). Deadlines stay fatal. Both
+  fallbacks decode through the source's `reader::Undecodable`, as the full
+  path does.
 - Skipped when the plan would `Insert` into a grid cache and there is no
   message cache: the kept grid serves repeats with no request.
 - Bytes come from `MessageCache::get_with` (admitted once the index build,
@@ -652,9 +919,10 @@ ones only in the legacy layout.
   decode succeeds) or one GET. Metadata and geometry come from the index's
   header and equal a decode's (`header_metadata_is_the_full_decode_metadata`).
 - `ccsds/aec.rs` holds the crate's only `unsafe`, each with `SAFETY:`; check
-  every length and offset before libaec. Never `aec_decode_range` (copies
-  uninitialized memory on short input, leaks on error); `decode_rsi` seeks
-  and decodes into the caller's buffer and requires every byte.
+  every length and offset before libaec. Never `aec_decode_range` (a buffer
+  per call; before 1.1.8 it copied uninitialized memory on short input and
+  leaked on error); `decode_rsi` seeks and decodes into the caller's buffer
+  and requires every byte.
 - `/metrics`: `grib_point_index_cache_{hits_total,misses_total,bytes,
   capacity_bytes}` and `grib_point_fields_total{collection,path}` (`partial`
   | `full`) per source.
@@ -774,14 +1042,64 @@ ones only in the legacy layout.
     through the group holding the last value, in full, none longer than
     the field. It also rejects order 255 and a group reference over 31
     bits.
+  - Grid size: `reader::MAX_GRID_NODES` (64 M nodes, ten times a global
+    0.1° grid) in `extract_grid_params`, so the full decode, the point
+    readers' `lattice` and the header probes refuse a larger Section 3
+    before anything is allocated for it. A decoded field of it is 256 MB.
+    `catch_unwind` cannot catch an allocation failure: a size `grib`
+    allocates from the message must be bounded before it runs.
+  - Value count: `reader::check_data_section` runs
+    `complex::check_encoded_count` on every template: Section 5's count
+    fills the grid, one value per node, or per bit the bitmap sets (`grib`
+    checks the bitmap only after decoding, and sizes CCSDS and run-length
+    output by the count). The 5.3 point header shares it.
+  - CCSDS coding: `ccsds::check_coding`, the point reads' own
+    `Params::check_coding` (1 to 32 bits, block size 8, 16, 32 or 64, RSI
+    1 to 4096, `AEC_RESTRICTED` only up to 4 bits) plus samples libaec
+    writes as wide as `grib` reads them (`Params::writes_grib_width`).
+    `grib` hands Section 5's coding to libaec unchecked, and libaec's
+    decoder checks only the bits, taking the rest to be what its encoder
+    writes. Never hand libaec other parameters, in a test either.
+  - Run-length packing (5.200): `reader::check_run_lengths` walks the runs
+    as `grib` expands them, before it allocates each whole, and refuses
+    runs past or short of the field, widths outside 1 to 15 bits (what
+    `grib`'s `u16` arithmetic and bit reader handle) and a maximum level
+    past the width.
   - Any other panic in the full decode is caught (`catching_panics`) as an
     `Engine` error for that field, never a failed worker failing the whole
     query. The catch needs unwinding: a `panic = "abort"` profile would
     turn it off.
-  - Not covered: template 5.200's run lengths allocate unchecked.
+  - A failed decode is remembered: `reader::Undecodable`, per source, keyed
+    by `MessageKey` like the message caches, holds each message whose full
+    decode failed with its error and time (at most `MAX_UNDECODABLE`, 4096),
+    and for `UNDECODABLE_RETRY_AFTER` `fetch_grid_by_entry`,
+    `decode_in_full` and the pre-warm's `index_message` answer that error
+    again with no fetch or decode. The first read after it decodes again:
+    a success forgets the message, another failure renews the time and
+    logs at debug, so a message that never decodes WARNs once. A map
+    read-ahead's fill that does not decode is forgotten as it leaves the
+    cache (`MessageCache::decoded` returns `true`): those bytes were no
+    request's, and the next read fetches its own
+    (`a_read_ahead_message_that_does_not_decode_is_fetched_again`). That
+    costs one more decode per read-ahead fill at most, and the read-ahead
+    plans a frame once per 5 minutes.
+    `grib` 0.20.3's libaec backend calls `aec_decode_end` only after a
+    successful decode, so each failed decode of a CCSDS payload keeps what
+    libaec allocated for it; with the checks above, only libaec's data
+    errors on a corrupt stream still end that way. A new
+    full-decode call site goes through `Undecodable::decode`, never
+    `decode_message` directly.
   - Tests: `a_section_7_shorter_than_its_groups_fails_the_full_decode` and
     `sections_shorter_than_grib_parses_are_invalid` assert the checks'
-    errors, not the catch's.
+    errors, not the catch's. `the_full_decode_checks_the_coding_before_libaec`
+    and `reader::tests::*_refused_before_the_decoder` assert each refusal
+    and that `grib`'s decoder never ran (`reader::decoder_runs`, counted per
+    parameter name: give each test its own);
+    `a_message_that_did_not_decode_is_retried_after_the_retry_time` (maps,
+    a payload fixed in place), its position twin and
+    `a_message_that_failed_to_decode_is_retried_after_the_retry_time` the
+    memory of failures, on the set's test clock (`Undecodable::advance`),
+    never a sleep.
 - Whole message: the first read of a message the message cache keeps
   decodes through the row after the last needed one (#1337); one read for
   a single field decodes every value once (about 5 ms against 16 ms for the
@@ -911,6 +1229,13 @@ ones only in the legacy layout.
   `node_coordinate` (the f64 nearest the whole microdegree: `19.9`, never
   `19.900000000000006`). `cache::tests::bbox_edges_on_nodes_keep_exactly_those_nodes`
   and `seam_box_columns_are_pinned_on_global_grids` pin both.
+- On a regional grid with a node at or past 180° `bbox_subset` also takes the
+  columns one turn past the bbox, each column once: a bbox wholly east of
+  the antimeridian finds its cells, and −180..180 both sides, western
+  longitudes first, the `x` axis then stepping over the part of the world
+  the grid lacks (`GridSubset::x_runs`; a rectangle masks each run alone,
+  since footprints reach halfway to a neighbour). A bbox that itself crosses
+  (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always
   a `t` axis, one step included (`[t, z, y, x]` like cube, `[t, y, x]`

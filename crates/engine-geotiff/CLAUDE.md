@@ -23,15 +23,20 @@ apply here.
   Fixtures: `tm_airy.tif` (GDAL axis keys), `laea_bessel_code.tif` (code
   only, crafted with `listgeo` + `geotifcp -g`). Extent and footprint guard:
   `bbox_with_poles` / `footprint_envelope`, never `bbox()`; a full-turn
-  footprint bounds latitude only (`every_longitude_near`). LCC 2SP
+  footprint bounds latitude only (`map_read::footprint_window`). LCC 2SP
   takes its origin from the false-origin GeoKeys (3084-3087), the
   natural-origin ones (3080-3083) only as a fallback.
+- **Raster type:** `GeoTransform`'s origin is a corner, so a file whose
+  `GTRasterTypeGeoKey` (1025) is 2, RasterPixelIsPoint, has half a pixel
+  taken off its tiepoint or matrix origin (`reader::is_pixel_is_point`).
 - **Reprojection:** `bbox_to_pixels()` samples 20 points per edge to capture
   projection curvature.
 - **Data sources (mutually exclusive):** local directory (`data_path`), S3
   (`endpoint` + `bucket` + `prefix_pattern`), or STAC (`stac_url` +
   `stac_asset_allowlist`).
 - **STAC security:** `stac_asset_allowlist` is mandatory (SSRF protection).
+  Each entry's path must end in `/` (a bare host's is `/`), else a load
+  error: `https://host/data` would admit `https://host/data-staging/` (#1613).
   HTTP redirects disabled. Pagination origin-checked.
 - **Filename → timestamp:** the shared `ds_storage::discovery::FilenameMatcher`
   (#817), built once by `resolve_filename_config` (none in STAC mode) and
@@ -76,12 +81,21 @@ apply here.
   longer. `from_header_read` is the one-object form, for tests. The STAC
   loader's direct-HTTP header read (`from_http_header_read`, #1025) makes
   the same split as `HttpHeaderRead`: `NotCog` and `RangeIgnored` (a 200)
-  download whole; `Err` (no answer, a 5xx, a body cut short) or a 401/403
-  fails that load with the tile reads' 503, and the next request loads
-  again. So does a HEAD (`StacClient::head_asset_async`) without answer or
-  with a 5xx other than 501; its other non-404 statuses, such as a
-  GET-only signed URL's 403, still mean an unknown size and a full
-  download.
+  download whole; `Err` (no answer, a 5xx or 429, a body cut short) or a
+  401/403 fails that load with the tile reads' 503 (`failed_asset_read`:
+  `Unavailable` for a 429, 502, 503 or 504, else `ResourceExhausted`), and
+  the next request loads again. So does a HEAD
+  (`StacClient::head_asset_async`) without answer or with a 429 or a 5xx
+  other than 501; its other non-404 statuses, such as a GET-only signed
+  URL's 403, still mean an unknown size and a full download, whose 429,
+  502, 503 or 504 is `Unavailable` too. That download
+  (`StacClient::get_asset_async`) reads at most `MAX_REMOTE_FILE_SIZE`
+  bytes whatever the item's `file:size` or the HEAD stated: an answer
+  whose `Content-Length` states more is refused before its body, else the
+  body once the bytes read pass the cap. The collection document and every
+  `/items` page read at most `STAC_MAX_PAGE_BYTES` (16 MiB), a longer one
+  an invalid answer. All of them, and range reads, go through
+  `reader::read_body_within`, the one capped body reader.
 - **Remote metadata pass (#1042):** `catalog::load_remote` reads new files'
   headers newest first through `DataStore::get_range_many`,
   `SCAN_READ_CONCURRENCY` (4) in flight, in batches of `SCAN_READ_BATCH`
@@ -93,6 +107,16 @@ apply here.
   starts after it, and the files left over, the oldest, wait for the next
   poll. A group of downloads that started runs to its end. Engine
   construction's initial scan is the same pass.
+- **Poll back-off (#1584):** only a failed poll backs `poll_loop` off
+  (`poll_delay`: 2×, 4×, 8×, then `MAX_POLL_BACKOFF`, 16× the interval):
+  a scan that errs, or one that catalogued nothing where the catalog held
+  files because a LIST or a metadata read failed (`PollScan::faulted`,
+  from `RemoteCatalogScan`'s failed prefixes and `unread` files). A
+  listing with no file in it keeps the catalog and the interval, so a
+  source that publishes late is caught up with on the next poll; never
+  count it as a failure. Its WARN is logged on the polls a backed-off run
+  makes (`empty_poll_line`), an ERROR from the 10th line, as before.
+  A partial failure that still catalogues files is a success, as before.
 
 ## STAC metadata loading (#90, #889, #1075)
 
@@ -140,7 +164,7 @@ apply here.
   poll backlog past the preload cap and items whose load failed; a windowed
   query loads those in its window.
 - The on-demand listing (`list_stac_window`, through
-  `StacClient::fetch_items_until`) counts the window's cold items page by
+  `StacClient::list_within`) counts the window's cold items page by
   page and stops paging once they pass `STAC_REQUEST_MAX_COLD_ITEMS`
   (#1075). Later pages only add items, so the 400 gives the count so far as
   "at least N" and installs nothing; a listing that reaches its last page
@@ -161,19 +185,36 @@ apply here.
   item. On a host that lists newest first the older part of that listing is
   then never read; a poll's window starts at its newest entry, so it takes
   over 100 k new items or 600 s to get there.
-- Nothing remembers a cut, and that has a cost: every EDR request for a cut
-  window lists it again, up to those caps and past its deadline, holding one
-  EDR query slot until the listing ends. api-edr's slots are shared by every
-  collection (`query_workers()`, 2 to 8), so repeats can keep other
-  collections' EDR queries waiting. A full `max_files` catalog's old window
-  already costs the same, cut or not: the trim empties the window again, so
-  every request lists it.
+- **Listings of one window (#1418, `src/listings.rs`):** an EDR query holds
+  one of api-edr's query slots, shared by every collection, while it lists.
+  So `list_stac_window` stops at the request's deadline, dropping the page in
+  flight, and `WindowListings` keeps its progress: the next query over the
+  window goes on from that page, and the page and time caps count over all of
+  a listing's requests. Never cut a query's listing at the deadline without
+  keeping its progress: each retry would list from the first page again and
+  never get past it. A kept link the host refuses starts the listing over.
+  Progress and cuts are kept 5 minutes (`REMEMBER`), in bounded numbers.
+  - A cut window, and any window holding it, is the same 400 without a
+    listing until then; one listing then tries again. A rolling or shifted
+    window is another window: each lists for itself, up to its deadline.
+  - Queries over the same window wait for its one listing, in
+    `block_in_place` and no longer than their own deadline.
+  - `window_to_list` lists nothing for a window older than all a full
+    `max_files` catalog keeps (`Catalog::trims_all_until`): the trim would
+    drop every item, so the answer is no data either way. Live entries
+    count, since a gone one frees its slot.
+  - A render's listing (`fetch_items_until`) still runs past its deadline:
+    it lists only over an empty catalog, and the first poll to install an
+    item ends those listings.
 - **Circuit breaker** (`STAC_CIRCUIT_BREAKER_THRESHOLD`): it guards the
   request paths' on-demand listings and counts only those. It is checked
   right before each listing, never on entry: a render or EDR query the
   catalog answers is served while it is open, loaded frames and stubs
   alike. It counts the STAC API's failures: a 5xx or transport error
-  through the retries, a 408 or 429, a render's cut listing. A page the
+  through the retries, a 408 or 429, a render's cut listing, and a query's
+  listing whose deadline came with no page answered in 10 s or more
+  (`HostAnswer::Stalled`, #1418): the deadline comes before the page's own
+  timeouts, so nothing else would count a host that hangs. A page the
   host refused with another 4xx is `StacListing::Refused` and counts
   nothing: a client shapes the window, so a refusal says nothing of the
   host's health.
@@ -222,12 +263,12 @@ apply here.
   load: its frame is a 503 until the loader's own HTTP timeouts (30 s per
   request) end the load; an EDR query's 30 s still takes over at 10 s. Past the
   deadline nothing new starts: no load is claimed and no on-demand listing
-  begins (`StacClient::fetch_items_until`), which counts no circuit-breaker
+  begins (`StacClient::list_within`), which counts no circuit-breaker
   failure. What started runs to its end within its own limits and installs
   for the retry: a claimed load (the metadata fetch has no deadline), a
   query's cold loads in flight, which one failing does not drop, and a
-  listing that began. Never cut a listing at the deadline: each retry would list
-  from the first page again and never get past it. The client has its 504
+  render's listing. A query's listing stops there and keeps its progress
+  (#1418, above). The client has its 504
   or 503 from the executor at the deadline; this only holds the worker. EDR
   position and area check the deadline before each file and a render before
   it decodes: a local read checks none of its own.
@@ -252,7 +293,7 @@ engine-zarr.
 ## Caches
 
 - **Tile cache:** compressed bytes in an LRU (default 256 MB), **remote
-  sources only** — local files get compressed bytes free from the mmap/page
+  sources only** — local files read compressed bytes cheaply from the page
   cache. Keyed by object path, layout generation, IFD and chunk: the
   generation (`RemoteTileInfo::generation`) is unique per header read, so an
   object republished under its path and read again never meets the tiles of
@@ -320,7 +361,11 @@ engine-zarr.
   absent from the previous catalog or holding another object there
   (`Catalog::fresh_since`, #1055), levels coarsest first while the frame
   stays within `prewarm::frame_cap` (`MC_COG_PREWARM_MB`, default 32 MiB,
-  0 off, at most 1/8 of the tile cache), coalesced by `range_batch::plan`,
+  0 off, at most 1/8 of the tile cache's capacity, raised to its
+  published keep floor up to 1/4 of the capacity, so a cache tier 2
+  shrank still warms the frame its keep protects and a cache shrunk
+  under pressure does not give one frame half its capacity), coalesced
+  by `range_batch::plan`,
   4 reads in flight on the poll runtime's blocking pool through the
   explicit-handle bridges, within `PREWARM_BUDGET`. `poll_loop` warms the
   startup catalog before its first sleep; on a STAC source its first poll
@@ -346,6 +391,23 @@ engine-zarr.
   the client's retry fetches the rest
   (`a_deadline_cut_read_keeps_fetched_tiles_for_the_retry`).
 
+## Keep floor (#1314)
+
+- A remote collection publishes its tile cache's keep floor beside its
+  demand, in `refresh_raster_info` under `demand_lock`, only when it
+  changes: `prewarm::frame_keep` over the newest frame's loaded header,
+  the levels `plan_frame` takes within `frame_cap` of the cache's
+  configured size (`TileCache::configured`, set at build and by
+  `apply_cache_sizes`, never the capacity elastic memory moved; one home,
+  `levels_within`), each tile weighed as the cache weighs it
+  (`cache::tile_weight`), at most `KEEP_MAX_BYTES` (32 MiB); after a day
+  without a lookup, its coarsest level (`when_quiet`). None for a local
+  collection, before the newest header loads, or with the pre-warm off.
+  `the_keep_floor_is_the_newest_frames_prewarmed_tiles` pins it against
+  what the cache holds after a pre-warm;
+  `a_cache_tier_2_shrank_still_prewarms_the_frame_its_keep_protects` the
+  keep and the cap on a cache below eight keeps.
+
 ## Remote tile read failures (#1051, #1074)
 
 `reader::read_remote_chunk_with_retry` is the one policy for every remote
@@ -354,12 +416,25 @@ tile read: map renders (WMS, Maps, Tiles), EDR area and radius
 failure a class, `TileReadError`, and the class decides, never the message:
 
 - **`Fetch`**: a storage or transport error, or a short body. Retried twice
-  (50 ms, then 100 ms, within the request deadline). Still failing, the read
-  fails with `ResourceExhausted` and the detail is logged: HTTP 503 with
-  `Retry-After` in WMS/Maps/Tiles, 503 in EDR. Never an `Ok` tile with
-  nodata in its place: the rendered and meta-tile caches keep every `Ok`
-  tile with no TTL, and an explicit-time response is browser-cached for a
-  day, so a gap from a short storage outage outlived it.
+  (50 ms, then 100 ms, within the request deadline). Still failing, the
+  read fails (#1523). A store whose last answer was a 429, 502, 503 or 504
+  stays `Unavailable` (#1355): `range_read_error` adds context through
+  `with_storage_context`, and a STAC asset's status is typed by
+  `reader::http_status_error` over `ds_storage::is_unavailable_status`.
+  Every API answers it 503 `SourceUnavailable` with `Retry-After: 10` and
+  logs the detail at WARN. Any other failure is `ResourceExhausted`, its
+  detail logged at ERROR here: 503 `ServerBusy` with `Retry-After: 1`.
+  Never an `Ok` tile with nodata in its place: the rendered and meta-tile
+  caches keep every `Ok` tile with no TTL, and an explicit-time response
+  is browser-cached for a day, so a gap from a short storage outage
+  outlived it. EDR position passes every transient class through
+  (`ErrorClass::is_transient`), never a null. Pinned on an object store by
+  `a_store_that_stays_unavailable_fails_the_reads_as_unavailable` over
+  `ds_storage::test_util::FailingReads`, on STAC assets by
+  `tile_ranges_the_asset_host_keeps_refusing_are_unavailable`, and through
+  EDR, WMS and Maps by `server/tests/geotiff_unavailable_store.rs`, which
+  builds its engine with `GeoTiffEngine::remote_for_test` (feature
+  `test-util`).
 - **`Refused`**: the store refused the range for good, typed by
   `DataStore::get_range_or_refusal` (object store) or
   `read_http_range_answer` (STAC assets) as a `ds_storage::RangeRefusal`:
@@ -446,17 +521,39 @@ depends on the kind:
   (`gone::ForbiddenWarnings`); `note_object_health` runs before an EDR
   query returns the error, and from the drop guard on the map path.
 - **Local files (#234):** never take this path, and have no
-  `ObjectHealth`. The scan maps every file it catalogues (#204) and every
-  read uses that mapping, never the path: map renders, the u8 fast path,
+  `ObjectHealth`. The scan opens every file it catalogues (#204) and every
+  read uses that handle, never the path: map renders, the u8 fast path,
   overviews and EDR. A file deleted after the scan serves the bytes
   catalogued, without error, until the next scan, whose listing leaves it
   out; a file re-created under its name is a new file. A permission change
   after the scan changes nothing. `local_removal_tests` pins this: a change
   that opens the path per read brings back #234's per-request `Cannot
   open` error, and must give local files the gone path first.
+- **Never memory-map a local file.** Reads are positional (`pread`,
+  `seek_read` on Windows) through `local_file::LocalFileReader` under an
+  8 KiB `BufReader`, ending at the length the file was opened with. A read
+  before that length that finds the file's end is a `local_file::Shortened`
+  error (`is_shortened`, kept through the decompressors), which
+  `reader::decoder_read_error` answers as a failed read:
+  `ResourceExhausted`, a 503 in every API and EDR, with a WARN at most once
+  a minute, until the next scan sees the new size and mtime. Every other
+  local decode or read error stays `Engine` (a 500, WMS's error tile, an
+  EDR area timestep of nulls), including offsets past a whole file's end.
+  A mapping turns the same read into SIGBUS, which no error path catches. Against reading a mapping, measured on the
+  fixtures: decoding every tile of a file within 0.3 % (decompression
+  dominates), one cold tile read 2–12 µs more, a decoder open on the last
+  overview 3–8 µs more. The price is one open descriptor per catalogued
+  local file, which `max_files` bounds: the server raises its soft
+  `RLIMIT_NOFILE` to the hard limit at boot and warns under 8192
+  (`server/src/fd_limit.rs`), since a 1024 soft limit does not hold a few
+  local collections of a day's 5-minute frames each.
 
 ## Rendering gotchas (hard-won)
 
+- **Mask IFDs are not overviews.** GDAL puts the overviews of an internal
+  mask (NewSubfileType bit 4) after the image's, at the same sizes, so the
+  metadata reader skips them; the mask itself is not applied. Fixture:
+  `tests/fixtures/mask-cog/`.
 - **Overview selection:** pick overviews with bounded upscale
   (`select_overview`, `MIN_OVERVIEW_FRACTION = 0.5`) — selecting full-res
   just above the largest overview caused 36 MP decodes for desktop WMS.
@@ -469,10 +566,72 @@ depends on the kind:
 - **u8 fast path (#206):** the map-render path produces `RasterValues::U8`
   for local u8 sources with an integer u8 nodata (`reader::read_bbox_u8`,
   self-gating with `Ok(None)` → boxed-f64 fallback).
-- Low-zoom domain guard: `OutputCrs::footprint_pixel_window` (ghosts, #453);
+- Low-zoom domain guard: `OutputCrs::footprint_pixel_window` (ghosts, #453),
+  through `map_read::footprint_window` (see Map longitudes below);
   `ProjectionGrid` error probing must reach tile edges (#448 — the curtain
   bug was invisible on low-res fixtures; reproduce at production
   resolution).
+
+## Map longitudes (#1540)
+
+A map's longitudes are the view's: within ±180° in CRS84, past 180° where
+Maps unwraps a box across the antimeridian (#828) or the WMS meta-tiling
+passes a tile past it, a turn on in a world copy, EPSG:3035's inverse frame
+(170°W to 190°E). `get_raster_tile` unwraps a `west > east` box first, then
+moves the view into the raster's own frame by the EDR queries' rules
+(#1442), in `map_read`, so GetFeatureInfo (EDR position) answers what
+GetMap, Maps and Tiles drew:
+
+- **Geographic source:** every node of the coarse grid moves by the same
+  whole turns, those that bring the view's middle within half a turn of
+  the raster's middle (`MapRead::source_pixel`), so its columns are
+  continuous across the raster's seam and lie on the raster. Never move
+  each node into the frame on its own: on a 0–360° raster every view across
+  0° would put a turn's jump between two nodes. Never leave a world copy's
+  nodes where the view puts them either: a turn off the raster,
+  `ProjectionGrid::estimate_error` skips every probe (it counts only those
+  within a raster's size of it), the grid never refines, and a Web
+  Mercator copy drew up to 70 % of its pixels unlike its twin
+  (`a_geographic_world_copy_draws_as_its_twin`,
+  `a_global_raster_two_turns_away_draws_the_edr_position`). The windows are
+  `area::native_windows` of the view (one, or two across the seam, its
+  last columns then its first). Where the moved view meets a copy of the
+  raster a turn from its own columns (across its seam, or a view wider
+  than a turn), `resample_nearest` takes a column no window holds a whole
+  turn on or back (`MapRead::col_period`). The byte path reads every
+  window as bytes or none.
+- **Projected source:** each node's longitude goes within half a turn of
+  the CRS's central longitude (`area::in_frame`, the rule of
+  `area::source_longitude`, the centre found once per read), as EDR
+  position's point does, so a Lambert cone centred on 180° draws -179.9°
+  from its own side (#1114). Its one window is `bbox_to_pixels` of the view
+  moved by whole turns (`area::whole_turns`) to within half a turn of that
+  longitude.
+- **Overviews:** each level counts the pixels of the windows a render of it
+  reads (`TiffMetadata::select_overview_by` over `MapRead::dims`), and two
+  full-resolution windows hold `MAX_MAP_PIXELS` together
+  (`reader::check_map_pixels`). Counted by `bbox_to_pixels`, a whole-world
+  view of a 0–360° raster took half its columns and read full resolution.
+- **Footprint guard** (`map_read::footprint_window`): on geographic and Web
+  Mercator output the envelope moves by whole turns to the view, the
+  nearest copy as the guard always took it, joined with the copies a turn
+  either side whose longitudes meet the view's. A raster across the
+  antimeridian draws in a view from 180°W and on both edges of a
+  whole-world view, and a world copy (a WMS meta-tile past ±180°) draws as
+  its twin, geographic or projected (`world_copies_draw_as_their_twins`).
+  Never test a copy by the guard's margin: a copy just past the view's edge
+  joined a window across the whole view and the grid refined all of it
+  (`a_copy_past_the_view_edge_joins_no_window`). Where both copies do meet
+  a view, its whole width is refined: a whole-world view of a Lambert cone
+  on 180° makes several times the projections one edge did.
+- **Unchanged inside the frame:** a view inside the raster's frame reads the
+  window it read before, moves no node or column, and `resample_nearest`
+  takes its one-window loop, the loop before #1540: a lookup through the
+  windows and a turn per pixel cost the byte path 5–12 %, now within noise.
+  `map_read_tests` pins 80 such renders of rasters from 180°W, and regional
+  ones, by the hashes of their tiles before #1540, through every output CRS
+  and the byte path. Its seam tests compare a raster from 0° with one from
+  180°W, and each pixel with EDR position.
 
 ## EDR
 
@@ -484,7 +643,20 @@ on the first matching entry's grid (#1435), at native resolution: no
 selection.
 
 - **Geographic (CRS84) source:** the native pixel window of the bbox, like
-  GRIB. Its pixel centres are the axes; each cell is masked by its centre.
+  GRIB. Its pixel centres are the axes, in CRS84; each cell is masked by its
+  centre. `area::native_windows` places the bbox's arc in the raster's own
+  frame (`lon_arc` round its middle) before `bbox_to_pixels`, never the
+  sweep from `west` to `east` through 0° (#1442): across the antimeridian a
+  regional raster answers the side it holds, one stored past 180° its own
+  columns, and any raster whose seam (its western edge a turn on) lies in
+  the arc is split there: a global one reads two windows, its last columns
+  then its first, a near-global one each piece clamped. No column is read
+  twice, nor more than the raster's width: on a seam half a pixel off ±180°
+  (ERA5/GFS edges at -180.5°/179.5°) the pixel centred on ±180° meets both
+  ends of a whole-world arc and is read once. That pixel's `x` is the name
+  the bbox gives it (`area::antimeridian_name`: 180° from the west, -180°
+  from the east), so the axis steps on and the centre-in mask keeps it.
+  The budgets count those columns.
 - **Projected source:** a regular CRS84 grid, `QueryPolygon::grid_axes`'
   cell centres over the bbox clipped to the raster's CRS84 envelope
   (`footprint_envelope`: a bbox past the raster answers the raster's part,
@@ -526,6 +698,13 @@ selection.
   them, the envelope's side, its gap's cells masked, never the arc round the
   bbox (-179,10,179,20 over a raster at 170–190°E: 220 cells wide, not
   3925). A zero-width piece beside a real one is dropped.
+- **Position** takes its point's longitude by the same rule
+  (`area::source_longitude`: `ds_core::geo::lon_within_half_turn` round
+  `area::frame_centre`, the CRS's central longitude or a geographic
+  raster's middle), so -179.9° on a Lambert cone centred on 180° reads the
+  pixel there, not one a turn away on the cone (#1442). WMS
+  GetFeatureInfo asks position, and the map path follows the same frame
+  (see Map longitudes above, #1540).
 
 `AreaGrid::new` settles the answer's extent and cell count without
 allocating either; `AreaGrid::plan` runs every budget on them before the
@@ -545,8 +724,9 @@ Per timestep, only a file that cannot be read (`Engine`, `Storage`, `Io`:
 remote file with an invalid tile layout, becomes logged nulls; any other read
 error fails the query — client errors stay 400, admission/deadline 503/504. A
 remote tile fetch is no unreadable file: one that still fails after its
-retries is `ResourceExhausted`, so the whole area query is a 503 and never a
-timestep of nulls with HTTP 200 (#1051). Remote bytes that do not decode are
+retries is `Unavailable` (429, 502, 503, 504) or `ResourceExhausted`, so the
+whole area query is a 503 and never a timestep of nulls with HTTP 200 (#1051,
+#1523). Remote bytes that do not decode are
 nulls in that tile's cells. Position follows the same policy: a failed remote
 fetch is a 503, an undecodable tile or an invalid tile layout a null. On a
 STAC source a query first loads the metadata of the cold items in its window,
@@ -554,6 +734,50 @@ bounded and concurrent (see STAC metadata loading above). The area and mask
 budgets need the window's grid, so on a STAC source they also run before
 those loads, on the window's first entry, which loads alone first when it is
 cold (#1075).
+
+**Frame reads (#1495).** Position and area read their window's frames
+through `frames::read_frames`, jobs of `ds_executor::field_jobs::run_field_jobs`
+on the query runtime, each inside `block_in_place` and under the query's
+deadline, and place each result by its frame's index, so the `t` axis keeps
+the catalog's order.
+
+- **Position:** `frames::position_frame_reads` gives `REMOTE_FRAME_READS`
+  (8) when an object store serves every frame
+  (`DataSource::reads_from_object_store`), else 1. Eight frames reserve
+  eight tiles, about 24 MiB for 512 × 512 Float32.
+- **Frames decoded in process** (a local file, or a remote file the scan
+  downloaded whole) read one at a time. They have no round trip to
+  overlap, and each cold decode reserves its tile plus the decoder's
+  64 MiB cap: eight would hold half the default decode budget per query.
+- **STAC assets** (`HttpDirect`) read one at a time. reqwest reads them
+  outside `ds_storage`'s host limits and 429 back-off.
+- **Area** reads one frame at a time (`AREA_FRAME_READS`). Its tiles are
+  fetched on the process-wide `TILE_FETCH_POOL`, which cold map renders
+  share, and eight area frames at once would starve them, the #240/#243
+  convoy.
+- **A `datetime` list** (#1522): api-edr queries its instants side by
+  side, up to 4 (fewer on a host with fewer EDR query slots), each an
+  engine query of one frame in an EDR query slot of its own. So a list reads as many frames at once as that many separate
+  requests would, an area's on the tile pool included, never more than EDR
+  admits.
+
+A job builds its frame's whole answer (an area's resampled cells), never
+keeping a decoded window past it, and owns what it reads (`frames::Frame`,
+the `Arc<TileCache>`, an `Arc` of the area plan): it is a task of its own. The
+error rules above are applied inside the job, so a fatal error stops new
+reads and the running ones drain; `note_frames_health` runs for the window
+once the reads end, before an error returns. Pinned by `frame_read_tests`
+(eight position reads in flight over a delaying
+`ds_storage::test_util::SlowReads`, one area read, each frame of a
+multi-frame answer equal to that frame alone, no read past the deadline).
+Their remote engine is `GeoTiffEngine::remote_for_test`, public under the
+`test-util` feature for the server's tests (`geotiff_unavailable_store`,
+`edr_datetime_list_reads`), a dev-dependency feature only. Tests decode into the process-wide decoded-chunk cache for the
+rest of the suite, and a test reading its own chunks back fails once their
+shards are full of others' (about 200 MB resident did it). So the
+read-back tests run in a process of their own (`alone_in_a_process` in
+`reader.rs`), and a test that decodes many tiles reads small ones and drops
+its engine's chunks when it ends (`decoded_cache::forget_for_test`).
 
 Encoded remote tile ranges are validated before fetching: each is capped at
 64 MiB and included in decode admission alongside raw and boxed output buffers.
@@ -568,4 +792,7 @@ object-store and direct HTTP range/body reads. All retries share one absolute
 end time; deadline errors stop retries and fail the request with 503 rather
 than becoming nodata gaps. Background scans have no render deadline. Their
 full-download fallback uses `FetchBudget::Background` (120 s), so
-object_store's retry of a stalled body gets to run (#1011).
+object_store's retry of a stalled body gets to run (#1011). The scan's
+header reads and downloads read through `store.for_background()`: no
+request waits on them, so they hold at most half a bucket's permits
+(#1530).

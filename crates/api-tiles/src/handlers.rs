@@ -71,7 +71,7 @@ pub struct TilesState {
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
     /// Honour reverse-proxy forwarding headers when generating self-links (#12).
-    pub trust_proxy_headers: bool,
+    pub trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
 }
 
 pub type AppState = Arc<ArcSwap<TilesState>>;
@@ -277,26 +277,30 @@ pub(crate) fn collection_parts(
     let mut style_list = Vec::new();
     for offer in ds_render::collection_style_offers(styles, id, raster_info) {
         let s = offer.style;
+        let style = style_path(root, id, &s.name);
+        let query = parameter_query(offer.parameters.first().copied());
+        let legend = json!({"href": format!("{style}/legend{query}"), "rel": rel::LEGEND, "type": "application/json"});
         let links = match layout {
-            Layout::PerApi => {
-                let query = parameter_query(offer.parameters.first().copied());
-                let legend = format!("{root}/collections/{id}/styles/{}/legend{query}", s.name);
-                json!([
-                    {"href": legend, "rel": rel::LEGEND, "type": "application/json"}
-                ])
+            Layout::PerApi => json!([legend]),
+            // Tiles adds each style's map tilesets, merged into the Maps
+            // style entry where Maps serves the collection too. The root's
+            // legend route is Maps', which answers a collection only Tiles
+            // draws from this registry (#792): a raster's style links it,
+            // the link Maps gives byte for byte, so the merge keeps one.
+            // Vector tiles are unstyled and have no legend.
+            Layout::Shared => {
+                let tilesets = json!({
+                    "href": format!("{style}/map/tiles{query}"),
+                    "rel": rel::TILESETS_MAP,
+                    "type": "application/json",
+                    "title": "Map tilesets in this style"
+                });
+                if raster_info.is_some() {
+                    json!([tilesets, legend])
+                } else {
+                    json!([tilesets])
+                }
             }
-            // The shared root's legend belongs to Maps; Tiles adds each
-            // style's map tilesets (merged into the Maps style entry).
-            Layout::Shared => json!([{
-                "href": format!(
-                    "{root}/collections/{id}/styles/{}/map/tiles{}",
-                    s.name,
-                    parameter_query(offer.parameters.first().copied())
-                ),
-                "rel": rel::TILESETS_MAP,
-                "type": "application/json",
-                "title": "Map tilesets in this style"
-            }]),
         };
         let mut entry = json!({"id": s.name, "title": offer.title, "links": links});
         if !offer.parameters.is_empty() {
@@ -322,8 +326,8 @@ pub(crate) fn collection_parts(
     const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
     let mut crs_uris: Vec<&'static str> = Vec::new();
     for tms_id in SUPPORTED_TILE_MATRIX_SETS {
-        // `if let` (not `expect`): this runs in the request-serving path and
-        // there is no CatchPanicLayer, so a panic would drop the connection.
+        // `if let` (not `expect`): this runs in the request-serving path,
+        // where a panic would turn the whole collection document into a 500.
         // Divergence between SUPPORTED_TILE_MATRIX_SETS and `get_tile_matrix_set`
         // is instead caught in CI by `tilematrixset::tests::
         // every_supported_tms_resolves`, so `crs[]` is never silently shortened
@@ -858,52 +862,8 @@ pub(crate) fn collection_openapi_paths(
                     }
                 }
             });
-            collection_paths[format!("{m}/collections/{id}/styles/{{styleId}}/legend")] = json!({
-                "get": {
-                    "summary": format!("Get style legend for {}", config.title),
-                    "operationId": format!("getStyleLegend_{id}"),
-                    "tags": [id],
-                    "parameters": [
-                        {
-                            "name": "styleId",
-                            "in": "path",
-                            "required": true,
-                            "schema": {"type": "string"},
-                            "description": "Style identifier"
-                        },
-                        {
-                            "name": "f",
-                            "in": "query",
-                            "required": false,
-                            "schema": {"type": "string", "default": "json", "enum": ["json", "application/json", "png", "image/png"]},
-                            "description": "Legend representation: the machine-readable description (default) or a rendered legend image."
-                        },
-                        {
-                            "name": "parameter-name",
-                            "in": "query",
-                            "required": false,
-                            "schema": {"type": "string"},
-                            "description": "Describe the style of this parameter's layer, matching `parameter-name` on the tile routes. Falls back to the collection-level style when the collection has no per-parameter layer."
-                        }
-                    ],
-                    "responses": {
-                        "200": {
-                            "description": "Legend description or image",
-                            "content": {
-                                "application/json": {
-                                    "schema": {"$ref": "#/components/schemas/legend"}
-                                },
-                                "image/png": {
-                                    "schema": {"type": "string", "format": "binary"}
-                                }
-                            }
-                        },
-                        "400": {"description": "Bad request"},
-                        "404": {"description": "Collection or style not found"},
-                        "500": {"description": "Server error"}
-                    }
-                }
-            });
+            collection_paths[format!("{m}/collections/{id}/styles/{{styleId}}/legend")] =
+                legend_openapi_path(config);
         }
     }
 
@@ -911,6 +871,59 @@ pub(crate) fn collection_openapi_paths(
         serde_json::Value::Object(paths) => paths,
         _ => serde_json::Map::new(),
     }
+}
+
+/// The OpenAPI path item of collection `config`'s style legend, below the
+/// per-API service and at the shared root, where Maps' route answers a
+/// collection only Tiles draws (#792).
+pub(crate) fn legend_openapi_path(config: &CollectionConfig) -> serde_json::Value {
+    let id = &config.id;
+    json!({
+        "get": {
+            "summary": format!("Get style legend for {}", config.title),
+            "operationId": format!("getStyleLegend_{id}"),
+            "tags": [id],
+            "parameters": [
+                {
+                    "name": "styleId",
+                    "in": "path",
+                    "required": true,
+                    "schema": {"type": "string"},
+                    "description": "Style identifier"
+                },
+                {
+                    "name": "f",
+                    "in": "query",
+                    "required": false,
+                    "schema": {"type": "string", "default": "json", "enum": ["json", "application/json", "png", "image/png"]},
+                    "description": "Legend representation: the machine-readable description (default) or a rendered legend image."
+                },
+                {
+                    "name": "parameter-name",
+                    "in": "query",
+                    "required": false,
+                    "schema": {"type": "string"},
+                    "description": "Describe the style of this parameter's layer, matching `parameter-name` on the tile routes. Falls back to the collection-level style when the collection has no per-parameter layer."
+                }
+            ],
+            "responses": {
+                "200": {
+                    "description": "Legend description or image",
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/legend"}
+                        },
+                        "image/png": {
+                            "schema": {"type": "string", "format": "binary"}
+                        }
+                    }
+                },
+                "400": {"description": "Bad request"},
+                "404": {"description": "Collection or style not found"},
+                "500": {"description": "Server error"}
+            }
+        }
+    })
 }
 
 /// Tiling-scheme paths, keyed below the mount. Both are served only as
@@ -1512,7 +1525,7 @@ impl<'a> TilesetList<'a> {
         parameter: Option<&str>,
     ) -> Self {
         Self {
-            url: format!("{root}/collections/{id}/styles/{style_id}/map/tiles"),
+            url: format!("{}/map/tiles", style_path(root, id, style_id)),
             vector_query: "",
             style: Some((style_id, style)),
             query: parameter_query(parameter),
@@ -1525,6 +1538,19 @@ impl<'a> TilesetList<'a> {
             "links": [{"href": format!("{}{}", self.url, self.query), "rel": "self", "type": "application/json"}]
         })
     }
+}
+
+/// `{root}/collections/{id}/styles/{style}`, the collection id and style
+/// name each a percent-encoded path segment (#1517): nothing restricts
+/// either, and a style named `a/b` or `a#b` would otherwise name another
+/// resource. Names of unreserved characters are their own segments.
+fn style_path(root: &str, id: &str, style: &str) -> String {
+    use api_common::workbench::path_segment;
+    format!(
+        "{root}/collections/{}/styles/{}",
+        path_segment(id),
+        path_segment(style)
+    )
 }
 
 /// `?parameter-name=<parameter>`, percent-encoded, or nothing.
@@ -1958,6 +1984,25 @@ pub async fn vector_tile(
 /// MVT MIME type registered with IANA.
 pub(crate) const MVT_CONTENT_TYPE: &str = "application/vnd.mapbox-vector-tile";
 
+/// The 304 of a vector tile: its tag, its `Cache-Control`, and the
+/// `Vary: accept-encoding` the server's compression layer gives the 200
+/// (RFC 9110 §15.4.5), which the layer never adds to an empty 304.
+fn mvt_not_modified(cached: &CachedTile, cache_control: &'static str) -> Response {
+    let mut response = axum::response::Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::ETAG, cached.etag())
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    if api_common::caching::compressed_by_server(
+        Some(MVT_CONTENT_TYPE),
+        Some(cached.bytes.len() as u64),
+    ) {
+        api_common::caching::vary_as_compressed(response.headers_mut());
+    }
+    response
+}
+
 /// Encode an MVT from a `FeatureEngine` and return it as an HTTP response.
 ///
 /// Reached through content negotiation on the standard tile path:
@@ -2061,24 +2106,16 @@ async fn render_vector_tile(
         time: datetime.clone(),
     };
     let cache_control = "public, max-age=300";
-    let if_none_match = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
+    // Every line of it (RFC 9110 §5.3), never only the first.
+    let if_none_match = api_common::caching::if_none_match_list(&headers);
 
     // ETag is content-derived, so we must look at the cached bytes (or freshly
     // encoded bytes) before we can answer `If-None-Match`. A key-derived ETag
     // would let stale browser caches survive a server fix indefinitely.
     if let Some(cached) = state.vector_tile_cache.get(&cache_key) {
         if let Some(ref inm) = if_none_match {
-            if ds_render::etag_matches(inm, cached.etag()) {
-                return Ok(axum::response::Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, cached.etag())
-                    .header(header::CACHE_CONTROL, cache_control)
-                    .body(axum::body::Body::empty())
-                    .unwrap()
-                    .into_response());
+            if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
+                return Ok(mvt_not_modified(&cached, cache_control));
             }
         }
         return Ok(axum::response::Response::builder()
@@ -2116,6 +2153,9 @@ async fn render_vector_tile(
         cursor: None,
     };
 
+    // The miss's cost, the feature query and the encode (#1314): a failed
+    // or refused tile drops it.
+    let fill = state.vector_tile_cache.fill_timer();
     let page = engine
         .get_features(&query)
         .map_err(|e| TilesError::from_engine(e, "vector tile", id))?;
@@ -2152,23 +2192,23 @@ async fn render_vector_tile(
         })
         .await
         .map_err(TilesError::from)?
-        .map_err(|e| {
-            tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
-            TilesError::Internal(format!("Encode failed: {e}"))
+        .map_err(|e| match e {
+            // The encode stopped at the render deadline: the 503 a render
+            // that runs out of time answers.
+            ds_mvt::EncodeError::DeadlineExceeded => TilesError::ServiceUnavailable,
+            e => {
+                tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
+                TilesError::Internal(format!("Encode failed: {e}"))
+            }
         })?;
 
     let cached = CachedTile::new(bytes::Bytes::from(bytes));
     state.vector_tile_cache.insert(cache_key, cached.clone());
+    fill.finish();
 
     if let Some(ref inm) = if_none_match {
-        if ds_render::etag_matches(inm, cached.etag()) {
-            return Ok(axum::response::Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, cached.etag())
-                .header(header::CACHE_CONTROL, cache_control)
-                .body(axum::body::Body::empty())
-                .unwrap()
-                .into_response());
+        if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
+            return Ok(mvt_not_modified(&cached, cache_control));
         }
     }
 
@@ -2634,9 +2674,10 @@ async fn render_tile(
     )
     .map_err(TilesError::from)?;
 
-    // The time step and run drawn, shared with Maps
+    // The time step, run and level drawn, shared with Maps
     // ([`subset::resolve_frame`]) and resolved BEFORE the cache key is built
-    // (#507, #521): omitted, the engine's default, else the parameter's
+    // (#507, #521, #1477; the level is the engine's nearest to `elevation`,
+    // else its default): omitted, the engine's default, else the parameter's
     // (else the collection's) latest time, or a named run's own latest; an
     // instant as given, snapped to a step; an interval, a partial date or
     // `*` the latest time step inside it. One that selects no time step is
@@ -2646,10 +2687,12 @@ async fn render_tile(
     let subset::DrawnFrame {
         time,
         reference_time,
+        z,
         pinned,
     } = match subset::resolve_frame(
         validated.time.as_ref(),
         run,
+        validated.z,
         engine.as_ref(),
         &raster_info,
         effective_parameter.as_deref(),
@@ -2695,7 +2738,9 @@ async fn render_tile(
         height,
         time,
         parameter: effective_parameter.clone(),
-        z: validated.z.map(ds_render::quantize_z),
+        // The level drawn (#1477): `elevation` values drawing one level, and
+        // the default, share one entry.
+        z: z.map(ds_render::quantize_z),
         // The run drawn, resolved above (#521): the one named, or the
         // engine's pick for the time when none is.
         reference_time,
@@ -2706,7 +2751,7 @@ async fn render_tile(
             effective_parameter.as_deref(),
             time,
             reference_time,
-            validated.z,
+            z,
         ),
         background,
     };
@@ -2715,10 +2760,8 @@ async fn render_tile(
     // for one timestep share the entry, not the header. On an engine with
     // runs only a named run the engine drew is fixed (#1421).
     let cache_control = cache_control_value(pinned, cache_key.content_version);
-    let if_none_match = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string);
+    // Every line of it (RFC 9110 §5.3), never only the first.
+    let if_none_match = api_common::caching::if_none_match_list(&headers);
 
     // Cache lookup runs BEFORE the If-None-Match check. The ETag is
     // content-derived (see `CachedRendered::new`), so a key-derived 304
@@ -2731,7 +2774,7 @@ async fn render_tile(
     let render_start = std::time::Instant::now();
     if let Some(cached) = state.rendered_cache.get(&cache_key) {
         if let Some(ref inm) = if_none_match {
-            if ds_render::etag_matches(inm, cached.etag()) {
+            if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
                 // 304 from the cache-HIT branch. The `x-cache: HIT` header
                 // lets the regression test (and curious clients) distinguish
                 // this from a post-render MISS→304, which the handler also
@@ -2794,11 +2837,14 @@ async fn render_tile(
     // Render on a blocking thread
     let engine = engine.clone();
     let rendered_cache = state.rendered_cache.clone();
+    // The miss's cost, from admission to the insert (#1314): a failed or
+    // empty render drops it.
+    let fill = rendered_cache.fill_timer();
 
     // The blocking closure returns Ok(None) for empty (all-nodata) tiles,
     // or Ok(Some(bytes)) for tiles with data.
     let render_parameter = effective_parameter;
-    let render_z = validated.z;
+    let render_z = z;
 
     // An all-nodata tile's image, in the requested format at its quality
     // like a populated tile (#1091), painted with its background (#894). A
@@ -2964,6 +3010,7 @@ async fn render_tile(
         }
         Finished::Image(cached) => {
             rendered_cache.insert(cache_key, cached.clone());
+            fill.finish();
             (cached, "MISS")
         }
     };
@@ -2977,7 +3024,7 @@ async fn render_tile(
     // not a misleading `MISS`. This matters for any tile viewer
     // panning over out-of-coverage areas.
     if let Some(ref inm) = if_none_match {
-        if ds_render::etag_matches(inm, cached.etag()) {
+        if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
             return Ok(with_datetime(axum::response::Response::builder())
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, cached.etag())

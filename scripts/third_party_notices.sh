@@ -13,9 +13,10 @@
 #      sees the licence a crate declares for its Rust code, so the upstream
 #      library's own licence file is listed in bundled_licences below.
 #   3. NOTICE files of the crates (Apache-2.0 section 4d).
-#   4. Components vendored in this repository: ds-bufr (tinybufr), Swagger UI,
-#      MapLibre GL JS, the Natural Earth land outlines, the ColorBrewer
-#      colour scheme of the `diverging` palette and the WIS2 Topic Hierarchy.
+#   4. Components vendored in this repository: ds-bufr (tinybufr), libaec-sys
+#      and the libaec it builds, Swagger UI, MapLibre GL JS, the Natural Earth
+#      land outlines, the ColorBrewer colour scheme of the `diverging` palette
+#      and the WIS2 Topic Hierarchy.
 #
 # Needs cargo-about 0.9.2 (`cargo install --locked cargo-about --version
 # 0.9.2 --features cli`) and network access for `cargo fetch`.
@@ -39,14 +40,15 @@ trap 'rm -rf "$work"' EXIT
 # repository instead. It prints nothing for a crate whose native code is
 # only its own (covered by section 1), and fails for a crate it does not
 # know. Every crate that builds with `cc` or `cmake` must be listed, so a new
-# one stops the build until someone has looked at what it compiles.
+# one stops the build until someone has looked at what it compiles. A crate
+# kept in this repository, such as libaec-sys, has no `source` and is not
+# listed here: section 4 names its licences.
 bundled_licences() {
   case "$1" in
     # AWS-LC and the BoringSSL, OpenSSL and third_party code it contains.
     aws-lc-sys) echo 'LICENSE' ;;
     # The crate ships none of C-Blosc's licence files.
     blosc-src) echo '@third-party/c-blosc.txt' ;;
-    libaec-sys) echo 'libaec-*/LICENSE.txt' ;;
     libwebp-sys) printf '%s\n' 'vendor/COPYING' 'vendor/PATENTS' ;;
     # blosc-src enables the `static` feature: the bundled zlib, not zlib-ng.
     libz-sys) echo 'src/zlib/LICENSE' ;;
@@ -222,6 +224,17 @@ done < "$work/crates"
   include crates/ds-bufr/LICENSE-MIT.txt
   printf '\n'
   include crates/ds-bufr/LICENSE-APACHE.txt
+  # crates.io's libaec-sys 0.1.3, kept in the repository to build a newer
+  # libaec than it bundles; the root Cargo.toml patches crates.io's with it.
+  entry "libaec-sys 0.1.3: Rust bindings to libaec, in third-party/libaec-sys (MIT OR Apache-2.0)"
+  include third-party/libaec-sys/LICENSE-MIT
+  printf '\n'
+  include third-party/libaec-sys/LICENSE-APACHE
+  for dir in third-party/libaec-sys/libaec-*/; do
+    dir="${dir%/}"
+    entry "libaec ${dir##*-} (BSD-2-Clause), compiled by libaec-sys: $dir/LICENSE.txt"
+    include "$dir/LICENSE.txt"
+  done
   for dir in crates/core/assets/swagger-ui-*; do
     entry "Swagger UI ${dir##*-} (Apache-2.0), used by the API documentation pages"
     include "$dir/NOTICE"

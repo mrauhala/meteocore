@@ -371,27 +371,6 @@ impl CacheKey {
     }
 }
 
-/// Check whether an `If-None-Match` header value matches a given ETag.
-///
-/// Handles comma-separated lists, the `*` wildcard, and the `W/` weak prefix
-/// per RFC 7232 §3.2 (weak comparison).
-pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    let etag_bare = etag
-        .trim()
-        .strip_prefix("W/")
-        .unwrap_or(etag.trim())
-        .trim_matches('"');
-
-    if_none_match.split(',').any(|tag| {
-        let tag = tag.trim();
-        if tag == "*" {
-            return true;
-        }
-        let tag_bare = tag.strip_prefix("W/").unwrap_or(tag).trim_matches('"');
-        tag_bare == etag_bare
-    })
-}
-
 /// Quantize a floating-point bbox to integer microdegrees for cache key stability.
 pub fn quantize_bbox(bbox: &[f64; 4]) -> [i64; 4] {
     [
@@ -424,9 +403,12 @@ pub struct CachedRendered {
 
 impl CachedRendered {
     /// Build a cache entry from encoded bytes, deriving the ETag from
-    /// the content via FNV-1a. Format matches `ds_mvt::CachedTile::etag`
-    /// and `CacheKey::etag` so the same `etag_matches` helper works
-    /// across raster and vector responses. FNV-1a (not the stdlib
+    /// the content via FNV-1a. Strong, `"<16 hex>"`: the entry is an
+    /// image, which the server's `CompressionLayer` never encodes
+    /// (tower-http's default predicate skips `image/*`), so the tag names
+    /// exactly the bytes sent. `ds_mvt::CachedTile`'s tag is weak: a
+    /// vector tile is compressed (#1500). Both are compared by
+    /// `ds_core::http_cache::if_none_match_matches`. FNV-1a (not the stdlib
     /// `DefaultHasher`) so the ETag is stable across rustc versions —
     /// a binary rebuild against unchanged content keeps the same ETag
     /// and browser caches survive the redeploy.
@@ -723,6 +705,12 @@ impl RenderedCache {
         self.cache.insert(key, value);
     }
 
+    /// Time the render of a missed image, from the miss to its insert: the
+    /// cache's miss cost (#1314). Dropped unfinished, it counts nothing.
+    pub fn fill_timer(&self) -> ds_cache::FillTimer {
+        self.cache.fill_timer()
+    }
+
     /// Return (hits, misses) counters.
     pub fn stats(&self) -> (u64, u64) {
         self.cache.stats()
@@ -992,9 +980,11 @@ pub fn legend_json(
         return legend;
     }
     // domain_stops: a .pal display-threshold guard (one ULP below the
-    // real minimum) is excluded so stops[0].value equals the reported
-    // "min" — below-min values are simply absent from a legend client's
-    // colormap, which reproduces the threshold behavior.
+    // real minimum, or above the maximum in a palette reversed by a
+    // high-to-low range, #872) is excluded so the end stop's value equals
+    // the reported "min" — below-min values are simply absent from a
+    // legend client's colormap, which reproduces the threshold behavior.
+    // The style's palette carries that reversal and its `min` <= `max`.
     let stops: Vec<serde_json::Value> = style
         .palette
         .domain_stops()
@@ -1557,6 +1547,99 @@ mod tests {
         assert_eq!(stops[0]["color"], "#010203");
     }
 
+    /// The style a resolved colormap gives, as the server builds it.
+    fn resolved_style(r: crate::ResolvedColormap) -> StyleInfo {
+        StyleInfo {
+            name: "default".into(),
+            title: "Default".into(),
+            colormap: r.colormap,
+            palette: r.palette,
+            min: r.min,
+            max: r.max,
+            parameter: None,
+            contour: None,
+        }
+    }
+
+    /// A range given high to low (#872): the JSON legend reports the range
+    /// low to high with the palette's stops reversed, a `.pal` guard left
+    /// out at the end it moved to, and the legend image is the upright
+    /// one's colour bar upside down.
+    #[test]
+    fn legends_of_an_inverted_range_show_the_palette_reversed() {
+        let mut reg = crate::PaletteRegistry::with_builtins();
+        reg.insert(crate::parse_pal("x", "Color: 10 1 2 3\nColor: 50 4 5 6\n").unwrap())
+            .unwrap();
+        let ctx = crate::StyleContext::new(reg);
+        let style = |name, min, max| {
+            resolved_style(
+                ctx.build_colormap(&crate::StyleSpec {
+                    colormap: Some(name),
+                    min: Some(min),
+                    max: Some(max),
+                    ..crate::StyleSpec::default()
+                })
+                .unwrap(),
+            )
+        };
+        let viridis = builtin_palette("viridis").unwrap();
+        let hex = |c| serde_json::json!(Palette::color_hex(c));
+        let json = legend_json(&style("viridis", 100.0, 0.0), None, None);
+        assert_eq!(
+            (json["min"].as_f64(), json["max"].as_f64()),
+            (Some(0.0), Some(100.0))
+        );
+        let stops = json["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), viridis.stops.len());
+        assert_eq!(stops[0]["value"], 0.0);
+        assert_eq!(stops[0]["color"], hex(viridis.stops.last().unwrap().color));
+        assert_eq!(stops[stops.len() - 1]["value"], 100.0);
+        assert_eq!(stops[stops.len() - 1]["color"], hex(viridis.stops[0].color));
+
+        let json = legend_json(&style("x", 50.0, 10.0), None, None);
+        assert_eq!(
+            (json["min"].as_f64(), json["max"].as_f64()),
+            (Some(10.0), Some(50.0))
+        );
+        assert_eq!(
+            json["stops"],
+            serde_json::json!([
+                {"value": 10.0, "color": "#040506"},
+                {"value": 50.0, "color": "#010203"},
+            ])
+        );
+
+        // The image: each swatch row is the upright legend's mirrored row.
+        // Over 0..10 the float LUT draws both, so only its steps differ.
+        let (w, h) = (LEGEND_DEFAULT_WIDTH, LEGEND_DEFAULT_HEIGHT);
+        let canvas =
+            |s: &StyleInfo| legend_canvas(s.colormap.as_ref(), s.min, s.max, w, h, None, 0);
+        let (upright, inverted) = (style("viridis", 0.0, 10.0), style("viridis", 10.0, 0.0));
+        let (up, down) = (canvas(&upright), canvas(&inverted));
+        let px = |rgba: &[u8], y: u32| {
+            let i = ((y * w + 10) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // No title: the swatch spans rows 4..h-4, its border on the outer
+        // two.
+        let (top, bottom) = (5, h - 6);
+        assert_ne!(px(&down, top), px(&down, bottom));
+        for y in top..=bottom {
+            let (got, want) = (px(&down, y), px(&up, top + bottom - y));
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                "row {y}: {got:?} vs {want:?}"
+            );
+        }
+        // Viridis's top colour now heads the bar at the bottom of the range.
+        let last = viridis.stops.last().unwrap().color;
+        assert!(px(&down, bottom)
+            .iter()
+            .zip(last)
+            .all(|(g, w)| g.abs_diff(w) <= 2));
+        assert!(render_style_legend(&inverted, None, w, h, ImageFormat::Png, None).is_ok());
+    }
+
     #[test]
     fn legend_json_carries_every_palette_stop_and_range() {
         let style = style_over("radar_dbz", "default", "Default", -32.0, 94.5);
@@ -2021,13 +2104,29 @@ mod tests {
             values: boxed.into(),
         };
         // A colormap whose stops sit at fractional dBZ values, so rounding
-        // behaviour is exercised, over the packed byte range.
-        let cmap = LutColorMap::from_builtin(BuiltinColormap::RadarDbz, -32.0, 95.5);
-        assert_eq!(
-            colorize(&u8_tile, &cmap),
-            colorize(&f64_tile, &cmap),
-            "U8 LUT colorize must be byte-identical to the boxed F64 path"
-        );
+        // behaviour is exercised, over the packed byte range; also given
+        // high to low, which draws it reversed (#872), and as the
+        // integer-LUT-wrapped colormap a reversed style resolves to.
+        let reversed_style = crate::StyleContext::with_builtins()
+            .build_colormap(&crate::StyleSpec {
+                colormap: Some("wind_speed"),
+                min: Some(60.0),
+                max: Some(-20.0),
+                ..crate::StyleSpec::default()
+            })
+            .unwrap();
+        let cmaps: [&dyn ColorMap; 3] = [
+            &LutColorMap::from_builtin(BuiltinColormap::RadarDbz, -32.0, 95.5),
+            &LutColorMap::from_builtin(BuiltinColormap::RadarDbz, 95.5, -32.0),
+            reversed_style.colormap.as_ref(),
+        ];
+        for cmap in cmaps {
+            assert_eq!(
+                colorize(&u8_tile, cmap),
+                colorize(&f64_tile, cmap),
+                "U8 LUT colorize must be byte-identical to the boxed F64 path"
+            );
+        }
     }
 
     /// The #475 counterpart for `F32`: colorizing the compact float form
@@ -2059,12 +2158,14 @@ mod tests {
             data.extend([edge.next_down(), edge, edge.next_up()]);
         }
         let lut = LutColorMap::from_builtin(BuiltinColormap::Temperature, min, max);
-        let linear = LinearColorMap::new(
-            builtin_palette("temperature")
-                .expect("builtin palette")
-                .stops
-                .clone(),
-        );
+        let stops = builtin_palette("temperature")
+            .expect("builtin palette")
+            .stops
+            .clone();
+        let linear = LinearColorMap::new(stops.clone());
+        // The same over the range given high to low (#872).
+        let reversed_lut = LutColorMap::from_builtin(BuiltinColormap::Temperature, max, min);
+        let reversed_linear = LinearColorMap::reversed_over(stops, min, max);
         // Tells a boxed `None` from a non-finite `Some`, which the builtin
         // colormaps render alike: pins that NaN/±∞ decode to `None`.
         struct NonFiniteProbe;
@@ -2098,7 +2199,13 @@ mod tests {
                 height: 1,
                 values: boxed.into(),
             };
-            for cmap in [&lut as &dyn ColorMap, &linear, &NonFiniteProbe] {
+            for cmap in [
+                &lut as &dyn ColorMap,
+                &linear,
+                &reversed_lut,
+                &reversed_linear,
+                &NonFiniteProbe,
+            ] {
                 assert_eq!(
                     colorize(&f32_tile, cmap),
                     colorize(&f64_tile, cmap),
@@ -2364,43 +2471,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(two, two_again);
-    }
-
-    #[test]
-    fn test_etag_matches_exact() {
-        assert!(etag_matches("\"abc123\"", "\"abc123\""));
-    }
-
-    #[test]
-    fn test_etag_matches_no_match() {
-        assert!(!etag_matches("\"abc123\"", "\"def456\""));
-    }
-
-    #[test]
-    fn test_etag_matches_multiple() {
-        assert!(etag_matches("\"aaa\", \"bbb\", \"ccc\"", "\"bbb\""));
-    }
-
-    #[test]
-    fn test_etag_matches_multiple_no_match() {
-        assert!(!etag_matches("\"aaa\", \"bbb\"", "\"ccc\""));
-    }
-
-    #[test]
-    fn test_etag_matches_wildcard() {
-        assert!(etag_matches("*", "\"anything\""));
-    }
-
-    #[test]
-    fn test_etag_matches_weak_prefix() {
-        assert!(etag_matches("W/\"abc123\"", "\"abc123\""));
-        assert!(etag_matches("\"abc123\"", "W/\"abc123\""));
-        assert!(etag_matches("W/\"abc123\"", "W/\"abc123\""));
-    }
-
-    #[test]
-    fn test_etag_matches_weak_in_list() {
-        assert!(etag_matches("\"aaa\", W/\"bbb\"", "\"bbb\""));
     }
 
     #[test]

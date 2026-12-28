@@ -1,6 +1,9 @@
 mod area;
+#[cfg(test)]
+mod azure_source_tests;
 pub mod cache;
 pub mod catalog;
+mod catalog_state;
 mod ccsds;
 mod complex;
 #[cfg(test)]
@@ -11,10 +14,16 @@ mod discovery;
 #[cfg(test)]
 mod display_units_tests;
 #[cfg(test)]
+mod empty_catalog_tests;
+#[cfg(test)]
 mod field_plan_tests;
 #[cfg(test)]
 mod geopotential_tests;
 pub mod index;
+#[cfg(test)]
+mod interrupted_scan_tests;
+#[cfg(test)]
+mod map_fault_tests;
 #[cfg(test)]
 mod map_version_tests;
 mod message_cache;
@@ -22,7 +31,12 @@ mod metadata;
 #[cfg(test)]
 mod moisture_tests;
 #[cfg(test)]
+mod parameter_name_tests;
+#[cfg(test)]
 mod parameter_times_tests;
+mod passed_over;
+#[cfg(test)]
+mod passed_over_tests;
 #[cfg(test)]
 mod point_fetch_tests;
 mod point_index;
@@ -30,13 +44,18 @@ mod point_index;
 mod point_index_tests;
 mod position;
 mod prewarm;
+mod publication;
 mod readahead;
 pub mod reader;
 #[cfg(test)]
 mod retained_runs_tests;
+#[cfg(test)]
+mod run_eviction_tests;
 mod runtime;
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod seam_tests;
 #[cfg(test)]
 mod test_support;
 mod trajectory;
@@ -55,7 +74,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ds_poll::{FirstTick, Shutdown};
 
-use ds_core::config::{GribConfig, GribLevelType};
+use ds_core::config::{AzureSourceConfig, GribConfig, GribLevelType};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::instances::{self, RunInfo};
@@ -172,6 +191,13 @@ const SCAN_DAYS: u32 = 2;
 /// before parsing. Shared by all level collections of a source.
 const INDEX_FETCH_CONCURRENCY: usize = 8;
 
+/// The largest index sidecar a scan reads, 16 MiB, so a chunk of them holds
+/// at most [`INDEX_FETCH_CONCURRENCY`] times that. The largest of the
+/// 2026-12-27 public ones is 2.1 MB (ECMWF `enfo-ef`, every member of a step
+/// of the 0.25° ensemble); IFS `oper` ones are 42 KB, GFS 0.25° 40 KB and
+/// HRRR native levels 70 KB.
+const MAX_INDEX_BYTES: u64 = 16 << 20;
+
 /// How often to force a full re-list of all run prefixes, ignoring the settled
 /// skip. NWP runs publish sequentially so older runs are normally static, but a
 /// provider can append late/corrected step files to an already-scanned run; a
@@ -180,6 +206,12 @@ const INDEX_FETCH_CONCURRENCY: usize = 8;
 /// rewrites of an existing index file are a separate, pre-existing limitation
 /// of the path-keyed `known_indexes` dedup, not addressed here.)
 const SETTLED_REVALIDATE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// How long an index file of a run `max_runs` evicted is remembered after a
+/// scan last listed it (#1567): the [`SCAN_DAYS`] of run prefixes a scan
+/// lists. A remote run prefix leaves the scan window first, and a file a
+/// fixed-prefix source no longer lists is forgotten.
+const EVICTED_MEMORY: chrono::Duration = chrono::Duration::days(SCAN_DAYS as i64);
 
 /// How [`GribEngine::scan_once`] enumerates index files.
 enum ScanMode {
@@ -192,6 +224,26 @@ enum ScanMode {
     /// (`""` = root). Named for the *prefix* behavior, not the backend: the
     /// store may be local or remote.
     FixedPrefix { prefix: String },
+}
+
+/// The store of a remote source, S3 `endpoint` and `bucket` or an Azure
+/// container (#1560); config load rejects one naming both or neither.
+fn remote_store(
+    endpoint: Option<&str>,
+    bucket: Option<&str>,
+    azure: Option<&AzureSourceConfig>,
+) -> Result<ds_storage::DataStore, DataServerError> {
+    if let Some(azure) = azure {
+        return ds_storage::build_azure_store(azure);
+    }
+    let (Some(endpoint), Some(bucket)) = (endpoint, bucket) else {
+        return Err(DataServerError::Config(
+            "a remote source needs 'endpoint' and 'bucket', or [grib.azure]".into(),
+        ));
+    };
+    // Construct URL from endpoint+bucket for S3 region detection.
+    let (store, _prefix) = ds_storage::build_store(&format!("{endpoint}/{bucket}/"))?;
+    Ok(store)
 }
 
 fn fixed_source_prefix(
@@ -235,6 +287,9 @@ struct GribSource {
     point_fields: point_index::PointFields,
     /// GETs and bytes the point path fetched, by mode (#1301).
     point_fetches: point_index::PointFetches,
+    /// The messages whose full decode failed, answered with that error
+    /// again rather than decoded on every read.
+    undecodable: reader::Undecodable,
     /// What position queries read, to pre-warm a new run's steps of it
     /// (#1335); `None` when `prewarm` is off or there is no message cache.
     prewarm: Option<prewarm::Prewarm>,
@@ -247,9 +302,18 @@ struct GribSource {
     shutdown: Shutdown,
     /// Allowed parameters (None = all).
     param_filter: Option<Vec<String>>,
-    /// Index files already downloaded and parsed (by S3 path). Avoids
-    /// re-downloading unchanged index files on every poll cycle.
-    known_indexes: Mutex<HashSet<String>>,
+    /// Index files already downloaded and parsed (by S3 path), each with
+    /// its version as listed when it was read. Avoids re-downloading
+    /// unchanged index files on every poll cycle; the catalog snapshot
+    /// records the versions (#1559).
+    known_indexes: Mutex<HashMap<String, publication::Version>>,
+    /// The catalog snapshot's index files no scan has taken yet (#1559):
+    /// one listed at the version the snapshot holds is taken instead of
+    /// read. Empty without a state store.
+    restored: Mutex<catalog_state::Restored>,
+    /// The catalog snapshot's key in the server's state store and its write
+    /// policy (#1559); `None` without `[server] state_dir`.
+    state: Option<Mutex<ds_core::state::StateWriter>>,
     /// Run prefixes that have been fully listed in a previous scan and are no
     /// longer the newest run. Listing a run prefix returns *all* its (often
     /// hundreds of) step files; once a newer run exists, an older run is
@@ -261,6 +325,28 @@ struct GribSource {
     /// until the first scan. Drives the periodic re-validation in `scan_once`
     /// (see [`SETTLED_REVALIDATE_INTERVAL`]).
     last_full_scan: Mutex<Option<Instant>>,
+    /// Whether the catalog's newest run is still publishing, by the
+    /// engine's own clock (#1562): it is kept on top of `max_runs` then.
+    publication: Mutex<publication::Publication>,
+    /// The index files the last scan left unread because its source backed
+    /// off (#1530): a run listing one is still publishing until it is read.
+    deferred_indexes: Mutex<HashSet<String>>,
+    /// The index files not to read again while listed unchanged: those
+    /// larger than [`MAX_INDEX_BYTES`] (#1613), never read, and those
+    /// of runs `max_runs` evicted (#1567), by path, with
+    /// their version as the scan that evicted them listed them and when a
+    /// scan last listed them. One listed unchanged is not read again: a
+    /// fixed-prefix source, or a remote day's prefix holding several runs,
+    /// lists them on every poll. One written again is read again, since a
+    /// sync may reuse a file name for a newer run. Forgotten
+    /// [`EVICTED_MEMORY`] after a scan last listed it; memory only, so a
+    /// restart reads them once more.
+    evicted_indexes: Mutex<HashMap<String, (publication::Version, DateTime<Utc>)>>,
+    /// The index files read and not catalogued, by path: the `parameters`
+    /// filter kept none of their messages (#1604), or their step was
+    /// outside `time_window`. Not read again while listed unchanged, a
+    /// step outside the window until it comes into it.
+    passed_over: Mutex<passed_over::PassedOver>,
     /// Which index file format this collection uses.
     index_format: index::IndexFormat,
     /// Parameter metadata keyed by short name AND level identity. Populated
@@ -273,6 +359,9 @@ struct GribSource {
     /// (#1309), published as its grid geometry and catalog are.
     grid_demand: ds_cache::plan::DemandSlot,
     message_demand: ds_cache::plan::DemandSlot,
+    /// The least elastic memory leaves its message cache (#1314): the
+    /// default message of the newest run.
+    message_keep: ds_cache::plan::DemandSlot,
 }
 
 /// At most how many values a decoded field of a grid of `grid_size` cells
@@ -578,8 +667,43 @@ impl GribEngine {
         self.source.point_fetches.counts()
     }
 
-    /// Create a new GRIB engine from config.
+    /// Create a new GRIB engine from config, without a state store.
     pub fn new(collection_id: &str, config: &GribConfig) -> Result<Self, DataServerError> {
+        Self::new_with_state(collection_id, config, None)
+    }
+
+    /// [`Self::new`] with the server's state store (`[server] state_dir`,
+    /// #1559): the catalog snapshot under `<collection_id>.grib` is
+    /// restored first, so the initial scan reads only the index files it
+    /// lists changed or new, and the poll loop writes it back. A missing,
+    /// unreadable, corrupt or foreign snapshot is a scan that reads every
+    /// index file, as without a store, never an error.
+    pub fn new_with_state(
+        collection_id: &str,
+        config: &GribConfig,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
+    ) -> Result<Self, DataServerError> {
+        let engine = Self::build(collection_id, config, state)?;
+
+        // Do initial scan
+        if let Err(e) = engine.scan_once() {
+            tracing::warn!(
+                "Collection '{}': initial GRIB scan failed (will retry on poll): {}",
+                collection_id,
+                e
+            );
+        }
+
+        Ok(engine)
+    }
+
+    /// [`Self::new_with_state`] before its initial scan: the source built
+    /// and its catalog snapshot restored, nothing listed or read.
+    fn build(
+        collection_id: &str,
+        config: &GribConfig,
+        state: Option<Arc<dyn ds_core::state::StateStore>>,
+    ) -> Result<Self, DataServerError> {
         // Parsed once: an invalid window fails the load instead of silently
         // widening, and the poll reuses the parsed value.
         let time_window = config
@@ -588,14 +712,16 @@ impl GribEngine {
             .map(TimeWindow::parse)
             .transpose()?;
         // Data source: local `data_path` (a directory, or a fixed-prefix remote
-        // URL) vs S3 `endpoint`+`bucket`. Mutual exclusivity is enforced at
+        // URL) vs a remote one, S3 `endpoint`+`bucket` or an Azure container
+        // (#1560). Mutual exclusivity is enforced at
         // config load (`GribConfig` validation); re-check the presence here so
         // the engine has a clear error if constructed directly.
         let (store, scan_mode) = if let Some(data_path) = config.data_path.as_deref() {
             let (store, source_prefix) = ds_storage::build_store(data_path).map_err(|e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store for data_path \
-                     '{data_path}': {e}"
+                     '{}': {e}",
+                    ds_core::redact::url(data_path)
                 ))
             })?;
             // Local stores are rooted at data_path; remote stores return its
@@ -606,16 +732,6 @@ impl GribEngine {
                 ScanMode::FixedPrefix { prefix },
             )
         } else {
-            let endpoint = config.endpoint.as_deref().ok_or_else(|| {
-                DataServerError::Config(format!(
-                    "Collection '{collection_id}': GRIB engine requires 'data_path' or 'endpoint'"
-                ))
-            })?;
-            let bucket = config.bucket.as_deref().ok_or_else(|| {
-                DataServerError::Config(format!(
-                    "Collection '{collection_id}': GRIB engine requires 'bucket'"
-                ))
-            })?;
             let prefix_pattern = config.prefix_pattern.clone().ok_or_else(|| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': remote GRIB engine requires 'prefix_pattern'"
@@ -624,13 +740,26 @@ impl GribEngine {
             // The run prefixes are expanded on every poll; reject a template
             // (or run hour) they cannot be expanded from now, not then.
             validate_run_prefix_pattern(&prefix_pattern, run_hours(config))?;
-            // Construct URL from endpoint+bucket for S3 region detection.
-            let store_url = format!("{endpoint}/{bucket}/");
-            let (store, _prefix) = ds_storage::build_store(&store_url).map_err(|e| {
+            let unbuilt = |e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store: {e}"
                 ))
-            })?;
+            };
+            let mut store = remote_store(
+                config.endpoint.as_deref(),
+                config.bucket.as_deref(),
+                config.azure.as_ref(),
+            )
+            .map_err(unbuilt)?;
+            if let Some(fallback) = &config.fallback {
+                let fallback = remote_store(
+                    fallback.endpoint.as_deref(),
+                    fallback.bucket.as_deref(),
+                    fallback.azure.as_ref(),
+                )
+                .map_err(unbuilt)?;
+                store = store.with_fallback(fallback);
+            }
             (
                 store.for_collection(collection_id),
                 ScanMode::Remote { prefix_pattern },
@@ -640,8 +769,10 @@ impl GribEngine {
         let grid_cache = GridCache::new(config.effective_grid_cache_mb());
         let mut message_cache =
             message_cache::MessageCache::new(config.effective_message_cache_mb());
-        if config.prewarm {
-            // Filled ahead of its reads: its churn reports say so (#1335).
+        if config.prewarm || config.read_ahead > 0 {
+            // Filled ahead of its reads, by the pre-warm or a map's
+            // read-ahead: its churn reports say so (#1335), and elastic
+            // memory neither lends nor decays it (#1314).
             message_cache = message_cache.map(message_cache::MessageCache::prewarmed);
         }
         let prewarm = prewarm::Prewarm::new(config.prewarm, message_cache.as_ref());
@@ -654,7 +785,7 @@ impl GribEngine {
                 ))
             })?;
 
-        let engine = Self {
+        let mut engine = Self {
             collection_id: collection_id.to_string(),
             family: None,
             source: Arc::new(GribSource {
@@ -667,35 +798,40 @@ impl GribEngine {
                 point_index: point_index::PointIndex::new(config.effective_point_index_cache_mb()),
                 point_fields: point_index::PointFields::default(),
                 point_fetches: point_index::PointFetches::default(),
+                undecodable: reader::Undecodable::default(),
                 prewarm,
                 read_ahead,
                 background_gets: prewarm::BackgroundGets::default(),
                 shutdown: Shutdown::new(),
                 param_filter: config.parameters.clone(),
                 time_window,
-                known_indexes: Mutex::new(HashSet::new()),
+                known_indexes: Mutex::default(),
+                passed_over: Mutex::default(),
+                restored: Mutex::default(),
+                state: None,
                 settled_prefixes: Mutex::new(HashSet::new()),
                 last_full_scan: Mutex::new(None),
+                publication: Mutex::default(),
+                deferred_indexes: Mutex::default(),
+                evicted_indexes: Mutex::default(),
                 index_format,
                 param_meta: RwLock::new(ParamMetadataCache::default()),
                 probe_cursor: Mutex::new(None),
                 discovery: RwLock::new(discovery::Discovery::default()),
                 grid_demand: discovery::demand_slot("grid_cache", collection_id),
                 message_demand: discovery::demand_slot("grib_message_cache", collection_id),
+                message_keep: discovery::keep_slot("grib_message_cache", collection_id),
             }),
         };
 
-        engine.refresh_discovery();
-
-        // Do initial scan
-        if let Err(e) = engine.scan_once() {
-            tracing::warn!(
-                "Collection '{}': initial GRIB scan failed (will retry on poll): {}",
-                collection_id,
-                e
-            );
+        if let Some(store) = state {
+            let writer = engine.restore_state(store);
+            Arc::get_mut(&mut engine.source)
+                .expect("the source is not shared before the build returns")
+                .state = Some(Mutex::new(writer));
         }
 
+        engine.refresh_discovery();
         Ok(engine)
     }
 
@@ -711,6 +847,9 @@ impl GribEngine {
                     e
                 );
             }
+            // The catalog snapshot (#1559), on this runtime, rate-limited by
+            // its write policy.
+            self.write_state(false);
         }
         tracing::info!(
             "Collection '{}': GRIB poll loop shutting down",
@@ -718,9 +857,14 @@ impl GribEngine {
         );
     }
 
-    /// Signal the poll loop to stop.
+    /// Signal the poll loop to stop and, with a state store, flush the
+    /// catalog snapshot (#1559), so a restart fetches none of the index
+    /// files read since the last periodic write. The flush is one encode
+    /// and save, about 40 ms for three IFS runs: it never waits for a scan
+    /// in progress, whose reads only the next restart then makes again.
     pub fn shutdown(&self) {
         self.source.shutdown.shutdown();
+        self.write_state(true);
     }
 
     /// Perform one scan cycle: list index files across multiple dates and
@@ -732,18 +876,11 @@ impl GribEngine {
     }
 
     fn scan_at(&self, now: DateTime<Utc>) -> Result<(), DataServerError> {
-        let index_suffix = self
-            .source
-            .config
-            .index_suffix
-            .as_deref()
-            .unwrap_or(".index");
-        let data_suffix = self
-            .source
-            .config
-            .data_suffix
-            .as_deref()
-            .unwrap_or(".grib2");
+        // A scan's LISTs and index reads are background work (#1530): no
+        // request waits on them, so they hold at most half a bucket's
+        // permits and leave requests room.
+        let scan_store = self.source.store.clone().for_background();
+        let (index_suffix, data_suffix) = suffixes(&self.source.config);
         // Generate all prefixes to scan. Remote: expand over recent dates × run
         // hours, newest-first (skipping future runs). Local: a single literal
         // prefix (static data — no date/run templating).
@@ -767,17 +904,46 @@ impl GribEngine {
         // runs we want to keep in the catalog; there is no point scanning
         // older prefixes that would immediately be evicted. We iterate
         // prefixes newest-first and stop after collecting hits from exactly
-        // that many runs.
+        // that many runs, one more while the newest is still publishing, or
+        // on a restart, which cannot tell whether it is: it is kept on top of
+        // them (#1562), so a restart while a run publishes lists the run it is
+        // about to replace too. A settled run prefix the scan skips counts
+        // as one of them, as when it was listed (#1567): otherwise each poll
+        // after a restart would list, read and evict the run below the
+        // runs it settled, walking back through the scan window.
         //
         // Without `max_runs` set, we fall back to listing every prefix.
-        let scan_budget = self.source.config.max_runs;
+        let scan_budget = self.source.config.max_runs.map(|max_runs| {
+            let extra = self.source.catalog.load().runs.is_empty()
+                || self
+                    .source
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publishing(now);
+            max_runs.saturating_add(usize::from(extra))
+        });
 
         // Collect all index files across all prefixes, iterating newest-first
         // and stopping once we have collected enough runs to satisfy
         // `max_runs`.
-        let mut all_index_paths: Vec<ds_storage::object_store::path::Path> = Vec::new();
+        // Each with the rank of its run prefix, newest first, and its version
+        // as listed.
+        let mut all_index_paths: Vec<(
+            usize,
+            ds_storage::object_store::path::Path,
+            publication::Version,
+        )> = Vec::new();
+        // The newest run prefix's index files as listed (#1562).
+        let mut newest_listed: Option<HashMap<String, publication::Version>> = None;
         let mut runs_with_hits = 0usize;
+        // The runs the scan budget counts: each prefix listed with files,
+        // and each settled one skipped (#1567).
+        let mut runs_counted = 0usize;
         let mut listed_prefixes = 0usize;
+        // The prefixes listed in full: a file the catalog snapshot holds
+        // below one, not listed, is gone from the store (#1559).
+        let mut listed_in_full: Vec<ds_storage::object_store::path::Path> = Vec::new();
         let mut skipped_settled = 0usize;
         // Run prefixes we've already fully scanned and that are no longer the
         // newest run are "settled": NWP runs publish sequentially, so an older
@@ -796,25 +962,33 @@ impl GribEngine {
             .source
             .last_full_scan
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .is_none_or(|t| t.elapsed() >= SETTLED_REVALIDATE_INTERVAL);
-        let settled_snapshot = self.source.settled_prefixes.lock().unwrap().clone();
+        let settled_snapshot = self
+            .source
+            .settled_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut listed_with_hits: Vec<String> = Vec::new();
-        for RunPrefix { prefix, .. } in &prefixes {
+        for (rank, RunPrefix { prefix, .. }) in prefixes.iter().enumerate() {
             if let Some(budget) = scan_budget {
-                if runs_with_hits >= budget {
+                if runs_counted >= budget {
                     break;
                 }
             }
             if !force_full && settled_snapshot.contains(prefix) {
                 skipped_settled += 1;
+                runs_counted += 1;
                 continue;
             }
             listed_prefixes += 1;
             let obj_prefix = ds_storage::object_store::path::Path::from(prefix.as_str());
             let mut hits_in_this_prefix = 0usize;
-            match self.source.store.list(&obj_prefix) {
+            let mut versions = HashMap::new();
+            match scan_store.list(&obj_prefix) {
                 Ok(objects) => {
+                    listed_in_full.push(obj_prefix.clone());
                     for obj in objects {
                         let loc = obj.location.as_ref();
                         // A publisher's in-progress `.name.index` is not an
@@ -833,7 +1007,19 @@ impl GribEngine {
                                 continue;
                             }
                         }
-                        all_index_paths.push(obj.location);
+                        // Two sources' copies have modification times of
+                        // their own: a listing from the other is no
+                        // rewritten index (#1560).
+                        let modified = if scan_store.has_fallback() {
+                            DateTime::UNIX_EPOCH
+                        } else {
+                            obj.last_modified
+                        };
+                        let version = (obj.size, modified);
+                        if listed_with_hits.is_empty() {
+                            versions.insert(loc.to_owned(), version);
+                        }
+                        all_index_paths.push((rank, obj.location, version));
                         hits_in_this_prefix += 1;
                     }
                 }
@@ -847,21 +1033,32 @@ impl GribEngine {
                 }
             }
             if hits_in_this_prefix > 0 {
+                // The newest run is the first listed with files (#1562).
+                if listed_with_hits.is_empty() {
+                    newest_listed = Some(versions);
+                }
                 runs_with_hits += 1;
+                runs_counted += 1;
                 listed_with_hits.push(prefix.clone());
             }
         }
 
         // Settle every run we listed with hits except the newest (first in the
-        // newest-first iteration order), which may still be gaining steps.
+        // newest-first iteration order), which may still be gaining steps,
+        // and any whose indexes this scan left unread for a source that kept
+        // refusing reads (#1530): the next poll lists it again and reads them.
         // Prune the settled set to the current scan window so it cannot grow
         // unbounded as old runs age out (and so a prefix that ever reappears is
         // rescanned).
-        {
+        let settle = |unread: &[ds_storage::object_store::path::Path]| {
             let window: HashSet<&str> = prefixes.iter().map(|run| run.prefix.as_str()).collect();
-            let mut settled = self.source.settled_prefixes.lock().unwrap();
-            settle_completed_runs(&mut settled, &listed_with_hits, &window);
-        }
+            let mut settled = self
+                .source
+                .settled_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            settle_completed_runs(&mut settled, &listed_with_hits, &window, unread);
+        };
 
         // Reset the re-validation clock after a forced full pass. The clock
         // only *paces* a best-effort hourly re-list of settled runs to catch
@@ -873,7 +1070,11 @@ impl GribEngine {
         // lets a single chronically-unreachable prefix pin force_full on
         // forever, defeating the settled-skip optimization entirely.)
         if force_full {
-            *self.source.last_full_scan.lock().unwrap() = Some(Instant::now());
+            *self
+                .source
+                .last_full_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         tracing::debug!(
             "Collection '{}': listed {}/{} prefixes ({} settled, skipped), {} runs produced hits, {} candidate index files",
@@ -893,16 +1094,109 @@ impl GribEngine {
             );
         }
 
-        // Filter to only new index files (not seen before)
-        let mut new_paths: Vec<_> = {
-            let known = self.source.known_indexes.lock().unwrap();
-            all_index_paths
-                .iter()
-                .filter(|p| !known.contains(p.as_ref()))
-                .cloned()
-                .collect()
-        };
-        new_paths.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        // Filter to only new index files (not seen before), the newest
+        // run's first and each run's in step order (#1530): a scan the
+        // source stops leaves the oldest unread, not the newest. Runs are
+        // known by their prefix here; a fixed-prefix source, local or a
+        // remote `data_path`, has one, so its indexes go in path order
+        // only: it is static data, whose runs are all there at once.
+        // Nor an evicted run's index listed unchanged (#1567). One the
+        // catalog snapshot holds as listed is taken from it, not read
+        // (#1559), but merged in the same order. Nor one read before that
+        // the `parameters` filter emptied or whose step is still outside
+        // the time window.
+        // Nor one listed over MAX_INDEX_BYTES (#1613), logged once. It joins
+        // the evicted ones, not `passed_over`: never read, it has no run or
+        // step, and it must not count as read.
+        let window = self.source.time_window.as_ref().map(|tw| tw.to_range(now));
+        let in_window =
+            |valid: DateTime<Utc>| window.is_none_or(|(start, end)| start <= valid && valid <= end);
+        let mut new_paths = Vec::new();
+        let mut oversized: Option<(usize, &str, u64)> = None;
+        {
+            let known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut evicted = self
+                .source
+                .evicted_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut restored = self
+                .source
+                .restored
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (rank, path, version) in &all_index_paths {
+                if known.contains_key(path.as_ref())
+                    || passed_over.skips(path.as_ref(), *version, now, in_window)
+                {
+                    continue;
+                }
+                match evicted.get_mut(path.as_ref()) {
+                    Some((evicted_version, listed)) if evicted_version == version => {
+                        *listed = now;
+                        continue;
+                    }
+                    Some(_) => {
+                        // Written again: perhaps a newer run's.
+                        evicted.remove(path.as_ref());
+                    }
+                    None => {}
+                }
+                if version.0 > MAX_INDEX_BYTES {
+                    evicted.insert(path.as_ref().to_string(), (*version, now));
+                    oversized.get_or_insert((0, path.as_ref(), version.0)).0 += 1;
+                    tracing::debug!(
+                        "Collection '{}': index file {path} is {} bytes; not read",
+                        self.collection_id,
+                        version.0
+                    );
+                    continue;
+                }
+                let snapshot = restored.take(path.as_ref(), *version);
+                new_paths.push((*rank, path.clone(), *version, snapshot));
+            }
+            evicted.retain(|_, (_, listed)| now - *listed < EVICTED_MEMORY);
+            passed_over.forget_unlisted(
+                &listed_in_full,
+                all_index_paths.iter().map(|(_, path, _)| path.as_ref()),
+                now,
+            );
+            restored.forget_below(&listed_in_full);
+            restored.expire(now);
+        }
+        if let Some((count, path, bytes)) = oversized {
+            tracing::warn!(
+                "Collection '{}': skipping {count} index file(s) over the \
+                 {MAX_INDEX_BYTES}-byte limit until they change, first {path} of {bytes} \
+                 bytes; does 'index_suffix' name index files?",
+                self.collection_id
+            );
+        }
+        new_paths.sort_by(|(a_run, a, ..), (b_run, b, ..)| {
+            a_run
+                .cmp(b_run)
+                .then_with(|| natural_order(a.as_ref(), b.as_ref()))
+        });
+        // Each new index file, its version as listed and its entries: the
+        // snapshot's, or those read below.
+        let mut new_paths: Vec<(
+            ds_storage::object_store::path::Path,
+            publication::Version,
+            Option<index::IndexResult>,
+        )> = new_paths
+            .into_iter()
+            .map(|(_, path, version, snapshot)| (path, version, snapshot))
+            .collect();
+        let from_snapshot = new_paths.iter().filter(|(.., e)| e.is_some()).count();
 
         if new_paths.is_empty() {
             tracing::debug!(
@@ -912,8 +1206,24 @@ impl GribEngine {
             );
             // Metadata work is independent of discovery. With retention enabled,
             // continue below so existing steps can expire even during an outage.
-            if self.source.time_window.is_none() {
+            // So does the run kept on top of `max_runs` once the newest has
+            // finished publishing (#1562): no new index says it has.
+            let over_max_runs = self.source.config.max_runs.is_some_and(|max_runs| {
+                let catalog = self.source.catalog.load();
+                let publishing = self.observe_publication(
+                    now,
+                    &catalog,
+                    newest_listed.as_ref(),
+                    (index_suffix, data_suffix),
+                );
+                catalog.runs.len() > max_runs.saturating_add(usize::from(publishing))
+            });
+            if self.source.time_window.is_none() && !over_max_runs {
+                settle(&[]);
                 self.probe_new_parameters();
+                // A pre-warm paused while the source backed off resumes
+                // (#1530).
+                self.resume_prewarm();
                 return Ok(());
             }
         }
@@ -934,29 +1244,53 @@ impl GribEngine {
 
         // Fetch one bounded chunk at a time: get_many retains the completed
         // bodies until it returns. Results are in input order, preserving the
-        // sorted merge order even when downloads finish out of order.
-        for chunk in new_paths.chunks(INDEX_FETCH_CONCURRENCY) {
+        // sorted merge order even when downloads finish out of order. The
+        // reads in flight are the source's: an S3 bucket's request limit,
+        // which its `SlowDown`s cut, bounds them below the chunk (#1530).
+        // Once a chunk's own read failed, a timeout included, while the
+        // source backs off, the scan reads no more: a bucket refusing GETs
+        // refuses the next chunk too, and each read would spend its retries
+        // on it. The collection keeps what it has; the chunk's failed
+        // indexes and the rest are unread, so their runs stay unsettled and
+        // the next poll reads them.
+        let mut refused = false;
+        let mut unread: Vec<ds_storage::object_store::path::Path> = Vec::new();
+        // The index files to read: not those taken from the snapshot.
+        let to_read: Vec<usize> = new_paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (.., entries))| entries.is_none().then_some(i))
+            .collect();
+        let mut read = 0usize;
+        for chunk in to_read.chunks(INDEX_FETCH_CONCURRENCY) {
+            let paths: Vec<ds_storage::object_store::path::Path> =
+                chunk.iter().map(|&i| new_paths[i].0.clone()).collect();
+            if refused {
+                unread.extend(paths);
+                continue;
+            }
+            let mut failed: Vec<ds_storage::object_store::path::Path> = Vec::new();
             // No HEAD per sidecar: the indexes are already listed and only
-            // their contents are needed. Each GET keeps its own timeout.
-            let results = match self
-                .source
-                .store
-                .get_many(chunk, INDEX_FETCH_CONCURRENCY, None)
-            {
-                Ok(results) => results,
-                Err(e) => {
-                    tracing::warn!(
-                        "Collection '{}': index batch fetch failed: {}",
-                        self.collection_id,
-                        e
-                    );
-                    continue;
-                }
-            };
-            for (path, result) in chunk.iter().zip(results) {
+            // their contents are needed. Each GET keeps its own timeout, and
+            // the size limit again, for a file larger than it was listed.
+            let results =
+                match scan_store.get_many(&paths, INDEX_FETCH_CONCURRENCY, Some(MAX_INDEX_BYTES)) {
+                    Ok(results) => results,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Collection '{}': index batch fetch failed: {}",
+                            self.collection_id,
+                            e
+                        );
+                        failed.extend_from_slice(&paths);
+                        Vec::new()
+                    }
+                };
+            for ((&i, path), result) in chunk.iter().zip(&paths).zip(results) {
                 let bytes = match result {
                     Ok(b) => b,
                     Err(e) => {
+                        failed.push(path.clone());
                         tracing::warn!(
                             "Collection '{}': failed to read index file {}: {}",
                             self.collection_id,
@@ -972,31 +1306,80 @@ impl GribEngine {
                     Err(_) => continue,
                 };
 
-                // Derive GRIB file URL from index file path
-                let grib_url = path.as_ref().replace(index_suffix, data_suffix);
-
                 // Parse the sidecar; a wgrib2 tail length is resolved on fetch.
-                let Some(parsed) = Self::parse_and_resolve(self.source.index_format, content)
+                let format = self.source.index_format;
+                let Some(mut parsed) = Self::parse_index(format, path.as_ref(), content) else {
+                    continue;
+                };
+
+                // Filter messages if param_filter is set
+                if let Some(filter) = &self.source.param_filter {
+                    parsed.messages.retain(|m| {
+                        filter
+                            .iter()
+                            .any(|p| *p == m.param || m.step_kind.parameter_name(p) == m.param)
+                    });
+                }
+                new_paths[i].2 = Some(parsed);
+                read += 1;
+            }
+            refused = !failed.is_empty() && self.source_backing_off();
+            if refused {
+                unread.extend(failed);
+            }
+        }
+        if from_snapshot > 0 {
+            tracing::info!(
+                "Collection '{}': {} index file(s) taken from the catalog snapshot, {} read",
+                self.collection_id,
+                from_snapshot,
+                read
+            );
+        }
+
+        // Merge what was read and what the snapshot held, in the sorted
+        // order, whatever was read when.
+        let candidates = new_paths.len();
+        let undo = UnpublishedScan {
+            source: &self.source,
+            previous: &previous,
+        };
+        {
+            let mut known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (path, version, entries) in new_paths {
+                let Some(index::IndexResult {
+                    reference_time: ref_time,
+                    step,
+                    mut messages,
+                }) = entries
                 else {
                     continue;
                 };
 
-                let ref_time = parsed.reference_time;
+                // The filter kept nothing: no step to serve from this file,
+                // and none to advertise unless another file gives it data.
+                if messages.is_empty() {
+                    passed_over.insert(
+                        path.as_ref().to_owned(),
+                        version,
+                        (ref_time, step),
+                        passed_over::Why::Filter,
+                        now,
+                    );
+                    continue;
+                }
 
-                // Filter messages if param_filter is set
-                let mut messages: Vec<_> = if let Some(filter) = &self.source.param_filter {
-                    parsed
-                        .messages
-                        .into_iter()
-                        .filter(|m| {
-                            filter
-                                .iter()
-                                .any(|p| *p == m.param || m.step_kind.parameter_name(p) == m.param)
-                        })
-                        .collect()
-                } else {
-                    parsed.messages
-                };
+                // Derive GRIB file URL from index file path
+                let grib_url = path.as_ref().replace(index_suffix, data_suffix);
 
                 if self.source.index_format == index::IndexFormat::Wgrib2 {
                     ambiguities.record(
@@ -1022,7 +1405,7 @@ impl GribEngine {
                 // Providers may publish separate surface/pressure/model files,
                 // or one file per parameter, for the same valid time.
                 run.steps
-                    .entry(parsed.step)
+                    .entry(step)
                     .or_insert_with(|| StepFile {
                         grib_url,
                         messages: Vec::new(),
@@ -1030,61 +1413,131 @@ impl GribEngine {
                     .messages
                     .extend(messages);
 
-                // Mark as known
-                self.source
-                    .known_indexes
-                    .lock()
-                    .unwrap()
-                    .insert(path.as_ref().to_string());
+                // Mark as known, with its version as listed.
+                known.insert(path.as_ref().to_string(), version);
             }
         }
+        if !unread.is_empty() {
+            tracing::warn!(
+                "Collection '{}': its source throttles (503 SlowDown or 429) and \
+                 refused index reads; {} of {} new index files wait for the next poll",
+                self.collection_id,
+                unread.len(),
+                candidates
+            );
+        }
+        settle(&unread);
+        *self
+            .source
+            .deferred_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            unread.iter().map(|path| path.as_ref().to_owned()).collect();
 
         ambiguities.emit(&self.collection_id);
 
-        // Apply time_window filtering: remove steps whose valid times fall outside the window
-        if let Some(tw) = &self.source.time_window {
-            let (tw_start, tw_end) = tw.to_range(now);
+        // Apply time_window filtering: remove steps whose valid times fall
+        // outside the window, keeping the data files of those removed, with their run
+        // and step.
+        let mut outside: HashMap<String, (DateTime<Utc>, u32)> = HashMap::new();
+        if window.is_some() {
             for run in new_catalog.runs.values_mut() {
-                run.steps.retain(|&step, _| {
-                    let vt = run.reference_time + chrono::Duration::hours(i64::from(step));
-                    vt >= tw_start && vt <= tw_end
+                let reference_time = run.reference_time;
+                run.steps.retain(|&step, file| {
+                    let keep = in_window(catalog::step_time(reference_time, step));
+                    if !keep {
+                        for url in step_data_files(file) {
+                            if !outside.contains_key(url) {
+                                outside.insert(url.to_owned(), (reference_time, step));
+                            }
+                        }
+                    }
+                    keep
                 });
             }
             // Remove runs that have no steps left
             new_catalog.runs.retain(|_, run| !run.steps.is_empty());
         }
 
-        // Apply max_runs eviction
+        // Apply max_runs eviction: the newest run, while it publishes, is
+        // kept on top of `max_runs` (#1562).
+        let mut evicted_runs = Vec::new();
         if let Some(max_runs) = self.source.config.max_runs {
-            new_catalog.evict(max_runs);
+            let publishing = self.observe_publication(
+                now,
+                &new_catalog,
+                newest_listed.as_ref(),
+                (index_suffix, data_suffix),
+            );
+            evicted_runs = new_catalog.evict(max_runs, publishing);
         }
 
-        // Clean up known_indexes: remove entries for runs that were evicted
+        // Clean up known_indexes: remove entries for runs that were evicted.
+        // An index of a run `max_runs` evicted that this scan listed is
+        // remembered as listed, and not read again while listed unchanged
+        // (#1567), and so is one the time window dropped, until its step
+        // comes into the window.
         {
-            let mut known = self.source.known_indexes.lock().unwrap();
-            let valid_prefixes: HashSet<String> = new_catalog
-                .runs
-                .values()
-                .flat_map(|r| {
-                    r.steps.values().flat_map(|s| {
-                        std::iter::once(s.grib_url.clone())
-                            .chain(s.messages.iter().map(|m| s.message_url(m).to_owned()))
-                    })
-                })
-                .collect();
-            known.retain(|path| {
+            let mut known = self
+                .source
+                .known_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let valid_prefixes = data_files(new_catalog.runs.values());
+            let evicted_files = data_files(&evicted_runs);
+            let listed: HashMap<&str, publication::Version> = if evicted_files.is_empty() {
+                HashMap::new()
+            } else {
+                all_index_paths
+                    .iter()
+                    .map(|(_, path, version)| (path.as_ref(), *version))
+                    .collect()
+            };
+            let mut evicted = self
+                .source
+                .evicted_indexes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut passed_over = self
+                .source
+                .passed_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            known.retain(|path, version| {
                 // Keep if the corresponding grib URL is still in the catalog
                 let grib_path = path.replace(index_suffix, data_suffix);
-                valid_prefixes.contains(&grib_path)
+                if valid_prefixes.contains(grib_path.as_str()) {
+                    return true;
+                }
+                if let Some(&step) = outside.get(&grib_path) {
+                    let why = passed_over::Why::Window;
+                    passed_over.insert(path.clone(), *version, step, why, now);
+                    return false;
+                }
+                if evicted_files.contains(grib_path.as_str()) {
+                    if let Some(&version) = listed.get(path.as_str()) {
+                        evicted.insert(path.clone(), (version, now));
+                    }
+                }
+                false
             });
         }
 
         let total_steps: usize = new_catalog.runs.values().map(|r| r.steps.len()).sum();
+        let filtered = self
+            .source
+            .passed_over
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filtered()
+            .count();
         tracing::info!(
-            "Collection '{}': catalog updated: {} runs, {} total steps",
+            "Collection '{}': catalog updated: {} runs, {} total steps; {} index file(s) \
+             hold none of the configured parameters",
             self.collection_id,
             new_catalog.runs.len(),
-            total_steps
+            total_steps,
+            filtered
         );
 
         new_catalog.refresh_metadata();
@@ -1096,6 +1549,7 @@ impl GribEngine {
                 .unwrap_or_default(),
         );
         self.publish_catalog(new_catalog);
+        std::mem::forget(undo);
 
         // Probe one message per advertised parameter, in the newest run that
         // has it, to populate the parameter metadata cache. Without this, the EDR
@@ -1110,14 +1564,76 @@ impl GribEngine {
         Ok(())
     }
 
+    /// Record a scan at `now` of `catalog` (#1562), whose newest run prefix
+    /// listed `listed`, and return whether the catalog's newest run is still
+    /// publishing: see [`publication::Publication::observe`]. An index file
+    /// is the newest run's when its data file, the path with `suffixes`'
+    /// index suffix replaced by its data suffix, is one of that run's, or
+    /// when it was read as that run's and nothing of it kept.
+    fn observe_publication(
+        &self,
+        now: DateTime<Utc>,
+        catalog: &Catalog,
+        listed: Option<&HashMap<String, publication::Version>>,
+        (index_suffix, data_suffix): (&str, &str),
+    ) -> bool {
+        let newest = catalog.latest_run();
+        let known = self
+            .source
+            .known_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let passed_over = self
+            .source
+            .passed_over
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Built only for a new or rewritten file.
+        let urls = std::cell::OnceCell::new();
+        let in_newest = |path: &str| match passed_over.run(path) {
+            Some(run) => newest.is_some_and(|newest| newest.reference_time == run),
+            None => urls
+                .get_or_init(|| data_files(newest))
+                .contains(path.replace(index_suffix, data_suffix).as_str()),
+        };
+        let deferred = self
+            .source
+            .deferred_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.source
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(
+                now,
+                newest.map(|run| run.reference_time),
+                listed,
+                publication::Reads {
+                    read: |path: &str| known.contains_key(path) || passed_over.contains(path),
+                    deferred: |path: &str| deferred.contains(path),
+                    in_newest,
+                },
+            )
+    }
+
     /// For each advertised parameter whose key (that of the newest run that
     /// has it) has not yet been seen, read the message headers via
     /// byte-range so the WMO triple populates the parameter metadata cache.
     ///
     /// Any failures are logged and swallowed — the probe is best-effort and
     /// the metadata cache will eventually fill in as real queries land on
-    /// the missing parameters anyway.
+    /// the missing parameters anyway. None while the source backs off
+    /// (#1530): a bucket refusing GETs would refuse the probes too, each
+    /// through its retries; a poll after the back-off probes them.
     fn probe_new_parameters(&self) {
+        if self.source_backing_off() {
+            tracing::debug!(
+                "Collection '{}': no metadata probes while the source backs off",
+                self.collection_id
+            );
+            return;
+        }
         let catalog = self.source.catalog.load_full();
         let catalogs: Vec<&Catalog> = if self.source.config.level_types.is_some() {
             catalog.families.values().map(AsRef::as_ref).collect()
@@ -1130,7 +1646,11 @@ impl GribEngine {
             .map(|&(file, entry)| (file.message_url(entry), entry.offset))
             .collect();
         let mut todo = {
-            let cache = self.source.param_meta.read().unwrap();
+            let cache = self
+                .source
+                .param_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let mut todo = BTreeMap::new();
             for catalog in catalogs {
                 // Each advertised parameter at the key of the newest run
@@ -1189,7 +1709,13 @@ impl GribEngine {
         // wgrib2 catalog. Users are expected to set `parameters` when using
         // wgrib2 — see the warning emitted elsewhere.
         const MAX_PROBES_PER_SCAN: usize = 32;
-        if let Some(last) = self.source.probe_cursor.lock().unwrap().as_deref() {
+        if let Some(last) = self
+            .source
+            .probe_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+        {
             let start = todo.partition_point(|(key, _)| key.as_str() <= last);
             let start = start % todo.len();
             todo.rotate_left(start);
@@ -1205,12 +1731,18 @@ impl GribEngine {
             .iter()
             .map(|(_, (file, entry))| (file.message_url(entry), *entry))
             .collect();
-        let results = metadata::read_batch(&self.source.store, &entries);
+        // Background work, as the scan's index reads are (#1530).
+        let store = self.source.store.clone().for_background();
+        let results = metadata::read_batch(&store, &entries);
         // Apply in cursor order, preserving deterministic metadata fallback
         // representatives even when the reads complete out of order.
         let mut changed = false;
         for ((cursor, (file, entry)), result) in todo.into_iter().zip(results) {
-            *self.source.probe_cursor.lock().unwrap() = Some(cursor);
+            *self
+                .source
+                .probe_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
             match result {
                 Ok(meta) => {
                     changed |= self.populate_message_metadata(&entry.key(), &meta, entry.step_kind);
@@ -1240,9 +1772,15 @@ impl GribEngine {
     /// per index file during scan (hundreds of serial round-trips) for a
     /// record that users typically never query. Instead, the length is
     /// resolved lazily on the first actual fetch of the tail message.
-    fn parse_and_resolve(format: index::IndexFormat, content: &str) -> Option<index::IndexResult> {
+    ///
+    /// `path` names the file in the warnings of an index that is refused.
+    fn parse_index(
+        format: index::IndexFormat,
+        path: &str,
+        content: &str,
+    ) -> Option<index::IndexResult> {
         match format {
-            index::IndexFormat::EcmwfJson => index::parse_ecmwf_json(content),
+            index::IndexFormat::EcmwfJson => index::parse_ecmwf_json(path, content),
             index::IndexFormat::Wgrib2 => {
                 let parsed = wgrib2_index::parse_wgrib2(content)?;
 
@@ -1256,7 +1794,7 @@ impl GribEngine {
                     .any(|m| m.nominal_step != nominal_step)
                 {
                     tracing::warn!(
-                        "wgrib2 index contains mixed valid times; refusing to mislabel aggregates"
+                        "wgrib2 index {path} contains mixed valid times; refusing to mislabel aggregates"
                     );
                     return None;
                 }
@@ -1291,6 +1829,12 @@ impl GribEngine {
         }
     }
 
+    /// [`Self::parse_index`] of a file whose name does not matter.
+    #[cfg(test)]
+    fn parse_and_resolve(format: index::IndexFormat, content: &str) -> Option<index::IndexResult> {
+        Self::parse_index(format, "test.idx", content)
+    }
+
     /// Resolve the run's canonical level exactly; never substitute another
     /// level when that product is absent from an individual forecast step.
     #[cfg(test)]
@@ -1304,42 +1848,58 @@ impl GribEngine {
         self.fetch_grid_by_entry(step_file.message_url(entry), entry, GridFill::Insert)
     }
 
-    /// The level a map field of `run` is drawn at: the requested `z`, which
-    /// the run must have, else the run's own first level; `None` on a view
-    /// without a vertical axis. `render_field` and `resolve_elevation`
-    /// share it, so WMS GetFeatureInfo queries the level GetMap draws
-    /// (#1064).
+    /// The level a map of `name` in `run` is drawn at: the level of the
+    /// parameter's own in the run nearest the requested `z` (#1477: WMS
+    /// declares `nearestValue="1"`; midway between two, the lower one,
+    /// nearer the ground, by `ds_core::vertical::nearest`'s tie rule), else
+    /// its own first level; `None` on a view without a vertical axis. Of
+    /// the parameter's own levels in the run
+    /// ([`Catalog::parameter_levels`], built at scan time), never the run's
+    /// union over every parameter nor the union every run together
+    /// advertises: a level only other parameters, or only an older run,
+    /// have would draw nothing. `render_field`, `content_version_for`
+    /// (through `map_message`) and `resolve_elevation` share it, so the map
+    /// APIs key their caches on, and GetFeatureInfo queries, the level the
+    /// map draws (#1064). EDR's `z` stays exact
+    /// ([`Self::selected_levels`]). A parameter without a level in the run
+    /// is a 400.
     fn map_level(
         &self,
         catalog: &Catalog,
         run: DateTime<Utc>,
+        name: &str,
         z: Option<f64>,
     ) -> Result<Option<f64>, DataServerError> {
-        // Without `z`: the run's first level, the first `selected_levels`
-        // keeps, as a run's levels are a set. Read directly: every map
-        // request, cache hits included, selects its frame's message through
-        // here (#1334), and listing a model view's 137 levels copies them
-        // all.
-        if z.is_none() {
-            if self.vertical_kind().is_none() {
-                return Ok(None);
-            }
-            if let Some(&first) = catalog.levels.get(&run).and_then(|levels| levels.first()) {
-                return Ok(Some(first));
-            }
+        if self.vertical_kind().is_none() {
+            return match z {
+                None => Ok(None),
+                Some(_) => Err(DataServerError::InvalidParameter(
+                    "This collection has no vertical axis".into(),
+                )),
+            };
         }
-        let requested = z.map(|v| [v]);
-        let levels =
-            self.selected_levels(catalog, run, requested.as_ref().map(|a| a.as_slice()))?;
-        Ok(levels[0])
+        // Read in place: every map request, cache hits included, selects
+        // its frame's message through here (#1334), and copying a model
+        // view's 137 levels would cost each of them. Bottom first.
+        let available = catalog.parameter_levels(&run, name);
+        let level = match z {
+            None => available.first().copied(),
+            Some(z) => ds_core::vertical::nearest(available, z, |&&level| level).copied(),
+        };
+        level.map(Some).ok_or_else(|| {
+            DataServerError::InvalidParameter(format!(
+                "Parameter '{name}' has no level in this run to draw at; its levels: \
+                 {available:?}"
+            ))
+        })
     }
 
     /// The message a map field of `run`'s `step_file` draws: `parameter`,
-    /// else the step's default product, at the run's canonical key moved to
-    /// the map level ([`Self::map_level`]). `render_field` and
-    /// `content_version_for` share it, so a frame's cache-key version names
-    /// the message rendered (#1334). From the snapshot, without copying the
-    /// run's keys.
+    /// else the step's default product ([`map_name`]), at the run's
+    /// canonical key moved to the map level ([`Self::map_level`]).
+    /// `render_field` and `content_version_for` share it, so a frame's
+    /// cache-key version names the message rendered (#1334). From the
+    /// snapshot, without copying the run's keys.
     fn map_message<'a>(
         &self,
         catalog: &'a Catalog,
@@ -1348,14 +1908,8 @@ impl GribEngine {
         parameter: Option<&'a str>,
         z: Option<f64>,
     ) -> Result<MapMessage<'a>, DataServerError> {
-        let level = self.map_level(catalog, run.reference_time, z)?;
-        // Without a parameter: the first near-surface product.
-        let name = parameter.unwrap_or_else(|| {
-            step_file
-                .default_message()
-                .map(|m| m.param.as_str())
-                .unwrap_or("2t")
-        });
+        let name = map_name(step_file, parameter);
+        let level = self.map_level(catalog, run.reference_time, name, z)?;
         let key = catalog
             .parameter_keys(&run.reference_time)
             .and_then(|keys| keys.get(name));
@@ -1368,7 +1922,8 @@ impl GribEngine {
     }
 
     /// One map field of `run`'s `step_file`: `parameter` (else the step's
-    /// default product) at the requested or the run's first level,
+    /// default product) at the level `map_level` selects: the parameter's
+    /// own level in the run nearest the requested one, else its first,
     /// resampled onto the request in display units.
     fn render_field(
         &self,
@@ -1461,9 +2016,15 @@ impl GribEngine {
     ) -> Result<Arc<DecodedGrid>, DataServerError> {
         let load = || {
             let path = ds_storage::object_store::path::Path::from(grib_url);
+            let key = message_cache::MessageKey::new(path.as_ref(), entry);
+            let undecodable = &self.source.undecodable;
+            // A message that failed to decode answers that error again,
+            // neither fetched nor decoded.
+            undecodable.check(&key)?;
             match &self.source.message_cache {
-                Some(cache) => cache.read(&self.source.store, &path, entry),
-                None => reader::read_message(&self.source.store, &path, entry),
+                Some(cache) => cache.read_with(&self.source.store, &path, entry, undecodable),
+                None => reader::fetch_message_bytes(&self.source.store, &path, entry)
+                    .and_then(|bytes| undecodable.decode(&key, &bytes, &entry.param)),
             }
             .map(Arc::new)
         };
@@ -1527,7 +2088,11 @@ impl GribEngine {
     ) -> bool {
         let short_name = &key.param;
         {
-            let cache = self.source.param_meta.read().unwrap();
+            let cache = self
+                .source
+                .param_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if cache.by_level.contains_key(key) {
                 return false;
             }
@@ -1571,7 +2136,11 @@ impl GribEngine {
         meta.triple = Some(message.triple);
         meta.uv_frame = message.uv_frame;
 
-        let mut cache = self.source.param_meta.write().unwrap();
+        let mut cache = self
+            .source
+            .param_meta
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         cache.insert(key.clone(), meta);
         true
     }
@@ -1590,7 +2159,11 @@ impl GribEngine {
 
     /// [`Self::param_metadata_for`] at `short_name`'s key itself.
     fn param_metadata_at(&self, key: Option<&ParameterKey>, short_name: &str) -> ParamMetadata {
-        let metadata = self.source.param_meta.read().unwrap();
+        let metadata = self
+            .source
+            .param_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut meta = key
             .and_then(|key| metadata.get(key, self.vertical_kind().is_some()))
             .cloned()
@@ -1602,6 +2175,53 @@ impl GribEngine {
             meta.first_surface_value = None;
         }
         meta
+    }
+}
+
+impl ds_poll::PollLoop for GribEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.source.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.source.config.poll_interval_secs)
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
+    }
+}
+
+/// Undoes a scan that panicked between marking its index files known and
+/// publishing their messages, when dropped. Without it the restarted poll
+/// loop would skip those files as read already, and the collection would
+/// miss their steps while it looked healthy: the previous catalog serves
+/// again, and the next scan lists and reads what it lacks.
+struct UnpublishedScan<'a> {
+    source: &'a GribSource,
+    previous: &'a Arc<Catalog>,
+}
+
+impl Drop for UnpublishedScan<'_> {
+    fn drop(&mut self) {
+        let source = self.source;
+        source.catalog.store(self.previous.clone());
+        let (index_suffix, data_suffix) = suffixes(&source.config);
+        let served = data_files(self.previous.runs.values());
+        source
+            .known_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|path, _| served.contains(path.replace(index_suffix, data_suffix).as_str()));
+        source
+            .settled_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -1642,9 +2262,17 @@ impl MapMessage<'_> {
 
 /// `param`'s message in `step_file` at its run's canonical `key`, moved to
 /// `level` when one is given: exactly, never another level when that
-/// product is absent from an individual forecast step. A parameter the run
-/// lacks is a bad request; a step without its field (a level one step of a
-/// pressure view lacks) is missing data, a 404.
+/// product is absent from an individual forecast step.
+///
+/// A map reaches it only once the request has been checked: the parameter
+/// against what the collection advertises and the run and step against the
+/// time (`select_run_step`, whose errors stay the client's 400 and 404),
+/// the level against the parameter's own levels in the run (`map_level`).
+/// What is still missing here is a fault of the data, an `Engine` error
+/// (#1506): a parameter the run selected for it lacks (`key` `None`), or a
+/// step without the field at that level, an incomplete step file. Retrying
+/// will not draw it, so neither is a 503. WMS draws the error tile its
+/// `WmsErrorTiles` alert counts; Maps and Tiles answer 500.
 fn canonical_message<'a>(
     step_file: &'a StepFile,
     param: &str,
@@ -1652,8 +2280,9 @@ fn canonical_message<'a>(
     level: Option<f64>,
 ) -> Result<&'a catalog::MessageEntry, DataServerError> {
     let key = key.ok_or_else(|| {
-        DataServerError::InvalidParameter(format!(
-            "Parameter '{param}' is unavailable in this collection and run"
+        DataServerError::Engine(format!(
+            "Parameter '{param}' is missing from the run selected to draw it ({})",
+            step_file.grib_url
         ))
     })?;
     let level = GribEngine::key_level(key, level);
@@ -1662,10 +2291,24 @@ fn canonical_message<'a>(
         .iter()
         .find(|m| key.matches_at(m, level))
         .ok_or_else(|| {
-            DataServerError::LocationNotFound(format!(
-                "Parameter '{param}' at its canonical level not found in forecast step"
+            DataServerError::Engine(format!(
+                "Parameter '{param}' ({} level {level:?}) is missing from its forecast step \
+                 {}: an incomplete step file",
+                key.levtype, step_file.grib_url
             ))
         })
+}
+
+/// The parameter a map of `step_file` draws: `parameter`, else the step's
+/// first near-surface product. `map_message` and `resolve_elevation` share
+/// it, so the level is selected among the drawn parameter's own.
+fn map_name<'a>(step_file: &'a StepFile, parameter: Option<&'a str>) -> &'a str {
+    parameter.unwrap_or_else(|| {
+        step_file
+            .default_message()
+            .map(|m| m.param.as_str())
+            .unwrap_or("2t")
+    })
 }
 
 /// The run+step a map render (WMS/Maps/Tiles) of `parameters` reads at
@@ -1730,9 +2373,7 @@ fn select_run_step<'a>(
             .find_map(|run| carried(run).last().map(|(step, file)| (run, step, file)))
             .ok_or_else(missing);
     };
-    let valid = |run: &ForecastRun, step: u32| {
-        run.reference_time + chrono::Duration::hours(i64::from(step))
-    };
+    let valid = |run: &ForecastRun, step: u32| catalog::step_time(run.reference_time, step);
     let spanning = runs().find_map(|run| {
         let steps = carried(run);
         steps
@@ -1802,13 +2443,15 @@ fn select_default_run_step(
 
 /// The run `reference_time` pins: exactly that run (absent ⇒
 /// [`DataServerError::ReferenceTimeNotFound`] → 404), or `None` to let the
-/// caller choose. See [`instances::select_run`].
+/// caller choose. See [`instances::select_run`]. A catalog without runs is
+/// [`DataServerError::no_data_yet`] (404, #1499) before any selection, on
+/// every EDR query and map render.
 fn pinned_run(
     catalog: &Catalog,
     reference_time: Option<DateTime<Utc>>,
 ) -> Result<Option<&ForecastRun>, DataServerError> {
     if catalog.runs.is_empty() {
-        return Err(no_forecast_data());
+        return Err(DataServerError::no_data_yet());
     }
     reference_time
         .map(|rt| {
@@ -1849,7 +2492,7 @@ fn covering_run<'a>(
         Some(time) => {
             DataServerError::InvalidParameter(format!("No forecast run covers time {time}"))
         }
-        None => no_forecast_data(),
+        None => DataServerError::no_data_yet(),
     })
 }
 
@@ -1888,7 +2531,7 @@ fn resolve_run<'a>(
     })
     .ok_or_else(|| match datetime {
         Some((start, end)) => no_step_within(start, end),
-        None => no_forecast_data(),
+        None => DataServerError::no_data_yet(),
     })
 }
 
@@ -1910,9 +2553,30 @@ fn preferring_runs_with<'a>(
     select(&|_| true)
 }
 
-/// The catalog has no run: [`pinned_run`] answers this before any selection.
-fn no_forecast_data() -> DataServerError {
-    DataServerError::Engine("No forecast data available".to_string())
+/// A query's `parameter-name` in the catalog's spelling (#1493), the one
+/// rule of position, trajectory, area, radius and cube on every layout:
+/// each name matched case-insensitively against every advertised parameter
+/// (`get_parameters`), in request order, each once
+/// ([`ds_core::edr_engine::select_parameters`]). An unknown name is that
+/// rule's 400 listing them, before a run is chosen, so run selection
+/// ([`named`]) sees the canonical names. A known name the chosen run lacks
+/// stays as it was: [`GribEngine::validate_parameters`]' 400 on area, cube
+/// and level views, a range of nulls on a legacy-layout position or
+/// trajectory. `None` stays `None`, the query's defaults. A catalog without
+/// runs keeps the names as sent: its run selection answers first.
+fn requested_parameters(
+    catalog: &Catalog,
+    parameters: Option<&[String]>,
+) -> Result<Option<Vec<String>>, DataServerError> {
+    let Some(requested) = parameters else {
+        return Ok(None);
+    };
+    if catalog.runs.is_empty() {
+        return Ok(Some(requested.to_vec()));
+    }
+    let available: Vec<&str> = catalog.param_names().iter().map(String::as_str).collect();
+    let selected = ds_core::edr_engine::select_parameters(Some(requested), &available)?;
+    Ok(Some(selected.into_iter().map(str::to_owned).collect()))
 }
 
 /// The names a query's `parameter-name` lists: the runs having them are
@@ -1953,7 +2617,7 @@ fn grid_steps<'a>(
                     .map(|(&step, file)| (step, file))
             })
             .ok_or_else(|| DataServerError::Engine("forecast run has no steps".to_string()))?;
-        let time = run.reference_time + chrono::Duration::hours(i64::from(step));
+        let time = catalog::step_time(run.reference_time, step);
         return Ok(vec![(time, file)]);
     };
     let steps: Vec<_> = run.steps_within(start, end).collect();
@@ -2013,6 +2677,10 @@ impl EdrEngine for GribEngine {
         self.catalog().runs.keys().copied().collect()
     }
 
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.catalog().runs.keys().next_back().copied()
+    }
+
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
         let catalog = self.catalog();
         catalog.runs.get(&reference_time).map(|run| RunInfo {
@@ -2039,25 +2707,18 @@ impl EdrEngine for GribEngine {
         self.catalog().all_params()
     }
 
-    fn get_parameter_descriptions(
-        &self,
-    ) -> std::collections::HashMap<String, ParameterDescription> {
-        let catalog = self.catalog();
-        let all = catalog.all_params();
-        let mut map = std::collections::HashMap::new();
-        for p in all {
-            let meta = self.param_metadata(&catalog, &p);
-            map.insert(
-                p.clone(),
-                ParameterDescription {
-                    label: meta.label(),
-                    unit: meta.display.display_unit.to_string(),
-                    observed_property: p,
-                    standard_name: None,
-                },
-            );
-        }
-        map
+    /// The view's snapshot, rebuilt with its `RasterInfo` (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        discovery
+            .descriptions
+            .get(&self.family)
+            .unwrap_or(&discovery.no_descriptions)
+            .clone()
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -2352,16 +3013,20 @@ impl MapEngine for GribEngine {
     ) -> Option<DateTime<Utc>> {
         let catalog = self.catalog();
         select_run_step(&catalog, parameters, reference_time, time)
-            .map(|(run, step, _)| run.reference_time + chrono::Duration::hours(i64::from(step)))
+            .map(|(run, step, _)| catalog::step_time(run.reference_time, step))
             .ok()
             .or(time)
     }
 
-    /// The level `get_raster_tile` draws, through the SAME `select_run_step`
-    /// and `map_level`: without `z`, the selected run's own first level,
-    /// which need not be the first of the levels every run together
-    /// advertise. A failed selection echoes `z`: the render, and the
-    /// position query GetFeatureInfo runs at it, fail the same way.
+    /// The level `get_raster_tile` draws, through the SAME `select_run_step`,
+    /// `map_name` and `map_level`: the drawn parameter's own level in the
+    /// selected run nearest `z` (#1477), without `z` its first, which need
+    /// not be the first of the levels every run together advertise. The level depends on the run, and the
+    /// run and step do not depend on the level, so it is resolved after
+    /// them, as WMS resolves it. A failed run or step selection echoes `z`:
+    /// the render, and the position query GetFeatureInfo runs at it, fail
+    /// the same way. A parameter without a level to draw in the run is
+    /// `None`, WMS's `InvalidDimensionValue`.
     fn resolve_elevation(
         &self,
         parameter: Option<&str>,
@@ -2370,9 +3035,18 @@ impl MapEngine for GribEngine {
         reference_time: Option<DateTime<Utc>>,
     ) -> Option<f64> {
         let catalog = self.catalog();
-        select_run_step(&catalog, parameter.as_slice(), reference_time, time)
-            .and_then(|(run, _, _)| self.map_level(&catalog, run.reference_time, z))
-            .unwrap_or(z)
+        match select_run_step(&catalog, parameter.as_slice(), reference_time, time) {
+            Ok((run, _, step_file)) => self
+                .map_level(
+                    &catalog,
+                    run.reference_time,
+                    map_name(step_file, parameter),
+                    z,
+                )
+                .ok()
+                .flatten(),
+            Err(_) => z,
+        }
     }
 
     /// The valid times of the steps carrying `parameter` (#1005), over
@@ -2382,7 +3056,8 @@ impl MapEngine for GribEngine {
     }
 
     /// A run's own valid times (#337): every step's, or the steps carrying
-    /// `parameter` where some of the run's steps lack it. From the snapshot.
+    /// `parameter` where some of the run's steps lack it, none where the run
+    /// lacks it (#1451). From the snapshot.
     fn run_times(
         &self,
         parameter: Option<&str>,
@@ -2396,7 +3071,11 @@ impl MapEngine for GribEngine {
     }
 
     fn raster_info_shared(&self) -> Arc<RasterInfo> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         discovery
             .views
             .get(&self.family)
@@ -2409,7 +3088,11 @@ impl MapEngine for GribEngine {
 /// `Arc` clone of the snapshot rebuilt with the view's `RasterInfo`.
 impl ds_core::wind::WindSource for GribEngine {
     fn wind_facts(&self) -> Arc<ds_core::wind::WindFacts> {
-        let discovery = self.source.discovery.read().unwrap();
+        let discovery = self
+            .source
+            .discovery
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         discovery
             .wind
             .get(&self.family)
@@ -2427,6 +3110,15 @@ fn parse_coords(coords: &str) -> Result<(f64, f64), DataServerError> {
     ds_core::feature::parse_point_coords(coords).map(|(lat, lon)| (lon, lat))
 }
 
+/// The index and data file suffixes: `index_suffix` (`.index`) and
+/// `data_suffix` (`.grib2`) unless set.
+fn suffixes(config: &GribConfig) -> (&str, &str) {
+    (
+        config.index_suffix.as_deref().unwrap_or(".index"),
+        config.data_suffix.as_deref().unwrap_or(".grib2"),
+    )
+}
+
 /// The run hours substituted into a remote `prefix_pattern`'s `{run}`.
 fn run_hours(config: &GribConfig) -> &[u32] {
     config.run_hours.as_deref().unwrap_or(DEFAULT_RUN_HOURS)
@@ -2438,10 +3130,11 @@ fn run_hours(config: &GribConfig) -> &[u32] {
 /// The shared [`expand_run_prefixes`] formats each day's strftime date and
 /// substitutes each run hour into `{run}`, zero-padded (`00`, `06`, …).
 /// Runs come newest first, so the scan can stop once it has `max_runs`
-/// runs, and `settle_completed_runs` relies on that order. A future run is
-/// skipped, since a run cannot be published before its reference time. A
-/// pattern without `{run}` is one prefix per day, ordered by the day's
-/// 00 UTC.
+/// runs (one more while the newest publishes, #1562), the newest run's
+/// files are the first listed, and `settle_completed_runs` relies on that
+/// order. A future run is skipped, since a run cannot be published before
+/// its reference time. A pattern without `{run}` is one prefix per day,
+/// ordered by the day's 00 UTC.
 fn build_scan_prefixes(
     pattern: &str,
     now: DateTime<Utc>,
@@ -2450,6 +3143,21 @@ fn build_scan_prefixes(
     let first_day = now.date_naive() - chrono::Days::new(u64::from(SCAN_DAYS - 1));
     let start = first_day.and_time(chrono::NaiveTime::MIN).and_utc();
     expand_run_prefixes(pattern, run_hours, start, now)
+}
+
+/// The data files `runs` hold: each step's file and its messages' origins.
+fn data_files<'a>(runs: impl IntoIterator<Item = &'a ForecastRun>) -> HashSet<&'a str> {
+    runs.into_iter()
+        .flat_map(|run| run.steps.values())
+        .flat_map(step_data_files)
+        .collect()
+}
+
+/// The data files of one step: its file and its messages' origins, each
+/// possibly repeated.
+fn step_data_files(file: &StepFile) -> impl Iterator<Item = &str> {
+    std::iter::once(file.grib_url.as_str())
+        .chain(file.messages.iter().map(|entry| file.message_url(entry)))
 }
 
 /// Update the set of "settled" run prefixes after a scan.
@@ -2468,11 +3176,48 @@ fn settle_completed_runs(
     settled: &mut HashSet<String>,
     listed_with_hits_newest_first: &[String],
     window: &HashSet<&str>,
+    unread: &[ds_storage::object_store::path::Path],
 ) {
     for prefix in listed_with_hits_newest_first.iter().skip(1) {
+        let run = ds_storage::object_store::path::Path::from(prefix.as_str());
+        if unread.iter().any(|path| path.prefix_matches(&run)) {
+            continue;
+        }
         settled.insert(prefix.clone());
     }
     settled.retain(|p| window.contains(p.as_str()));
+}
+
+/// `a` against `b` with each run of digits compared as the number it is,
+/// so ECMWF's `-6h-` comes before `-12h-` and `-102h-` (#1530); equal
+/// numbers spelt apart (`06`, `6`) by their bytes.
+fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let (mut x, mut y) = (a, b);
+    loop {
+        match (x.chars().next(), y.chars().next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(cx), Some(cy)) if cx.is_ascii_digit() && cy.is_ascii_digit() => {
+                let (nx, rx) = x.split_at(digits(x));
+                let (ny, ry) = y.split_at(digits(y));
+                let (nx, ny) = (nx.trim_start_matches('0'), ny.trim_start_matches('0'));
+                let order = nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny));
+                if order != Ordering::Equal {
+                    return order;
+                }
+                (x, y) = (rx, ry);
+            }
+            (Some(cx), Some(cy)) => {
+                if cx != cy {
+                    return cx.cmp(&cy);
+                }
+                (x, y) = (&x[cx.len_utf8()..], &y[cy.len_utf8()..]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2824,6 +3569,43 @@ mod tests {
         assert_eq!(parsed.step, 384);
         assert!(parsed.messages.len() > 300);
         assert_eq!(catalog::duplicate_message_keys(&parsed.messages).count(), 0);
+        // The run totals (`0-16 day acc fcst`) beside the 6 h windows.
+        for param in ["APCP", "ACPCP"] {
+            for (window, start) in [("384h", 0), ("6h", 378)] {
+                let name = format!("{param}_acc_{window}");
+                let entry = parsed.messages.iter().find(|m| m.param == name);
+                assert_eq!(
+                    entry.map(|m| m.step_kind),
+                    Some(wgrib2_index::StepKind::Accumulation { start, end: 384 }),
+                    "{name}"
+                );
+            }
+        }
+        // Reading days only adds entries: the others are those the file
+        // gives when its day records are in a unit the parser refuses.
+        let hours_only = fixture.replace(" day acc fcst", " month acc fcst");
+        let hours_only =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &hours_only).unwrap();
+        let (days, others): (Vec<_>, Vec<_>) = parsed
+            .messages
+            .iter()
+            .partition(|m| m.param.ends_with("_acc_384h"));
+        assert_eq!(days.len(), 2);
+        assert_eq!(
+            format!("{others:?}"),
+            format!("{:?}", hours_only.messages.iter().collect::<Vec<_>>())
+        );
+        // A day window ending at another step rejects the file, and a
+        // repeated one is ambiguous, as for hour windows.
+        let mixed = fixture.replace("0-16 day acc fcst", "0-15 day acc fcst");
+        assert!(GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &mixed).is_none());
+        let repeated = fixture.replace("378-384 hour acc fcst", "0-16 day acc fcst");
+        let repeated =
+            GribEngine::parse_and_resolve(index::IndexFormat::Wgrib2, &repeated).unwrap();
+        let ambiguous: Vec<_> = catalog::duplicate_message_keys(&repeated.messages)
+            .map(|(first, _)| first.param.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["APCP_acc_384h", "ACPCP_acc_384h"]);
         for message in parsed.messages.iter().filter(|m| m.level.is_none()) {
             assert_eq!(message.level_type(), Some(GribLevelType::Single));
         }
@@ -3282,7 +4064,12 @@ mod tests {
             "runN-1".to_string(),
             "runN-2".to_string(),
         ];
-        settle_completed_runs(&mut settled, &listed, &win(&["runN", "runN-1", "runN-2"]));
+        settle_completed_runs(
+            &mut settled,
+            &listed,
+            &win(&["runN", "runN-1", "runN-2"]),
+            &[],
+        );
         assert!(!settled.contains("runN"), "newest run must not be settled");
         assert!(settled.contains("runN-1"));
         assert!(settled.contains("runN-2"));
@@ -3301,6 +4088,7 @@ mod tests {
                 "runN-3".to_string(),
             ],
             &window,
+            &[],
         );
         assert_eq!(
             settled,
@@ -3308,7 +4096,7 @@ mod tests {
         );
 
         // Scan 2: nothing new; only the unsettled newest (N-1) was listed.
-        settle_completed_runs(&mut settled, &["runN-1".to_string()], &window);
+        settle_completed_runs(&mut settled, &["runN-1".to_string()], &window, &[]);
         assert!(
             !settled.contains("runN-1"),
             "newest still re-listed, not settled"
@@ -3321,6 +4109,7 @@ mod tests {
             &mut settled,
             &["runN".to_string(), "runN-1".to_string()],
             &window3,
+            &[],
         );
         assert!(
             !settled.contains("runN"),
@@ -3336,8 +4125,45 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        settle_completed_runs(&mut settled, &[], &win(&["runN", "runN-1"]));
+        settle_completed_runs(&mut settled, &[], &win(&["runN", "runN-1"]), &[]);
         assert_eq!(settled, ["runN-1"].iter().map(|s| s.to_string()).collect());
+    }
+
+    /// A run whose indexes a scan left unread, its source refusing reads
+    /// (#1530), is not settled: the next poll lists it again and reads them.
+    /// A run whose name only starts like its prefix is another run.
+    #[test]
+    fn settle_leaves_a_run_with_unread_indexes_to_the_next_poll() {
+        use ds_storage::object_store::path::Path;
+        let mut settled = HashSet::new();
+        let listed = [
+            "20261122/06z/".to_string(),
+            "20261122/00z/".to_string(),
+            "20261121/18z/".to_string(),
+            "20261121/1/".to_string(),
+        ];
+        let window = win(&[
+            "20261122/06z/",
+            "20261122/00z/",
+            "20261121/18z/",
+            "20261121/1/",
+        ]);
+        let unread = [Path::from(
+            "20261122/00z/ifs/0p25/oper/20261122000000-6h-oper-fc.index",
+        )];
+        settle_completed_runs(&mut settled, &listed, &window, &unread);
+        assert_eq!(
+            settled,
+            ["20261121/18z/", "20261121/1/"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        let unread = [Path::from("20261121/18z/a.index")];
+        let mut settled = HashSet::new();
+        settle_completed_runs(&mut settled, &listed, &window, &unread);
+        assert!(settled.contains("20261121/1/"), "{settled:?}");
+        assert!(!settled.contains("20261121/18z/"), "{settled:?}");
     }
 
     #[test]

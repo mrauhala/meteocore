@@ -45,7 +45,14 @@ curvilinear grids placed by 2-D latitude/longitude (#1174).
   Numeric types are read through the matching typed slice; CF
   `scale_factor`/`add_offset`, `_FillValue`, `missing_value` (compared in
   the stored type), netCDF's default float fill without a `_FillValue`,
-  and NaN apply. `valid_range` is not applied.
+  and NaN apply. `valid_range` is not applied. `_Unsigned = "true"` on a
+  `byte`, `short` or `int` (`ingest::reads_unsigned`; NetCDF Users Guide,
+  best practices) makes the values the unsigned integers of the same bits:
+  `FieldRead::stored` stays the file's type, which the typed slice needs,
+  `Reader::read_fields` turns the values over in their native width
+  (`Raw::unsigned`), `Reader::read_all` does so for coordinates, and
+  `fill_values` compares the fills as unsigned. It is the same for a file
+  read through OPeNDAP. Fixture: `testdata/netcdf-unsigned`.
 - **2-D latitude/longitude auxiliaries are read only for a curvilinear
   grid** (#1174, `ingest::placement`): when a field's `(y, x)` have no 1-D
   latitude/longitude, nor projected x/y with a `grid_mapping`. MEPS carries
@@ -83,17 +90,21 @@ curvilinear grids placed by 2-D latitude/longitude (#1174).
   is `RasterInfo.vertical` (built once per poll) and
   `EdrEngine::get_vertical_extent` (from the same snapshot).
 - **Map level:** `Layout::map_level(z)`, the one selection behind
-  `get_raster_tile(s)`: `z` matched exactly (else `InvalidParameter` naming
-  the levels), `None` ⇒ index 0, the bottom level. That is exactly the
-  default `MapEngine::resolve_elevation` (`z`, else `levels[0]`), so there
-  is no override and GetFeatureInfo queries the level GetMap draws; the
-  rendered caches key on the requested `z`, one level per key. Pinned by
-  `tests/integration.rs` `a_map_without_elevation_draws_the_level_get_feature_info_queries`
-  and the server's `wms_get_feature_info`
-  `a_netcdf_pressure_level_pixel_reads_the_level_get_map_draws` (GetMap
-  bytes and GetFeatureInfo's reported level). Exact, as GRIB, though WMS
-  capabilities say `nearestValue="1"` on every `ELEVATION` dimension (a
-  radar volume does draw the nearest sweep).
+  `get_raster_tile(s)` and the engine's `MapEngine::resolve_elevation`:
+  the level nearest `z` (#1477, WMS `nearestValue="1"`), midway the one
+  nearer the ground (`ds_core::vertical::nearest_level`), `None` ⇒ index 0,
+  the bottom level; only a non-finite `z` is `InvalidParameter` naming the
+  levels. Every variable is on the one axis, so neither the parameter nor
+  the step changes it. WMS, Maps and Tiles key their caches on the
+  resolved level and GetFeatureInfo queries it. `content_version` is the
+  collection's, the same at every level, so a frame cached at any `z`
+  moves with any file replaced. Pinned by `tests/integration.rs`
+  `each_pressure_level_draws_its_own_field` (nearest and tie),
+  `a_map_without_elevation_draws_the_level_get_feature_info_queries`, the
+  server's `wms_get_feature_info`
+  `a_netcdf_pressure_level_pixel_reads_the_level_get_map_draws` and
+  `wms_elevation` (851 hPa is 850's image and ETag). EDR `z` stays exact
+  (next bullet).
 - **EDR levels:** `Layout::query_levels(z)`: `z`'s levels kept in the
   axis's order, bottom first, each once, whatever the list's order
   (`ds_core::vertical::in_axis_order`, #1434: a CoverageJSON axis is
@@ -270,11 +281,11 @@ Every catalog is built by a scan and swapped through `ArcSwap`.
   other leads, which settle at once when older than `min_age`), then at
   most one run's leads (the newest run's files) under a deadline of
   `INITIAL_SCAN_BUDGET` (15 s) from the start, entered on every open
-  thread. Why the bound: `load_collections` builds collections one after
-  another and the server answers nothing until all are built (main.rs
-  "Socket bound — loading collections, not yet serving", and the same on
-  reload, on the poll runtime), so a remote `new()` delays every collection
-  after it and the whole boot. 67 MEPS opens are ~67 MB at the background
+  thread. Why the bound: a reload's `load_collections` builds collections
+  one after another, so a remote `new()` delays every collection after it
+  and the reload; at boot each collection loads on its own (#317), but a
+  slow `new()` still holds this collection and one of the few startup load
+  slots. 67 MEPS opens are ~67 MB at the background
   share of 2: seconds from a server's network, tens of seconds over a slow
   link. The worst case is the budget plus one wave of HEADs (30 s each).
   The rest is the poll loop's: its first tick fires at once
@@ -338,6 +349,13 @@ Read in place by HTTP range, never downloaded whole (decision 4).
   size from `Content-Range`, `Last-Modified` and ETag compared:
   ds-storage's `range_tests::a_conditional_read_over_http_sends_and_checks_the_version`
   pins that a 206 carries the whole object's size).
+- **Read cap:** `remote::MAX_READ_BYTES` (128 MiB) bounds one
+  `RemoteFile::read_range`, checked before any GET. The reader asks for
+  lengths the file's metadata states (a chunk's stored size, a heap's),
+  which the decode budget does not count. A refused read is
+  `ResourceLimit`, not a failed read: an open it fails is `Skipped`, and a
+  field read it fails is a `Storage` error. The prober's `max_size` stays
+  unset.
 - **Runtime (Critical Rule 7, a tested exception):** the callback is
   synchronous; `io::blocking` runs the GET on the persistent `netcdf-io`
   runtime (`Handle::block_on`): `block_in_place` on a multi-thread worker
@@ -661,8 +679,11 @@ access = "opendap"` reads a remote family through DAP2.
   cold field's fill is claimed with `get_value_or_guard_untracked(ZERO)`
   and the guard moved into a task on the I/O runtime's blocking pool
   (`Mode::Detached`: no deadline, `FetchBudget::Background`), which
-  reserves the budget, decodes and inserts. The request waits for the value
-  until its own deadline only. A fetch slower than the deadline fails that
+  reserves the budget, decodes and inserts. It reads through the host's
+  request store, not its background share: requests wait on it, so it is
+  no background work whatever its budget (#1530); the share
+  (`Host::background`, `for_background()`) is ingest's and prewarm's.
+  The request waits for the value until its own deadline only. A fetch slower than the deadline fails that
   request (503) and still fills the cache. A failed detached fill drops
   the guard: a waiting reader then fills inline and gets the error itself.
   At most `MAX_DETACHED_FILLS` (16) run at once, over every collection;
@@ -683,7 +704,18 @@ access = "opendap"` reads a remote family through DAP2.
   `CHUNKS`, the field cache keeps the frames being drawn. Each (ingest,
   variable, step) once (`PollState::prewarmed`); the first failure
   (budget, network) stops it until the next poll. ~100 MB per MEPS
-  variable and run.
+  variable and run. Known limit (#1530): its chunk fills are single-flight
+  `CHUNKS` fills, and a render or query wanting the same chunk joins one
+  in flight, so it waits on background work, until its own deadline: the
+  fill keeps its background class (at most half a limited host's permits,
+  first come, first served within it) rather than becoming a request's
+  when a request joins. A class does not move with a fill another reader
+  joins; that would need the single-flight cache to tell the store, for a
+  rare overlap (prewarm runs right after a poll publishes, ahead of the
+  frames clients draw). A collection with `prewarm_variables` marks the
+  process-wide chunk cache filled ahead of its reads
+  (`remote::mark_chunks_prewarmed`, sticky): elastic memory neither lends
+  nor decays it (#1314).
 - **Metrics** (server `metrics_handler`, while a NetCDF collection is
   loaded): `netcdf_{field,block,chunk}_cache_{hits_total,misses_total,
   bytes,capacity_bytes}` (the chunk cache's include OPeNDAP field replies),
@@ -702,6 +734,21 @@ access = "opendap"` reads a remote family through DAP2.
   not cached.
 - `block_in_place` panics on a current-thread runtime: tests that render
   from async code use a multi-thread runtime.
+
+## Keep floor (#1314)
+
+- A remote collection publishes a keep floor on the process-wide chunk
+  cache with each catalog (`field::chunk_keep`): the first variable's
+  field (what a map without a parameter draws, `NetcdfEngine::param`) at
+  the step `Catalog::select(None, None)` draws, its bottom level, from
+  the file's metadata: `FieldRead::field_bytes`, or the chunk holding it
+  when that spans more, uncompressed, weighed as the cache weighs its
+  chunks (`remote::chunk_weight` with the file's URL, `Reader::url`).
+  An upper bound, deliberately: the compressed chunk sizes are not known
+  before a read, and the field as stored uncompressed is at least its
+  compressed chunks or an OPeNDAP reply of it.
+  None for a local collection; none after a quiet day. Pinned by
+  `the_chunk_keep_holds_the_default_field_of_the_newest_run`.
 
 ## Rendering
 
@@ -966,7 +1013,9 @@ older one; without a time, the newest run's last step. Within the run, the
 nearest step, the earlier on a tie. Every variable, and every per-step
 amount, shares the run's time axis (decision 3), so the per-parameter
 resolvers keep their defaults; `Selected::previous` is the run's step
-before, never another run's.
+before, never another run's. A catalog without runs or layout (before the
+first file) is `DataServerError::no_data_yet()`, the 404 EDR's
+`query_run` and `layout` answer too, never an `Engine` 500 (#1499).
 
 `content_version` starts at the process start's Unix seconds (nonzero, new
 per restart) and moves when a catalogued file is replaced in place: found
@@ -987,7 +1036,8 @@ through `register_point_engine` for GetFeatureInfo whether or not it lists
 `edr`. `netcdf_parameters` keeps the engine's own variables, which the
 recovery loop compares, while the styles are resolved for the wrapper's
 (with the derived speed). Poll loop in all
-three places (boot spawn, `rotate_poll_loops!`, shutdown); a remote
+four places (boot spawn, `rotate_poll_loops!`, `degrade_panicking`,
+shutdown); a remote
 source's first tick is immediate. Health: live
 status from `live_health`; data age = the newest run's reference time, or
 the newest valid time without runs. Layer styles resolve at load from

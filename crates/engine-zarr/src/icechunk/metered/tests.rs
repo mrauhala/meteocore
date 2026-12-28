@@ -228,3 +228,173 @@ async fn an_idle_repositorys_staged_ranges_are_dropped_at_its_scrapes() {
     assert_eq!(meter.staged_bytes_at(now + staging::HELD_FOR), 0);
     assert_eq!(meter.prefetched(), [0, 1, 0, 0, 0, 0], "unused");
 }
+
+/// A chunk range is read whole into a buffer of its length, which a
+/// manifest gives: past the longest a chunk read may take, it is refused
+/// before a buffer or a request.
+#[tokio::test]
+async fn chunk_ranges_past_the_longest_chunk_read_are_refused_before_a_request() {
+    let (storage, meter, settings) = storage(1024 * 1024).await;
+    let ctx = StorageContext::unattributed(&settings);
+    let path = "chunks/0123456789ABCDEF";
+    // Past the 100-byte object too, so no read could succeed either way.
+    for range in [1000..1001 + MAX_CHUNK_RANGE_BYTES, 0..u64::MAX] {
+        let error = storage
+            .get_object(&ctx, path, Some(&range))
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            error.to_string().contains("bytes a chunk read may take"),
+            "{error}"
+        );
+    }
+    assert_eq!(meter.counts(), (0, 0));
+    assert!(meter.take_log().is_empty());
+    let (reader, _) = storage
+        .get_object(&ctx, path, Some(&(0..100)))
+        .await
+        .unwrap();
+    assert_eq!(read_all(reader).await, (0..100).collect::<Vec<u8>>());
+}
+
+/// A ranged metadata read, as of a manifest at the size its snapshot gives
+/// it, past the largest metadata object is refused before a request.
+#[tokio::test]
+async fn metadata_ranges_past_the_largest_metadata_object_are_refused_before_a_request() {
+    let (storage, meter, settings) = storage(0).await;
+    let ctx = StorageContext::unattributed(&settings);
+    let path = "manifests/0123456789ABCDEF";
+    let error = storage
+        .get_object(&ctx, path, Some(&(1000..1001 + MAX_METADATA_BYTES)))
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("bytes a metadata object may hold"),
+        "{error}"
+    );
+    assert_eq!(meter.counts(), (0, 0));
+    let (reader, _) = storage.get_object(&ctx, path, Some(&(0..8))).await.unwrap();
+    assert_eq!(read_all(reader).await, b"manifest");
+}
+
+#[tokio::test]
+async fn metadata_bodies_stop_at_their_limit() {
+    let body = || -> Pin<Box<dyn AsyncBufRead + Send>> {
+        Box::pin(Cursor::new(Bytes::from_static(b"0123456789")))
+    };
+    assert_eq!(
+        read_metadata(body(), "refs/main", 10).await.unwrap(),
+        &b"0123456789"[..]
+    );
+    let error = read_metadata(body(), "refs/main", 9).await.unwrap_err();
+    assert!(
+        error.to_string().contains("larger than the 9 bytes"),
+        "{error}"
+    );
+}
+
+/// A zstd frame of `blocks` one-byte RLE blocks: with `declared`, a single
+/// segment declaring that many decoded bytes; without, no size and a
+/// 128 KiB window, so each block may decode to 128 KiB.
+fn rle_frame(declared: Option<u64>, blocks: usize) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD];
+    match declared {
+        Some(size) => {
+            frame.push(0b1110_0000);
+            frame.extend(size.to_le_bytes());
+        }
+        None => frame.extend([0, 7 << 3]),
+    }
+    for block in 0..blocks {
+        let last = u32::from(block + 1 == blocks);
+        let header = last | (1 << 1) | (1 << 3);
+        frame.extend(&header.to_le_bytes()[..3]);
+        frame.push(0);
+    }
+    frame
+}
+
+/// An Icechunk binary object: its header, then `frame`.
+fn icechunk_object(frame: &[u8]) -> Vec<u8> {
+    use icechunk::format::format_constants::{
+        ICECHUNK_FILE_HEADER_LEN, ICECHUNK_FORMAT_MAGIC_BYTES,
+    };
+    let mut object = ICECHUNK_FORMAT_MAGIC_BYTES.to_vec();
+    object.resize(ICECHUNK_FILE_HEADER_LEN, 0);
+    object.extend(frame);
+    object
+}
+
+/// Icechunk decodes a metadata object whole once it has read it, sized by
+/// what its frame declares or growing without one. Here an object that may
+/// decode past the ceiling is refused before Icechunk has its bytes; none
+/// is decoded.
+#[tokio::test]
+async fn metadata_that_may_decode_past_the_ceiling_is_refused_before_icechunk_has_it() {
+    let (storage, _meter, settings) = storage(0).await;
+    let ctx = StorageContext::unattributed(&settings);
+    let past_in_blocks = usize::try_from(MAX_METADATA_DECODED_BYTES / (128 << 10)).unwrap() + 1;
+    let written = zstd::bulk::compress(b"a snapshot", 3).unwrap();
+    let objects = [
+        (
+            "snapshots/declared",
+            icechunk_object(&rle_frame(Some(MAX_METADATA_DECODED_BYTES + 1), 1)),
+            false,
+        ),
+        (
+            "snapshots/blocks",
+            icechunk_object(&rle_frame(None, past_in_blocks)),
+            false,
+        ),
+        (
+            "snapshots/unbounded",
+            icechunk_object(b"not a frame"),
+            false,
+        ),
+        (
+            "snapshots/at-ceiling",
+            icechunk_object(&rle_frame(Some(MAX_METADATA_DECODED_BYTES), 1)),
+            true,
+        ),
+        (
+            "snapshots/within-blocks",
+            icechunk_object(&rle_frame(None, past_in_blocks - 1)),
+            true,
+        ),
+        ("snapshots/written", icechunk_object(&written), true),
+        (
+            "config.yaml",
+            b"inline_chunk_threshold_bytes: 0\n".to_vec(),
+            true,
+        ),
+    ];
+    for (path, body, readable) in objects {
+        storage
+            .backend
+            .put_object(&ctx, path, body.clone().into(), None, vec![], None)
+            .await
+            .unwrap();
+        let read = storage.get_object(&ctx, path, None).await;
+        let conditional = storage.get_object_conditional(&ctx, path, None).await;
+        if readable {
+            assert_eq!(read_all(read.unwrap().0).await, body, "{path}");
+            match conditional.unwrap() {
+                GetModifiedResult::Modified { data, .. } => {
+                    assert_eq!(read_all(data).await, body, "{path}")
+                }
+                other => panic!("{path}: {other}"),
+            }
+        } else {
+            for error in [read.err().unwrap(), conditional.err().unwrap()] {
+                assert!(
+                    error.to_string().contains("may decode to more than"),
+                    "{path}: {error}"
+                );
+            }
+        }
+    }
+}

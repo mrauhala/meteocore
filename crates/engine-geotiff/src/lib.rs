@@ -7,12 +7,22 @@ pub mod decode_budget;
 mod decoded_cache;
 #[cfg(test)]
 mod footprint_tests;
+#[cfg(test)]
+mod frame_read_tests;
+mod frames;
 mod gone;
 #[cfg(test)]
 mod gone_object_tests;
+mod listings;
+mod local_file;
 #[cfg(all(test, unix))]
 mod local_removal_tests;
+mod map_read;
+#[cfg(test)]
+mod map_read_tests;
 mod parse;
+#[cfg(test)]
+mod poll_backoff_tests;
 mod prewarm;
 #[cfg(test)]
 mod prewarm_tests;
@@ -215,7 +225,7 @@ enum StoreMode {
         time_window: Option<TimeWindow>,
     },
     /// STAC API catalog: items discovered on-demand via STAC, assets fetched as remote COGs.
-    RemoteStac { client: stac::StacClient },
+    RemoteStac { client: Box<stac::StacClient> },
 }
 
 pub struct GeoTiffEngine {
@@ -230,7 +240,7 @@ pub struct GeoTiffEngine {
     /// Compressed tiles of remote sources. A local source reads none, so
     /// its cache holds nothing (capacity 0). Requests take it through
     /// [`Self::request_tile_cache`], which notes the read.
-    tile_cache: cache::TileCache,
+    tile_cache: Arc<cache::TileCache>,
     /// When a request last read tiles, which decides how much a poll
     /// pre-warms (#1318). Starts at construction, as if read then.
     last_read: prewarm::LastRead,
@@ -243,6 +253,9 @@ pub struct GeoTiffEngine {
     filename_matcher: Option<FilenameMatcher>,
     parameter: String,
     unit: String,
+    /// The one parameter's description, built at load: collection
+    /// metadata reads it per request (#1500).
+    descriptions: Arc<ParameterDescriptions>,
     poll_interval: Duration,
     exclude_patterns: Vec<String>,
     max_files: Option<usize>,
@@ -254,10 +267,23 @@ pub struct GeoTiffEngine {
     override_offset: Option<f64>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
-    /// Consecutive poll failures/empty results (for escalating warnings).
+    /// Consecutive failed polls: a scan that failed, or that found no file
+    /// where the catalog held some because a LIST or a metadata read failed
+    /// ([`PollScan::faulted`]). Each backs the next poll off
+    /// ([`poll_delay`]). A poll that stores a catalog, or lists no file
+    /// without a failure, ends the run.
     consecutive_poll_failures: AtomicU32,
+    /// Polls that listed no file where the catalog held some, since a poll
+    /// last stored a catalog. Each keeps the catalog and the interval: a
+    /// source that publishes late is caught up with on the next poll
+    /// (#1584). The run is logged as often as a backed-off one
+    /// ([`empty_poll_line`]).
+    consecutive_empty_polls: AtomicU32,
     /// Tracks STAC entries currently being loaded to prevent concurrent loads.
     loading_in_flight: InFlightLoads,
+    /// The on-demand STAC listings of the EDR queries' windows: running,
+    /// stopped by a deadline, or cut by a cap (#1418).
+    listings: listings::WindowListings,
     /// Circuit breaker: consecutive STAC API failures.
     stac_consecutive_failures: AtomicU32,
     /// Circuit breaker: last STAC API attempt time.
@@ -281,10 +307,16 @@ pub struct GeoTiffEngine {
     /// render path refreshing at once cannot leave a stale catalog's demand
     /// published last.
     demand_lock: Mutex<()>,
+    /// The least elastic memory leaves its tile cache (#1314), published
+    /// with the demand: the newest frame's pre-warmed tiles.
+    keep: DemandSlot,
 }
 
 /// How a remote collection's tile cache demand is computed (#1309).
 const REMOTE_TILE_DEMAND_RULE: &str = "frames in the window × mean encoded frame bytes";
+/// How a remote collection's tile cache keep floor is computed (#1314).
+const TILE_KEEP_RULE: &str = "the newest frame's pre-warmed tiles, at most 32 MiB; after a day \
+                              without a lookup, its coarsest level";
 /// A local collection's: its tile cache holds nothing.
 const LOCAL_TILE_DEMAND_RULE: &str = "none: a local collection reads its files through the page \
                                       cache";
@@ -427,23 +459,6 @@ fn nearest_loaded_metadata(
         .map(Arc::as_ref)
 }
 
-/// The native pixel window `(col_start, row_start, col_end, row_end)` of an
-/// area query's bbox on `geo_transform`; a bbox that misses the raster is
-/// the 400.
-fn area_pixel_window(
-    geo_transform: &ds_core::geo::GeoTransform,
-    west: f64,
-    south: f64,
-    east: f64,
-    north: f64,
-) -> Result<(u32, u32, u32, u32), DataServerError> {
-    geo_transform
-        .bbox_to_pixels(west, south, east, north)
-        .ok_or_else(|| {
-            DataServerError::InvalidParameter("Requested bbox does not intersect the raster".into())
-        })
-}
-
 /// Most newly discovered remote frames one poll cycle pre-warms (#1004),
 /// newest first: the frames a client animates first. A cold start or a poll
 /// after an outage can discover a backlog; older frames load on first view.
@@ -454,6 +469,52 @@ const PREWARM_MAX_FRAMES: usize = 4;
 /// to the request path.
 const PREWARM_BUDGET: Duration = Duration::from_secs(60);
 
+/// The most a run of failed polls stretches the poll interval: each failure
+/// doubles the wait, 2×, 4×, 8×, then this.
+const MAX_POLL_BACKOFF: u32 = 16;
+
+/// From this line of a run of failed or empty polls on, a poll logs an
+/// ERROR rather than a WARN.
+const POLL_LINES_BEFORE_ERROR: u32 = 10;
+
+/// The wait before the next poll after `failures` consecutive failed polls:
+/// `interval`, doubled per failure up to [`MAX_POLL_BACKOFF`] times. A poll
+/// that lists no file is no failure (#1584).
+fn poll_delay(interval: Duration, failures: u32) -> Duration {
+    interval * (1 << failures.min(MAX_POLL_BACKOFF.ilog2()))
+}
+
+/// The line of a run of empty polls that its `n`th poll logs, if any
+/// (#1584). Empty polls keep the interval, so the run logs on the polls a
+/// backed-off run makes, as often as before: the 1st, 3rd, 7th and 15th,
+/// then every [`MAX_POLL_BACKOFF`]th. The 10th line is the 111th poll, as
+/// the 10th backed-off poll came 110 intervals after the first.
+fn empty_poll_line(n: u32) -> Option<u32> {
+    if n == 0 {
+        return None;
+    }
+    let next = n.checked_add(1)?;
+    if next <= MAX_POLL_BACKOFF {
+        return next.is_power_of_two().then(|| next.ilog2());
+    }
+    (next % MAX_POLL_BACKOFF == 0)
+        .then(|| MAX_POLL_BACKOFF.ilog2() + (next - MAX_POLL_BACKOFF) / MAX_POLL_BACKOFF)
+}
+
+/// A poll's scan: the catalog it built, and whether a LIST or a metadata
+/// read failed on the way.
+struct PollScan {
+    catalog: Catalog,
+    /// A prefix LIST failed, or the listing kept a file the catalog leaves
+    /// out because its metadata read failed, ran out of time or did not
+    /// parse ([`catalog::RemoteCatalogScan`]). A scan that then catalogued
+    /// nothing where the catalog held files failed, rather than found the
+    /// source empty (#1584). A local directory's scan fails when the
+    /// directory cannot be read and is never faulted, nor is a STAC poll,
+    /// which only adds to the catalog.
+    faulted: bool,
+}
+
 /// Circuit breaker threshold: number of consecutive failures before opening.
 ///
 /// The breaker guards the request paths' on-demand STAC listings, the only
@@ -463,10 +524,12 @@ const PREWARM_BUDGET: Duration = Duration::from_secs(60);
 /// loaded frames and stubs are still served.
 ///
 /// A failure is the STAC API's: a 5xx or transport error through the
-/// retries, a 408 or 429, or a render's cut listing. A page the host
-/// refused with another 4xx ([`stac::StacListing::Refused`]) counts
-/// nothing: a client shapes the window, so a refusal says nothing of the
-/// host's health. Nor does a listing the deadline kept from starting (#18).
+/// retries, a 408 or 429, a render's cut listing, or a query's listing that
+/// its deadline stopped with no page answered in `STAC_STALLED_PAGE` or
+/// longer (#1418). A page the host refused with another 4xx
+/// ([`stac::StacListing::Refused`]) counts nothing: a client shapes the
+/// window, so a refusal says nothing of the host's health. Nor does a
+/// listing the deadline kept from starting (#18).
 const STAC_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 /// How long the circuit breaker stays open before allowing a retry.
 const STAC_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(300); // 5 minutes
@@ -635,6 +698,18 @@ impl GeoTiffEngine {
         }
     }
 
+    /// [`Self::note_object_health`] for every entry of an EDR query's window,
+    /// once its frame reads ended, however they did (#1495): they run as
+    /// tasks of their own, and after an error the reads still running end
+    /// unseen. An entry no read of this query reached has nothing to note,
+    /// unless another request's read just learned something of its object,
+    /// which is then noted here instead, once.
+    fn note_frames_health(&self, entries: &[(&DateTime<Utc>, &catalog::FileEntry)]) {
+        for (timestamp, entry) in entries {
+            self.note_object_health(timestamp, entry);
+        }
+    }
+
     /// Rebuild the cached [`RasterInfo`] from the current catalog and publish it.
     /// Call after every catalog swap (#211). [`build_raster_info`](Self::build_raster_info)
     /// only *reads* already-loaded metadata (no I/O), so this is cheap and safe
@@ -646,7 +721,8 @@ impl GeoTiffEngine {
         // STAC item: only a change is published, so a request pays no plan
         // check. Under the lock, from the catalog current then.
         let _publishing = self.demand_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let demand = self.tile_cache_demand_of(&self.catalog.load());
+        let catalog = self.catalog.load();
+        let demand = self.tile_cache_demand_of(&catalog);
         if self.demand.get() != demand {
             match demand {
                 Some(demand) => {
@@ -657,6 +733,47 @@ impl GeoTiffEngine {
                 None => self.demand.clear(),
             }
         }
+        let keep = self.tile_cache_keep_of(&catalog);
+        if self.keep.get() != keep {
+            match keep {
+                Some(keep) => {
+                    self.keep.publish(keep);
+                }
+                None => self.keep.clear(),
+            }
+        }
+    }
+
+    /// What elastic memory leaves `catalog`'s tile cache (#1314): what the
+    /// pre-warm holds of the newest frame, weighed as the cache weighs its
+    /// tiles, at most [`prewarm::KEEP_MAX_BYTES`]; after a day without a
+    /// lookup, its coarsest level. `None` for a local collection, while the
+    /// newest frame's header is not loaded, and with the pre-warm off.
+    fn tile_cache_keep_of(&self, catalog: &Catalog) -> Option<CacheDemand> {
+        if self.reads_local_files() {
+            return None;
+        }
+        // From the size its settings give the cache, never the capacity
+        // elastic memory left it (#1475 review): the newest frame a keep
+        // describes stays protected while tier 2 has shrunk the cache.
+        let cap = prewarm::frame_cap(self.tile_cache.configured(), 0);
+        let entry = catalog
+            .select_timestamp(None)
+            .and_then(|time| catalog.entries.get(&time))?;
+        let (frame, coarsest) = prewarm::frame_keep(entry.metadata()?, entry.source()?, cap)?;
+        let keep = frame.min(prewarm::KEEP_MAX_BYTES);
+        (keep > 0).then(|| {
+            CacheDemand::keep(keep, TILE_KEEP_RULE)
+                .when_quiet(coarsest)
+                .input("frame_tile_bytes", frame)
+                .input("coarsest_level_bytes", coarsest)
+        })
+    }
+
+    /// What the collection last published as its tile cache's keep floor
+    /// (#1314).
+    pub fn tile_cache_keep(&self) -> Option<CacheDemand> {
+        self.keep.get()
     }
 
     /// What `catalog` needs of the tile cache (#1309): nothing for a local
@@ -759,6 +876,13 @@ impl GeoTiffEngine {
         &self.tile_cache
     }
 
+    /// [`Self::request_tile_cache`], shared with the frame reads of an EDR
+    /// query, each a task of its own (#1495).
+    fn shared_request_tile_cache(&self) -> Arc<cache::TileCache> {
+        self.last_read.note();
+        Arc::clone(&self.tile_cache)
+    }
+
     /// Return (hits, misses) for the tile cache.
     pub fn tile_cache_stats(&self) -> (u64, u64) {
         self.tile_cache.stats()
@@ -813,6 +937,7 @@ impl GeoTiffEngine {
             );
             self.tile_cache.resize(bytes);
         }
+        self.tile_cache.set_configured(bytes);
     }
 
     /// Resize the tile cache to `bytes` for the memory plan (#1312),
@@ -927,7 +1052,8 @@ impl GeoTiffEngine {
         let (store_mode, display) = if let Some(stac_url) = &config.stac_url {
             let allowlist = config.stac_asset_allowlist.clone().unwrap_or_default();
             let client = stac::StacClient::new(stac_url, &config.stac_asset_key, allowlist)?;
-            let display = format!("stac:{}", stac_url);
+            let display = format!("stac:{}", ds_core::redact::url(stac_url));
+            let client = Box::new(client);
             (StoreMode::RemoteStac { client }, display)
         } else if let (Some(endpoint), Some(bucket)) = (&config.endpoint, &config.bucket) {
             let store = ds_storage::build_s3_store_from_parts(endpoint, bucket)?
@@ -959,7 +1085,10 @@ impl GeoTiffEngine {
             if is_remote {
                 let (store, prefix) = ds_storage::build_store(data_path)?;
                 let store = store.for_collection(collection_id);
-                (StoreMode::Remote { store, prefix }, data_path.to_string())
+                (
+                    StoreMode::Remote { store, prefix },
+                    ds_core::redact::url(data_path),
+                )
             } else {
                 let directory = PathBuf::from(data_path);
                 if !directory.is_dir() {
@@ -970,21 +1099,17 @@ impl GeoTiffEngine {
                 let directory = directory.canonicalize().map_err(|e| {
                     DataServerError::Engine(format!("Cannot resolve directory {data_path}: {e}"))
                 })?;
-                // Local-file path uses `mmap` (#204). The kernel raises
-                // `SIGBUS` — unrecoverable, kills the process — if a mapped
-                // file is truncated while the mapping is live. Publishers MUST
-                // use atomic rename (write a tempfile, then `rename(2)` into
-                // place), not in-place overwrite (`cp`, `rsync --inplace`,
-                // FTP). Atomic rename creates a new inode, leaving the
-                // existing mmap valid; the catalog rescan picks up the new
-                // inode on the next poll. Log this at startup so operators
-                // don't silently enable the crash path.
-                tracing::warn!(
+                // Local files are read by position through a handle the
+                // scan opens once (#204), never memory-mapped
+                // (`local_file`): a file rewritten in place fails or tears
+                // the reads of requests until the next poll reads it again,
+                // which replacing it by rename (write a temporary name,
+                // then `rename(2)`) never does.
+                tracing::info!(
                     collection = %collection_id,
                     data_path = %data_path,
-                    "Local GeoTIFF data_path uses mmap for #204; publishers MUST use \
-                     atomic rename (NOT in-place overwrite like `cp`/`rsync --inplace`). \
-                     In-place overwrite can raise SIGBUS and kill the server."
+                    "Local GeoTIFF data_path: replace files by atomic rename, not in place; \
+                     a file rewritten in place fails its reads until the next poll"
                 );
                 (
                     StoreMode::Local {
@@ -1008,7 +1133,7 @@ impl GeoTiffEngine {
                 .effective_tile_cache_mb()
                 .saturating_mul(ds_cache::MIB),
         };
-        let tile_cache = cache::TileCache::new(cache_bytes);
+        let tile_cache = Arc::new(cache::TileCache::new(cache_bytes));
 
         let band_index = (config.band.max(1) - 1) as usize; // 1-based config → 0-based index
 
@@ -1036,6 +1161,15 @@ impl GeoTiffEngine {
             filename_matcher,
             parameter: config.parameter.clone(),
             unit: config.unit.clone(),
+            descriptions: Arc::new(ParameterDescriptions::from([(
+                config.parameter.clone(),
+                ParameterDescription {
+                    label: config.parameter.replace('_', " "),
+                    unit: config.unit.clone(),
+                    observed_property: config.parameter.clone(),
+                    standard_name: None,
+                },
+            )])),
             poll_interval: Duration::from_secs(config.poll_interval_secs),
             exclude_patterns: config.exclude_patterns.clone(),
             max_files: config.max_files,
@@ -1046,7 +1180,9 @@ impl GeoTiffEngine {
             override_offset: config.offset,
             shutdown: Shutdown::new(),
             consecutive_poll_failures: AtomicU32::new(0),
+            consecutive_empty_polls: AtomicU32::new(0),
             loading_in_flight: InFlightLoads::new(),
+            listings: listings::WindowListings::new(),
             stac_consecutive_failures: AtomicU32::new(0),
             stac_last_attempt: Mutex::new(None),
             catalog_updated_at: Mutex::new(Some(Utc::now())),
@@ -1062,6 +1198,14 @@ impl GeoTiffEngine {
                 collection_id,
             ),
             demand_lock: Mutex::new(()),
+            keep: DemandSlot::keep(
+                "tile_cache",
+                Scope::Collection {
+                    engine: "geotiff",
+                    id: collection_id.to_string(),
+                },
+                collection_id,
+            ),
         };
 
         // Initial scan — STAC mode fetches collection extent only (no items);
@@ -1098,7 +1242,7 @@ impl GeoTiffEngine {
             }
         } else {
             let empty = Catalog::empty();
-            let initial_catalog = engine.do_scan(&empty)?;
+            let initial_catalog = engine.do_scan(&empty)?.catalog;
             let file_count = initial_catalog.entries.len();
             let total_bytes: u64 = initial_catalog.entries.values().map(|e| e.file_size).sum();
             engine.catalog.store(Arc::new(initial_catalog));
@@ -1128,6 +1272,45 @@ impl GeoTiffEngine {
         Ok(engine)
     }
 
+    /// An engine reading the COGs `store` holds under `prefix` by range, as
+    /// a configured `s3://` or `http(s)://` source reads them, for a test
+    /// that brings its own store (#1523): this crate's, and through the
+    /// `test-util` feature another crate's. [`new`](Self::new) builds a
+    /// remote engine only for a store it can reach by URL, so this one
+    /// starts on an empty local directory of its own, then reads `store`
+    /// with the tile cache a remote source gets and polls it once: the
+    /// header reads catalogue the files `config` names.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn remote_for_test(
+        collection_id: &str,
+        config: &GeoTiffConfig,
+        store: ds_storage::DataStore,
+        prefix: &str,
+    ) -> Result<Self, DataServerError> {
+        static DIRS: AtomicU64 = AtomicU64::new(0);
+        let local = std::env::temp_dir().join(format!(
+            "meteocore_geotiff_remote_{}_{}",
+            std::process::id(),
+            DIRS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&local)?;
+        let engine = Self::new(collection_id, local.to_str(), config);
+        let _ = std::fs::remove_dir_all(&local);
+        let mut engine = engine?;
+        engine.store_mode = StoreMode::Remote {
+            store: store.for_collection(collection_id),
+            prefix: ds_storage::object_store::path::Path::from(prefix),
+        };
+        engine.tile_cache = Arc::new(cache::TileCache::new(
+            config
+                .effective_tile_cache_mb()
+                .saturating_mul(ds_cache::MIB),
+        ));
+        engine.data_path_display = format!("test store/{prefix}");
+        engine.poll_once();
+        Ok(engine)
+    }
+
     /// The filename matcher of a directory or prefix source. Only a STAC
     /// source has none, and it never scans by filename.
     fn filename_matcher(&self) -> Result<&FilenameMatcher, DataServerError> {
@@ -1152,7 +1335,7 @@ impl GeoTiffEngine {
     /// Perform a scan appropriate to the store mode.
     /// Applies max_files limit if configured.
     /// `current` is the previous catalog, used to reuse metadata for unchanged files.
-    fn do_scan(&self, current: &Catalog) -> Result<Catalog, DataServerError> {
+    fn do_scan(&self, current: &Catalog) -> Result<PollScan, DataServerError> {
         // Build path-based index from current catalog (references only, no
         // cloning), and the entries removed as gone: a key still listed as
         // the same version reuses one rather than reading its header, and the
@@ -1166,6 +1349,8 @@ impl GeoTiffEngine {
         // Whether the scan listed the whole source window, so that a gone
         // object it did not list again is no longer named by the listing.
         let mut complete = true;
+        // Whether a LIST or a metadata read failed on the way (#1584).
+        let mut faulted = false;
 
         let mut catalog = match &self.store_mode {
             StoreMode::Local { directory, pending } => {
@@ -1192,13 +1377,14 @@ impl GeoTiffEngine {
                     max_files: self.max_files,
                     ..self.scan_spec()?
                 };
-                let (catalog, mut failed) =
+                let mut scan =
                     scan_remote(store, std::slice::from_ref(prefix), &spec, &path_index)?;
                 // The one prefix failing to list is the scan failing.
-                if let Some((_, e)) = failed.pop() {
+                if let Some((_, e)) = scan.failed.pop() {
                     return Err(e);
                 }
-                catalog
+                faulted = scan.unread > 0;
+                scan.catalog
             }
             StoreMode::RemoteDynamic {
                 store,
@@ -1226,8 +1412,13 @@ impl GeoTiffEngine {
                     time_filter,
                     ..self.scan_spec()?
                 };
-                let (catalog, failed) = scan_remote(store, &prefixes, &spec, &path_index)?;
+                let catalog::RemoteCatalogScan {
+                    catalog,
+                    failed,
+                    unread,
+                } = scan_remote(store, &prefixes, &spec, &path_index)?;
                 complete = failed.is_empty();
+                faulted = !complete || unread > 0;
                 if !failed.is_empty() {
                     tracing::warn!(
                         "[{}] {}/{} prefix scan(s) failed: {}",
@@ -1273,7 +1464,7 @@ impl GeoTiffEngine {
             catalog.trim_to_latest(max);
         }
 
-        Ok(catalog)
+        Ok(PollScan { catalog, faulted })
     }
 
     /// Fetch GeoTIFF metadata for a STAC asset: the one loader behind the
@@ -1288,14 +1479,16 @@ impl GeoTiffEngine {
     ///
     /// Reads the 512 KiB header by range (after a HEAD when the item states
     /// no `file:size`). Only a header that does not parse, an origin that
-    /// ignores `Range` and an unknown size fall back to a full download. A
+    /// ignores `Range` and an unknown size fall back to a full download, which
+    /// reads at most `catalog::MAX_REMOTE_FILE_SIZE` bytes whatever the item
+    /// or the HEAD stated ([`stac::StacClient::get_asset_async`]). A
     /// header read that fails or is forbidden (401/403), and a HEAD without
-    /// answer or with a server error, fail this load instead (#1025): a full
-    /// download would go to the same storage. They fail it with
-    /// `ResourceExhausted`, the 503 a tile read gives for the same failures
-    /// (#1051, #1074), with the detail in the log only. A 404, 416 or an
-    /// object shorter than the range is [`AssetRead::Gone`] (#1119), for the
-    /// caller to drop the item.
+    /// answer or with a server error or a 429, fail this load instead
+    /// (#1025): a full download would go to the same storage. They fail it
+    /// with the 503 a tile read gives for the same failures
+    /// ([`failed_asset_read`]), with the detail in the log only. A 404, 416
+    /// or an object shorter than the range is [`AssetRead::Gone`] (#1119),
+    /// for the caller to drop the item.
     async fn fetch_stac_entry_metadata(
         &self,
         stac_client: &stac::StacClient,
@@ -1308,7 +1501,7 @@ impl GeoTiffEngine {
             let head = stac_client
                 .head_asset_async(asset_url)
                 .await
-                .map_err(|_| DataServerError::ResourceExhausted)?;
+                .map_err(failed_asset_read)?;
             match head {
                 stac::AssetHead::Size(size) => size,
                 stac::AssetHead::NotFound => {
@@ -1319,11 +1512,15 @@ impl GeoTiffEngine {
             file_size
         };
 
-        if actual_size > catalog::MAX_REMOTE_FILE_SIZE {
+        // `catalog::MAX_REMOTE_FILE_SIZE` unless a test lowers it. The
+        // download below holds the bytes it reads to the same cap, so a
+        // size stated as 0 or too small cannot take it past.
+        let max_size = stac_client.max_asset_bytes();
+        if actual_size > max_size {
             return Err(DataServerError::Engine(format!(
                 "File too large ({} > {} max)",
                 format_bytes(actual_size),
-                format_bytes(catalog::MAX_REMOTE_FILE_SIZE)
+                format_bytes(max_size)
             )));
         }
 
@@ -1369,13 +1566,14 @@ impl GeoTiffEngine {
                         self.collection_id,
                         asset_url
                     );
-                    return Err(DataServerError::ResourceExhausted);
+                    return Err(failed_asset_read(e));
                 }
             }
         }
 
         // Fallback: download the full file into memory (not a COG header this
-        // reader handles, the origin ignores Range, or the size is unknown).
+        // reader handles, the origin ignores Range, or the size is unknown),
+        // at most `max_size` bytes of it whatever the size stated.
         tracing::debug!(
             "[{}] STAC downloading '{}' ({})",
             self.collection_id,
@@ -1797,36 +1995,18 @@ impl GeoTiffEngine {
             return Ok(());
         };
 
-        // The window to fetch on demand: the query's, when the catalog has no
-        // entry in it; for a query without one ("latest"), the last hour,
-        // when the catalog is empty.
-        let fetch = {
-            let catalog = self.catalog.load();
-            match datetime {
-                Some(range) => filter_by_datetime(&catalog.entries, Some(range))
-                    .is_empty()
-                    .then_some(range),
-                None => catalog.entries.is_empty().then(|| {
-                    let now = Utc::now();
-                    (now - chrono::Duration::hours(1), now)
-                }),
+        if self.window_to_list(datetime).is_some() {
+            let claimed = self
+                .listings
+                .claim(datetime, ds_core::deadline::current())?;
+            let listings::Claimed::List(claim) = claimed else {
+                return Err(stac_listing_cut(datetime.is_some()));
+            };
+            // Again: the listing the claim waited for may have installed the
+            // window. The claim is held until this one is installed.
+            if let Some(range) = self.window_to_list(datetime) {
+                self.list_and_install(client, range, datetime, claim)?;
             }
-        };
-        if let Some(range) = fetch {
-            // The breaker guards the listing: a query the catalog answers is
-            // served while it is open.
-            self.check_stac_circuit_breaker()?;
-            let current = self.catalog.load();
-            let mut updated = self.list_stac_window(client, &current, range, datetime)?;
-            // Count what the query would load from the catalog it would see,
-            // without the items whose asset is gone (#1074).
-            self.screen_gone(&mut updated, false);
-            self.trim_stac_catalog(&mut updated);
-            check_cold_stac_budget(
-                cold_stac_items(&updated, datetime).len(),
-                datetime.is_some(),
-            )?;
-            self.store_stac_catalog(updated);
         }
 
         if let Some(check) = check {
@@ -1835,9 +2015,59 @@ impl GeoTiffEngine {
         self.load_cold_stac_entries(datetime)
     }
 
+    /// The window a query over `datetime` lists on demand: its own, when the
+    /// catalog has no entry in it, or the last hour for a query without one
+    /// ("latest") on an empty catalog.
+    ///
+    /// None for a window older than all a full `max_files` catalog keeps
+    /// (#1418): the trim would drop every item its listing found, so the
+    /// query answers no data either way, and every query over the window
+    /// would list it again.
+    fn window_to_list(&self, datetime: listings::Window) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let catalog = self.catalog.load();
+        let Some(range) = datetime else {
+            let now = Utc::now();
+            let last_hour = (now - chrono::Duration::hours(1), now);
+            return catalog.entries.is_empty().then_some(last_hour);
+        };
+        let trimmed = |max| catalog.trims_all_until(range.1, max);
+        (filter_by_datetime(&catalog.entries, Some(range)).is_empty()
+            && !self.max_files.is_some_and(trimmed))
+        .then_some(range)
+    }
+
+    /// List `range` for a query over `datetime` and install its items, unless
+    /// the query would load too many of them.
+    fn list_and_install(
+        &self,
+        client: &stac::StacClient,
+        range: (DateTime<Utc>, DateTime<Utc>),
+        datetime: listings::Window,
+        claim: listings::ListingClaim<'_>,
+    ) -> Result<(), DataServerError> {
+        // The breaker guards the listing: a query the catalog answers is
+        // served while it is open.
+        self.check_stac_circuit_breaker()?;
+        let current = self.catalog.load();
+        // `_claim` ends once the catalog is stored: a query waiting on it
+        // then finds the window listed.
+        let (mut updated, _claim) =
+            self.list_stac_window(client, &current, range, datetime, claim)?;
+        // Count what the query would load from the catalog it would see,
+        // without the items whose asset is gone (#1074).
+        self.screen_gone(&mut updated, false);
+        self.trim_stac_catalog(&mut updated);
+        check_cold_stac_budget(
+            cold_stac_items(&updated, datetime).len(),
+            datetime.is_some(),
+        )?;
+        self.store_stac_catalog(updated);
+        Ok(())
+    }
+
     /// List the STAC items of `range` on demand for a query over `datetime`
     /// and merge them into `current` as stubs, for
-    /// [`ensure_entries_loaded`](Self::ensure_entries_loaded) to count and
+    /// [`list_and_install`](Self::list_and_install) to count and
     /// install. The listing stops paging once the query's window holds more
     /// than `STAC_REQUEST_MAX_COLD_ITEMS` cold items (#1075): the window's
     /// stubs already in `current` plus each new timestamp the listing
@@ -1851,33 +2081,54 @@ impl GeoTiffEngine {
     /// nothing (#1400). A window counts as listed once it holds an item, so
     /// any of the items read so far would keep the rest out for good, and a
     /// `max_files` trim would keep the newest of what was read, not of the
-    /// window.
-    fn list_stac_window(
+    /// window. `claim` remembers the cut, so the queries after it get the
+    /// 400 without a listing (#1418).
+    ///
+    /// The request's deadline stops the listing, `DeadlineExceeded`, since the
+    /// query holds an EDR query slot until this returns. `claim` keeps its
+    /// progress and the next query over the window goes on from there, so a
+    /// window longer than one deadline still ends. Started from the first
+    /// page each time, it never would.
+    fn list_stac_window<'c>(
         &self,
         client: &stac::StacClient,
         current: &Catalog,
         range: (DateTime<Utc>, DateTime<Utc>),
-        datetime: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Result<Catalog, DataServerError> {
+        datetime: listings::Window,
+        mut claim: listings::ListingClaim<'c>,
+    ) -> Result<(Catalog, listings::ListingClaim<'c>), DataServerError> {
         let stubs = cold_stac_items(current, datetime).len();
         let can_stop = self.max_files.is_none();
+        let deadline = ds_core::deadline::current();
         let mut listed = std::collections::HashSet::new();
-        let listing = client.fetch_items_until(Some(range), None, |page| {
-            listed.extend(page.iter().map(|item| item.datetime).filter(|t| {
-                datetime.is_none_or(|(start, end)| (start..=end).contains(t))
-                    && !current.entries.contains_key(t)
-            }));
-            can_stop && stubs + listed.len() > STAC_REQUEST_MAX_COLD_ITEMS
-        });
+        let mut list = |progress: stac::ListingProgress| {
+            listed.clear();
+            let mut count = |items: &[stac::StacItem]| {
+                listed.extend(items.iter().map(|item| item.datetime).filter(|t| {
+                    datetime.is_none_or(|(start, end)| (start..=end).contains(t))
+                        && !current.entries.contains_key(t)
+                }));
+                can_stop && stubs + listed.len() > STAC_REQUEST_MAX_COLD_ITEMS
+            };
+            count(progress.items());
+            client.list_within(progress, None, deadline, count)
+        };
+        let start = || client.start_listing(Some(range), None);
+        let listing = match claim.take_progress() {
+            None => list(start()),
+            Some(progress) => match list(progress) {
+                // The link kept is no longer good, such as a page token that
+                // ran out: list from the first page.
+                Ok(stac::StacListing::Refused) => list(start()),
+                listing => listing,
+            },
+        };
         match listing {
             Ok(stac::StacListing::Complete(items)) => {
                 self.record_stac_success();
-                Ok(catalog::merge_stac_range(
-                    current,
-                    &items,
-                    range,
-                    &self.collection_id,
-                ))
+                let updated =
+                    catalog::merge_stac_range(current, &items, range, &self.collection_id);
+                Ok((updated, claim))
             }
             Ok(stac::StacListing::Stopped) => {
                 self.record_stac_success();
@@ -1895,7 +2146,25 @@ impl GeoTiffEngine {
                 // Every page read answered, and a client can reach this with
                 // a window of its choosing: no failure of the STAC API.
                 self.record_stac_success();
+                claim.cut();
                 Err(stac_listing_cut(datetime.is_some()))
+            }
+            Ok(stac::StacListing::Paused(progress, host)) => {
+                match host {
+                    stac::HostAnswer::Answered => self.record_stac_success(),
+                    // The deadline comes before the page's own timeouts, so
+                    // a host that stopped answering shows only here.
+                    stac::HostAnswer::Stalled => self.record_stac_failure(),
+                    stac::HostAnswer::Unknown => {}
+                }
+                tracing::debug!(
+                    "[{}] STAC listing stopped at the query deadline after {} items; the next \
+                     query over the window goes on from there",
+                    self.collection_id,
+                    progress.items().len()
+                );
+                claim.pause(progress);
+                Err(DataServerError::DeadlineExceeded)
             }
             // The host refused a window a client shaped: no failure of the
             // STAC API either.
@@ -1956,14 +2225,29 @@ impl GeoTiffEngine {
     ///
     /// On consecutive failures, the poll interval backs off exponentially
     /// (2×, 4×, 8×, up to 16× the base interval) to avoid hammering a
-    /// failing remote. Resets to base interval on first success.
+    /// failing remote. Resets to base interval on first success. A failure
+    /// is a LIST or a read that failed ([`PollScan::faulted`]): a listing
+    /// with no file in it keeps the interval, so a source that publishes
+    /// late is caught up with on the next poll (#1584).
     ///
     /// A STAC engine's constructor read only the collection extent, so this
     /// loop's first poll is its startup scan (#1409): it runs before the
     /// first sleep, as other sources scan at construction, and nothing waits
     /// on it. A failure counts like any poll's.
     pub async fn poll_loop(&self) {
-        let base = self.poll_interval;
+        let shutdown = &self.shutdown;
+        self.poll_loop_with(move |delay| shutdown.sleep(delay))
+            .await;
+    }
+
+    /// [`poll_loop`](Self::poll_loop), waiting each delay out with `sleep`,
+    /// whose `false` ends the loop: the shutdown's interruptible sleep, or a
+    /// test's that records the delays.
+    async fn poll_loop_with<F, S>(&self, mut sleep: F)
+    where
+        F: FnMut(Duration) -> S,
+        S: std::future::Future<Output = bool>,
+    {
         if matches!(self.store_mode, StoreMode::RemoteStac { .. }) {
             if !self.shutdown.is_shutdown() {
                 self.poll_cycle().await;
@@ -1976,14 +2260,9 @@ impl GeoTiffEngine {
 
         loop {
             let failures = self.consecutive_poll_failures.load(Ordering::Relaxed);
-            let backoff_multiplier = if failures == 0 {
-                1
-            } else {
-                (1u32 << failures.min(4)).min(16) // 2, 4, 8, 16 cap
-            };
             // Per-iteration delay (backoff), so an interruptible sleep rather
             // than the fixed-cadence ticker the other engines use.
-            if !self.shutdown.sleep(base * backoff_multiplier).await {
+            if !sleep(poll_delay(self.poll_interval, failures)).await {
                 break;
             }
             self.poll_cycle().await;
@@ -2001,6 +2280,7 @@ impl GeoTiffEngine {
     /// discovered (#1004). The preload is a no-op for other sources, whose
     /// scan already parses every header; the pre-warm for local ones.
     async fn poll_cycle(&self) {
+        self.listings.drop_expired();
         let previous = self.catalog.load_full();
         self.poll_once();
         self.preload_stac_metadata(&previous).await;
@@ -2027,7 +2307,8 @@ impl GeoTiffEngine {
         if matches!(self.store_mode, StoreMode::Local { .. }) || self.shutdown.is_shutdown() {
             return Vec::new();
         }
-        let cap = prewarm::frame_cap(self.tile_cache.capacity());
+        let keep = self.keep.get().map_or(0, |keep| keep.bytes);
+        let cap = prewarm::frame_cap(self.tile_cache.capacity(), keep);
         if cap == 0 {
             return Vec::new();
         }
@@ -2145,13 +2426,13 @@ impl GeoTiffEngine {
     fn poll_once(&self) {
         let current = self.catalog.load();
         match self.do_scan(&current) {
-            Ok(new_catalog) => self.install_scan(&current, new_catalog),
+            Ok(scan) => self.install_scan(&current, scan),
             Err(e) => {
                 let failures = self
                     .consecutive_poll_failures
                     .fetch_add(1, Ordering::Relaxed)
                     + 1;
-                if failures >= 10 {
+                if failures >= POLL_LINES_BEFORE_ERROR {
                     tracing::error!(
                         "[{}] Scan failed for {} consecutive cycles: {e}. Serving stale data.",
                         self.collection_id,
@@ -2168,11 +2449,18 @@ impl GeoTiffEngine {
         }
     }
 
-    /// Store `new_catalog`, the catalog a poll's scan built over `current`:
-    /// unless it found no file where `current` held some, which keeps
-    /// `current` and counts a failure. Moves `content_version` for the
-    /// timesteps it finds republished (#1055) after the store.
-    fn install_scan(&self, current: &Catalog, mut new_catalog: Catalog) {
+    /// Store the catalog a poll's scan built over `current`: unless it found
+    /// no file where `current` held some, which keeps `current`. That counts
+    /// a failure, which backs the next poll off, only when a LIST or a read
+    /// failed on the way; a listing with no file in it is an empty poll,
+    /// after which the next comes at the interval (#1584). Moves
+    /// `content_version` for the timesteps it finds republished (#1055)
+    /// after the store.
+    fn install_scan(&self, current: &Catalog, scan: PollScan) {
+        let PollScan {
+            catalog: mut new_catalog,
+            faulted,
+        } = scan;
         let old_count = current.entries.len();
 
         // A load that finished during the scan stays loaded, for the same
@@ -2183,31 +2471,25 @@ impl GeoTiffEngine {
         let total_bytes: u64 = new_catalog.entries.values().map(|e| e.file_size).sum();
 
         if count == 0 && old_count > 0 {
-            let failures = self
-                .consecutive_poll_failures
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-            if failures >= 10 {
-                tracing::error!(
-                    "[{}] Poll returned 0 files for {} consecutive cycles (was {}). \
-                     Data source may be permanently unavailable. Serving stale data.",
-                    self.collection_id,
-                    failures,
-                    old_count
-                );
+            if faulted {
+                let failures = self
+                    .consecutive_poll_failures
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.log_kept_catalog(old_count, failures, failures, true);
             } else {
-                tracing::warn!(
-                    "[{}] Poll returned 0 files (was {}, {} consecutive). \
-                     Keeping old catalog. Check data source connectivity and filename pattern.",
-                    self.collection_id,
-                    old_count,
-                    failures
-                );
+                // The source answered: no back-off.
+                self.consecutive_poll_failures.store(0, Ordering::Relaxed);
+                let empty = self.consecutive_empty_polls.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(line) = empty_poll_line(empty) {
+                    self.log_kept_catalog(old_count, empty, line, false);
+                }
             }
             return;
         }
 
         self.consecutive_poll_failures.store(0, Ordering::Relaxed);
+        self.consecutive_empty_polls.store(0, Ordering::Relaxed);
         let republished = new_catalog.republished_since(current);
         self.catalog.store(Arc::new(new_catalog));
         self.note_republished(&republished);
@@ -2231,6 +2513,53 @@ impl GeoTiffEngine {
             hits,
             misses
         );
+    }
+
+    /// Log a poll that found no file and kept the catalog's `old_count`
+    /// files: the `consecutive`th of its run, logged as the run's `line`th
+    /// line, an ERROR from the [`POLL_LINES_BEFORE_ERROR`]th.
+    fn log_kept_catalog(&self, old_count: usize, consecutive: u32, line: u32, faulted: bool) {
+        // A clean listing that found nothing is a source that has not
+        // published, not a connection fault.
+        let hint = if faulted {
+            "Check data source connectivity and filename pattern."
+        } else {
+            "The listing succeeded: the source has published nothing in the time window."
+        };
+        if line >= POLL_LINES_BEFORE_ERROR {
+            tracing::error!(
+                "[{}] Poll returned 0 files for {} consecutive cycles (was {}). \
+                 Data source may be permanently unavailable. Serving stale data.",
+                self.collection_id,
+                consecutive,
+                old_count
+            );
+        } else {
+            tracing::warn!(
+                "[{}] Poll returned 0 files (was {}, {} consecutive). Keeping old catalog. {hint}",
+                self.collection_id,
+                old_count,
+                consecutive
+            );
+        }
+    }
+}
+
+impl ds_poll::PollLoop for GeoTiffEngine {
+    fn collection_id(&self) -> &str {
+        &self.collection_id
+    }
+
+    fn lifecycle(&self) -> &ds_poll::Shutdown {
+        &self.shutdown
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.poll_interval
+    }
+
+    async fn run_poll_loop(&self) {
+        self.poll_loop().await;
     }
 }
 
@@ -2257,59 +2586,57 @@ impl GeoTiffEngine {
             ));
         }
 
-        let mut times = Vec::with_capacity(entries.len());
-        let mut values = Vec::with_capacity(entries.len());
+        let times: Vec<DateTime<Utc>> = entries.iter().map(|(timestamp, _)| **timestamp).collect();
+        // An entry without metadata stays null.
+        let mut values = vec![None; entries.len()];
+        let frames = frames::frames(&entries);
         // The finest of the files read, so no file's values lose digits.
-        let mut precision = None;
-        let tile_cache = self.request_tile_cache();
+        let precision = frames
+            .iter()
+            .map(|frame| frame.metadata.value_precision())
+            .max();
+        let tile_cache = self.shared_request_tile_cache();
+        let band_index = self.band_index;
 
-        for (timestamp, entry) in &entries {
-            // Past the request's deadline no further file is read (#18): a
-            // local read checks no deadline of its own.
-            ds_core::deadline::check()?;
-            times.push(**timestamp);
-
-            let (metadata, source) = match (entry.metadata(), entry.source()) {
-                (Some(m), Some(s)) => (m, s),
-                _ => {
-                    values.push(None);
-                    continue;
-                }
-            };
-            precision = precision.max(Some(metadata.value_precision()));
-
-            let pixel = metadata.geo_transform.world_to_pixel(lon, lat);
-            let value = match pixel {
-                Some((col, row)) => {
-                    let read = reader::read_pixel(
-                        source,
-                        metadata,
-                        col,
-                        row,
-                        Some(tile_cache),
-                        &entry.path,
-                        self.band_index,
-                    );
-                    self.note_object_health(timestamp, entry);
-                    match read {
-                        Ok(v) => v,
-                        Err(
-                            e @ (DataServerError::ResourceExhausted
-                            | DataServerError::DeadlineExceeded),
-                        ) => return Err(e),
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to read pixel from {}: {e}",
-                                entry.path.display()
-                            );
-                            None
-                        }
+        // A few frames at a time (#1495), each checking the deadline before
+        // its read (#18): a local read checks none of its own.
+        let read = frames::read_frames(
+            frames::position_frame_reads(&frames),
+            frames,
+            move |frame| {
+                // The point's longitude in the source's own frame (#1442):
+                // near a Lambert cone's central meridian, on a geographic
+                // raster's columns.
+                let gt = &frame.metadata.geo_transform;
+                let Some((col, row)) = gt.world_to_pixel(area::source_longitude(gt, lon), lat)
+                else {
+                    return Ok(None);
+                };
+                match reader::read_pixel(
+                    &frame.source,
+                    &frame.metadata,
+                    col,
+                    row,
+                    Some(&tile_cache),
+                    &frame.path,
+                    band_index,
+                ) {
+                    Ok(v) => Ok(v),
+                    // Admission, the deadline, and a store that kept
+                    // refusing the read (`Unavailable`, #1523) fail the
+                    // query: a 503 or 504, never a null with 200.
+                    Err(e) if e.class().is_transient() => Err(e),
+                    Err(e) => {
+                        tracing::warn!("Failed to read pixel from {}: {e}", frame.path.display());
+                        Ok(None)
                     }
                 }
-                None => None,
-            };
-            values.push(value);
-        }
+            },
+            |index, value| values[index] = value,
+        );
+        // However the reads ended, and before an error is returned.
+        self.note_frames_health(&entries);
+        read?;
 
         let domain = DomainDescription::PointSeries {
             x: lon,
@@ -2402,76 +2729,81 @@ impl GeoTiffEngine {
         let first_metadata = first_entry
             .metadata()
             .ok_or_else(|| DataServerError::Engine("First entry has no metadata loaded".into()))?;
-        // A geographic source answers its native window; a projected one
-        // its regular CRS84 grid (#1435), each cell sampled from the native
-        // window through `plan.projection`.
+        // A geographic source answers its native windows, two across a
+        // global raster's seam (#1442); a projected one its regular CRS84
+        // grid (#1435), each cell sampled from the native window
+        // (`area::AreaRead`).
         let plan = area::AreaGrid::new(&first_metadata.geo_transform, bbox)?.plan(
             polygon,
             entries.len(),
             &self.collection_id,
         )?;
         let (nx, ny) = (plan.x.len(), plan.y.len());
-        let (window_nx, _) = plan.window_dims();
-        let all_cells = (0, nx as u32 - 1, 0, ny as u32 - 1);
 
-        let mut times = Vec::with_capacity(entries.len());
-        let mut all_values = Vec::with_capacity(entries.len() * ny * nx);
+        let times: Vec<DateTime<Utc>> = entries.iter().map(|(timestamp, _)| **timestamp).collect();
+        // `[t][y][x]`; an entry without metadata, or a file that cannot be
+        // read, stays a timestep of nulls.
+        let cells = nx * ny;
+        let mut all_values = vec![None; entries.len() * cells];
+        let frames = frames::frames(&entries);
         // The finest of the files read, so no file's values lose digits.
-        let mut precision = None;
-        let tile_cache = self.request_tile_cache();
+        let precision = frames
+            .iter()
+            .map(|frame| frame.metadata.value_precision())
+            .max();
+        let tile_cache = self.shared_request_tile_cache();
+        let band_index = self.band_index;
+        let plan = Arc::new(plan);
+        let frame_plan = Arc::clone(&plan);
 
-        for (timestamp, entry) in &entries {
-            // As in `query_point`: no further file past the deadline (#18).
-            ds_core::deadline::check()?;
-            times.push(**timestamp);
-
-            let (metadata, source) = match (entry.metadata(), entry.source()) {
-                (Some(m), Some(s)) => (m, s),
-                _ => {
-                    all_values.extend(std::iter::repeat_n(None, nx * ny));
-                    continue;
+        // One frame at a time, its tiles on the shared tile-fetch pool
+        // (#1495), and as in `query_point` no further file past the
+        // deadline (#18).
+        let read = frames::read_frames(
+            frames::AREA_FRAME_READS,
+            frames,
+            move |frame| {
+                let plan = &frame_plan;
+                // Each window in turn: two where a global raster's seam
+                // lies inside the bbox (#1442).
+                let reads = plan
+                    .windows()
+                    .iter()
+                    .map(|&(col_start, row_start, col_end, row_end)| {
+                        reader::read_bbox(
+                            &frame.source,
+                            &frame.metadata,
+                            col_start,
+                            row_start,
+                            col_end,
+                            row_end,
+                            Some(&tile_cache),
+                            &frame.path,
+                            band_index,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>();
+                match reads {
+                    Ok(reads) => Ok(Some(plan.cells(reads))),
+                    Err(e) if is_unreadable_file(&e) => {
+                        tracing::warn!("Failed to read bbox from {}: {e}", frame.path.display());
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
                 }
-            };
-            precision = precision.max(Some(metadata.value_precision()));
-            let (col_start, row_start, col_end, row_end) = plan.window;
-
-            let read = reader::read_bbox(
-                source,
-                metadata,
-                col_start,
-                row_start,
-                col_end,
-                row_end,
-                Some(tile_cache),
-                &entry.path,
-                self.band_index,
-            );
-            self.note_object_health(timestamp, entry);
-            match (read, &plan.projection) {
-                (Ok(window), None) => {
-                    all_values.extend(window);
+            },
+            |index, values| {
+                if let Some(values) = values {
+                    let step = &mut all_values[index * cells..(index + 1) * cells];
+                    for (cell, value) in step.iter_mut().zip(values) {
+                        *cell = value;
+                    }
                 }
-                // Each cell the native pixel holding its centre: nearest,
-                // never interpolated.
-                (Ok(window), Some(projection)) => resample_nearest(
-                    projection,
-                    nx as u32,
-                    ny as u32,
-                    &window,
-                    window_nx,
-                    (col_start, row_start, col_end, row_end),
-                    None,
-                    all_cells,
-                    &mut all_values,
-                ),
-                (Err(e), _) if is_unreadable_file(&e) => {
-                    tracing::warn!("Failed to read bbox from {}: {e}", entry.path.display());
-                    // Fill with None for this timestep
-                    all_values.extend(std::iter::repeat_n(None, nx * ny));
-                }
-                (Err(e), _) => return Err(e),
-            }
-        }
+            },
+        );
+        // However the reads ended, and before an error is returned.
+        self.note_frames_health(&entries);
+        read?;
 
         if let Some(polygon) = polygon {
             mask_area(&mut all_values, &plan, polygon);
@@ -2481,8 +2813,8 @@ impl GeoTiffEngine {
         // steps served are always on a `t` axis, one step included (#1412):
         // `[t, y, x]` however many match.
         let domain = DomainDescription::Grid {
-            x: plan.x,
-            y: plan.y,
+            x: plan.x.clone(),
+            y: plan.y.clone(),
             t: Some(times),
             z: None,
             coarsened: None,
@@ -2530,23 +2862,32 @@ fn mask_area(
     plan: &area::AreaPlan,
     polygon: &ds_core::feature::QueryPolygon,
 ) {
-    let (nx, ny) = (plan.x.len(), plan.y.len());
-    let inside: Vec<bool> = match (&plan.projection, plan.window) {
-        (None, (col_start, row_start, _, _)) => (0..ny)
-            .flat_map(|iy| (0..nx).map(move |ix| (ix, iy)))
-            .map(|(ix, iy)| {
-                let (lon, lat) = plan
-                    .geo_transform
-                    .pixel_to_world(col_start + ix as u32, row_start + iy as u32);
-                polygon.contains(lon, lat)
-            })
+    let inside: Vec<bool> = match &plan.read {
+        // A geographic source's cells are its pixels, each in when its
+        // centre is: the axes are those centres, in CRS84.
+        area::AreaRead::Native(_) => plan
+            .y
+            .iter()
+            .flat_map(|&lat| plan.x.iter().map(move |&lon| polygon.contains(lon, lat)))
             .collect(),
-        _ => polygon.mask_cells(&plan.x, &plan.y),
+        area::AreaRead::Sampled { .. } => polygon.mask_cells(&plan.x, &plan.y),
     };
     for (i, value) in values.iter_mut().enumerate() {
         if !inside[i % inside.len()] {
             *value = None;
         }
+    }
+}
+
+/// What a STAC metadata load answers for a HEAD or header read that failed
+/// (#1025), as a tile read answers its own (#1051): a host that answered
+/// 429, 502, 503 or 504 stays `Unavailable` (#1523), the 503
+/// `SourceUnavailable` with `Retry-After: 10`; any other failure is
+/// `ResourceExhausted`, the 503 `ServerBusy`.
+fn failed_asset_read(e: DataServerError) -> DataServerError {
+    match e {
+        DataServerError::Unavailable(_) => e,
+        _ => DataServerError::ResourceExhausted,
     }
 }
 
@@ -2556,9 +2897,10 @@ fn mask_area(
 /// to the request and fails it (#858): admission and deadline (503/504),
 /// and client errors such as `QueryTooLarge` / `InvalidParameter` (400) —
 /// never nulls with HTTP 200. A remote tile fetch that still fails after its
-/// retries arrives here as `ResourceExhausted`, so it is a 503 as on the map
-/// path, not nulls; remote bytes that do not decode are already nulls in the
-/// grid (#1051).
+/// retries arrives here as `Unavailable` (a store that kept answering 429,
+/// 502, 503 or 504, #1523) or `ResourceExhausted`, so it is a 503 as on the
+/// map path, not nulls; remote bytes that do not decode are already nulls in
+/// the grid (#1051).
 fn is_unreadable_file(e: &DataServerError) -> bool {
     matches!(
         e,
@@ -2645,27 +2987,6 @@ fn crs_label(crs: &ds_core::geo::Crs) -> String {
         ds_core::geo::Crs::Geostationary { .. } => "geos".to_string(),
         ds_core::geo::Crs::WebMercator => "EPSG:3857".to_string(),
     }
-}
-
-/// A footprint `envelope` spanning every longitude (a grid holding a
-/// pole) on a geographic output: over `bbox`'s own longitudes, which OGC
-/// API Maps unwraps past ±180° across the antimeridian (#828), so the guard
-/// bounds latitude only, as the shared sampler's does
-/// (`ds_core::resample::SourceGrid`). Walked as −180…180, it clipped the
-/// view past the seam. Any other envelope as it is: a regional grid is not
-/// moved by whole turns into a view of another one.
-fn every_longitude_near(
-    envelope: [f64; 4],
-    bbox: [f64; 4],
-    output_crs: &ds_core::map_engine::OutputCrs,
-) -> [f64; 4] {
-    let [w, s, e, n] = envelope;
-    if e - w < 360.0 || matches!(output_crs, ds_core::map_engine::OutputCrs::Projected { .. }) {
-        return envelope;
-    }
-    let [west, _, east, _] = bbox;
-    let east = if east < west { east + 360.0 } else { east };
-    [west, s, east, n]
 }
 
 /// A map request's output CRS for a log line: its code, and for a projected
@@ -2761,7 +3082,15 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             .get_key_value(&target_timestamp)
             .ok_or_else(|| DataServerError::Engine("Entry disappeared after loading".into()))?;
 
-        let [west, south, east, north] = bbox;
+        // A box across the antimeridian comes either way, `west > east`
+        // or unwrapped with `east` past 180° as OGC API Maps and the WMS
+        // meta-tiling pass it (#828): unwrapped from here on, so the
+        // output's longitudes run east from `west` (#1540).
+        let bbox = {
+            let [west, south, east, north] = bbox;
+            let east = if west > east { east + 360.0 } else { east };
+            [west, south, east, north]
+        };
         let total_pixels = (width as usize) * (height as usize);
 
         // A STAC item whose asset its load found gone (#1119) has nothing to
@@ -2810,15 +3139,12 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
         // empties. Every level shares the full-resolution extent, so its
         // envelope serves whichever level is read. The envelope reaches a
         // pole the grid holds and runs on past 180° across the
-        // antimeridian (`GeoTransform::footprint_envelope`, #1194); with
-        // none, every pixel may draw.
+        // antimeridian (`GeoTransform::footprint_envelope`, #1194), and is
+        // moved by whole turns to the view, every copy of it the view
+        // meets (`map_read::footprint_window`, #1540); with none, every
+        // pixel may draw.
         let footprint = match metadata.geo_transform.footprint_envelope() {
-            Some(envelope) => output_crs.footprint_window_in_image(
-                bbox,
-                every_longitude_near(envelope, bbox, output_crs),
-                width,
-                height,
-            ),
+            Some(envelope) => map_read::footprint_window(output_crs, bbox, envelope, width, height),
             None => (width > 0 && height > 0).then(|| (0, width - 1, 0, height - 1)),
         };
         let Some(footprint) = footprint else {
@@ -2837,10 +3163,14 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
         // Select the best overview level for the output resolution.
         // This avoids reading millions of full-resolution pixels for zoomed-out views.
         // If no overview matches but full res is too large, force the smallest overview.
+        // Each level counts the pixels of the windows a render of it reads,
+        // in the raster's own longitude frame (#1540): two across its seam.
+        let level_pixels =
+            |gt: &ds_core::geo::GeoTransform| map_read::MapRead::new(gt, bbox).dims();
         let overview = metadata
-            .select_overview(west, south, east, north, width, height)
+            .select_overview_by(width, height, level_pixels)
             .or_else(|| {
-                // select_overview returned None, which now means one of: no
+                // select_overview_by returned None, which now means one of: no
                 // overviews exist; full resolution already fits the output; or
                 // the output exceeds the biggest overview by more than the
                 // bounded-upscale factor (i.e. it is at/near native resolution).
@@ -2850,11 +3180,8 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                 // cap overrides the soft 2× quality preference (an over-cap
                 // upscale is still logged by the `Using overview …` debug below).
                 // Pick the finest overview that fits under the limit.
-                if let Some((c0, r0, c1, r1)) = metadata
-                    .geo_transform
-                    .bbox_to_pixels(west, south, east, north)
-                {
-                    let full_pixels = ((c1 - c0) as usize) * ((r1 - r0) as usize);
+                if let Some((cols, rows)) = level_pixels(&metadata.geo_transform) {
+                    let full_pixels = (cols as usize) * (rows as usize);
                     if full_pixels > reader::max_map_pixels() {
                         // Pick the finest overview that fits under the limit.
                         // Overviews are sorted finest-first, so iterate in order
@@ -2862,10 +3189,8 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                         // within the pixel budget.
                         for ov in &metadata.overviews {
                             let ov_gt = metadata.overview_geo_transform(ov);
-                            if let Some((oc0, or0, oc1, or1)) =
-                                ov_gt.bbox_to_pixels(west, south, east, north)
-                            {
-                                let ov_pixels = ((oc1 - oc0) as usize) * ((or1 - or0) as usize);
+                            if let Some((ov_cols, ov_rows)) = level_pixels(&ov_gt) {
+                                let ov_pixels = (ov_cols as usize) * (ov_rows as usize);
                                 if ov_pixels <= reader::max_map_pixels() {
                                     return Some(ov);
                                 }
@@ -2895,22 +3220,26 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             metadata.geo_transform.clone()
         };
 
-        // Compute the source pixel range in the selected level
-        let source_range = gt.bbox_to_pixels(west, south, east, north);
+        // The windows of the selected level, in the raster's own longitude
+        // frame (#1540): one, or two across a geographic raster's seam.
+        let read = map_read::MapRead::new(&gt, bbox);
 
-        let values = if let Some((col_start, row_start, col_end, row_end)) = source_range {
-            let src_nx = (col_end - col_start) as usize;
-
-            tracing::debug!(
-                "Reading source pixels: cols {}..{} ({}), rows {}..{} ({}), total {} px",
-                col_start,
-                col_end,
-                col_end - col_start,
-                row_start,
-                row_end,
-                row_end - row_start,
-                src_nx * ((row_end - row_start) as usize)
-            );
+        let values = if read.windows().is_empty() {
+            // Bbox doesn't intersect raster at all — all nodata
+            ds_core::map_engine::RasterValues::F64(vec![None; total_pixels])
+        } else {
+            for &(col_start, row_start, col_end, row_end) in read.windows() {
+                tracing::debug!(
+                    "Reading source pixels: cols {}..{} ({}), rows {}..{} ({}), total {} px",
+                    col_start,
+                    col_end,
+                    col_end - col_start,
+                    row_start,
+                    row_end,
+                    row_end - row_start,
+                    ((col_end - col_start) as usize) * ((row_end - row_start) as usize)
+                );
+            }
 
             // Map output pixels to source pixels through a coarse projection
             // grid instead of projecting every pixel: the CRS forward transform
@@ -2920,7 +3249,8 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             // handled here without per-engine axis math (#160). Only the
             // footprint's pixels are read, so only their error counts:
             // outside it the forward folds and refining for it never
-            // converges (#1110, #1129).
+            // converges (#1110, #1129). A node's longitude goes to the
+            // source as `MapRead::source_pixel` takes it (#1540).
             let grid = ds_core::resample::ProjectionGrid::build_2d_within_quiet(
                 width,
                 height,
@@ -2931,7 +3261,7 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                 |lon, lat| {
                     #[cfg(test)]
                     SOURCE_PROJECTIONS.with(|n| n.set(n.get() + 1));
-                    gt.world_to_pixel_f64(lon, lat)
+                    read.source_pixel(&gt, lon, lat)
                 },
             );
             if let Some(error_px) = grid.capped_error() {
@@ -2947,6 +3277,11 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                      this render may be slightly misregistered"
                 );
             }
+            // Each read holds the cap itself; two across the seam hold it
+            // together.
+            if overview.is_none() && read.windows().len() > 1 {
+                reader::check_map_pixels(read.pixels())?;
+            }
 
             // Native u8 fast path (#206): keep raw bytes end to end — window
             // read, nearest resample, and (in ds-render) a 256-entry-LUT
@@ -2954,41 +3289,53 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             // `Option<f64>`. `read_bbox_u8` gates itself (local source,
             // u8 chunks, integer u8 nodata) and returns `None` to fall back;
             // both branches render pixel-identically by construction.
-            let native = reader::read_bbox_u8(
-                source,
-                metadata,
-                overview,
-                col_start,
-                row_start,
-                col_end,
-                row_end,
-                self.band_index,
-            )?;
-            match native {
-                Some(window) => {
-                    let mut data = Vec::with_capacity(total_pixels);
-                    resample_nearest(
-                        &grid,
-                        width,
-                        height,
-                        &window.data,
-                        src_nx,
-                        (col_start, row_start, col_end, row_end),
-                        window.nodata,
-                        footprint,
-                        &mut data,
-                    );
-                    ds_core::map_engine::RasterValues::U8 {
-                        data,
-                        nodata: Some(window.nodata),
-                        gain: metadata.scale.unwrap_or(1.0),
-                        offset: metadata.offset.unwrap_or(0.0),
-                    }
+            let mut native = Vec::with_capacity(read.windows().len());
+            for &(col_start, row_start, col_end, row_end) in read.windows() {
+                match reader::read_bbox_u8(
+                    source,
+                    metadata,
+                    overview,
+                    col_start,
+                    row_start,
+                    col_end,
+                    row_end,
+                    self.band_index,
+                )? {
+                    Some(window) => native.push(window),
+                    None => break,
                 }
-                None => {
-                    // Boxed fallback: read from overview or full resolution.
-                    let tile_cache = self.request_tile_cache();
-                    let pixels = if let Some(ov) = overview {
+            }
+            if native.len() == read.windows().len() {
+                let nodata = native[0].nodata;
+                let windows: Vec<_> = read
+                    .windows()
+                    .iter()
+                    .zip(&native)
+                    .map(|(&window, read)| map_read::ReadWindow::new(window, &read.data))
+                    .collect();
+                let mut data = Vec::with_capacity(total_pixels);
+                resample_nearest(
+                    &grid,
+                    width,
+                    height,
+                    &windows,
+                    read.col_period(),
+                    nodata,
+                    footprint,
+                    &mut data,
+                );
+                ds_core::map_engine::RasterValues::U8 {
+                    data,
+                    nodata: Some(nodata),
+                    gain: metadata.scale.unwrap_or(1.0),
+                    offset: metadata.offset.unwrap_or(0.0),
+                }
+            } else {
+                // Boxed fallback: read from overview or full resolution.
+                let tile_cache = self.request_tile_cache();
+                let mut reads = Vec::with_capacity(read.windows().len());
+                for &(col_start, row_start, col_end, row_end) in read.windows() {
+                    reads.push(if let Some(ov) = overview {
                         reader::read_bbox_overview(
                             source,
                             metadata,
@@ -3013,25 +3360,27 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                             &entry.path,
                             self.band_index,
                         )
-                    }?;
-                    let mut values = Vec::with_capacity(total_pixels);
-                    resample_nearest(
-                        &grid,
-                        width,
-                        height,
-                        &pixels,
-                        src_nx,
-                        (col_start, row_start, col_end, row_end),
-                        None,
-                        footprint,
-                        &mut values,
-                    );
-                    ds_core::map_engine::RasterValues::F64(values)
+                    }?);
                 }
+                let windows: Vec<_> = read
+                    .windows()
+                    .iter()
+                    .zip(&reads)
+                    .map(|(&window, pixels)| map_read::ReadWindow::new(window, pixels))
+                    .collect();
+                let mut values = Vec::with_capacity(total_pixels);
+                resample_nearest(
+                    &grid,
+                    width,
+                    height,
+                    &windows,
+                    read.col_period(),
+                    None,
+                    footprint,
+                    &mut values,
+                );
+                ds_core::map_engine::RasterValues::F64(values)
             }
-        } else {
-            // Bbox doesn't intersect raster at all — all nodata
-            ds_core::map_engine::RasterValues::F64(vec![None; total_pixels])
         };
 
         Ok(ds_core::map_engine::RasterTile {
@@ -3042,10 +3391,15 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
     }
 
     fn raster_info(&self) -> ds_core::map_engine::RasterInfo {
-        // O(1): clone the snapshot rebuilt at the last catalog swap
-        // (`refresh_raster_info`). No per-request CRS scan, timestamp Vec
-        // allocation, or STAC metadata fetch on the request path (#211).
-        (*self.raster_info.load_full()).clone()
+        (*self.raster_info_shared()).clone()
+    }
+
+    /// O(1): the snapshot rebuilt at the last catalog swap
+    /// (`refresh_raster_info`), shared rather than cloned. No per-request
+    /// CRS scan, timestamp `Vec` copy, or STAC metadata fetch on the request
+    /// path (#211).
+    fn raster_info_shared(&self) -> Arc<ds_core::map_engine::RasterInfo> {
+        self.raster_info.load_full()
     }
 
     fn resolve_time(
@@ -3089,51 +3443,76 @@ impl Drop for HealthNote<'_> {
     }
 }
 
-/// Nearest-neighbour resample of a source window into the output grid,
+/// Nearest-neighbour resample of source windows into the output grid,
 /// generic over the sample representation (`Option<f64>` boxed path, raw
 /// `u8` native path — #206). Byte-for-byte the same mapping in both: out-of
 /// -footprint, non-finite-grid, and out-of-window pixels get `fill` (the
 /// nodata representation of `T`), everything else copies the enclosing
-/// source sample.
+/// source sample of the window holding it. With `col_period`, a
+/// geographic level's columns per turn, a column no window holds as the
+/// grid gives it takes the one a whole number of turns on that a window
+/// holds (`map_read`, #1540): the raster's own frame.
+///
+/// One window without `col_period`, every render inside the raster's frame,
+/// takes the loop it took before #1540: a lookup through the windows and a
+/// turn per pixel cost the byte path 5–12 %.
 #[allow(clippy::too_many_arguments)]
 fn resample_nearest<T: Copy>(
     grid: &ds_core::resample::ProjectionGrid,
     width: u32,
     height: u32,
-    window: &[T],
-    src_nx: usize,
-    (col_start, row_start, col_end, row_end): (u32, u32, u32, u32),
+    windows: &[map_read::ReadWindow<'_, T>],
+    col_period: Option<f64>,
     fill: T,
     (px_lo, px_hi, py_lo, py_hi): (u32, u32, u32, u32),
     out: &mut Vec<T>,
 ) {
+    let columns = width as usize;
+    // The columns of the footprint, empty when it lies off the image.
+    let lo = (px_lo as usize).min(columns);
+    let hi = (px_hi as usize).saturating_add(1).clamp(lo, columns);
+    let mut positions = vec![(0.0, 0.0); hi - lo];
     for oy in 0..height {
-        let in_y = oy >= py_lo && oy <= py_hi;
-        for ox in 0..width {
-            if !in_y || ox < px_lo || ox > px_hi {
-                out.push(fill);
-                continue;
-            }
-            let (col_f, row_f) = grid.sample(ox, oy);
-            if !col_f.is_finite() || !row_f.is_finite() {
-                out.push(fill);
-                continue;
-            }
-            let col = col_f.floor();
-            let row = row_f.floor();
-            if col >= col_start as f64
-                && col < col_end as f64
-                && row >= row_start as f64
-                && row < row_end as f64
-            {
-                let sc = col as usize - col_start as usize;
-                let sr = row as usize - row_start as usize;
-                let idx = sr * src_nx + sc;
-                out.push(window.get(idx).copied().unwrap_or(fill));
+        let row_end = out.len() + columns;
+        if oy >= py_lo && oy <= py_hi {
+            out.resize(out.len() + lo, fill);
+            grid.sample_row(oy, lo as u32, &mut positions);
+            if let ([window], None) = (windows, col_period) {
+                // The window's fields in locals, as the loop had them before.
+                let [col_start, row_start, col_end, row_end] = window.bounds;
+                let (first_col, first_row) = window.start;
+                let (pixels, columns) = (window.pixels, window.columns);
+                out.extend(positions.iter().map(|&(col, row)| {
+                    // The bounds are whole numbers, so these compare as the
+                    // floored position does, and inside them truncating is
+                    // the floor. A non-finite position is in no window.
+                    if col >= col_start && col < col_end && row >= row_start && row < row_end {
+                        let idx = (row as usize - first_row) * columns + (col as usize - first_col);
+                        pixels.get(idx).copied().unwrap_or(fill)
+                    } else {
+                        fill
+                    }
+                }));
             } else {
-                out.push(fill);
+                out.extend(positions.iter().map(|&(col_f, row_f)| {
+                    if !col_f.is_finite() || !row_f.is_finite() {
+                        return fill;
+                    }
+                    let row = row_f.floor();
+                    windows
+                        .iter()
+                        .find_map(|window| window.at(col_f.floor(), row, fill))
+                        .or_else(|| {
+                            let period = col_period?;
+                            windows.iter().find_map(|window| {
+                                window.at(window.turned(col_f, period).floor(), row, fill)
+                            })
+                        })
+                        .unwrap_or(fill)
+                }));
             }
         }
+        out.resize(row_end, fill);
     }
 }
 
@@ -3212,18 +3591,8 @@ impl EdrEngine for GeoTiffEngine {
         vec![self.parameter.clone()]
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        let mut map = HashMap::new();
-        map.insert(
-            self.parameter.clone(),
-            ParameterDescription {
-                label: self.parameter.replace('_', " "),
-                unit: self.unit.clone(),
-                observed_property: self.parameter.clone(),
-                standard_name: None,
-            },
-        );
-        map
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        Arc::clone(&self.descriptions)
     }
 
     fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
@@ -3900,7 +4269,9 @@ mod tests {
         let prefixes = ["2026/03/24", "2026/03/25"].map(ds_storage::object_store::path::Path::from);
 
         let matcher = template_matcher("radar_%Y%m%dT%H%MZ.tif");
-        let (catalog, failed) = catalog::scan_remote(
+        let catalog::RemoteCatalogScan {
+            catalog, failed, ..
+        } = catalog::scan_remote(
             &store,
             &prefixes,
             &ScanSpec::new(&matcher, "radar"),
@@ -4012,8 +4383,9 @@ mod tests {
             ..ScanSpec::new(&matcher, "radar")
         };
         let prefixes = [ds_storage::object_store::path::Path::from("d")];
-        let (catalog, failed) =
-            catalog::scan_remote(&store, &prefixes, &spec, &HashMap::new()).unwrap();
+        let catalog::RemoteCatalogScan {
+            catalog, failed, ..
+        } = catalog::scan_remote(&store, &prefixes, &spec, &HashMap::new()).unwrap();
         assert!(failed.is_empty());
         assert_eq!(finished_files(&catalog), expected_finished_files());
     }

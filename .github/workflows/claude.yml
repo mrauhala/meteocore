@@ -14,24 +14,23 @@ on:
   pull_request_review:
     types: [submitted]
 
-# Bot only needs to act on the latest @claude trigger for a given ref.
-# `github.event.pull_request.number || github.ref` makes the group
-# stable across the comment/review event types that don't set
-# `pull_request` directly.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   claude:
     # Check the actual triggering author for each event before granting a
     # runner secrets/OIDC; do not rely on the action's own bot exemptions.
     if: |
       (github.event_name == 'issue_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) && contains(github.event.review.body, '@claude')) ||
       (github.event_name == 'issues' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
     runs-on: ubuntu-latest
+    # Act only on the latest @claude trigger of each issue or pull request.
+    # Set on the job, so an event whose job the `if` above skips never joins
+    # or cancels a group; keyed per conversation, so different issues never
+    # share one.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: read
@@ -39,12 +38,39 @@ jobs:
       id-token: write
       actions: read # Required for Claude to read CI results on PRs
     steps:
+      # Like claude-code-review.yml, run only for pull requests whose branch
+      # is in this repository. Review events check the head repository in the
+      # job `if`; a conversation comment on a pull request carries no head
+      # repository, so look it up. Anything else, a failed lookup or a
+      # deleted head repository included, skips the Claude step.
+      - name: Check the pull request's head repository
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          ON_PR: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request != null }}
+        run: |
+          if [ "$ON_PR" != "true" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          head=$(gh api "repos/$REPO/pulls/$NUMBER" --jq '.head.repo.full_name // ""' || true)
+          if [ "$head" = "$REPO" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Pull request #$NUMBER has its branch outside this repository; not running."
+          fi
+
       - name: Checkout repository
+        if: steps.head.outputs.same_repo == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
 
       - name: Run Claude Code
+        if: steps.head.outputs.same_repo == 'true'
         id: claude
         uses: anthropics/claude-code-action@61a9c274fa7110a66dfafc1bbbced03833eb25fe # v1
         with:

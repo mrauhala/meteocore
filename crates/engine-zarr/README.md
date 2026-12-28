@@ -82,14 +82,23 @@ or map window. Nothing is converted or copied first.
   is dropped after 30 s, at the next staging call or scrape. While it is
   fetched, a range takes memory from the read budget only while half the
   budget stays free for requests, without waiting. A range refused either
-  room, a fetch that fails, a query with one cold chunk, a `MULTIPOINT`
-  response past the API's million-value cap and a plain store all read as
-  before. Shards of runs other than the default are fetched ahead only
+  room, a fetch that fails, a query with one cold chunk and a plain store
+  all read as before. A position or `MULTIPOINT` response past the API's
+  million-value cap is refused before anything is read. Shards of runs other than the default are fetched ahead only
   once a first read has loaded their index.
 - **Memory admission.** A read first reserves its estimated source buffers
   from one process-wide budget, `[memory.caches] zarr_read` (default 1024 MiB,
   an estimate, not a RAM limit); one that does not fit fails at once with
-  503. gzip, zstd and Blosc output is capped at the chunk's decoded size.
+  503. An Icechunk read then reserves each inner chunk it decodes: four
+  times its decoded size, twice its stored size, and for Blosc three times
+  the encoder's block. gzip, zstd and Blosc output is capped at the chunk's decoded size,
+  and a Blosc block must be a whole number of elements. Coordinate
+  variables, read at each catalog build, take nothing from the budget:
+  each is at most 4 Mi values by its metadata, decodes through the same
+  capped codecs, and has stored chunks of at most 36 MiB, by the size the
+  store states before the read. An Icechunk chunk range over 4 GiB is
+  refused, and a metadata object over 256 MiB, or one whose zstd frame
+  may decode to over 1 GiB.
 - **Diagnostics.** Catalog builds log chunk shapes and warn when each time
   step is one whole-field chunk (a point time series then decodes whole
   fields). `/metrics` has `zarr_read_*` and `zarr_decoded_cache_*`; for
@@ -128,7 +137,10 @@ or map window. Nothing is converted or copied first.
 
 **Maps.** A requested instant (WMS `TIME`, Maps/Tiles `datetime`) draws
 the nearest step; without one, the last step. The run is the latest unless
-WMS `DIM_REFERENCE_TIME` names another. A bounding box off the grid renders
+WMS `DIM_REFERENCE_TIME` or a Maps/Tiles `subset=reference_time(…)` names
+another, the latest included: that run is drawn exactly, its own last step
+without a time, and an instant outside it is the API's exception or no
+data. A bounding box off the grid renders
 transparent. Projected output CRSs are sampled through a coarse projection
 grid, never per pixel.
 
@@ -200,7 +212,7 @@ styles draws a generic palette.
 |---|---|---|
 | `data_path` | – | Local store root, or an `s3://` or `http(s)://` URL |
 | `endpoint`, `bucket` | – | S3 source instead of `data_path`; needs `path` too |
-| `path` | – | Store path in the bucket, or a sub-path under `data_path`; relative, no `..` |
+| `path` | – | Store path in the bucket, or a sub-path under `data_path`; relative on every platform: no leading `/` or `\`, no drive, no `..` |
 | `parameters` | every variable | Variables to serve (names ignore case) |
 | `poll_interval_secs` | `300` | Catalog rebuild period; must be above 0 |
 | `cache_mb` | `256` | Plain: whole-object byte cache. Icechunk: compressed chunk-range cache (`zarr_icechunk_payload_cache`). `0` keeps nothing; `{ min, max }` leaves it to the memory plan within those bounds |

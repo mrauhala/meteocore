@@ -116,7 +116,7 @@ pub enum StationPropertyValue {
 
 impl StationPropertyValue {
     /// The value as the shared Features property matcher
-    /// (`ds_core::feature::matches_property_values`) reads a filter: `true`,
+    /// (`ds_core::feature::PropertyFilter`) reads a filter: `true`,
     /// `42`, `1.5`, or the text.
     pub fn filter_text(&self) -> String {
         match self {

@@ -411,7 +411,7 @@ fn router_with(engine: Arc<Nwp>, nwp2: Arc<Nwp>) -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 
@@ -1039,6 +1039,65 @@ async fn an_overloaded_engine_is_503_and_a_failing_one_leaks_nothing() {
     assert!(!reply.body.contains("10.0.0.5"), "{}", reply.body);
 }
 
+/// A log sink a `fmt` subscriber writes its lines to.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// #1484: a failing engine's detail is logged exactly once, at WARN and
+/// naming the layer, by the response it becomes; the body has none of it.
+/// The handler used to log it before mapping it, and the response again.
+/// The test runs alone in a child process with a global subscriber: a
+/// thread-local one races the binary's other tests, which reach the same
+/// callsites without one and can leave them disabled in tracing's interest
+/// cache.
+#[test]
+fn an_internal_error_logs_its_detail_once() {
+    const TEST: &str = "an_internal_error_logs_its_detail_once";
+    const CHILD: &str = "MC_TEST_FEATURE_INFO_INTERNAL_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{TEST} failed in its child process");
+        return;
+    }
+    let lines = Lines::default();
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let reply = tokio::runtime::Runtime::new().unwrap().block_on(get(
+        &router(Nwp::new(Answer::Fails)),
+        &gfi("nwp/t2m", 0, 0, ""),
+    ));
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!reply.body.contains("10.0.0.5"), "{}", reply.body);
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let detail: Vec<&str> = log.lines().filter(|l| l.contains("10.0.0.5")).collect();
+    assert_eq!(detail.len(), 1, "{log}");
+    assert!(detail[0].contains(" WARN "), "{log}");
+    assert!(
+        detail[0].contains("WMS internal error: GetFeatureInfo error for layer 'nwp/t2m'"),
+        "{log}"
+    );
+}
+
 /// Every engine error answers by its class (#17): an absent resource is the
 /// empty answer, a request the engine turns down the 400 naming the layer,
 /// and every other class the status every API answers it with. No error
@@ -1156,11 +1215,11 @@ async fn cache_control_is_get_maps() {
 }
 
 /// As GetMap: `immutable` only for a `TIME` the engine draws exactly
-/// (#1415). A snapped one reads another frame later: past the newest step
-/// once the next lands, before the oldest as the window slides, between two
-/// once one lands in the gap. `TIME` is compared as an instant, so every form
-/// that names the step stays pinned. The read itself is of the step drawn.
-/// The run is named, so only the time decides.
+/// (#1415). A snapped one reads another frame later: between two steps
+/// once one lands in the gap. `TIME` is compared as an instant, so every
+/// form that names the step stays pinned. The read itself is of the step
+/// drawn. The run is named, so only the time decides; a `TIME` outside the
+/// named run is `InvalidDimensionValue` (#1451), where naming none snaps it.
 #[tokio::test]
 async fn only_a_time_drawn_exactly_is_pinned() {
     const IMMUTABLE: &str = "public, max-age=86400, immutable";
@@ -1171,12 +1230,10 @@ async fn only_a_time_drawn_exactly_is_pinned() {
         ("2026-10-01T03:00:00%2B02:00", TIMES[1], IMMUTABLE),
         ("2026-10-01T01:00:00", TIMES[1], IMMUTABLE),
         ("2026-10-01T01:00", TIMES[1], IMMUTABLE),
-        // Past the newest step, before the oldest, between two.
-        ("2026-10-01T02:05:00Z", TIMES[2], SHORT),
-        ("2026-09-30T00:00:00Z", TIMES[0], SHORT),
+        // Between two steps.
         ("2026-10-01T00:30:00Z", TIMES[0], SHORT),
-        // It reads like a step, in another offset: 23:00Z the day before.
-        ("2026-10-01T01:00:00%2B02:00", TIMES[0], SHORT),
+        // It reads like a step, in another offset: 00:30Z.
+        ("2026-10-01T02:30:00%2B02:00", TIMES[0], SHORT),
     ] {
         let engine = Nwp::new(Answer::Value(1.0));
         let reply = get(
@@ -1186,6 +1243,32 @@ async fn only_a_time_drawn_exactly_is_pinned() {
         .await;
         assert_eq!(reply.status, StatusCode::OK, "{time}: {}", reply.body);
         assert_eq!(reply.cache_control, expected, "{time}");
+        let read = engine.calls().pop().expect("a read");
+        assert_eq!(read.datetime, Some((at(drawn), at(drawn))), "{time}");
+    }
+    // Past the newest step, before the oldest, 23:00Z the day before.
+    for (time, drawn) in [
+        ("2026-10-01T02:05:00Z", TIMES[2]),
+        ("2026-09-30T00:00:00Z", TIMES[0]),
+        ("2026-10-01T01:00:00%2B02:00", TIMES[0]),
+    ] {
+        let engine = Nwp::new(Answer::Value(1.0));
+        let app = router(engine.clone());
+        let named = get(
+            &app,
+            &gfi("nwp/t2m", 0, 0, &format!("&TIME={time}{}", named_run())),
+        )
+        .await;
+        assert_eq!(named.status, StatusCode::BAD_REQUEST, "{time}");
+        assert_eq!(
+            exception_code(&named.body).as_deref(),
+            Some("InvalidDimensionValue"),
+            "{time}"
+        );
+        assert!(engine.calls().is_empty(), "{time}");
+        let unnamed = get(&app, &gfi("nwp/t2m", 0, 0, &format!("&TIME={time}"))).await;
+        assert_eq!(unnamed.status, StatusCode::OK, "{time}: {}", unnamed.body);
+        assert_eq!(unnamed.cache_control, SHORT, "{time}");
         let read = engine.calls().pop().expect("a read");
         assert_eq!(read.datetime, Some((at(drawn), at(drawn))), "{time}");
     }
@@ -1483,6 +1566,42 @@ async fn every_query_layer_is_shown_and_queryable() {
         );
     }
     assert!(nwp.calls().is_empty());
+}
+
+/// A long `QUERY_LAYERS` list is answered as before: `LayerNotDefined` for
+/// its first name that `LAYERS` does not list, here the sixth, after five
+/// that it does, whatever follows; and a layer listed any number of times
+/// is answered once. Nothing is read for the refused list.
+#[tokio::test]
+async fn a_long_query_layers_list_is_answered_for_its_first_name_not_shown() {
+    let nwp = Nwp::new(Answer::Value(1.0));
+    let app = router(nwp.clone());
+    let layers = "nwp/t2m,nwp/outline,nwp2/t2m,nwp2/outline,plain/t2m";
+    let later: Vec<String> = (0..1000).map(|i| format!("later{i}")).collect();
+    let query_layers = format!("{layers},missing,{}", later.join(","));
+    let reply = get(&app, &gfi_layers(layers, &query_layers, "")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(
+        exception_code(&reply.body).as_deref(),
+        Some("LayerNotDefined")
+    );
+    assert!(
+        reply
+            .body
+            .contains("QUERY_LAYERS layer &apos;missing&apos; is not one of LAYERS"),
+        "{}",
+        reply.body
+    );
+    assert!(nwp.calls().is_empty());
+
+    let repeated = ["nwp/t2m"; 1000].join(",");
+    let reply = get(
+        &app,
+        &gfi_layers("nwp/t2m", &repeated, "&INFO_FORMAT=text/plain"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body.matches("layer: ").count(), 1, "{}", reply.body);
 }
 
 /// The request shapes of ets-wms13's `getfeatureinfo:two-query_layers`,
@@ -1979,7 +2098,7 @@ fn layers_router(sat: Arc<Sat>, alerts: Arc<Alerts>) -> axum::Router {
         rendered_cache: Arc::new(RenderedCache::new(16)),
         tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
         base_url: String::new(),
-        trust_proxy_headers: false,
+        trust_proxy_headers: Default::default(),
     })))
 }
 

@@ -505,6 +505,111 @@ fn packed_values_are_unpacked_and_fill_is_nodata() {
     assert!((packed - float).abs() < 0.011, "{packed} {float}");
 }
 
+/// A directory with no file yet (#1499): every map render and EDR query
+/// type answers the shared not-found, a 404 a `datetime` list skips. The
+/// map path used to answer an internal error, a 500 in Maps and Tiles.
+#[test]
+fn an_empty_directory_answers_no_data_yet() {
+    use ds_core::cube::CubeResolution;
+    use ds_core::edr_engine::EdrEngine;
+    use ds_core::error::ErrorClass;
+    use ds_core::feature::Bbox;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = NetcdfEngine::new("empty", &meps_config(dir.path())).unwrap();
+    engine.poll_once();
+    let expect = |what: &str, result: Result<(), DataServerError>| match result {
+        Err(error @ DataServerError::LocationNotFound(_)) => {
+            assert_eq!(error.class(), ErrorClass::NotFound, "{what}");
+            assert_eq!(
+                error.to_string(),
+                DataServerError::no_data_yet().to_string(),
+                "{what}"
+            );
+        }
+        other => panic!("{what}: expected no_data_yet, got {other:?}"),
+    };
+    let instant = at("2026-10-15T06:00:00Z");
+    for time in [None, Some(instant)] {
+        for parameter in [None, Some("air_temperature_2m")] {
+            let tile = engine.get_raster_tile(
+                [5.0, 55.0, 15.0, 65.0],
+                4,
+                4,
+                time,
+                &OutputCrs::Wgs84,
+                parameter,
+                None,
+                None,
+            );
+            expect(&format!("map {parameter:?} at {time:?}"), tile.map(|_| ()));
+        }
+        let tiles = engine.get_raster_tiles(
+            [5.0, 55.0, 15.0, 65.0],
+            4,
+            4,
+            time,
+            &OutputCrs::Wgs84,
+            &["x_wind_10m", "y_wind_10m"],
+            None,
+            None,
+        );
+        expect(&format!("bands at {time:?}"), tiles.map(|_| ()));
+    }
+    for datetime in [None, Some((instant, instant))] {
+        let queries = [
+            (
+                "position",
+                engine.query_position("POINT(10 60)", datetime, None, None, None),
+            ),
+            (
+                "area",
+                engine.query_area(
+                    "POLYGON((9 59,11 59,11 61,9 61,9 59))",
+                    datetime,
+                    None,
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "radius",
+                engine.query_radius("POINT(10 60)", 10_000.0, datetime, None, None, None),
+            ),
+            (
+                "trajectory",
+                engine.query_trajectory("LINESTRING(9 60, 11 60)", datetime, None, None, None),
+            ),
+            (
+                "cube",
+                engine.query_cube(
+                    &Bbox::new(9.0, 59.0, 11.0, 61.0).unwrap(),
+                    datetime,
+                    None,
+                    None,
+                    CubeResolution::default(),
+                    None,
+                ),
+            ),
+        ];
+        for (kind, result) in queries {
+            expect(&format!("{kind} at {datetime:?}"), result.map(|_| ()));
+        }
+    }
+    expect(
+        "trajectory M",
+        engine
+            .query_trajectory(
+                "LINESTRING M(9 60 1792044000, 11 60 1792065600)",
+                None,
+                None,
+                None,
+                None,
+            )
+            .map(|_| ()),
+    );
+}
+
 /// A field read that fails is an error, never a map of nodata, and is not
 /// cached: the next render reads again.
 #[test]
@@ -1286,6 +1391,11 @@ fn edr_instances_are_the_runs() {
         engine.instance_reference_times(),
         [at("2026-10-15T06:00:00Z"), at("2026-10-15T09:00:00Z")]
     );
+    // The newest run, O(1) from the same catalog (#1500).
+    assert_eq!(
+        engine.latest_reference_time(),
+        Some(at("2026-10-15T09:00:00Z"))
+    );
     let six = engine.find_instance(at("2026-10-15T06:00:00Z")).unwrap();
     assert_eq!(six.valid_times.len(), 4);
     assert!(engine.find_instance(at("2026-10-15T03:00:00Z")).is_none());
@@ -1303,6 +1413,7 @@ fn edr_instances_are_the_runs() {
     assert!(!global.has_instances());
     assert!(global.get_instances().is_empty());
     assert!(global.instance_reference_times().is_empty());
+    assert_eq!(global.latest_reference_time(), None);
     // The run-less timeline answers without a run, across the seam too.
     let seam = single(
         global
@@ -1661,11 +1772,13 @@ fn pressure_levels_are_the_vertical_axis() {
     assert_eq!(EdrEngine::get_vertical_extent(&surface), None);
 }
 
-/// `ELEVATION`/`elevation` select a level exactly: each draws its own
-/// stored field, a level the collection lacks is a 400 naming the levels,
-/// and several bands at one level sample that level. Each level is a field
-/// of its own in the field cache: two levels are two decodes, and drawing
-/// one again decodes nothing.
+/// `ELEVATION`/`elevation` select a level: each level draws its own stored
+/// field, a value between levels the nearest level's (#1477, WMS
+/// `nearestValue="1"`; midway, the lower one), only a value that is not
+/// finite is a 400 naming the levels, and several bands at one level
+/// sample that level. Each level is a field of its own in the field
+/// cache: two levels are two decodes, and drawing one again decodes
+/// nothing.
 #[test]
 fn each_pressure_level_draws_its_own_field() {
     let engine = meps_pl();
@@ -1686,11 +1799,31 @@ fn each_pressure_level_draws_its_own_field() {
         drawn.windows(2).all(|pair| pair[0] > pair[1]),
         "colder aloft: {drawn:?}"
     );
-    let missing = value_at_level(&engine, cell, "air_temperature_pl", ten, Some(600.0));
+    // Between levels, the nearest: rounded, not truncated; midway between
+    // 1000 and 850 hPa the bottom one; past the axis its end.
+    for (z, nearest) in [
+        (851.0, drawn[1]),
+        (600.0, drawn[2]),
+        (924.0, drawn[1]),
+        (925.0, drawn[0]),
+        (1050.0, drawn[0]),
+        (10.0, drawn[3]),
+    ] {
+        let value = value_at_level(&engine, cell, "air_temperature_pl", ten, Some(z)).unwrap();
+        assert_eq!(value, Some(nearest), "{z}");
+    }
+    let resolve =
+        |z| engine.resolve_elevation(Some("air_temperature_pl"), Some(z), Some(ten), None);
+    assert_eq!(
+        [851.0, 600.0, 924.0, 925.0, 1050.0, 10.0].map(resolve),
+        [850.0, 500.0, 850.0, 1000.0, 1000.0, 300.0].map(Some)
+    );
+    let missing = value_at_level(&engine, cell, "air_temperature_pl", ten, Some(f64::NAN));
     assert!(
         matches!(&missing, Err(DataServerError::InvalidParameter(m)) if m.contains("1000, 850, 500, 300 hPa")),
         "{missing:?}"
     );
+    assert_eq!(resolve(f64::NAN), None, "no level to draw");
     // Several bands at one level, from one output map.
     let bbox = [5.0, 55.0, 30.0, 70.0];
     let bands = engine
@@ -1735,8 +1868,8 @@ fn each_pressure_level_draws_its_own_field() {
 }
 
 /// A map without `ELEVATION` draws the first advertised level, the bottom
-/// one (1000 hPa), so the default `resolve_elevation` names the level drawn
-/// and GetFeatureInfo, which queries that level, reads what GetMap drew.
+/// one (1000 hPa), so `resolve_elevation` names the level drawn and
+/// GetFeatureInfo, which queries that level, reads what GetMap drew.
 #[test]
 fn a_map_without_elevation_draws_the_level_get_feature_info_queries() {
     let engine = meps_pl();
@@ -2028,7 +2161,8 @@ fn derived_wind_pairs_the_components_level_by_level() {
 }
 
 /// A pressure axis stored in Pa (`level`, 50000/85000/100000 Pa, top first)
-/// is served in hPa, bottom first, and selected in hPa. On a
+/// is served in hPa, bottom first, and selected in hPa: a map's `z` in Pa
+/// draws the level nearest that many hPa. On a
 /// latitude/longitude grid earth-relative u/v (`eastward_wind`/
 /// `northward_wind`) give speed and direction at every level.
 #[test]
@@ -2060,7 +2194,12 @@ fn pressure_in_pa_is_served_in_hpa_with_wind_direction_per_level() {
         (t_default - (251.0 - 273.15)).abs() < 1e-4,
         "1000 hPa: {t_default}"
     );
-    assert!(value_at_level(engine.as_ref(), cell, "t", six, Some(85000.0)).is_err());
+    // In hPa: 85000 is past the axis's bottom, so a map draws the nearest
+    // level, 1000 hPa (#1477), not 850.
+    assert_eq!(
+        value_at_level(engine.as_ref(), cell, "t", six, Some(85000.0)).unwrap(),
+        Some(t_default)
+    );
 
     let wind = DerivedWind::new(
         "pa",

@@ -7,7 +7,7 @@
 //! `alertId` / `indexInfo` / `indexArea`, `gts`, …) stay reachable without
 //! this crate knowing about them.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -17,6 +17,17 @@ use crate::Wis2Error;
 /// 4096 bytes and the rest of the message is small; anything bigger is not a
 /// WNM and is dropped before JSON parsing.
 pub const MAX_NOTIFICATION_BYTES: usize = 256 * 1024;
+
+/// How far past its receipt a notification's `pubtime` may lie. Every
+/// ordering decision downstream compares `pubtime`s: the duplicate filter,
+/// and engine-cap's revisions, withdrawals and tombstones. A `pubtime`
+/// stated far ahead would order before every later notification of the same
+/// object until the clock caught up with it. [`crate::Dedup`] drops a
+/// notification past this bound before it is recorded, counted as
+/// `wis2_messages_dropped_total{reason="pubtime"}`, so no engine sees it.
+/// An hour is well past any clock difference between a WIS2 node and this
+/// server, and a broker backlog only ever arrives late, never early.
+pub const MAX_PUBTIME_SKEW: Duration = Duration::hours(1);
 
 /// Spatial hint carried by the notification. Points are `[lon, lat, (elev)]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +121,37 @@ pub struct Notification {
 }
 
 impl Notification {
+    /// The producer every WIS2 control decision is bound to: the topic's
+    /// centre-id, the one producer identity the channel carries. The broker
+    /// routes by topic, while `data_id`, `pubtime` and the payload are the
+    /// producer's own statements. `""` for a topic without the standard
+    /// shape. Duplicate suppression, deletions and CAP revisions act only on
+    /// records of the same centre, so one centre's notifications never
+    /// decide over another centre's data.
+    pub fn centre(&self) -> &str {
+        self.centre_id.as_deref().unwrap_or("")
+    }
+
+    /// `key` scoped to [`Self::centre`]: `<centre>/<key>`. A centre-id is
+    /// one topic level and never holds a `/`, so the first `/` ends it and
+    /// the keys of two centres never collide.
+    pub fn scoped(&self, key: &str) -> String {
+        let centre = self.centre();
+        let mut scoped = String::with_capacity(centre.len() + 1 + key.len());
+        scoped.push_str(centre);
+        scoped.push('/');
+        scoped.push_str(key);
+        scoped
+    }
+
+    /// Whether `pubtime` lies more than [`MAX_PUBTIME_SKEW`] past
+    /// `received`, the time the notification arrived.
+    pub fn pubtime_ahead_of(&self, received: DateTime<Utc>) -> bool {
+        received
+            .checked_add_signed(MAX_PUBTIME_SKEW)
+            .is_some_and(|limit| self.pubtime > limit)
+    }
+
     /// The download link for the data: `rel=canonical`, else `rel=update`.
     pub fn canonical_link(&self) -> Option<&Link> {
         self.links
@@ -513,5 +555,31 @@ mod tests {
         assert!(centre_id_of("cache/a/wis2//data").is_none());
         assert!(centre_id_of("ORD/fi/x").is_none());
         assert!(centre_id_of("cache/a/wis3/x").is_none());
+    }
+
+    /// The same `data_id` from two centres is two keys, and a topic without
+    /// a centre is a producer of its own, distinct from every centre.
+    #[test]
+    fn keys_are_scoped_to_the_topic_centre() {
+        let on = |topic: &str| parse_notification(topic, MIN.as_bytes()).unwrap();
+        let smhi = on("cache/a/wis2/se-smhi/data/core/weather");
+        let fmi = on("origin/a/wis2/fi-fmi/data/core/weather");
+        let bare = on("ORD/fi/x");
+        assert_eq!(smhi.centre(), "se-smhi");
+        assert_eq!(bare.centre(), "");
+        assert_eq!(smhi.scoped(&smhi.data_id), "se-smhi/x:y/z");
+        assert_eq!(fmi.scoped(&fmi.data_id), "fi-fmi/x:y/z");
+        assert_eq!(bare.scoped(&bare.data_id), "/x:y/z");
+    }
+
+    #[test]
+    fn pubtime_may_lie_at_most_the_skew_past_receipt() {
+        let n = parse_notification("cache/a/wis2/se-smhi/x", MIN.as_bytes()).unwrap();
+        let skew = MAX_PUBTIME_SKEW;
+        assert!(!n.pubtime_ahead_of(n.pubtime));
+        assert!(!n.pubtime_ahead_of(n.pubtime - skew));
+        assert!(n.pubtime_ahead_of(n.pubtime - skew - Duration::seconds(1)));
+        // A late notification is never ahead.
+        assert!(!n.pubtime_ahead_of(n.pubtime + Duration::days(2)));
     }
 }

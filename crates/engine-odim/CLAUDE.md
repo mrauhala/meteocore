@@ -35,13 +35,50 @@ around `ds-storage` calls (Critical Rules 6–7).
   `"odim-volume"` arm): build the engine once, enumerate `engine.sites()`
   (`(nod, label)` pairs), register one view per site (cloning the base
   `CollectionConfig` with per-site id/title). Site discovery is a scan
-  snapshot — sites added later surface on the next reload. An initially
-  empty remote source is re-expanded automatically by server startup recovery
-  once its poll finds sites (#190).
+  snapshot. The server's recovery loop registers a site a later poll finds,
+  local or remote, an initially empty source included, within 30 s of that
+  poll, reusing the engine (#1462, `crates/server/CLAUDE.md`). A site whose
+  volumes leave the catalog keeps its collection until an explicit reload,
+  `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
+  entry (`PolarVolumeSiteView::listed`), so it serves this until its
+  volumes return:
+  - WMS lists one layer under the site's id, with the default style, no
+    quantity children and no dimensions.
+  - Its maps are empty (#1516). `resolve_time` answers `None` for every
+    time, and `get_raster_tile` draws an all-nodata tile for `None` in
+    every layer, a named quantity and CELLS included. WMS GetMap, Maps and
+    Tiles serve it as the empty image of a view without data
+    (`x-cache: EMPTY`), never `immutable`, since no time is drawn exactly.
+  - Only the `None` key holds the empty map, which no volume draws under.
+    So a volume that comes back at a time already asked for, a backfill,
+    draws: neither the rendered and meta-tile caches nor an HTTP cache
+    keep the empty map under a time.
+  - A render at a time fails `LocationNotFound`: its request resolved
+    against a catalog that still listed the site, and no cache keeps a
+    failure. Never draw the empty map for a time.
+  - The reverse race: a listed site's render without a time fails
+    `ResourceExhausted` (503, never cached). `resolve_time` gives a listed
+    site a volume's time for every request, a time before or past every
+    volume included, so `None` reaches it only from a request keyed while
+    the site was kept. Drawing the returned volumes under that key would
+    serve them as current in the site's next outage. So a site view's
+    `get_raster_tile(None)` never means the latest volume: a caller that
+    wants it passes `resolve_time(None, None)`, as the tests do.
+  - 3D Tiles' `resolve_volume_time` still echoes the time, as the trait
+    asks, and its reads fail.
+  - EDR answers 404 for `position` and the site's location, and lists no
+    location.
+- **Map metadata is a snapshot (#1485).** Each site's `RasterInfo` is
+  built in `derive_site_meta` and kept in its `SiteMeta`, so a view's
+  `raster_info_shared` is an `Arc` clone that swaps with the catalog; a
+  site the catalog lacks answers `NO_SITE_INFO`. COMP's is built with its
+  `CompositeCatalog` (the entries and the `RasterInfo` in one `ArcSwap`):
+  only `times` follows a poll, the rest is the seed composite's and the
+  config's. Never build a `RasterInfo` per call.
 - `catalog_bytes()` (#1307) is computed in `derive_catalog`: each
   catalogued volume's parsed metadata once (the parse cache shares the
   `Arc`s), the parse cache's table and keys, its `left_out` memory, and
-  `SiteMeta`. A new owned
+  `SiteMeta` with its `RasterInfo`, once per site. A new owned
   field in `PolarVolume`/`Sweep`/`PolarMoment` goes into its `HeapSize` impl
   in `pvol.rs`.
 - **Scan metrics (#193).** `ParseCache` holds the parsed volumes with the
@@ -65,6 +102,12 @@ around `ds-storage` calls (Critical Rules 6–7).
   data age series carry `alerting="false"` and the rules exclude it, so
   `odim-volume` is not in `DATA_AGE_ENGINES` and takes no
   `expected_interval` (see `crates/server/CLAUDE.md`).
+
+- **`where/rstart` changes unit with the file version** (`pvol.rs`
+  `rstart_metres`): kilometres up to V2.3, metres from V2.4 (Table 4 of each
+  ODIM_H5 specification), and kilometres when the root `Conventions` is
+  missing or unrecognised. `Sweep::rstart` is always metres; `rscale` is
+  metres in every version. Tested on `testdata/pvol-rstart.h5`.
 
 ## Parameters & labels
 
@@ -99,26 +142,103 @@ around `ds-storage` calls (Critical Rules 6–7).
   single enclosing polar cell, preserving every gate's value.
   `resampling = "bilinear"` blends the four surrounding `(ray, bin)` cells
   (`bilinear_cell`), smoothing the radial wedge structure far from the radar
-  (#186) at the cost of softening peaks. The flag flows engine → every view.
+  (#186) at the cost of softening peaks. A cell's value sits at its centre,
+  so a pixel there draws what nearest draws. The flag flows engine → every
+  view.
   It does NOT affect: the COMP composite render (always nearest), EDR
   position/area queries (always nearest — a point query wants the
   measurement), or the 3D Tiles products (those sample nearest, then
   `ds-3dtiles` applies its own 3-D `smooth_grid` blur; the point cloud is
   raw).
-- **COMP composites: one fetch and decode per file** (`load_composite`,
+- **COMP composites: one fetch and decode per file** (`OdimEngine::load`,
   `COMPOSITE_CACHE`, `[memory.caches] odim_composite`), shared by renders and
   EDR. A request waits for another's fill until its deadline
   (`get_or_insert_with_until`, #1399), then `DeadlineExceeded`; the fill
-  lands for later requests, and none starts past the deadline. A fetch's
-  own deadline stays `DeadlineExceeded`, never an `Engine` error. COMP EDR
-  position/area leave a gap for an unreadable file but fail the query on a
-  deadline (504), never a gap for it. Pinned by
+  lands for later requests, and none starts past the deadline.
+- **EDR reads a query's composites a few at a time (#1495).** Position and
+  area run `CompositeReader::load` per catalog entry as jobs of
+  `ds_executor::field_jobs::run_field_jobs` (`edr::read_frames`), each a
+  task of the query runtime inside `block_in_place`, so a wait in
+  `COMPOSITE_CACHE` for another request's fill of the file holds no worker
+  of the runtime that fill may need (#1200), and the single-flight still
+  shares the fill. Each result is placed by its entry's index.
+  `edr::frame_reads` gives `MAX_FRAME_READS` (8) over a remote catalog and
+  1 over a local one, which has no round trip to overlap.
+- **A query's composite reads past its first are budgeted (#1495).** A
+  read holds the file and the decode (about 1.25 × the decoded array, 87 MB
+  for OPERA's 4400 × 3800 grid) until its composite is cached.
+  `edr::FrameAdmission`, made per query, admits only the reads that fetch
+  themselves (`CompositeReader::load`, `load_admitted`):
+  - A resident composite, or another request's fill in progress, is joined
+    first, holding nothing (`get_value_or_guard_untracked` until the
+    deadline): no HEAD, no admission.
+  - A read that claims the fill takes its HEAD under the claim and tries
+    `try_admit`, which never waits: the query's one unbudgeted read, as
+    when a query read one composite at a time, else the file's size plus
+    `seed_decode_bytes` from `read_budget::BUDGET` with
+    `try_reserve_background`, which leaves half the budget to the PVOL
+    walks and counts no rejection. Admitted, it reads and decodes under
+    its claim.
+  - Without room it gives the claim back, waits on a condvar for the
+    unbudgeted read until the deadline (`admit`), never refused, then
+    fills or takes what another request filled meanwhile.
+
+  So no read waits for admission holding a fill claim: map renders and
+  other queries wanting the composite wait for a fill in progress, never
+  behind a query's admission wait
+  (`a_query_waiting_for_the_budget_holds_no_fill_others_wait_for`). An
+  admission inside the claim would deadlock
+  nothing, since an unbudgeted read only reads and decodes, but it held
+  those renders past their deadline. Map reads pass no admission. An
+  area's cell positions are placed once per composite geometry under a
+  mutex (`AreaFrames`), a wait on computation only. The error rules below
+  hold inside the job, and the first transient error stops new reads while
+  the running ones drain. Pinned by `composite_frame_read_tests`, among
+  them a child process at `MC_PVOL_READ_MEMORY_MB=0` whose GETs run one at
+  a time and a query joining fills in progress with no HEAD or
+  reservation. A test that reads back a composite it just put in the
+  process-wide `COMPOSITE_CACHE`, or puts many in it, takes
+  `hold_composite_cache_for_test`: fresh composites past the hot share go
+  cold, and the next inserts evict them unread.
+- **A COMP read that fails fails the request (#1496).** `fetch_bytes`
+  returns a `FetchError`, and `FetchError::into_load_error` maps it:
+  the fetch's own deadline stays `DeadlineExceeded`; a store that kept
+  answering 429/502/503/504 stays `Unavailable` through
+  `with_storage_context` (503, `Retry-After: 10`); any other failed read,
+  a 401/403 refusal and a local read error other than `NotFound` included,
+  is `ResourceExhausted` (503), its detail logged at WARN. All three are
+  `ErrorClass::is_transient`, and EDR position/area fail the query on a
+  transient error, never a null timestep that the answer's caches would
+  keep; the map path propagates it, so WMS answers 503, not the error
+  tile. A file gone since the scan (a typed 404 from
+  `DataStore::head_or_refusal`/`get_or_refusal`, a local `NotFound`) or
+  grown past `MAX_REMOTE_FILE_SIZE` is `LoadError::Withdrawn`, the one
+  error both paths read (`OdimEngine::load` for maps,
+  `CompositeReader::load` for EDR): EDR answers it as a null timestep
+  (`LoadError::for_query`, an `Engine` error), as
+  GeoTIFF's EDR answers a gone object; a map answers it `ResourceExhausted`
+  (`LoadError::for_map`, 503, detail at WARN, #1506): the next scan drops
+  the entry and the same time then draws its nearest file. A template
+  probe never re-HEADs a file it found, so a read on either path asks it
+  to (`TemplateProber::recheck`, `recheck_withdrawn`, only if the poll is
+  not holding the prober's lock). Never the WMS
+  error tile or Maps' opaque 500, which name a server fault, nor a nodata
+  tile, which the no-TTL caches would keep. (GeoTIFF draws a gone object's
+  tiles as nodata, but drops its entry at once, #1074; this catalog has no
+  such state.) Bytes that do not decode are an `Engine` error: a null
+  timestep in EDR, the error tile for a map. Never tell them apart by
+  error text. Nothing failed enters
+  `COMPOSITE_CACHE`. Pinned by `composite_read_failure_tests` and
   `a_wait_for_another_composite_fetch_ends_at_the_deadline`.
 - **The sweep a map draws is `drawn_sweep`**: among the sweeps carrying the
-  quantity, the one nearest `z`, else the lowest. `polar_sample` and the
-  site view's `MapEngine::resolve_elevation` share it, so WMS GetFeatureInfo
-  asks the position query for that sweep's rounded angle and reads the
-  sweep the map shows (#1064). The position query matches `z` to one sweep
+  quantity, the one nearest `z` (`ds_core::vertical::nearest`: midway, the
+  lower sweep), else the lowest. `polar_sample` and the site view's
+  `MapEngine::resolve_elevation` share it, so WMS keys its caches on that
+  sweep's rounded angle, renders at it (every `ELEVATION` drawing one sweep
+  shares one entry, #1477), and GetFeatureInfo asks the position query for
+  it and reads the sweep the map shows (#1064). A volume none of whose
+  sweeps carries the quantity resolves to `None`, WMS's
+  `InvalidDimensionValue`; a site without volumes echoes `z`. The position query matches `z` to one sweep
   exactly (`resolve_levels`), so the advertised first angle would read
   nothing on a split-cut scan whose lowest sweep lacks the quantity.
 - **Pixel pre-warm** (`[odim] prewarm_sweeps`, default `1`; #461/#472).
@@ -188,7 +308,9 @@ around `ds-storage` calls (Critical Rules 6–7).
   running at once. The PVOL read budget counts it (next bullet).
 - **EDR walks reserve their reads (#1041).** `read_budget::BUDGET`
   (`[memory.caches] pvol_read`, default 1024 MiB, a `ByteBudget`) admits
-  every volume of `walk_volumes` before its file is read. A batch with
+  every volume of `walk_volumes` before its file is read. It also admits
+  the COMP EDR reads beside a query's first (#1495, above), in its
+  background half. A batch with
   nothing read ahead reserves inside `load_moments_from`'s loader, once
   `load_many` has named the missing moments: their arrays at `sweep_bytes`
   (4 B/sample, twice FMI's u16 arrays: 155 MB for that volume), held with
@@ -463,6 +585,9 @@ in `crates/api-3dtiles/CLAUDE.md`.
   envelope guards of `slant_cell` (the voxel grid's `resolve_column` mirrors
   them guard for guard) — never fabricate data across the
   cone of silence. Unknown quantity ⇒ `InvalidParameter` (→ 400).
+- `resolve_volume_time` is `MapEngine::resolve_time`: the volume time both
+  samplers read, through the same `select_volume_entry`. The 3D Tiles voxel
+  content cache keys on it (`resolve_volume_time_is_the_volume_the_reads_select`).
 - `read_point_cloud`/`read_voxel_grid` are sync (blocking HDF5 I/O + long
   CPU loops); the API layer bounds them with its 3D Tiles content pool and
   `spawn_blocking`.
@@ -662,6 +787,18 @@ not guarantee monotonic improvement. This baseline does not enable #642.
 
 COMP/PVOL constructors still report scan/configuration errors; poll failures
 still preserve the last good catalog. The server retries failed remote startup
-construction with backoff and re-registers per-site APIs when an initially empty
-remote catalog becomes populated. This recovery reuses accepted configuration
-and existing healthy engines; it does not turn scan errors into empty catalogs.
+construction with backoff and registers per-site APIs for every site a poll
+adds to a PVOL catalog, local or remote (#1462). This recovery reuses accepted
+configuration and existing healthy engines; it does not turn scan errors into
+empty catalogs. A local `data_path` that is missing still fails the load: an
+empty directory is a `Degraded` source whose poll keeps scanning, a missing one
+a configuration error.
+
+## Grid caps
+
+`reader::grid_shape` checks a data array's dataspace before any decode, in
+`read_composite`, PVOL `read_moment` at scan, and `read_raw_pixels_2d`.
+Each axis must be at most `MAX_GRID_DIM` (100 000), the array at most
+`MAX_GRID_CELLS` (100 M) cells and `MAX_DECODED_BYTES` (512 MiB) at its
+stored element size, else `ReadError::GridTooLarge`. `/where/xsize` and
+`ysize`, when present, must equal the dataspace's shape.

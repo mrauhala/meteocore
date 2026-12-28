@@ -1,6 +1,6 @@
 [package]
 name = "server"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 license.workspace = true
 
@@ -47,6 +47,11 @@ arc-swap = "1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 http-body = "1"
+# The listener (`src/listener.rs`): hyper's HTTP/1 and HTTP/2 server with a
+# timer, so a connection's header reads, idle time and unanswered HTTP/2
+# pings are bounded. The versions axum already serves with.
+hyper = "1"
+hyper-util = { version = "0.1", features = ["http1", "http2", "server", "service", "tokio"] }
 notify = "8"
 rust-embed = { version = "8", features = ["include-exclude"] }
 # `default-features = false` drops the `protobuf` feature — we only ever emit
@@ -59,8 +64,9 @@ quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-tower = "0.5"
-tower-http = { version = "0.7", features = ["compression-gzip", "cors", "normalize-path"] }
+tower = { version = "0.5", features = ["util"] }
+# `timeout`: the listener's deadline on request bodies (`DeadlineBody`).
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "normalize-path", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
@@ -68,11 +74,23 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 # `test-util`: filling a meta-tile cache past a reload's new size (#1311).
 ds-render = { path = "../render", features = ["test-util"] }
+# `test-util`: a GeoTIFF collection over a store that stays unavailable,
+# `FailingReads` and `GeoTiffEngine::remote_for_test` (#1523), or that
+# delays its reads, `SlowReads`, for a `datetime` list's instants (#1522).
+ds-storage = { path = "../storage", features = ["test-util"] }
+engine-geotiff = { path = "../engine-geotiff", features = ["test-util"] }
 http-body-util = "0.1"
+# An HTTP/2 client that answers pings, for the listener's tests.
+hyper = { version = "1", features = ["client", "http2"] }
 jsonschema = { version = "0.60", default-features = false }
+# Decode GetMap PNGs to count the pixels two world copies differ in (#1189);
+# already in the graph via ds-render.
+png = "0.18"
 robotstxt = "0.3"
 tempfile = "3"
 toml = "1.1"
+# `test-util`: the listener's tests run on paused time.
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
@@ -82,8 +100,9 @@ tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 tikv-jemalloc-sys = "0.7"
 tikv-jemallocator = { version = "0.7", features = ["stats"] }
 
-# The host's memory for the memory plan (#1312): `sysctlbyname`.
-[target.'cfg(target_os = "macos")'.dependencies]
+# `getrlimit`/`setrlimit` for the open-file limit (`fd_limit`); on macOS
+# also `sysctlbyname`, for the host's memory in the memory plan (#1312).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # The host's memory for the memory plan (#1312): `GlobalMemoryStatusEx`.

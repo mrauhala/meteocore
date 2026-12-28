@@ -18,6 +18,13 @@ const _: () = assert!(PALETTE_TABLE_SLOTS.is_power_of_two());
 // infinite loop.
 const _: () = assert!(PALETTE_TABLE_SLOTS >= 2 * PNG8_MAX_COLORS);
 
+/// Pixels of one colour compared at once when following a run of it: enough
+/// to fill vector registers.
+const RUN_BLOCK: usize = 16;
+
+/// How many repeats of a colour make a run worth following by the block.
+const RUN_REPEATS: u32 = 4;
+
 /// Hash a packed RGBA pixel to a probe-table slot. FxHash-style multiplicative
 /// hash (golden-ratio constant), taking the high bits — the per-pixel cost is
 /// one multiply instead of a SipHash round (#376).
@@ -135,19 +142,42 @@ fn encode_png_indexed(
     // HashMap lookup (#376): `table_idx[slot]` holds palette-index + 1
     // (0 = empty slot), `table_key[slot]` the packed RGBA it maps. Colormapped
     // rasters are extremely run-heavy, so a previous-pixel memo short-circuits
-    // most probes entirely.
+    // most probes entirely, and a run that has lasted a few pixels is
+    // followed a block at a time.
     let mut table_idx = [0u16; PALETTE_TABLE_SLOTS];
     let mut table_key = [0u32; PALETTE_TABLE_SLOTS];
-    let mut last: Option<(u32, u8)> = None;
 
-    for pixel in rgba.as_chunks::<4>().0 {
-        let key = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+    // The colour of the pixel before, its palette index, and how many pixels
+    // in a row have had it.
+    let mut last: Option<(u32, u8)> = None;
+    let mut repeats = 0u32;
+
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut at = 0;
+    while let Some(&pixel) = pixels.get(at) {
+        at += 1;
+        let key = u32::from_le_bytes(pixel);
         if let Some((last_key, last_idx)) = last {
             if last_key == key {
                 indices.push(last_idx);
+                repeats += 1;
+                // Tried once per run, so speckle does not pay for it.
+                if repeats == RUN_REPEATS {
+                    for block in pixels[at..].as_chunks::<RUN_BLOCK>().0 {
+                        // No early exit: the block folds into one vector
+                        // compare.
+                        let same = |all, p: &[u8; 4]| all & (u32::from_le_bytes(*p) == key);
+                        if !block.iter().fold(true, same) {
+                            break;
+                        }
+                        indices.extend_from_slice(&[last_idx; RUN_BLOCK]);
+                        at += RUN_BLOCK;
+                    }
+                }
                 continue;
             }
         }
+        repeats = 0;
         let mut slot = palette_slot(key);
         let idx = loop {
             let stored = table_idx[slot];
@@ -465,6 +495,31 @@ pub fn encode_webp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_pixels_survive_runs_of_every_length() {
+        // Runs of 1 to 40 pixels of changing colour, across row ends.
+        let (width, height) = (97u32, 61u32);
+        let mut rgba = Vec::new();
+        for run in 0u32.. {
+            let colour = [(run % 7) as u8 * 30, (run % 5) as u8 * 40, 9, 255];
+            for _ in 0..run % 40 + 1 {
+                rgba.extend_from_slice(&colour);
+            }
+            if rgba.len() >= (width * height * 4) as usize {
+                break;
+            }
+        }
+        rgba.truncate((width * height * 4) as usize);
+        let png = encode_png(&rgba, width, height).unwrap();
+
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert!(decoded == rgba);
+    }
 
     #[test]
     fn test_encode_png_valid() {

@@ -10,8 +10,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use prometheus::core::{Collector, MetricVec, MetricVecBuilder};
 use prometheus::{
-    Encoder, Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -93,6 +93,7 @@ fn prune_collection_series(removed: &HashSet<&str>) {
         .unwrap_or_else(|e| e.into_inner());
     counter_state.forget(removed);
     ds_storage::forget_retryable_responses(removed.iter().copied());
+    ds_storage::forget_failovers(removed.iter().copied());
     for (_, prune) in COLLECTION_FAMILIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -206,6 +207,8 @@ impl CacheMetricSet {
                 &format!("{prefix}_inserted_bytes_total"),
                 &format!("{prefix}_refused_total"),
                 &format!("{prefix}_ghost_hits_total"),
+                &format!("{prefix}_fills_total"),
+                &format!("{prefix}_fill_seconds_total"),
                 &capitalized,
                 false,
             ),
@@ -230,8 +233,10 @@ impl CacheMetricSet {
 
 /// One cache family's churn (#1308): `{prefix}_evictions_total{ring}`,
 /// `{prefix}_evicted_bytes_total`, `{prefix}_inserted_bytes_total`,
-/// `{prefix}_refused_total` and, for a cache with a ghost ring,
-/// `{prefix}_ghost_hits_total{depth}`. A per-collection family leads with a
+/// `{prefix}_refused_total`, for a cache with a ghost ring,
+/// `{prefix}_ghost_hits_total{depth}`, and its fills with their time
+/// (#1314), `{prefix}_fills_total` and `{prefix}_fill_seconds_total`: over
+/// each other, the cache's miss cost. A per-collection family leads with a
 /// `collection` label and registers [`per_collection`], so a reload that
 /// removes a collection drops its series. Fed from cumulative
 /// [`ds_cache::Churn`] snapshots against the caller's last-seen one: a
@@ -244,20 +249,45 @@ struct ChurnMetricSet {
     inserted_bytes: IntCounterVec,
     refused: IntCounterVec,
     ghost_hits: IntCounterVec,
+    fills: IntCounterVec,
+    fill_seconds: CounterVec,
 }
 
 impl ChurnMetricSet {
     /// `display` names the cache in the help texts; the families carry a
-    /// `collection` label when `by_collection`.
+    /// `collection` label when `by_collection`. Every name is passed as a
+    /// literal from its builder's body, which the dashboard check reads.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         evictions: &str,
         evicted_bytes: &str,
         inserted_bytes: &str,
         refused: &str,
         ghost_hits: &str,
+        fills: &str,
+        fill_seconds: &str,
         display: &str,
         by_collection: bool,
     ) -> Self {
+        let collection: &[&str] = if by_collection { &["collection"] } else { &[] };
+        let fill_seconds = CounterVec::new(
+            Opts::new(
+                fill_seconds,
+                format!(
+                    "{display}: time its fills took, a missed entry computed, read or fetched \
+                     until inserted; failed fills not counted. Over the fills, the cache's miss \
+                     cost (#1314)"
+                ),
+            ),
+            collection,
+        )
+        .unwrap();
+        let fill_seconds = if by_collection {
+            per_collection(fill_seconds)
+        } else {
+            REGISTRY.register(Box::new(fill_seconds.clone())).unwrap();
+            fill_seconds
+        };
         ChurnMetricSet {
             evictions: churn_family(
                 evictions,
@@ -300,6 +330,17 @@ impl ChurnMetricSet {
                 &["depth"],
                 by_collection,
             ),
+            fills: churn_family(
+                fills,
+                &format!(
+                    "{display}: fills that produced a value, each a missed entry computed, read \
+                     or fetched; failed fills and callers waiting for another's are not \
+                     counted (#1314)"
+                ),
+                &[],
+                by_collection,
+            ),
+            fill_seconds,
         }
     }
 
@@ -331,6 +372,10 @@ impl ChurnMetricSet {
                 inc(&self.ghost_hits, &[depth], hits);
             }
         }
+        inc(&self.fills, &[], delta.fills);
+        self.fill_seconds
+            .with_label_values(labels)
+            .inc_by(delta.fill_nanos as f64 / 1e9);
         delta
     }
 }
@@ -446,6 +491,26 @@ static WMS_ERROR_TILES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
     .unwrap();
     per_collection(counter)
+});
+
+/// Refused admin requests (#1609): guessing shows here, and its throttling
+/// as `rate_limited`. Both series exist from boot.
+static ADMIN_AUTH_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "admin_auth_failures_total",
+            "Admin requests refused for a missing or wrong token. outcome: unauthorized = \
+             answered 401, rate_limited = answered 429 once the budget of failed attempts \
+             was spent",
+        ),
+        &["outcome"],
+    )
+    .unwrap();
+    for outcome in ["unauthorized", "rate_limited"] {
+        counter.with_label_values(&[outcome]);
+    }
+    REGISTRY.register(Box::new(counter.clone())).unwrap();
+    counter
 });
 
 /// The `(api, collection)` pairs a raster API serves, keyed like the
@@ -683,6 +748,26 @@ static CACHE_DEMAND: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     per_collection(gauge)
 });
 
+// The least elastic memory leaves each cache (#1314): one series per cache
+// with a keep floor, labelled as `cache_size_source` is.
+static CACHE_KEEP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    let gauge = IntGaugeVec::new(
+        Opts::new(
+            "cache_keep_bytes",
+            "The keep floor of a cache of /admin/cache-plan: the least elastic memory leaves it \
+             (#1314), the largest of 64 MiB for the meta-tile, rendered-image and vector-tile \
+             caches, a demand cache's demand or a floor, and what its engines publish for a \
+             first view (the newest frame's pre-warmed tiles, a forecast's default field), \
+             smaller after a day without a lookup. cache is the /metrics family, collection \
+             empty for a process-wide one, whose keep sums its collections'. No series for a \
+             cache that keeps nothing",
+        ),
+        &["cache", "collection"],
+    )
+    .unwrap();
+    per_collection(gauge)
+});
+
 static CACHE_DEMAND_RATIO: LazyLock<GaugeVec> = LazyLock::new(|| {
     let gauge = GaugeVec::new(
         Opts::new(
@@ -711,17 +796,34 @@ static MEMORY_CAPACITY_TOTAL: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge
 });
 
+static CACHE_GHOST_RING: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "cache_ghost_ring_bytes",
+        "Heap the caches' ghost rings hold, summed (#1314): the hashes of evicted keys a \
+         cache remembers back over twice its capacity of evictions, about 35 to 70 bytes \
+         each and at most 50 MiB a cache, outside every *_cache_bytes. Counted in the memory plan's heap as the stores \
+         are; /admin/cache-plan has each cache's ghost_ring_bytes",
+    )
+});
+
 /// Set the plan gauges from `rows`, dropping series of entries gone since
 /// the last scrape.
 fn update_cache_plan_gauges(rows: &[ds_cache::plan::Row]) {
     CACHE_SIZE_SOURCE.reset();
     CACHE_DEMAND.reset();
     CACHE_DEMAND_RATIO.reset();
+    CACHE_KEEP.reset();
     for row in rows {
         let collection = row.entry.scope.collection().unwrap_or("");
         CACHE_SIZE_SOURCE
             .with_label_values(&[row.entry.id, collection, &row.source().to_string()])
             .set(1);
+        let keep = crate::governor::keep_of(row);
+        if row.entry.kind == ds_cache::plan::Kind::Cache && keep > 0 {
+            CACHE_KEEP
+                .with_label_values(&[row.entry.id, collection])
+                .set(keep.min(i64::MAX as u64) as i64);
+        }
         if let Some(demand) = &row.demand {
             let labels = [row.entry.id, collection];
             CACHE_DEMAND
@@ -740,6 +842,9 @@ fn update_cache_plan_gauges(rows: &[ds_cache::plan::Row]) {
         MEMORY_CAPACITY_TOTAL
             .with_label_values(&[kind.as_str()])
             .set(total.capacity_bytes.min(i64::MAX as u64) as i64);
+        if kind == ds_cache::plan::Kind::Cache {
+            CACHE_GHOST_RING.set(total.ghost_ring_bytes.min(i64::MAX as u64) as i64);
+        }
     }
     crate::memory_plan::update_gauges();
 }
@@ -758,6 +863,16 @@ static COLLECTIONS_DEGRADED: LazyLock<IntGauge> = LazyLock::new(|| {
 
 static COLLECTIONS_FAILED: LazyLock<IntGauge> = LazyLock::new(|| {
     let gauge = IntGauge::new("collections_failed", "Collections in failed state").unwrap();
+    REGISTRY.register(Box::new(gauge.clone())).unwrap();
+    gauge
+});
+
+static COLLECTIONS_LOADING: LazyLock<IntGauge> = LazyLock::new(|| {
+    let gauge = IntGauge::new(
+        "collections_loading",
+        "Configured collections the startup load has not built yet (#317)",
+    )
+    .unwrap();
     REGISTRY.register(Box::new(gauge.clone())).unwrap();
     gauge
 });
@@ -1052,27 +1167,28 @@ fn host_gauge(name: &str, help: &str) -> IntGaugeVec {
 static STORAGE_HOST_REQUESTS_IN_FLIGHT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     host_gauge(
         "storage_host_requests_in_flight",
-        "Requests holding one of a remote host's request permits",
+        "Requests holding one of a remote host's or S3 bucket's request permits",
     )
 });
 static STORAGE_HOST_REQUESTS_QUEUED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     host_gauge(
         "storage_host_requests_queued",
-        "Requests waiting for one of a remote host's request permits",
+        "Requests waiting for one of a remote host's or S3 bucket's request permits",
     )
 });
 static STORAGE_HOST_REQUEST_LIMIT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     host_gauge(
         "storage_host_request_limit",
-        "Requests a remote host allows in flight at once now: the configured limit, \
-         or less while it backs off from a 429",
+        "Requests a remote host or S3 bucket allows in flight at once now: the configured \
+         limit, or less while it backs off from a 429 or an S3 503 SlowDown",
     )
 });
 static STORAGE_HOST_THROTTLED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let counter = IntCounterVec::new(
         Opts::new(
             "storage_host_throttled_total",
-            "429 Too Many Requests answers from a remote host, to every store on it (#1290)",
+            "Throttling answers from a remote host or S3 bucket, to every store on it: 429 \
+             Too Many Requests (#1290), an S3 bucket's 503 SlowDown (#1530)",
         ),
         &["host"],
     )
@@ -1090,6 +1206,20 @@ static STORAGE_RETRYABLE_RESPONSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
              per attempt, by the collection whose request it answered (#1336)",
         ),
         &["collection", "host", "status"],
+    )
+    .unwrap();
+    per_collection(counter)
+});
+// One series per collection, pair of sources and reason, of two, that has
+// had one.
+static STORAGE_FAILOVERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "storage_failovers_total",
+            "Storage operations a collection's fallback source served, its first source \
+             being throttled or unreachable, by reason (#1560)",
+        ),
+        &["collection", "store", "fallback", "reason"],
     )
     .unwrap();
     per_collection(counter)
@@ -1264,7 +1394,7 @@ static WIS2_MESSAGES_DROPPED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     pg_int_counter(
         "wis2_messages_dropped_total",
         "WIS2 notifications dropped before reaching the engine, by reason \
-         (parse, duplicate, policy, integrity, size, download, decode)",
+         (parse, duplicate, policy, integrity, size, download, decode, pubtime)",
         &["collection", "reason"],
     )
 });
@@ -1444,9 +1574,15 @@ static BUFR_DECODE_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+/// WIS2 drop reasons, each its own counter.
+const WIS2_DROPS: usize = ds_wis2::DropReason::ALL.len();
+/// The `wis2_*` counters kept per collection: received, the drop reasons,
+/// reconnects, downloads, download failures, integrity unverified.
+const WIS2_COUNTERS: usize = WIS2_DROPS + 5;
+
 /// Emit the `wis2_*` series for one collection from a pipeline snapshot.
 fn scrape_wis2_status(
-    last: &mut HashMap<String, [u64; 12]>,
+    last: &mut HashMap<String, [u64; WIS2_COUNTERS]>,
     cid: &str,
     snap: &ds_wis2::StatusSnapshot,
 ) {
@@ -1469,13 +1605,14 @@ fn scrape_wis2_status(
             .with_label_values(&[cid])
             .set(lag as f64);
     }
-    let mut cur = [0u64; 12];
+    const AFTER: usize = 1 + WIS2_DROPS;
+    let mut cur = [0u64; WIS2_COUNTERS];
     cur[0] = snap.messages_received_total;
-    cur[1..8].copy_from_slice(&snap.dropped_total);
-    cur[8] = snap.reconnects_total;
-    cur[9] = snap.downloads_total;
-    cur[10] = snap.download_failures_total;
-    cur[11] = snap.integrity_unverified_total;
+    cur[1..AFTER].copy_from_slice(&snap.dropped_total);
+    cur[AFTER] = snap.reconnects_total;
+    cur[AFTER + 1] = snap.downloads_total;
+    cur[AFTER + 2] = snap.download_failures_total;
+    cur[AFTER + 3] = snap.integrity_unverified_total;
     let d = delta_counts(last, cid, cur);
     WIS2_MESSAGES_RECEIVED_TOTAL
         .with_label_values(&[cid])
@@ -1485,14 +1622,18 @@ fn scrape_wis2_status(
             .with_label_values(&[cid, reason.label()])
             .inc_by(d[1 + i]);
     }
-    WIS2_RECONNECTS_TOTAL.with_label_values(&[cid]).inc_by(d[8]);
-    WIS2_DOWNLOADS_TOTAL.with_label_values(&[cid]).inc_by(d[9]);
+    WIS2_RECONNECTS_TOTAL
+        .with_label_values(&[cid])
+        .inc_by(d[AFTER]);
+    WIS2_DOWNLOADS_TOTAL
+        .with_label_values(&[cid])
+        .inc_by(d[AFTER + 1]);
     WIS2_DOWNLOAD_FAILURES_TOTAL
         .with_label_values(&[cid])
-        .inc_by(d[10]);
+        .inc_by(d[AFTER + 2]);
     WIS2_INTEGRITY_UNVERIFIED_TOTAL
         .with_label_values(&[cid])
-        .inc_by(d[11]);
+        .inc_by(d[AFTER + 3]);
 }
 
 /// Increments to apply for a fixed set of per-collection counters read from
@@ -1635,13 +1776,14 @@ static PVOL_CATALOG_SITES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 static PVOL_READ_USED: LazyLock<IntGauge> = LazyLock::new(|| {
     int_gauge(
         "pvol_read_reserved_bytes",
-        "Reserved PVOL EDR read memory: volume bytes fetched and moments decoded",
+        "Reserved PVOL EDR read memory: volume bytes fetched and moments decoded, \
+         and ODIM composite EDR reads beside a query's first",
     )
 });
 static PVOL_READ_PEAK: LazyLock<IntGauge> = LazyLock::new(|| {
     int_gauge(
         "pvol_read_reserved_peak_bytes",
-        "Most PVOL EDR read memory reserved at once since the previous scrape",
+        "Most PVOL and ODIM composite EDR read memory reserved at once since the previous scrape",
     )
 });
 static PVOL_READ_LIMIT: LazyLock<IntGauge> =
@@ -1815,6 +1957,8 @@ impl CollectionCacheMetricSet {
             &format!("{prefix}_inserted_bytes_total"),
             &format!("{prefix}_refused_total"),
             &format!("{prefix}_ghost_hits_total"),
+            &format!("{prefix}_fills_total"),
+            &format!("{prefix}_fill_seconds_total"),
             display,
             true,
         );
@@ -2183,9 +2327,10 @@ struct CacheCounterState {
     /// Nowcast per-collection fixed-lead pair counts `[scored, no_analysis,
     /// grid_mismatch]` per lead (#648), same scheme.
     nowcast_leads: HashMap<String, Vec<[u64; 3]>>,
-    /// WIS2 pipeline counters per collection (received, 7 drop reasons,
-    /// reconnects, downloads, download failures, integrity unverified).
-    wis2: HashMap<String, [u64; 12]>,
+    /// WIS2 pipeline counters per collection (received, one per drop
+    /// reason, reconnects, downloads, download failures, integrity
+    /// unverified).
+    wis2: HashMap<String, [u64; WIS2_COUNTERS]>,
     /// CAP engine counters per collection (superseded, wis2 ingested,
     /// rejected, deletions, hints attached, hints rejected, evicted,
     /// evicted valid).
@@ -2199,9 +2344,11 @@ struct CacheCounterState {
     /// PVOL scan `[ok, failed, cached, parsed, read failures, parse
     /// failures]` per source (#193).
     pvol_scans: HashMap<String, [u64; 6]>,
-    /// The 429s each rate-limited remote host has answered (#1290). They
-    /// count from process start and never reset; the same delta scheme
-    /// as the others all the same.
+    /// The 429s each rate-limited remote host has answered (#1290), and
+    /// each S3 bucket's throttling answers (#1530). A host counts from
+    /// process start and never resets, a bucket from when a store was
+    /// first built on it; the same delta scheme as the others all the
+    /// same. Its keys are the hosts whose series are on `/metrics`.
     storage_host_throttled: HashMap<String, [u64; 1]>,
 }
 
@@ -2899,6 +3046,10 @@ pub enum CollectionStatus {
     Ready,
     Degraded,
     Failed,
+    /// Configured, and the startup load has not built it yet (#317): it is
+    /// served once built, every API answering for it as for an unknown
+    /// collection until then. A reload never lists it.
+    Loading,
 }
 
 // ---------------------------------------------------------------------------
@@ -2941,6 +3092,9 @@ pub struct ServerState {
     pub netcdf_parameters: RwLock<NetcdfParameters>,
     pub odim_engines: RwLock<Vec<Arc<engine_odim::OdimEngine>>>,
     pub odim_volume_engines: RwLock<Vec<Arc<engine_odim::PolarVolumeEngine>>>,
+    /// The radar sites each PVOL source's collections were registered for
+    /// ([`LoadResult::pvol_sites`]).
+    pub pvol_sites: RwLock<PvolSites>,
     pub cap_engines: RwLock<Vec<Arc<engine_cap::CapEngine>>>,
     pub bufr_engines: RwLock<Vec<Arc<engine_bufr::BufrEngine>>>,
     pub postgis_engines: RwLock<Vec<Arc<engine_postgis::PostgisEngine>>>,
@@ -2958,6 +3112,10 @@ pub struct ServerState {
     /// Bearer token for admin endpoint authentication.
     /// If None, admin endpoints are disabled (return 403).
     pub admin_token: Option<String>,
+    /// The budget of failed admin attempts (#1609), spent only by a request
+    /// whose token did not match, so a stranger never spends the operator's.
+    /// One for every `/admin` endpoint, kept across reloads.
+    pub admin_failures: api_mcp::auth::RateLimiter,
     /// Fingerprint of the GLOBAL style-affecting config ([[colormaps]],
     /// [[style_bundles]], [[parameter_defaults]], colormaps_dir file bytes)
     /// at the last successful load. A reload whose fingerprint differs drops
@@ -2984,6 +3142,9 @@ pub struct ServerState {
     /// How late each collection's data arrives (#1389), observed by
     /// [`delivery_delay_loop`]; reloads keep it.
     pub delivery_delays: crate::delivery_delay::DeliveryDelays,
+    /// The startup load while it runs (#317): every collection is built on
+    /// its own and published once built ([`crate::startup`]).
+    pub startup: crate::startup::StartupLoad,
 }
 
 pub type AdminState = Arc<ServerState>;
@@ -3017,6 +3178,12 @@ pub struct LoadResult {
     pub netcdf_parameters: NetcdfParameters,
     pub odim_engines: Vec<Arc<engine_odim::OdimEngine>>,
     pub odim_volume_engines: Vec<Arc<engine_odim::PolarVolumeEngine>>,
+    /// The radar sites each PVOL source registered a collection for, a
+    /// site whose id collided with another collection included. A poll
+    /// finds sites the load could not see; the recovery loop registers the
+    /// source again once its catalog holds a site missing here
+    /// ([`pvol_registration_changed`], #1462).
+    pub pvol_sites: PvolSites,
     pub cap_engines: Vec<Arc<engine_cap::CapEngine>>,
     pub bufr_engines: Vec<Arc<engine_bufr::BufrEngine>>,
     pub postgis_engines: Vec<Arc<engine_postgis::PostgisEngine>>,
@@ -3048,6 +3215,23 @@ pub type WindHandles = HashMap<String, HashMap<String, Arc<ds_core::derive::Deri
 
 /// Parameters by NetCDF collection id ([`LoadResult::netcdf_parameters`]).
 pub type NetcdfParameters = HashMap<String, Vec<ds_core::map_engine::ParameterInfo>>;
+
+/// The radar sites a load registered per-site collections for, by PVOL
+/// source (base) collection id, then by site `nod`
+/// ([`LoadResult::pvol_sites`], #1462).
+pub type PvolSites = HashMap<String, std::collections::BTreeMap<String, RegisteredSite>>;
+
+/// What a radar site's per-site collection was registered with (#1462): a
+/// recovery pass registers it again with these while the catalog no longer
+/// holds the site, so its title and layer styles stay as they were.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegisteredSite {
+    /// The site's place name, else its `nod`, as its collection's title
+    /// names it.
+    pub label: String,
+    /// The quantities its layer styles were resolved for.
+    pub parameters: Vec<ds_core::map_engine::ParameterInfo>,
+}
 
 impl LoadResult {
     /// Staging a load must not mutate live engines: call only after the reload
@@ -3275,7 +3459,7 @@ impl EngineHandle {
 /// derived or non-raster collection fails the grid.
 fn station_grid_auxiliary(
     grid: &ds_core::config::StationGridConfig,
-    engines: &HashMap<String, EngineHandle>,
+    engines: &dyn Fn(&str) -> Option<EngineHandle>,
     collections: &[CollectionConfig],
 ) -> Result<engine_station_grid::Auxiliary, String> {
     let raster = |key: &str,
@@ -3284,7 +3468,7 @@ fn station_grid_auxiliary(
         let Some(id) = id else {
             return Ok(None);
         };
-        if let Some(engine) = engines.get(id).and_then(EngineHandle::raster_source) {
+        if let Some(engine) = engines(id).as_ref().and_then(EngineHandle::raster_source) {
             return Ok(Some(engine));
         }
         Err(match collections.iter().find(|c| &c.id == id) {
@@ -3294,7 +3478,7 @@ fn station_grid_auxiliary(
                  collection",
                 c.engine_type
             ),
-            Some(c) if engines.contains_key(id) => format!(
+            Some(c) if engines(id).is_some() => format!(
                 "{key} '{id}' is a {} collection, not a raster map collection (geotiff, grib, \
                  zarr, netcdf, querydata, satellite or odim)",
                 c.engine_type
@@ -3305,8 +3489,8 @@ fn station_grid_auxiliary(
     Ok(engine_station_grid::Auxiliary {
         elevation: raster("elevation_source", grid.elevation_source.as_ref())?,
         land_mask: raster("land_mask_source", grid.land_mask_source.as_ref())?,
-        stations: engines
-            .get(&grid.source)
+        stations: engines(&grid.source)
+            .as_ref()
             .and_then(EngineHandle::edr_items_engine),
     })
 }
@@ -3328,6 +3512,13 @@ pub struct EngineReuse {
     /// takes the sizes its config pins, and each other cache keeps its
     /// live size for the plan fitted after the reload to move.
     pub plan_sized: bool,
+    /// The radar sites the live registry holds for those engines' PVOL
+    /// sources. A recovery pass fills it (#1462): a reused source then
+    /// registers each of them again, as it was registered, even when its
+    /// catalog no longer holds the site, so the pass adds sites and never
+    /// drops one. Empty for an explicit reload, which registers the sites
+    /// the catalog holds.
+    pub pvol_sites: PvolSites,
 }
 
 macro_rules! reuse_take {
@@ -3634,17 +3825,150 @@ fn volume_collection_page(id: &str, shared_root: bool, edr: bool) -> Option<Stri
     Some(format!("{mount}/collections/{id}"))
 }
 
+/// Whether `engine_type` builds a derived collection, over another
+/// collection's engine, and which load pass builds it (#317): 0 for a base
+/// engine, then nowcast, station grid and period products, in the order
+/// [`load_collections`] builds them. A derived collection sees the engines
+/// of lower passes only; the startup load waits for exactly those.
+pub(crate) fn load_pass(engine_type: &str) -> u8 {
+    match engine_type {
+        "nowcast" => 1,
+        "station-grid" => 2,
+        "period" => 3,
+        _ => 0,
+    }
+}
+
+/// Why a configured collection whose id is already registered fails
+/// (#317): a radar site `{base}-{nod}` took it first, which one load and
+/// the startup load decide alike (the collection registered first, by load
+/// pass then declaration, keeps an id). Names the site's network.
+pub(crate) fn id_taken_error(id: &str, pvol_sites: &PvolSites) -> String {
+    let site = pvol_sites.iter().find_map(|(base, sites)| {
+        sites
+            .keys()
+            .find(|nod| id.strip_prefix(base.as_str()) == Some(&format!("-{nod}")))
+            .map(|nod| (base, nod))
+    });
+    match site {
+        Some((base, nod)) => {
+            format!("id collides with radar site '{nod}' of network '{base}', registered first")
+        }
+        None => "id collides with an already-registered collection".into(),
+    }
+}
+
+/// The engines earlier loads of one startup built (#317), which a derived
+/// collection loaded on its own reads as [`load_collections`] reads the
+/// engines its earlier passes built: [`LoadScope::built`].
+#[derive(Clone, Default)]
+pub(crate) struct BuiltSources {
+    /// Every engine built, by collection id ([`LoadResult::engines_by_id`]):
+    /// station-grid and period sources, a station grid's terrain, mask and
+    /// station inventory, a nowcast's lightning and radar sources.
+    pub engines: HashMap<String, EngineHandle>,
+    /// The engines the map APIs registered for non-derived collections, by
+    /// registered id (a GRIB level view, a radar site): what a nowcast may
+    /// extrapolate. Never a derived collection's, so a nowcast wraps no
+    /// nowcast, station grid or period product, as in one load.
+    pub rasters: HashMap<String, Arc<dyn ds_core::map_engine::MapEngine>>,
+    /// The Features engines of non-derived collections: a nowcast's impact
+    /// areas.
+    pub features: HashMap<String, Arc<dyn ds_core::feature_engine::FeatureEngine>>,
+}
+
+impl BuiltSources {
+    /// Add what `part`, the load of `collection`, built.
+    pub(crate) fn add(&mut self, collection: &CollectionConfig, part: &LoadResult) {
+        self.engines.extend(
+            part.engines_by_id
+                .iter()
+                .map(|(id, engine)| (id.clone(), engine.clone())),
+        );
+        if load_pass(&collection.engine_type) > 0 {
+            return;
+        }
+        for engines in [
+            &part.wms_state.engines,
+            &part.maps_state.engines,
+            &part.tiles_state.map_engines,
+        ] {
+            self.rasters.extend(
+                engines
+                    .iter()
+                    .map(|(id, engine)| (id.clone(), engine.clone())),
+            );
+        }
+        self.features.extend(
+            part.features_state
+                .engines
+                .iter()
+                .map(|(id, engine)| (id.clone(), engine.clone())),
+        );
+    }
+}
+
+/// What a load sees beyond the collections it builds (#317). The startup
+/// load builds each collection on its own ([`load_for_startup`]), and a
+/// derived collection's sources then come from earlier loads; one
+/// [`load_collections`] call builds them all and sees only itself.
+#[derive(Clone, Copy)]
+pub(crate) struct LoadScope<'a> {
+    /// Every collection of the accepted config: the names a derived
+    /// collection's errors check its sources against ("not found", "is a
+    /// derived collection", "failed to load").
+    pub all: &'a [CollectionConfig],
+    /// Engines earlier loads built.
+    pub built: &'a BuiltSources,
+    /// The PostGIS pools every load of one startup shares, so collections on
+    /// one DSN share one pool, as they do in one load. `None`: this load's
+    /// own registry.
+    pub pools: Option<&'a Mutex<engine_postgis::pool::PoolRegistry>>,
+}
+
 #[allow(clippy::too_many_arguments)] // config + style inputs + the two reload reuse pools are all distinct concerns
 pub fn load_collections(
     style_ctx: &ds_render::StyleContext,
     collections: &[CollectionConfig],
     style_bundles: &[StyleBundle],
     base_url: &str,
-    trust_proxy_headers: bool,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
+    discovery: &ds_core::discovery::Discovery,
+    render_caches: crate::memory_caches::RenderCacheSizes,
+    reuse: ReusableCaches,
+    engine_reuse: EngineReuse,
+) -> LoadResult {
+    load_collections_scoped(
+        style_ctx,
+        collections,
+        style_bundles,
+        base_url,
+        trust_proxy_headers,
+        discovery,
+        render_caches,
+        reuse,
+        engine_reuse,
+        LoadScope {
+            all: collections,
+            built: &BuiltSources::default(),
+            pools: None,
+        },
+    )
+}
+
+/// [`load_collections`] building `collections` within `scope` (#317).
+#[allow(clippy::too_many_arguments)] // as `load_collections`, plus the scope
+fn load_collections_scoped(
+    style_ctx: &ds_render::StyleContext,
+    collections: &[CollectionConfig],
+    style_bundles: &[StyleBundle],
+    base_url: &str,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     discovery: &ds_core::discovery::Discovery,
     render_caches: crate::memory_caches::RenderCacheSizes,
     reuse: ReusableCaches,
     mut engine_reuse: EngineReuse,
+    scope: LoadScope<'_>,
 ) -> LoadResult {
     let plan_sized = engine_reuse.plan_sized;
     let bundle_index: HashMap<&str, &StyleBundle> =
@@ -3706,6 +4030,7 @@ pub fn load_collections(
     let mut netcdf_parameters: NetcdfParameters = HashMap::new();
     let mut odim_engines: Vec<Arc<engine_odim::OdimEngine>> = Vec::new();
     let mut odim_volume_engines: Vec<Arc<engine_odim::PolarVolumeEngine>> = Vec::new();
+    let mut pvol_sites: PvolSites = HashMap::new();
     let mut cap_engines: Vec<Arc<engine_cap::CapEngine>> = Vec::new();
     let mut bufr_engines: Vec<Arc<engine_bufr::BufrEngine>> = Vec::new();
     let mut postgis_engines: Vec<Arc<engine_postgis::PostgisEngine>> = Vec::new();
@@ -3796,15 +4121,47 @@ pub fn load_collections(
         }};
     }
 
+    // A configured id already registered: a radar site an earlier
+    // polar-volume source registered under it. The collection one load
+    // registers first keeps the id, as the startup load decides it
+    // (`publish_load`, #317); this one fails, naming the site's network.
+    macro_rules! id_taken {
+        ($id:expr) => {{
+            let id: &str = $id;
+            [
+                &edr_collections,
+                &feature_collections,
+                &map_collections,
+                &maps_collections,
+                &tiles_collections,
+                &tiles_feature_collections,
+                &volume_collections,
+            ]
+            .iter()
+            .any(|registry| registry.contains_key(id))
+            .then(|| id_taken_error(id, &pvol_sites))
+        }};
+    }
+
     for collection in collections {
         let data_path_display = collection
             .data_path
             .as_deref()
-            .unwrap_or("<configured in engine>");
+            .map_or("<configured in engine>".into(), ds_core::redact::url);
         info!(
             "Loading collection '{}' ({}) from {}",
             collection.id, collection.engine_type, data_path_display
         );
+        if let Some(error) = id_taken!(&collection.id) {
+            tracing::error!("Collection '{}': {error}, skipping", collection.id);
+            health.push(CollectionHealth {
+                id: collection.id.clone(),
+                engine_type: collection.engine_type.clone(),
+                status: CollectionStatus::Failed,
+                error: Some(error),
+            });
+            continue;
+        }
 
         // Validate engine+API compatibility
         let supported_apis: &[&str] = match collection.engine_type.as_str() {
@@ -3878,7 +4235,7 @@ pub fn load_collections(
                                 tracing::error!(
                                     "Collection '{}': failed to load CSV from {}: {}",
                                     collection.id,
-                                    data_path,
+                                    ds_core::redact::url(data_path),
                                     e
                                 );
                                 health.push(CollectionHealth {
@@ -3970,7 +4327,7 @@ pub fn load_collections(
                             tracing::error!(
                                 "Collection '{}': failed to load GeoJSON from {}: {}",
                                 collection.id,
-                                data_path,
+                                ds_core::redact::url(data_path),
                                 e
                             );
                             health.push(CollectionHealth {
@@ -4370,7 +4727,11 @@ pub fn load_collections(
                         }));
                         e
                     }
-                    None => match engine_grib::GribEngine::new(&collection.id, grib_config) {
+                    None => match engine_grib::GribEngine::new_with_state(
+                        &collection.id,
+                        grib_config,
+                        state_store(),
+                    ) {
                         Ok(e) => Arc::new(e),
                         Err(e) => {
                             tracing::error!(
@@ -5086,12 +5447,19 @@ pub fn load_collections(
                 // re-parse of every retained volume); the per-site expansion
                 // below still re-runs against the live catalog, so radar sites
                 // that appeared since the last load surface on this reload.
+                // A recovery pass also hands over the sites the live registry
+                // holds, to register again (#1462).
+                let mut kept = std::collections::BTreeMap::new();
                 let engine = match engine_reuse.take_odim_volume(&collection.id) {
                     Some(e) => {
                         info!(
                             "Collection '{}': config unchanged — reusing live engine",
                             collection.id
                         );
+                        kept = engine_reuse
+                            .pvol_sites
+                            .remove(&collection.id)
+                            .unwrap_or_default();
                         e
                     }
                     None => match engine_odim::PolarVolumeEngine::new(
@@ -5128,14 +5496,36 @@ pub fn load_collections(
                 // quantity. The owning engine keeps the single scan, parse
                 // cache, and poll loop; each site gets a cheap
                 // `PolarVolumeSiteView` over the shared catalog. The site
-                // set is the catalog snapshot taken by `new`'s synchronous
-                // scan; sites that appear later surface on the next reload
-                // (which re-runs this expansion).
+                // set is the catalog snapshot this load reads; a site a
+                // later poll finds is registered by the recovery loop
+                // (`pvol_registration_changed`, #1462), which re-runs this
+                // expansion with the engine reused.
                 // `(nod, label)` from one snapshot — enumerates only sites
                 // with usable metadata, so no empty/broken collection is
                 // registered, and the id+title stay consistent if a poll
-                // swaps the catalog mid-registration.
-                let sites = engine.sites();
+                // swaps the catalog mid-registration. The third member is
+                // `None` for a site of the catalog, whose quantities its
+                // view reports, and a kept site's registered quantities.
+                let mut sites: Vec<(
+                    String,
+                    String,
+                    Option<Vec<ds_core::map_engine::ParameterInfo>>,
+                )> = engine
+                    .sites()
+                    .into_iter()
+                    .map(|(nod, label)| (nod, label, None))
+                    .collect();
+                // A recovery pass never drops a site (#1462): one the live
+                // registry holds that the catalog no longer does, its
+                // volumes aged out during an outage, is registered again as
+                // it was. An explicit reload hands over none.
+                for (nod, site) in kept {
+                    if !sites.iter().any(|(known, ..)| *known == nod) {
+                        sites.push((nod, site.label, Some(site.parameters)));
+                    }
+                }
+                sites.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut registered = std::collections::BTreeMap::new();
                 if sites.is_empty() {
                     // No sites yet (empty/not-yet-populated source). Register
                     // nothing but DO push a `Degraded` health entry so the
@@ -5149,7 +5539,8 @@ pub fn load_collections(
                     // a working registry — see `reload_handler`.
                     tracing::warn!(
                         "Collection '{}': PVOL source has no radar sites yet — no per-site \
-                         collections registered. Remote sources retry registration automatically; local sources require reload.",
+                         collections registered. Each site is registered automatically once \
+                         a poll finds its volumes.",
                         collection.id
                     );
                     health.push(CollectionHealth {
@@ -5159,7 +5550,7 @@ pub fn load_collections(
                         error: Some("no radar sites found yet (waiting for .h5 files)".into()),
                     });
                 }
-                for (nod, label) in &sites {
+                for (nod, label, kept_parameters) in &sites {
                     let site_id = format!("{}-{}", collection.id, nod);
 
                     // Defence-in-depth against a derived-id collision. NODs
@@ -5185,6 +5576,15 @@ pub fn load_collections(
                              already-registered collection — skipping this site",
                             collection.id
                         );
+                        // Counted as registered, so the recovery loop does
+                        // not register the source again for it every pass.
+                        registered.insert(
+                            nod.clone(),
+                            RegisteredSite {
+                                label: label.clone(),
+                                parameters: kept_parameters.clone().unwrap_or_default(),
+                            },
+                        );
                         health.push(CollectionHealth {
                             id: site_id,
                             engine_type: "odim-volume".into(),
@@ -5207,8 +5607,21 @@ pub fn load_collections(
                         format!("{} (radar site {label} / {nod})", collection.description);
 
                     // Per-site, multi-parameter: one layer per bare quantity.
-                    let raster_info = ds_core::map_engine::MapEngine::raster_info(view.as_ref());
-                    let raster_params = raster_info.parameters;
+                    // A kept site, which the catalog no longer holds, keeps
+                    // the layers it was registered with.
+                    let raster_params = match kept_parameters {
+                        Some(parameters) => parameters.clone(),
+                        None => {
+                            ds_core::map_engine::MapEngine::raster_info(view.as_ref()).parameters
+                        }
+                    };
+                    registered.insert(
+                        nod.clone(),
+                        RegisteredSite {
+                            label: label.clone(),
+                            parameters: raster_params.clone(),
+                        },
+                    );
 
                     if collection.apis.contains(&"edr".to_string()) {
                         edr_engines.insert(
@@ -5309,10 +5722,18 @@ pub fn load_collections(
                         }
                     }
 
-                    info!(
-                        "Collection '{}': wired per-site radar collection '{site_id}' ({label})",
-                        collection.id
-                    );
+                    if kept_parameters.is_some() {
+                        info!(
+                            "Collection '{}': kept per-site radar collection '{site_id}' \
+                             ({label}), whose volumes the catalog no longer holds",
+                            collection.id
+                        );
+                    } else {
+                        info!(
+                            "Collection '{}': wired per-site radar collection '{site_id}' ({label})",
+                            collection.id
+                        );
+                    }
                     health.push(CollectionHealth {
                         id: site_id,
                         engine_type: "odim-volume".into(),
@@ -5320,6 +5741,7 @@ pub fn load_collections(
                         error: None,
                     });
                 }
+                pvol_sites.insert(collection.id.clone(), registered);
 
                 // Network site inventory as an OGC API - Features collection
                 // under the (model-B-freed) base id: the owning engine — not
@@ -5681,7 +6103,14 @@ pub fn load_collections(
                         // a second one.
                         let pool_size = std::num::NonZeroU32::new(validated.pool_size)
                             .unwrap_or_else(engine_postgis::pool::default_pool_size);
-                        let pool = match pool_registry.get_or_create(&validated.dsn, pool_size) {
+                        let pool = match scope.pools {
+                            Some(shared) => shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_create(&validated.dsn, pool_size),
+                            None => pool_registry.get_or_create(&validated.dsn, pool_size),
+                        };
+                        let pool = match pool {
                             Ok(p) => p,
                             Err(e) => {
                                 tracing::error!(
@@ -5915,37 +6344,60 @@ pub fn load_collections(
     // another nowcast (chaining extrapolations compounds error and the
     // derived engine's poll cadence assumptions).
     // ------------------------------------------------------------------
-    let base_raster_engines: HashMap<String, Arc<dyn ds_core::map_engine::MapEngine>> = map_engines
-        .iter()
-        .chain(maps_engines.iter())
-        .chain(tiles_engines.iter())
-        .map(|(id, e)| (id.clone(), e.clone()))
-        .collect();
+    // An earlier load's base engines too (#317): the startup load builds
+    // each collection on its own.
+    let mut base_raster_engines: HashMap<String, Arc<dyn ds_core::map_engine::MapEngine>> =
+        scope.built.rasters.clone();
+    base_raster_engines.extend(
+        map_engines
+            .iter()
+            .chain(maps_engines.iter())
+            .chain(tiles_engines.iter())
+            .map(|(id, e)| (id.clone(), e.clone())),
+    );
     // Same reasoning for impact sources: snapshot BEFORE the loop, so
     // resolution cannot depend on config declaration order. Nowcast engines
     // are themselves `FeatureEngine`s and get inserted into `feature_engines`
     // as this loop runs — resolving against the live map would make
     // `impact_source = "<another nowcast>"` succeed or fail depending purely
     // on which collection happened to be declared first.
-    let base_feature_engines: HashMap<String, Arc<dyn ds_core::feature_engine::FeatureEngine>> =
+    let mut base_feature_engines: HashMap<String, Arc<dyn ds_core::feature_engine::FeatureEngine>> =
+        scope.built.features.clone();
+    base_feature_engines.extend(
         feature_engines
             .iter()
-            .map(|(id, e)| (id.clone(), e.clone()))
-            .collect();
+            .map(|(id, e)| (id.clone(), e.clone())),
+    );
+    // Lightning and radar sources an earlier load built (#317).
+    for (id, handle) in &scope.built.engines {
+        if let EngineHandle::Postgis(engine) = handle {
+            if engine.config().events().is_some() {
+                event_sources
+                    .entry(id.clone())
+                    .or_insert_with(|| engine.clone() as Arc<dyn ds_core::events::EventSource>);
+            }
+        }
+    }
     // Radar-site sources for the beam-geometry join (#642): every
     // polar-volume network engine, keyed by its base collection id. Built
     // from `odim_volume_engines`, which both the fresh and the reuse arms
     // fill, so a reload keeps the wiring resolvable.
-    let radar_site_sources: HashMap<String, Arc<dyn ds_core::radar_sites::RadarSiteSource>> =
-        odim_volume_engines
-            .iter()
-            .map(|e| {
-                (
-                    e.collection_id().to_string(),
-                    e.clone() as Arc<dyn ds_core::radar_sites::RadarSiteSource>,
-                )
-            })
-            .collect();
+    let radar_site_sources: HashMap<String, Arc<dyn ds_core::radar_sites::RadarSiteSource>> = scope
+        .built
+        .engines
+        .values()
+        .filter_map(|handle| match handle {
+            EngineHandle::OdimVolume(e) => Some(e),
+            _ => None,
+        })
+        .chain(odim_volume_engines.iter())
+        .map(|e| {
+            (
+                e.collection_id().to_string(),
+                e.clone() as Arc<dyn ds_core::radar_sites::RadarSiteSource>,
+            )
+        })
+        .collect();
     for collection in nowcast_pending {
         let mut fail = |error: String| {
             tracing::error!("Collection '{}': {error}, skipping", collection.id);
@@ -5956,11 +6408,16 @@ pub fn load_collections(
                 error: Some(error),
             });
         };
+        if let Some(error) = id_taken!(&collection.id) {
+            fail(error);
+            continue;
+        }
         let Some(nowcast_config) = collection.nowcast.as_ref() else {
             fail("missing [collections.nowcast] config".into());
             continue;
         };
-        if collections
+        if scope
+            .all
             .iter()
             .any(|c| c.id == nowcast_config.source && c.engine_type == "nowcast")
         {
@@ -6026,7 +6483,8 @@ pub fn load_collections(
                 // deterministically, but "not found" would be a
                 // baffling message for a collection the operator can
                 // see in their own config.
-                None if collections
+                None if scope
+                    .all
                     .iter()
                     .any(|c| c.id == src_id && c.engine_type == "nowcast") =>
                 {
@@ -6191,12 +6649,17 @@ pub fn load_collections(
                 error: Some(error),
             });
         };
+        if let Some(error) = id_taken!(&collection.id) {
+            fail(error);
+            continue;
+        }
         let Some(grid_config) = collection.station_grid.as_ref() else {
             fail("missing [collections.station_grid] config".into());
             continue;
         };
         let Some(source) = engines_by_id
             .get(&grid_config.source)
+            .or_else(|| scope.built.engines.get(&grid_config.source))
             .and_then(EngineHandle::station_source)
         else {
             fail(format!(
@@ -6207,7 +6670,16 @@ pub fn load_collections(
             continue;
         };
         // The terrain, the mask and the station inventory (#1206).
-        let aux = match station_grid_auxiliary(grid_config, &engines_by_id, collections) {
+        let aux = match station_grid_auxiliary(
+            grid_config,
+            &|id| {
+                engines_by_id
+                    .get(id)
+                    .or_else(|| scope.built.engines.get(id))
+                    .cloned()
+            },
+            scope.all,
+        ) {
             Ok(aux) => aux,
             Err(e) => {
                 fail(e);
@@ -6345,6 +6817,10 @@ pub fn load_collections(
                 error: Some(error),
             });
         };
+        if let Some(error) = id_taken!(&collection.id) {
+            fail(error);
+            continue;
+        }
         let Some(period_config) = collection.period.as_ref() else {
             fail("missing [collections.period] config".into());
             continue;
@@ -6354,7 +6830,8 @@ pub fn load_collections(
         // would be null instead of 0 mm, `mean` would average rainy frames
         // only, and coverage would count dry frames as gaps. Refused until
         // the source API tells undetect from nodata.
-        if collections
+        if scope
+            .all
             .iter()
             .any(|c| c.id == period_config.source && c.engine_type == "odim")
         {
@@ -6366,19 +6843,19 @@ pub fn load_collections(
             ));
             continue;
         }
-        let source = match engines_by_id
+        let built_source = engines_by_id
             .get(&period_config.source)
-            .and_then(EngineHandle::period_source)
-        {
+            .or_else(|| scope.built.engines.get(&period_config.source));
+        let source = match built_source.and_then(EngineHandle::period_source) {
             Some(source) => source,
             None => {
                 fail(
-                    match collections.iter().find(|c| c.id == period_config.source) {
+                    match scope.all.iter().find(|c| c.id == period_config.source) {
                         None => format!(
                             "period source '{}' not found (it must be defined in the same config)",
                             period_config.source
                         ),
-                        Some(c) if engines_by_id.contains_key(&c.id) => format!(
+                        Some(c) if built_source.is_some() => format!(
                             "period source '{}' is a {} collection, not gridded observations \
                          (geotiff, satellite, zarr, netcdf or station-grid)",
                             c.id, c.engine_type
@@ -6691,6 +7168,7 @@ pub fn load_collections(
         netcdf_parameters,
         odim_engines,
         odim_volume_engines,
+        pvol_sites,
         cap_engines,
         bufr_engines,
         postgis_engines,
@@ -6741,6 +7219,21 @@ impl api_common::shared::CollectionServices for ServedBySnapshot {
     fn served_by(&self, id: &str) -> Option<Arc<api_common::shared::ServedBy>> {
         self.0.load().get(id).cloned()
     }
+}
+
+/// The shared OGC API root's Maps block (#789) over `maps`. Its legend
+/// route answers a raster collection only Tiles draws (`tiles` but not
+/// `maps` in its `apis`) from Tiles' registry, `tiles`, whose shared-root
+/// styles link it (#792).
+pub fn shared_maps_block(
+    maps: api_maps::AppState,
+    tiles: api_tiles::AppState,
+) -> api_maps::MapsBlock {
+    api_maps::MapsBlock::new(maps).with_style_fallback(api_maps::StyleFallback::over(
+        tiles,
+        |tiles| &tiles.map_engines,
+        |tiles| &tiles.styles,
+    ))
 }
 
 /// Register a WMS collection's EDR engine for GetFeatureInfo (#1064) when it
@@ -7346,6 +7839,7 @@ pub struct HealthCounts {
     pub healthy: i64,
     pub degraded: i64,
     pub failed: i64,
+    pub loading: i64,
 }
 
 impl HealthCounts {
@@ -7356,6 +7850,7 @@ impl HealthCounts {
             healthy: count(CollectionStatus::Ready),
             degraded: count(CollectionStatus::Degraded),
             failed: count(CollectionStatus::Failed),
+            loading: count(CollectionStatus::Loading),
         }
     }
 }
@@ -7367,6 +7862,7 @@ pub fn update_health_gauges(health: &[CollectionHealth]) -> HealthCounts {
     COLLECTIONS_HEALTHY.set(counts.healthy);
     COLLECTIONS_DEGRADED.set(counts.degraded);
     COLLECTIONS_FAILED.set(counts.failed);
+    COLLECTIONS_LOADING.set(counts.loading);
     counts
 }
 
@@ -7374,30 +7870,106 @@ pub fn update_health_gauges(health: &[CollectionHealth]) -> HealthCounts {
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// The admin token the server runs with: `ADMIN_TOKEN` (`env`) when it
+/// holds one, else `[server] admin_token` (`config`), trimmed as the MCP
+/// token is: a value read from a file often ends in a newline. A setting
+/// that is empty or only whitespace counts as unset, with a WARN naming
+/// it, so it never enables the admin endpoints with an empty token.
+pub(crate) fn resolve_admin_token(env: Option<&str>, config: Option<&str>) -> Option<String> {
+    let usable = |value: Option<&str>, setting: &str| {
+        let value = value?.trim();
+        if value.is_empty() {
+            tracing::warn!(
+                "{setting} is set but empty: ignored, as if unset. Set a non-empty token \
+                 to enable the admin endpoints"
+            );
+            return None;
+        }
+        Some(value.to_string())
+    };
+    usable(env, "ADMIN_TOKEN").or_else(|| usable(config, "[server] admin_token"))
+}
+
+/// The budget of [`ServerState::admin_failures`], full.
+pub(crate) fn admin_failure_budget() -> api_mcp::auth::RateLimiter {
+    api_mcp::auth::RateLimiter::new(api_mcp::auth::FAILED_AUTH_PER_MIN)
+}
+
+/// Why [`require_admin_token`] refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminRefusal {
+    /// 403: no admin token is configured.
+    Disabled,
+    /// 401: the token is missing or wrong.
+    Unauthorized,
+    /// 429: likewise, with the budget of failed attempts spent.
+    RateLimited { retry_after_secs: u64 },
+}
+
+impl IntoResponse for AdminRefusal {
+    fn into_response(self) -> axum::response::Response {
+        let (status, error) = match self {
+            Self::Disabled => (
+                StatusCode::FORBIDDEN,
+                "Admin endpoint is disabled. Set ADMIN_TOKEN env var or admin_token in [server] config to enable.",
+            ),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing Bearer token",
+            ),
+            Self::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many failed attempts; retry later",
+            ),
+        };
+        let mut response = (status, Json(json!({ "error": error }))).into_response();
+        if let Self::RateLimited { retry_after_secs } = self {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after_secs.into());
+        }
+        response
+    }
+}
+
 /// The `ADMIN_TOKEN` guard of every `/admin` endpoint: 403 while no token
-/// is set, 401 unless the request carries it as a Bearer token.
+/// is set, 401 unless the request carries it as a Bearer token. An empty
+/// or whitespace-only token counts as no token, whatever built the state.
+/// Tokens are compared in constant time, as the MCP guard compares its own.
+///
+/// Past [`api_mcp::auth::FAILED_AUTH_PER_MIN`] failures in a minute the
+/// next ones are 429 (#1609). The budget is read only after a failed
+/// comparison: the right token is accepted however many others fail.
 pub(crate) fn require_admin_token(
     state: &ServerState,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match &state.admin_token {
-        None => Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "Admin endpoint is disabled. Set ADMIN_TOKEN env var or admin_token in [server] config to enable."
-            })),
-        )),
+) -> Result<(), AdminRefusal> {
+    let expected = state
+        .admin_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    match expected {
+        None => Err(AdminRefusal::Disabled),
         Some(expected_token) => {
             let provided = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "));
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
             match provided {
-                Some(token) if token == expected_token => Ok(()),
-                _ => Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "Invalid or missing Bearer token" })),
-                )),
+                Some(token) if api_mcp::auth::token_matches(expected_token, token) => Ok(()),
+                _ => {
+                    let (outcome, refusal) = match state.admin_failures.admit() {
+                        Ok(()) => ("unauthorized", AdminRefusal::Unauthorized),
+                        Err(retry_after_secs) => (
+                            "rate_limited",
+                            AdminRefusal::RateLimited { retry_after_secs },
+                        ),
+                    };
+                    ADMIN_AUTH_FAILURES.with_label_values(&[outcome]).inc();
+                    Err(refusal)
+                }
             }
         }
     }
@@ -7407,19 +7979,32 @@ pub(crate) fn require_admin_token(
 pub async fn reload_handler(
     State(state): State<AdminState>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_admin_token(&state, &headers)?;
-    serve_reload(&state, do_reload).await
+) -> axum::response::Response {
+    if let Err(refusal) = require_admin_token(&state, &headers) {
+        return refusal.into_response();
+    }
+    serve_reload(&state, do_reload).await.into_response()
 }
 
 /// How long a reload request waits for `reload_lock` before answering 409.
 const RELOAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Run `reload` ([`do_reload`], outside tests) for one request and answer it.
-async fn serve_reload(
+pub(crate) async fn serve_reload(
     state: &AdminState,
     reload: impl FnOnce(&AdminState) -> Result<ReloadOutcome, ReloadError> + Send + 'static,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // The startup load holds the lock until every collection is built
+    // (#317), which can take minutes: say so at once.
+    if state.startup.is_loading() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "The startup load is still running: collections are loading, or \
+                          the steps after them have not finished. Retry shortly."
+            })),
+        ));
+    }
     // Serialize reload requests — prevent concurrent reloads from racing.
     // A short wait first: the memory governor's step and a recovery pass
     // hold the lock briefly too, and a request that meets one should not
@@ -7569,6 +8154,10 @@ pub(crate) fn do_reload(state: &AdminState) -> Result<ReloadOutcome, ReloadError
     for warning in config.style_key_warnings() {
         tracing::warn!("{warning}");
     }
+    // As are CAP and STAC upstreams read over plain http (#1613).
+    for warning in config.plain_http_warnings() {
+        tracing::warn!("{warning}");
+    }
 
     // Rebuild the palette registry (built-ins + [[colormaps]] +
     // colormaps_dir) and run the same colormap-name validation as startup:
@@ -7618,7 +8207,7 @@ pub struct AcceptedLoad {
     style_bundles: Vec<ds_core::config::StyleBundle>,
     styles: ds_render::StyleContext,
     base_url: String,
-    trust_proxy_headers: bool,
+    trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
     /// `[discovery]`: outside the collections' configs, so a change to it
     /// alone redescribes every collection and rebuilds no engine (#1356).
     discovery: ds_core::discovery::Discovery,
@@ -7632,6 +8221,8 @@ pub struct AcceptedLoad {
     memory_total_mb: Option<u64>,
     /// `[memory] mode`: whether the plan resizes anything (#1312).
     memory_mode: ds_core::config::MemoryMode,
+    /// `[memory] elastic`: what elastic memory does (#1314).
+    memory_elastic: ds_core::config::ElasticMode,
     mcp_enabled: bool,
     fingerprint: u64,
 }
@@ -7657,6 +8248,11 @@ impl AcceptedLoad {
             cache_settings,
             memory_total_mb: config.memory.as_ref().and_then(|m| m.total_mb),
             memory_mode: config.memory.as_ref().map(|m| m.mode).unwrap_or_default(),
+            memory_elastic: config
+                .memory
+                .as_ref()
+                .map(|m| m.elastic)
+                .unwrap_or_default(),
             mcp_enabled: config.mcp.as_ref().is_some_and(|m| m.enabled),
             fingerprint,
         }
@@ -7664,6 +8260,11 @@ impl AcceptedLoad {
 
     pub(crate) fn render_cache_sizes(&self) -> &crate::memory_caches::RenderCacheSizes {
         &self.render_cache_sizes
+    }
+
+    /// The accepted collections, in the config's order.
+    pub(crate) fn collections(&self) -> &[CollectionConfig] {
+        &self.collections
     }
 
     pub(crate) fn cache_settings(&self) -> &crate::memory_caches::CacheSettings {
@@ -7676,6 +8277,12 @@ impl AcceptedLoad {
 
     pub(crate) fn memory_mode(&self) -> ds_core::config::MemoryMode {
         self.memory_mode
+    }
+
+    /// What elastic memory does (#1314): `[memory] elastic` in `mode =
+    /// "auto"`, else off, since nothing moves outside it.
+    pub(crate) fn memory_elastic(&self) -> ds_core::config::ElasticMode {
+        self.memory_elastic.under(self.memory_mode)
     }
 
     /// Whether the memory plan applies its sizes: `[memory] mode = "auto"`
@@ -7699,6 +8306,10 @@ fn remote_radar(c: &CollectionConfig) -> bool {
         })
 }
 
+/// Whether a remote radar source is still to load: its own entry, under its
+/// configured id, is not `Ready`. A PVOL site's entry (`{base}-{nod}`) is no
+/// configured id, so a site whose volumes left the catalog, `Degraded` in
+/// `/health` ([`RADAR_SITE_ABSENT`]), starts no recovery pass (#1511).
 pub(crate) fn has_pending_radar(
     collections: &[CollectionConfig],
     health: &[CollectionHealth],
@@ -7755,12 +8366,19 @@ data_path = "/missing/weather.csv"
     }
 }
 
-/// Retry failed startup scans and register newly discovered PVOL sites / GRIB
-/// level families. The loader wires routes and dependent nowcasts as well.
+/// Retry failed startup scans and register newly discovered PVOL sites (local
+/// or remote, #1462) / GRIB level families / NetCDF layers. The loader wires
+/// routes and dependent nowcasts as well.
 /// Run only on the background runtime, serialized with manual/watcher reloads.
 pub(crate) async fn radar_recovery_loop(state: AdminState) {
     let mut delay = std::time::Duration::from_secs(30);
     while state.recovery_shutdown.sleep(delay).await {
+        // A pass registers the whole accepted config again: while the
+        // startup load runs it would build its unpublished collections a
+        // second time (#317).
+        if state.startup.is_loading() {
+            continue;
+        }
         let Ok(_guard) = state.reload_lock.try_lock() else {
             continue;
         };
@@ -7805,15 +8423,19 @@ pub(crate) fn recover_radar_once(state: &AdminState) -> Result<RecoveryOutcome, 
         &state.health.read().unwrap_or_else(|e| e.into_inner()),
     ) && !grib_registration_changed(state, &inputs.collections)
         && !netcdf_registration_changed(state)
+        && !pvol_registration_changed(state)
     {
         return Ok(RecoveryOutcome::Idle);
     }
     let outcome = apply_load(state, inputs, true)?;
     // A partial reload can be accepted while a source is still down. Keep the
     // backoff in that case too, instead of hammering it every base interval.
+    // A radar site whose volumes are away is no source down: a poll brings
+    // it back, and backing off would only delay the next site's pass.
     if outcome.health.iter().any(|h| {
         h.status != CollectionStatus::Ready
             && matches!(h.engine_type.as_str(), "odim" | "odim-volume")
+            && !is_absent_radar_site(h)
     }) {
         return Ok(RecoveryOutcome::Pending);
     }
@@ -7866,6 +8488,29 @@ fn netcdf_registration_changed(state: &AdminState) -> bool {
                 use ds_core::map_engine::MapEngine;
                 *params != engine.raster_info_shared().parameters
             })
+    })
+}
+
+/// A PVOL source's poll keeps its catalog current, local or remote: once
+/// the catalog holds a radar site the source registered no collection for
+/// (an empty drop directory filling after an outage, or a radar that starts
+/// reporting), the source is registered again with the accepted config and
+/// its engine reused (#1462). Only an added site counts: one whose volumes
+/// left the catalog keeps its collection, and the recovery pass registers
+/// it again as it was ([`EngineReuse::pvol_sites`]), so an outage never
+/// removes collections one by one.
+fn pvol_registration_changed(state: &AdminState) -> bool {
+    let engines = state
+        .odim_volume_engines
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let registered = state.pvol_sites.read().unwrap_or_else(|e| e.into_inner());
+    engines.iter().any(|engine| {
+        let known = registered.get(engine.collection_id());
+        engine
+            .sites()
+            .iter()
+            .any(|(nod, _)| !known.is_some_and(|sites| sites.contains_key(nod)))
     })
 }
 
@@ -7946,6 +8591,20 @@ fn apply_load(
             .map(|(id, w)| (id.clone(), w.clone()))
             .collect(),
         plan_sized: config.plans_sizes(),
+        // A recovery pass adds radar sites and never drops one (#1462); an
+        // explicit reload registers what each catalog holds.
+        pvol_sites: if recovery {
+            state
+                .pvol_sites
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(id, _)| reusable.contains(id.as_str()))
+                .map(|(id, sites)| (id.clone(), sites.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        },
     };
     info!(
         "Incremental reload: {} of {} configured collection(s) unchanged — reusing their live engines",
@@ -8040,7 +8699,9 @@ fn apply_load(
     // Push a `Degraded` entry so monitoring can see it — but only when the
     // site's base source is still configured (a fully-removed source is a
     // config change, not a data gap). Degraded, so it doesn't affect the
-    // `ready` guard above.
+    // `ready` guard above. A recovery pass, which never drops a site, keeps
+    // the entry of one an explicit reload dropped until it serves the site
+    // again (#1511).
     {
         let old_health = state.health.read().unwrap_or_else(|e| e.into_inner());
         let new_ids: std::collections::HashSet<&str> =
@@ -8050,9 +8711,12 @@ fn apply_load(
             .iter()
             .map(|e| e.collection_id().to_string())
             .collect();
-        let vanished: Vec<String> = old_health
+        let vanished: Vec<(String, bool)> = old_health
             .iter()
-            .filter(|h| h.engine_type == "odim-volume" && h.status == CollectionStatus::Ready)
+            .filter(|h| {
+                (h.engine_type == "odim-volume" && h.status == CollectionStatus::Ready)
+                    || (recovery && is_absent_radar_site(h))
+            })
             .filter(|h| !new_ids.contains(h.id.as_str()))
             .filter(|h| {
                 // `{base}-{nod}` where `nod` is plain alphanumeric (no `-`).
@@ -8069,17 +8733,16 @@ fn apply_load(
                     })
                 })
             })
-            .map(|h| h.id.clone())
+            .map(|h| (h.id.clone(), h.status == CollectionStatus::Ready))
             .collect();
         drop(old_health);
-        for id in vanished {
-            tracing::warn!("Reload: radar site collection '{id}' is no longer present in the scan");
-            result.health.push(CollectionHealth {
-                id,
-                engine_type: "odim-volume".into(),
-                status: CollectionStatus::Degraded,
-                error: Some("site no longer present in the latest scan".into()),
-            });
+        for (id, newly) in vanished {
+            if newly {
+                tracing::warn!(
+                    "Reload: radar site collection '{id}' is no longer present in the scan"
+                );
+            }
+            result.health.push(absent_radar_site(id));
         }
     }
 
@@ -8124,10 +8787,7 @@ fn apply_load(
                         engine.$take_over(replaced);
                     }
                 )?
-                let poller = engine.clone();
-                crate::poll_runtime().spawn(async move {
-                    poller.poll_loop().await;
-                });
+                crate::poll_loops::spawn(engine);
             }
         }};
     }
@@ -8239,6 +8899,9 @@ fn apply_load(
     rendered_cache.evict_collections(&stale);
     tile_cache.evict_collections(&stale);
     vector_cache.evict_collections(&stale);
+    // A rebuilt or removed collection's caches start from their grant, not
+    // the elastic offset the old ones had (#1314).
+    crate::governor::forget_elastic(&stale);
     if !stale.is_empty() {
         info!(
             "Evicted cached tiles for {} rebuilt, removed or restyled collection(s)",
@@ -8316,6 +8979,7 @@ fn apply_load(
         .odim_volume_engines
         .write()
         .unwrap_or_else(|e| e.into_inner()) = result.odim_volume_engines;
+    *state.pvol_sites.write().unwrap_or_else(|e| e.into_inner()) = result.pvol_sites;
     *state.cap_engines.write().unwrap_or_else(|e| e.into_inner()) = result.cap_engines;
     *state
         .bufr_engines
@@ -8384,6 +9048,375 @@ fn apply_load(
     })
 }
 
+/// The configured ids a load registered with any API, from its states'
+/// collection maps (#317).
+fn registered_ids<'a>(
+    edr: &'a EdrState,
+    features: &'a FeaturesState,
+    wms: &'a WmsState,
+    maps: &'a MapsState,
+    tiles: &'a TilesState,
+    tiles_3d: &'a api_3dtiles::TilesState3d,
+) -> impl Iterator<Item = &'a String> {
+    edr.collections
+        .keys()
+        .chain(features.collections.keys())
+        .chain(wms.collections.keys())
+        .chain(maps.collections.keys())
+        .chain(tiles.collections.keys())
+        .chain(tiles.feature_collections.keys())
+        .chain(tiles_3d.collections.keys())
+}
+
+/// Insert a clone of every entry of `from` into `into`.
+fn extend_cloned<K, V>(into: &mut HashMap<K, V>, from: &HashMap<K, V>)
+where
+    K: Clone + Eq + std::hash::Hash,
+    V: Clone,
+{
+    into.extend(from.iter().map(|(k, v)| (k.clone(), v.clone())));
+}
+
+impl LoadResult {
+    /// The collection ids this load registered with any API.
+    fn registered_ids(&self) -> HashSet<String> {
+        registered_ids(
+            &self.edr_state,
+            &self.features_state,
+            &self.wms_state,
+            &self.maps_state,
+            &self.tiles_state,
+            &self.tiles_3d_state,
+        )
+        .cloned()
+        .collect()
+    }
+
+    /// Drop every engine this load built, with what would run or reuse them:
+    /// a startup load whose every id another collection took (#317).
+    fn drop_engines(&mut self) {
+        self.geotiff_engines.clear();
+        self.querydata_engines.clear();
+        self.grib_engines.clear();
+        self.zarr_engines.clear();
+        self.satellite_engines.clear();
+        self.netcdf_engines.clear();
+        self.netcdf_parameters.clear();
+        self.odim_engines.clear();
+        self.odim_volume_engines.clear();
+        self.pvol_sites.clear();
+        self.cap_engines.clear();
+        self.bufr_engines.clear();
+        self.postgis_engines.clear();
+        self.nowcast_engines.clear();
+        self.station_grid_engines.clear();
+        self.period_engines.clear();
+        self.engines_by_id.clear();
+        self.wind_by_id.clear();
+    }
+
+    /// Take `ids` out of every registry of this load, their layers' styles
+    /// (`{id}` and `{id}/{parameter}`) included: a startup load whose
+    /// collection id another load registered first (#317).
+    fn drop_ids(&mut self, ids: &HashSet<String>) {
+        let keep = |id: &String| !ids.contains(id);
+        let keep_layer = |layer: &String| {
+            !ids.contains(layer.split_once('/').map_or(layer.as_str(), |(id, _)| id))
+        };
+        let edr = &mut self.edr_state;
+        edr.engines.retain(|id, _| keep(id));
+        edr.feature_engines.retain(|id, _| keep(id));
+        edr.collections.retain(|id, _| keep(id));
+        edr.styles.retain(|layer, _| keep_layer(layer));
+        let features = &mut self.features_state;
+        features.engines.retain(|id, _| keep(id));
+        features.collections.retain(|id, _| keep(id));
+        features.vector_tileset_ids.retain(keep);
+        features.collection_pages.retain(|id, _| keep(id));
+        let wms = &mut self.wms_state;
+        wms.engines.retain(|id, _| keep(id));
+        wms.point_engines.retain(|id, _| keep(id));
+        wms.collections.retain(|id, _| keep(id));
+        wms.styles.retain(|layer, _| keep_layer(layer));
+        let maps = &mut self.maps_state;
+        maps.engines.retain(|id, _| keep(id));
+        maps.collections.retain(|id, _| keep(id));
+        maps.styles.retain(|layer, _| keep_layer(layer));
+        maps.map_tileset_ids.retain(keep);
+        let tiles = &mut self.tiles_state;
+        tiles.map_engines.retain(|id, _| keep(id));
+        tiles.collections.retain(|id, _| keep(id));
+        tiles.styles.retain(|layer, _| keep_layer(layer));
+        tiles.feature_engines.retain(|id, _| keep(id));
+        tiles.feature_collections.retain(|id, _| keep(id));
+        let tiles_3d = &mut self.tiles_3d_state;
+        tiles_3d.volume_engines.retain(|id, _| keep(id));
+        tiles_3d.collections.retain(|id, _| keep(id));
+        tiles_3d.quantity_styles.retain(|id, _| keep(id));
+        tiles_3d.collection_pages.retain(|id, _| keep(id));
+        self.served_by.retain(|id, _| keep(id));
+    }
+}
+
+impl ReusableCaches {
+    /// The render caches every load of one startup registers its
+    /// collections over (#317): the live registries' own, as they are, with
+    /// no resize staged.
+    fn shared(state: &ServerState) -> Self {
+        let wms = state.wms.load();
+        Self {
+            rendered: Some(wms.rendered_cache.clone()),
+            tile: Some(wms.tile_cache.clone()),
+            vector: Some(state.tiles.load().vector_tile_cache.clone()),
+            plan_sized: PlanSized {
+                rendered: true,
+                tile: true,
+                vector: true,
+            },
+        }
+    }
+}
+
+/// Build `collection` for the startup load (#317) from the accepted config,
+/// on its own: over the render caches the live registries hold, reading
+/// the engines of its sources from `built`, and with the PostGIS pools
+/// every load of the startup shares. Blocking, like [`load_collections`]:
+/// call it on the poll runtime, never on a request worker.
+pub(crate) fn load_for_startup(
+    state: &ServerState,
+    config: &AcceptedLoad,
+    collection: &CollectionConfig,
+    built: &BuiltSources,
+    pools: &Mutex<engine_postgis::pool::PoolRegistry>,
+) -> LoadResult {
+    load_collections_scoped(
+        &config.styles,
+        std::slice::from_ref(collection),
+        &config.style_bundles,
+        &config.base_url,
+        config.trust_proxy_headers,
+        &config.discovery,
+        config.render_cache_sizes.clone(),
+        ReusableCaches::shared(state),
+        EngineReuse::default(),
+        LoadScope {
+            all: &config.collections,
+            built,
+            pools: Some(pools),
+        },
+    )
+}
+
+/// Publish `part`, the startup load of `configured` (#317), to the live
+/// registries: its engines join the engine lists with their poll loops
+/// spawned on the poll runtime, its collections join every API's registry
+/// and the MCP tools, and its health entries replace the collection's
+/// `loading` entry, in that order, so `/health` never lists a collection
+/// the APIs do not serve yet. Each registry is swapped once with `rcu`, so a
+/// request sees the collection in all of an API's maps or in none, and the
+/// collections other loads published stay.
+///
+/// A registered id another load published first (a radar site
+/// `{base}-{nod}` and a collection named so) keeps that owner, which the
+/// startup load makes the one one load registers first
+/// ([`crate::startup::dependencies`]): it is dropped from `part` and its
+/// health entry fails. A load every registered id of which collided serves
+/// nothing: its engines are dropped, no poll loop runs for them. What is
+/// published joins `built`, for the derived collections loaded later.
+///
+/// The caller serializes publishes under `reload_lock`.
+pub(crate) fn publish_load(
+    state: &ServerState,
+    configured: &CollectionConfig,
+    mut part: LoadResult,
+    built: &mut BuiltSources,
+) {
+    // A startup load reuses nothing, so neither is staged; applied as a
+    // reload applies them should that change.
+    part.apply_nowcast_dependency_updates();
+    apply_cache_resizes(std::mem::take(&mut part.cache_resizes));
+
+    let taken: HashSet<String> = {
+        let (edr, features, wms) = (state.edr.load(), state.features.load(), state.wms.load());
+        let (maps, tiles, tiles_3d) =
+            (state.maps.load(), state.tiles.load(), state.tiles_3d.load());
+        registered_ids(&edr, &features, &wms, &maps, &tiles, &tiles_3d)
+            .cloned()
+            .collect()
+    };
+    let registered = part.registered_ids();
+    let collides: HashSet<String> = registered
+        .iter()
+        .filter(|id| taken.contains(*id))
+        .cloned()
+        .collect();
+    let serves_nothing = !collides.is_empty() && collides.len() == registered.len();
+    if !collides.is_empty() {
+        tracing::error!(
+            "Collection '{}': {:?} already registered by another collection — skipping {}",
+            configured.id,
+            collides,
+            if serves_nothing {
+                "the collection"
+            } else {
+                "them"
+            }
+        );
+        part.drop_ids(&collides);
+        for h in part.health.iter_mut().filter(|h| collides.contains(&h.id)) {
+            h.status = CollectionStatus::Failed;
+            // One load's words for a radar site whose id was taken first.
+            h.error = Some(if h.id == configured.id {
+                id_taken_error(
+                    &h.id,
+                    &state.pvol_sites.read().unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                "derived id collides with an already-registered collection".into()
+            });
+        }
+    }
+    if serves_nothing {
+        // Nothing of it is served: no engine, poll loop or reuse entry.
+        part.drop_engines();
+    } else {
+        built.add(configured, &part);
+    }
+
+    // Engines first: their poll loops run from now on.
+    macro_rules! publish_engines {
+        ($($field:ident),* $(,)?) => {$(
+            for engine in &part.$field {
+                crate::poll_loops::spawn(engine);
+            }
+            state
+                .$field
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(std::mem::take(&mut part.$field));
+        )*};
+    }
+    publish_engines!(
+        geotiff_engines,
+        querydata_engines,
+        grib_engines,
+        zarr_engines,
+        satellite_engines,
+        netcdf_engines,
+        odim_engines,
+        odim_volume_engines,
+        cap_engines,
+        bufr_engines,
+        postgis_engines,
+        nowcast_engines,
+        station_grid_engines,
+        period_engines,
+    );
+    state
+        .netcdf_parameters
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(std::mem::take(&mut part.netcdf_parameters));
+    state
+        .pvol_sites
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(std::mem::take(&mut part.pvol_sites));
+    state
+        .engine_handles
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(std::mem::take(&mut part.engines_by_id));
+    state
+        .wind_handles
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(std::mem::take(&mut part.wind_by_id));
+
+    // Then the registries, one swap each.
+    state.edr.rcu(|live| {
+        let mut next = EdrState::clone(live);
+        let part = &part.edr_state;
+        extend_cloned(&mut next.engines, &part.engines);
+        extend_cloned(&mut next.feature_engines, &part.feature_engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        extend_cloned(&mut next.styles, &part.styles);
+        next
+    });
+    state.features.rcu(|live| {
+        let mut next = FeaturesState::clone(live);
+        let part = &part.features_state;
+        extend_cloned(&mut next.engines, &part.engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        next.vector_tileset_ids
+            .extend(part.vector_tileset_ids.iter().cloned());
+        extend_cloned(&mut next.collection_pages, &part.collection_pages);
+        next
+    });
+    if let Some(mcp) = &state.mcp {
+        mcp.state
+            .store(Arc::new(mcp_state_from(&state.features.load())));
+    }
+    state.wms.rcu(|live| {
+        let mut next = WmsState::clone(live);
+        let part = &part.wms_state;
+        extend_cloned(&mut next.engines, &part.engines);
+        extend_cloned(&mut next.point_engines, &part.point_engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        extend_cloned(&mut next.styles, &part.styles);
+        next
+    });
+    state.maps.rcu(|live| {
+        let mut next = MapsState::clone(live);
+        let part = &part.maps_state;
+        extend_cloned(&mut next.engines, &part.engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        extend_cloned(&mut next.styles, &part.styles);
+        next.map_tileset_ids
+            .extend(part.map_tileset_ids.iter().cloned());
+        next
+    });
+    state.tiles.rcu(|live| {
+        let mut next = TilesState::clone(live);
+        let part = &part.tiles_state;
+        extend_cloned(&mut next.map_engines, &part.map_engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        extend_cloned(&mut next.styles, &part.styles);
+        extend_cloned(&mut next.feature_engines, &part.feature_engines);
+        extend_cloned(&mut next.feature_collections, &part.feature_collections);
+        next
+    });
+    state.tiles_3d.rcu(|live| {
+        let mut next = api_3dtiles::TilesState3d::clone(live);
+        let part = &part.tiles_3d_state;
+        extend_cloned(&mut next.volume_engines, &part.volume_engines);
+        extend_cloned(&mut next.collections, &part.collections);
+        extend_cloned(&mut next.quantity_styles, &part.quantity_styles);
+        extend_cloned(&mut next.collection_pages, &part.collection_pages);
+        next
+    });
+    state.served_by.rcu(|live| {
+        let mut next = api_common::shared::ServedByMap::clone(live);
+        extend_cloned(&mut next, &part.served_by);
+        next
+    });
+
+    // Health last: the collection's `loading` entry gives way to what its
+    // load reports, in its place in the config's order.
+    let mut health = state.health.write().unwrap_or_else(|e| e.into_inner());
+    let entries = std::mem::take(&mut part.health);
+    match health
+        .iter()
+        .position(|h| h.id == configured.id && h.status == CollectionStatus::Loading)
+    {
+        Some(at) => {
+            health.splice(at..=at, entries);
+        }
+        None => health.extend(entries),
+    }
+    update_health_gauges(&health);
+}
+
 /// The health `/health` reports and the `collections_*` gauges count: the
 /// load/reload snapshot with every live signal applied on top (#990). One
 /// function so the endpoint and the gauges cannot drift — the gauges used to
@@ -8417,7 +9450,12 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
             .iter()
             .filter_map(|e| Some((e.collection_id(), e.live_health()?)))
             .collect();
-        for h in health.iter_mut().filter(|h| h.engine_type == "postgis") {
+        // A `loading` entry stays the startup load's until it publishes the
+        // collection's own (#317): the engine is listed a moment before.
+        for h in health
+            .iter_mut()
+            .filter(|h| h.engine_type == "postgis" && h.status != CollectionStatus::Loading)
+        {
             if let Some(&s) = live.get(h.id.as_str()) {
                 apply_postgis_live_health(h, s);
             }
@@ -8472,7 +9510,7 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
             matches!(
                 h.engine_type.as_str(),
                 "cap" | "bufr" | "satellite" | "netcdf"
-            )
+            ) && h.status != CollectionStatus::Loading
         }) {
             match live.get(h.id.as_str()) {
                 Some(ds_core::health::LiveStatus::Ready) => {
@@ -8499,7 +9537,10 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
             .iter()
             .map(|e| (e.collection_id(), e.has_data()))
             .collect();
-        for h in health.iter_mut().filter(|h| h.engine_type == "nowcast") {
+        for h in health
+            .iter_mut()
+            .filter(|h| h.engine_type == "nowcast" && h.status != CollectionStatus::Loading)
+        {
             if has_data.get(h.id.as_str()).copied().unwrap_or(false) {
                 h.status = CollectionStatus::Ready;
                 h.error = None;
@@ -8525,7 +9566,7 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
             .collect();
         for h in health
             .iter_mut()
-            .filter(|h| h.engine_type == "station-grid")
+            .filter(|h| h.engine_type == "station-grid" && h.status != CollectionStatus::Loading)
         {
             if has_data.get(h.id.as_str()).copied().unwrap_or(false) {
                 h.status = CollectionStatus::Ready;
@@ -8547,7 +9588,10 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
             .iter()
             .map(|e| (e.collection_id(), (e.has_data(), e.waiting_for())))
             .collect();
-        for h in health.iter_mut().filter(|h| h.engine_type == "period") {
+        for h in health
+            .iter_mut()
+            .filter(|h| h.engine_type == "period" && h.status != CollectionStatus::Loading)
+        {
             if let Some((has_data, waiting)) = live.get(h.id.as_str()) {
                 h.status = if *has_data {
                     CollectionStatus::Ready
@@ -8559,7 +9603,73 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
         }
     }
 
+    // PVOL radar sites (#1511): a site whose volumes left its source's
+    // catalog keeps its collection (#1462) but serves no data, so it is
+    // `Degraded` with the message an explicit reload gives the site it
+    // drops, and `Ready` again once a poll finds its volumes. Live only:
+    // the snapshot keeps a registered site `Ready`, so neither the
+    // zero-`Ready` reload guard nor the recovery loop's back-off counts it.
+    {
+        let present: HashMap<String, HashSet<String>> = state
+            .odim_volume_engines
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| {
+                let nods = e.sites().into_iter().map(|(nod, _)| nod).collect();
+                (e.collection_id().to_owned(), nods)
+            })
+            .collect();
+        let absent: HashSet<String> = state
+            .pvol_sites
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(base, sites)| Some((base, sites, present.get(base)?)))
+            .flat_map(|(base, sites, present)| {
+                sites
+                    .keys()
+                    .filter(|nod| !present.contains(*nod))
+                    .map(move |nod| format!("{base}-{nod}"))
+            })
+            .collect();
+        for h in health.iter_mut().filter(|h| {
+            h.engine_type == "odim-volume"
+                && h.status == CollectionStatus::Ready
+                && absent.contains(&h.id)
+        }) {
+            *h = absent_radar_site(std::mem::take(&mut h.id));
+        }
+    }
+
+    // Last, over any engine's own verdict: a poll loop that keeps panicking.
+    crate::poll_loops::degrade_panicking(state, &mut health);
     health
+}
+
+/// Why `/health` lists a radar site `Degraded`: no volume of it is in its
+/// source's catalog. One message (#1511), whether the site kept its
+/// collection ([`effective_health`]) or an explicit reload dropped it
+/// ([`apply_load`]).
+pub(crate) const RADAR_SITE_ABSENT: &str = "site no longer present in the latest scan";
+
+/// The `/health` entry of radar site collection `id` while its volumes are
+/// absent from the catalog ([`RADAR_SITE_ABSENT`]).
+fn absent_radar_site(id: String) -> CollectionHealth {
+    CollectionHealth {
+        id,
+        engine_type: "odim-volume".into(),
+        status: CollectionStatus::Degraded,
+        error: Some(RADAR_SITE_ABSENT.into()),
+    }
+}
+
+/// Whether `h` is an [`absent_radar_site`] entry: a radar site whose volumes
+/// are away, which no recovery pass can bring back.
+fn is_absent_radar_site(h: &CollectionHealth) -> bool {
+    h.engine_type == "odim-volume"
+        && h.status == CollectionStatus::Degraded
+        && h.error.as_deref() == Some(RADAR_SITE_ABSENT)
 }
 
 /// A postgis collection's entry in the load/reload snapshot: degraded only
@@ -8925,8 +10035,40 @@ fn refresh_data_age_gauge_locked(
     ages
 }
 
+/// `GET /health` parameters. Others are ignored, as they always were.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct HealthQuery {
+    /// `loaded` (`loaded=true`), the readiness check (#317): answer 503
+    /// while collections are still loading, until the startup load's
+    /// readiness grace (`[server] startup_readiness_grace_secs`) has passed
+    /// with some collection ready or degraded. `loaded=false` is the plain
+    /// check.
+    loaded: Option<String>,
+}
+
 /// GET /health — per-collection health status with data staleness info.
-pub async fn health_handler(State(state): State<AdminState>) -> impl IntoResponse {
+///
+/// 200 while collections load (#317), so a container health check passes
+/// from the first request; 503 once every collection failed. With `loaded`,
+/// also 503 while collections load within the readiness grace, the body's
+/// `loaded` saying why it answers as it does.
+pub async fn health_handler(
+    State(state): State<AdminState>,
+    api_common::JsonQuery(query): api_common::JsonQuery<HealthQuery>,
+) -> axum::response::Response {
+    let wait_for_load = match query.loaded.as_deref() {
+        None | Some("false") => false,
+        Some("" | "true") => true,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("loaded must be true or false, not '{other}'")
+                })),
+            )
+                .into_response();
+        }
+    };
     let health = effective_health(&state);
 
     // Build per-collection metadata from concrete engine types.
@@ -9133,8 +10275,12 @@ pub async fn health_handler(State(state): State<AdminState>) -> impl IntoRespons
 
     let all_failed =
         !health.is_empty() && health.iter().all(|h| h.status == CollectionStatus::Failed);
+    let loading = health.iter().any(|h| h.status == CollectionStatus::Loading);
 
-    let overall = if health.iter().all(|h| h.status == CollectionStatus::Ready) {
+    let overall = if loading {
+        // The startup load has not built every collection yet (#317).
+        "loading"
+    } else if health.iter().all(|h| h.status == CollectionStatus::Ready) {
         "healthy"
     } else if all_failed {
         // Every collection failed — nothing to serve
@@ -9144,20 +10290,41 @@ pub async fn health_handler(State(state): State<AdminState>) -> impl IntoRespons
         "degraded"
     };
 
-    // Only return 503 when the server can't serve anything at all
-    let status_code = if all_failed {
+    // Only return 503 when the server can't serve anything at all, or
+    // when asked to wait for the startup load.
+    let still_loading = health
+        .iter()
+        .filter(|h| h.status == CollectionStatus::Loading)
+        .count();
+    // The grace counts once some collection is served: a pod whose first
+    // loads are all slow serves only 404s, and must not take traffic.
+    let serving = health.iter().any(|h| {
+        matches!(
+            h.status,
+            CollectionStatus::Ready | CollectionStatus::Degraded
+        )
+    });
+    let grace_elapsed = state.startup.grace_elapsed();
+    let ready_by_grace = grace_elapsed && serving;
+    let status_code = if all_failed || (wait_for_load && loading && !ready_by_grace) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
 
-    (
-        status_code,
-        Json(json!({
-            "status": overall,
-            "collections": collections
-        })),
-    )
+    let mut body = json!({
+        "status": overall,
+        "collections": collections
+    });
+    if wait_for_load {
+        body["loaded"] = json!(match (loading, grace_elapsed, serving) {
+            (false, ..) => "settled".to_string(),
+            (true, true, true) => format!("grace elapsed, {still_loading} still loading"),
+            (true, _, false) => format!("{still_loading} loading, none ready"),
+            (true, false, true) => format!("{still_loading} still loading"),
+        });
+    }
+    (status_code, Json(body)).into_response()
 }
 
 /// GET /metrics — Prometheus text format.
@@ -9166,6 +10333,7 @@ pub async fn health_handler(State(state): State<AdminState>) -> impl IntoRespons
 /// so Prometheus always gets a fresh snapshot.
 pub async fn metrics_handler(State(state): State<AdminState>) -> impl IntoResponse {
     refresh_metrics(&state);
+    LazyLock::force(&ADMIN_AUTH_FAILURES);
     update_budget_peaks();
     let encoder = TextEncoder::new();
     let metric_families = REGISTRY.gather();
@@ -9389,9 +10557,27 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
                 .set(engine.open_file_bytes().min(i64::MAX as u64) as i64);
         }
     }
-    // Hosts behind `ds_storage::build_http_store_limited`: today the remote
-    // NetCDF sources.
-    for host in ds_storage::host_requests() {
+    // Hosts behind `ds_storage::build_http_store_limited`, today the remote
+    // NetCDF sources, and every S3 bucket a store is built on (#1530),
+    // labelled `host[:port]/bucket`. A bucket a reload left without a store
+    // is no longer reported: its series go.
+    let hosts = ds_storage::host_requests();
+    let reported: HashSet<&str> = hosts.iter().map(|host| host.host.as_str()).collect();
+    counter_state.storage_host_throttled.retain(|host, _| {
+        let kept = reported.contains(host.as_str());
+        if !kept {
+            for gauge in [
+                &*STORAGE_HOST_REQUESTS_IN_FLIGHT,
+                &*STORAGE_HOST_REQUESTS_QUEUED,
+                &*STORAGE_HOST_REQUEST_LIMIT,
+            ] {
+                let _ = gauge.remove_label_values(&[host]);
+            }
+            let _ = STORAGE_HOST_THROTTLED_TOTAL.remove_label_values(&[host]);
+        }
+        kept
+    });
+    for host in &hosts {
         let label = [host.host.as_str()];
         STORAGE_HOST_REQUESTS_IN_FLIGHT
             .with_label_values(&label)
@@ -9411,7 +10597,8 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             .with_label_values(&label)
             .inc_by(throttled);
     }
-    // Every remote store's retryable answers (#1336), S3 and HTTP. Only the
+    // Every remote store's retryable answers (#1336), S3 and HTTP, and the
+    // operations a fallback source served (#1560). Only the
     // accepted config's collections, and the stores no engine named: a
     // request a removed collection still had in flight cannot bring its
     // pruned series back. Each series follows its cumulative count, which
@@ -9433,6 +10620,19 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             &status,
         ]);
         series.inc_by(answers.count.saturating_sub(series.get()));
+    }
+    for failovers in ds_storage::failovers() {
+        let collection = failovers.collection.as_deref();
+        if collection.is_some_and(|id| !live.contains_key(id)) {
+            continue;
+        }
+        let series = STORAGE_FAILOVERS.with_label_values(&[
+            collection.unwrap_or_default(),
+            &failovers.store,
+            &failovers.fallback,
+            failovers.reason,
+        ]);
+        series.inc_by(failovers.count.saturating_sub(series.get()));
     }
     drop(live);
     let satellite_engines = state
@@ -10044,6 +11244,104 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
     reading
 }
 
+/// The layers every request passes through, innermost first: a caught
+/// handler panic, metrics, the request log, the correlation id, CORS and
+/// compression.
+///
+/// The panic layer sits inside the metrics and logging middleware, so a
+/// panicking handler is a 500 that `http_requests_total` counts and the
+/// request log records, rather than a dropped connection neither sees and
+/// a proxy turns into a 502 (#1500 M5).
+pub fn with_request_layers(router: axum::Router) -> axum::Router {
+    router
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+            panic_response,
+        ))
+        .layer(axum::middleware::from_fn(metrics_middleware))
+        .layer(axum::middleware::from_fn(request_logging_middleware))
+        .layer(axum::middleware::from_fn(correlation_id_middleware))
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// The answer to a request whose handler panicked: the generic 500 every
+/// API gives an internal error, in the shared JSON form, which also
+/// attaches the `ErrorReason` the request log records. The panic message
+/// is logged here at ERROR and never reaches the client. This runs inside
+/// the request's `http_request` span, so the event carries its request id.
+fn panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic payload that is not a string".to_string());
+    tracing::error!(panic = %message, "request handler panicked");
+    api_common::JsonError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"code": "ServerError", "description": "Internal server error"})),
+    )
+    .into_response()
+}
+
+/// `Cache-Control` while the startup load runs (#317): the catalog grows
+/// as collections are built, so a 200 or 304 that carries the short
+/// metadata policy (`public, max-age=60`, the one `conditional_get` gives
+/// collection lists, landing pages and collection documents) or none (WMS
+/// GetCapabilities, the per-API Maps and Tiles documents) carries
+/// `no-cache` instead: no browser or shared cache holds a partial list past
+/// the next request, and an ETag still answers it with a 304. Data answers
+/// keep their own policies. Once the load settles, nothing changes.
+pub async fn loading_cache_control(
+    State(state): State<AdminState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    if !state.startup.is_loading()
+        || !matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+    {
+        return response;
+    }
+    let short = response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .is_none_or(|value| value == ds_core::http_cache::CACHE_CONTROL_SHORT);
+    if short {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    response
+}
+
+/// The `path` metric label and request-log `query_type` of a request no
+/// route matched: one constant, never a value taken from its path.
+const UNMATCHED: &str = "unmatched";
+
+/// The MCP endpoint's path. Its transport is a fallback service, so its
+/// requests match no route template; the request log names them `mcp`.
+const MCP_PATH: &str = "/mcp";
+
+/// The `method` label of the HTTP metrics: a standard method's name, else
+/// `OTHER`. A request may carry any token as its method, and every label
+/// value is a series kept until restart, so the label set stays fixed.
+fn method_label(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "OTHER",
+    }
+}
+
 /// Middleware that records HTTP request metrics.
 pub async fn metrics_middleware(
     matched_path: Option<MatchedPath>,
@@ -10051,10 +11349,10 @@ pub async fn metrics_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let start = Instant::now();
-    let method = req.method().to_string();
+    let method = method_label(req.method());
     let path = matched_path
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
+        .unwrap_or_else(|| UNMATCHED.to_string());
 
     let response = next.run(req).await;
 
@@ -10074,15 +11372,15 @@ pub async fn metrics_middleware(
     // acceptable — no handler in this codebase streams.
     if let Some(len) = http_body::Body::size_hint(response.body()).exact() {
         HTTP_RESPONSE_BYTES
-            .with_label_values(&[method.as_str(), path.as_str(), api])
+            .with_label_values(&[method, path.as_str(), api])
             .inc_by(len);
     }
 
     HTTP_REQUESTS_TOTAL
-        .with_label_values(&[method.as_str(), path.as_str(), status.as_str(), api])
+        .with_label_values(&[method, path.as_str(), status.as_str(), api])
         .inc();
     HTTP_REQUEST_DURATION
-        .with_label_values(&[method.as_str(), path.as_str(), api])
+        .with_label_values(&[method, path.as_str(), api])
         .observe(duration);
 
     if let Some(timing) = response.extensions().get::<ds_executor::RenderTiming>() {
@@ -10147,6 +11445,9 @@ fn response_api<'a>(response: &'a axum::response::Response, template: &'a str) -
 ///     -> ("features", Some("roads"), "items")
 ///   `/health` -> ("", None, "health")
 ///   `/wms`    -> ("wms", None, "")
+///   `/edr/collections/weather/nope`, no template
+///     -> ("edr", Some("weather"), "unmatched")
+///   `/mcp`, no template -> ("", None, "mcp")
 fn classify_route<'a>(
     uri_path: &'a str,
     matched: Option<&'a str>,
@@ -10169,14 +11470,21 @@ fn classify_route<'a>(
         .and_then(|i| uri_segs.get(i).copied())
         .filter(|s| !s.is_empty());
 
-    // Derive the query/operation type from the matched route template,
-    // falling back to the real URI path when no template is available.
-    // For e.g. `/edr/collections/{id}/position` this yields "position".
-    let query_type = template
-        .trim_matches('/')
-        .rsplit('/')
-        .find(|s| !s.is_empty() && !s.starts_with('{'))
-        .unwrap_or("");
+    // Derive the query/operation type from the matched route template.
+    // For e.g. `/edr/collections/{id}/position` this yields "position". A
+    // request no route matched is `unmatched`, as its metrics `path` label
+    // is, but for the MCP endpoint, served by a fallback: log pipelines
+    // index `query_type`, so it is never a value taken from the path a
+    // client sent.
+    let query_type = match matched {
+        Some(template) => template
+            .trim_matches('/')
+            .rsplit('/')
+            .find(|s| !s.is_empty() && !s.starts_with('{'))
+            .unwrap_or(""),
+        None if uri_path == MCP_PATH => "mcp",
+        None => UNMATCHED,
+    };
 
     (api, collection_id, query_type)
 }
@@ -10227,7 +11535,9 @@ pub async fn correlation_id_middleware(
 
     req.extensions_mut().insert(RequestId(request_id.clone()));
 
-    let span = tracing::info_span!("http_request", request_id = %request_id);
+    // Recorded as a string, so the text format quotes it: an id may hold
+    // spaces, which must not read as fields of their own.
+    let span = tracing::info_span!("http_request", request_id = request_id.as_str());
     let mut response = next.run(req).instrument(span).await;
 
     if let Ok(header_value) = request_id.parse() {
@@ -10278,8 +11588,10 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
 /// Fields: request_id, method, path, route (template), api, collection,
 /// query_type, query (raw query string), user_agent, referer (without its
 /// query string and fragment), status, duration_ms, result_size (bytes from
-/// Content-Length header if present). `user_agent` and `referer` are cut to
-/// [`MAX_LOGGED_HEADER_LEN`] bytes and are empty when the header is absent.
+/// Content-Length header if present), and on an error response `error`.
+/// `user_agent` and `referer` are cut to [`MAX_LOGGED_HEADER_LEN`] bytes and
+/// are empty when the header is absent. A request no route matched has
+/// `query_type` `unmatched`, but `mcp` on the MCP endpoint's path.
 pub async fn request_logging_middleware(
     matched_path: Option<MatchedPath>,
     req: axum::extract::Request,
@@ -10336,7 +11648,7 @@ pub async fn request_logging_middleware(
     macro_rules! log_request {
         ($($error_field:tt)*) => {
             tracing::info!(
-                request_id = %request_id,
+                request_id = request_id.as_str(),
                 method = %method,
                 path = %uri_path,
                 route = route_str,
@@ -10355,8 +11667,11 @@ pub async fn request_logging_middleware(
         };
     }
 
+    // The reason can quote request input. Recorded as a string, like the
+    // other free-text fields, the text format escapes its control
+    // characters and JSON keeps it as a plain string.
     if let Some(reason) = error_reason {
-        log_request!(error = %reason,);
+        log_request!(error = reason.as_str(),);
     } else {
         log_request!();
     }
@@ -10402,7 +11717,7 @@ mod tests {
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -10705,7 +12020,7 @@ mod tests {
                 &[collection],
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -10747,6 +12062,7 @@ mod tests {
                 engines: result.engines_by_id.clone(),
                 wind: result.wind_by_id.clone(),
                 plan_sized: false,
+                pvol_sites: HashMap::new(),
             },
         );
         let ptr = |e: &Arc<dyn ds_core::map_engine::MapEngine>| Arc::as_ptr(e) as *const ();
@@ -10795,7 +12111,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -10994,7 +12310,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -11091,7 +12407,7 @@ mod tests {
             &collections,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -11242,7 +12558,7 @@ mod tests {
                 std::slice::from_ref(&cfg),
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -11282,6 +12598,7 @@ mod tests {
             engines: result.engines_by_id.clone(),
             wind: result.wind_by_id.clone(),
             plan_sized: false,
+            pvol_sites: HashMap::new(),
         });
         assert!(Arc::ptr_eq(
             &reused.grib_engines[0],
@@ -11347,7 +12664,7 @@ mod tests {
                 &[cfg],
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -11493,7 +12810,7 @@ mod tests {
             &[nowcast_test_collection("nc", "nowcast", Some("no-such"))],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -11552,7 +12869,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc, csv, volume],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -11990,7 +13307,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12026,7 +13343,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12057,7 +13374,7 @@ prewarm_sweeps = 0
             ],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12087,7 +13404,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12129,7 +13446,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12158,7 +13475,7 @@ prewarm_sweeps = 0
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(64, 32),
             super::ReusableCaches::default(),
@@ -12253,7 +13570,7 @@ prewarm_sweeps = 0
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(metatile_mb, rendered_mb),
             reuse,
@@ -12380,7 +13697,7 @@ prewarm_sweeps = 0
             configs,
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -12409,6 +13726,7 @@ prewarm_sweeps = 0
                 .collect(),
             wind: HashMap::new(),
             plan_sized: false,
+            pvol_sites: HashMap::new(),
         }
     }
 
@@ -13220,7 +14538,7 @@ prewarm_sweeps = 0
             &[tm35_source_collection("radar"), nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -13261,7 +14579,7 @@ prewarm_sweeps = 0
                 &collections,
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -13338,19 +14656,64 @@ prewarm_sweeps = 0
         }
     }
 
+    /// Installs a global subscriber that enables nothing, once.
+    ///
+    /// tracing decides whether an event is wanted once per callsite, when a
+    /// thread first reaches it. While the process has one subscriber it asks
+    /// only that thread's default, so a test with none reaching a callsite first
+    /// during a capture on another thread turns the callsite off for the
+    /// capture. With two it asks them all. This subscriber is that second one
+    /// for good (as `ds-storage`'s `JsonLog`, #1414).
+    fn install_second_subscriber() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                    .finish(),
+            )
+            .expect("nothing else sets a global subscriber in these tests");
+        });
+    }
+
+    /// The status `app` answers `request` with, and what a `fmt` subscriber
+    /// writes meanwhile: JSON as production's `LOG_FORMAT=json` emits it, or
+    /// the default text format without colours. The subscriber is the
+    /// thread's default, and the current-thread test runtime keeps the
+    /// whole request on this thread.
+    async fn served_log(
+        app: axum::Router,
+        request: axum::http::Request<axum::body::Body>,
+        json: bool,
+    ) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt;
+        install_second_subscriber();
+        let logs = CapturedLog::default();
+        let builder = tracing_subscriber::fmt().with_writer(logs.clone());
+        let _guard = if json {
+            tracing::subscriber::set_default(builder.json().flatten_event(true).finish())
+        } else {
+            tracing::subscriber::set_default(builder.with_ansi(false).finish())
+        };
+        let status = app.oneshot(request).await.unwrap().status();
+        let bytes = logs.0.lock().unwrap().clone();
+        (status, String::from_utf8(bytes).unwrap())
+    }
+
+    /// The one `request` line of a JSON log.
+    fn the_request_line(log: &str) -> serde_json::Value {
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|line: &serde_json::Value| line["message"] == "request")
+            .collect();
+        assert_eq!(lines.len(), 1, "one request line: {lines:?}");
+        lines.into_iter().next().unwrap()
+    }
+
     /// The `request` log line `request_logging_middleware` writes for
     /// `headers`, as the JSON object production's `LOG_FORMAT=json` emits.
-    /// The subscriber is the thread's default, and the current-thread test
-    /// runtime keeps the whole request on this thread.
     async fn request_log_line(headers: &[(&str, &[u8])]) -> serde_json::Value {
-        use tower::ServiceExt;
-        let logs = CapturedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_writer(logs.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
         let app = axum::Router::new()
             .route(
                 "/edr/collections/{id}/position",
@@ -13362,17 +14725,115 @@ prewarm_sweeps = 0
             request = request.header(*name, axum::http::HeaderValue::from_bytes(value).unwrap());
         }
         let request = request.body(axum::body::Body::empty()).unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = logs.0.lock().unwrap().clone();
-        let lines: Vec<serde_json::Value> = String::from_utf8(bytes)
+        let (status, log) = served_log(app, request, true).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        the_request_line(&log)
+    }
+
+    /// A GET of `uri`.
+    fn get(uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
             .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|line: &serde_json::Value| line["message"] == "request")
-            .collect();
-        assert_eq!(lines.len(), 1, "one request line: {lines:?}");
-        lines.into_iter().next().unwrap()
+    }
+
+    /// A request no route matched logs `query_type` `unmatched`, the value
+    /// its metrics `path` label has, whatever its path; the path itself
+    /// stays in the line's `path`.
+    #[tokio::test]
+    async fn an_unmatched_path_logs_a_constant_query_type() {
+        let app = axum::Router::new()
+            .route(
+                "/edr/collections/{id}/position",
+                axum::routing::get(|| async { "ok" }),
+            )
+            .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+            .layer(axum::middleware::from_fn(super::request_logging_middleware));
+        let (status, log) = served_log(app, get("/edr/collections/obs/x7f3a9"), true).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        let line = the_request_line(&log);
+        assert_eq!(line["query_type"], "unmatched");
+        assert_eq!(line["path"], "/edr/collections/obs/x7f3a9");
+        assert_eq!(line["api"], "edr");
+        assert_eq!(line["route"], "");
+    }
+
+    /// A router whose one route, `/wms`, answers 400 with `reason` as its
+    /// `ErrorReason`, behind the request log.
+    fn answering_400_with(reason: &'static str) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/wms",
+                axum::routing::get(move || async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Extension(ds_core::error::ErrorReason(reason.to_string())),
+                        "bad request",
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::request_logging_middleware))
+    }
+
+    /// An error reason can quote request input: the text log writes its
+    /// control characters escaped, so the request stays one line and no
+    /// escape sequence reaches a terminal.
+    #[tokio::test]
+    async fn the_text_log_escapes_control_characters_in_the_error_reason() {
+        let reason = "OperationNotSupported: Unknown request a\r\nsecond line \u{1b}";
+        let (status, log) = served_log(answering_400_with(reason), get("/wms"), false).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(log.lines().count(), 1, "{log:?}");
+        assert!(!log.contains('\u{1b}') && !log.contains('\r'), "{log:?}");
+        assert!(
+            log.contains(
+                r#"error="OperationNotSupported: Unknown request a\r\nsecond line \u{1b}""#
+            ),
+            "{log:?}"
+        );
+    }
+
+    /// The JSON log keeps the error reason as the text it is.
+    #[tokio::test]
+    async fn the_json_log_keeps_the_error_reason_as_plain_text() {
+        let reason = "OperationNotSupported: Unknown request a\nsecond line";
+        let (_, log) = served_log(answering_400_with(reason), get("/wms"), true).await;
+        assert_eq!(the_request_line(&log)["error"], reason);
+    }
+
+    /// A request id may hold spaces: the text log quotes it, in the request
+    /// span and in the request line, so its words never read as fields of
+    /// their own. JSON keeps it as the text it is.
+    #[tokio::test]
+    async fn the_text_log_quotes_the_request_id() {
+        const ID: &str = "abc status=500";
+        let app = || {
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(super::request_logging_middleware))
+                .layer(axum::middleware::from_fn(super::correlation_id_middleware))
+        };
+        let with_id = || {
+            axum::http::Request::builder()
+                .uri("/health")
+                .header("x-request-id", ID)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let (status, log) = served_log(app(), with_id(), false).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(
+            log.contains(r#"http_request{request_id="abc status=500"}"#),
+            "{log:?}"
+        );
+        assert!(
+            log.contains(r#" request_id="abc status=500" method=GET"#),
+            "{log:?}"
+        );
+        assert!(!log.contains("request_id=abc"), "{log:?}");
+        let (_, log) = served_log(app(), with_id(), true).await;
+        assert_eq!(the_request_line(&log)["request_id"], ID);
     }
 
     #[tokio::test]
@@ -13514,12 +14975,267 @@ prewarm_sweeps = 0
         assert_eq!(qt, "health");
     }
 
+    /// Without a template the path names the API and collection, but the
+    /// query type is the constant `unmatched`, never a segment of the path.
     #[test]
     fn classifies_unmatched_fallback() {
         let (api, coll, qt) = classify_route("/edr/collections/weather/position", None);
         assert_eq!(api, "edr");
         assert_eq!(coll, Some("weather"));
-        assert_eq!(qt, "position");
+        assert_eq!(qt, "unmatched");
+        assert_eq!(classify_route("/x7f3a9", None).2, "unmatched");
+        // The MCP endpoint's fallback keeps its name, only on its own path.
+        assert_eq!(classify_route("/mcp", None), ("", None, "mcp"));
+        assert_eq!(classify_route("/mcp/x7f3a9", None).2, "unmatched");
+    }
+
+    /// The `method` label is a standard method's name, else `OTHER`: a
+    /// request with an extension method adds no label value of its own.
+    #[tokio::test]
+    async fn metrics_label_an_extension_method_other() {
+        use prometheus::core::Collector;
+        use tower::ServiceExt;
+        const PATH: &str = "/method-label-test";
+        let app = axum::Router::new()
+            .route(PATH, axum::routing::any(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(super::metrics_middleware));
+        let other = super::HTTP_REQUESTS_TOTAL.with_label_values(&["OTHER", PATH, "200", ""]);
+        let delete = super::HTTP_REQUESTS_TOTAL.with_label_values(&["DELETE", PATH, "200", ""]);
+        let (other_before, delete_before) = (other.get(), delete.get());
+        for method in ["XLABELTEST", "DELETE"] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(PATH)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{method}");
+        }
+        assert_eq!(other.get(), other_before + 1);
+        assert_eq!(delete.get(), delete_before + 1);
+        let families = [
+            super::HTTP_REQUESTS_TOTAL.collect(),
+            super::HTTP_REQUEST_DURATION.collect(),
+            super::HTTP_RESPONSE_BYTES.collect(),
+        ];
+        for family in families.iter().flatten() {
+            for metric in family.get_metric() {
+                for label in metric.get_label() {
+                    assert!(
+                        !(label.name() == "method" && label.value() == "XLABELTEST"),
+                        "{} has a series for an extension method",
+                        family.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A WARN-level-and-up text log of what `f` writes, and its result.
+    fn logged_while<T>(f: impl FnOnce() -> T) -> (T, String) {
+        install_second_subscriber();
+        let logs = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        (value, text)
+    }
+
+    /// A callsite another thread, with no subscriber, reaches first during a
+    /// capture is still captured, by both helpers.
+    #[tokio::test]
+    async fn a_callsite_another_thread_reaches_first_is_captured() {
+        fn sync() {
+            tracing::warn!("reached");
+        }
+        let ((), log) = logged_while(|| {
+            std::thread::spawn(sync).join().unwrap();
+            sync();
+        });
+        assert_eq!(log.matches("reached").count(), 1, "{log}");
+
+        fn served() {
+            tracing::info!("reached");
+        }
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                std::thread::spawn(served).join().unwrap();
+                served();
+            }),
+        );
+        let (_, log) = served_log(app, get("/"), false).await;
+        assert_eq!(log.matches("reached").count(), 1, "{log}");
+    }
+
+    /// An empty or whitespace-only admin token setting counts as unset,
+    /// with a WARN naming it: an empty `ADMIN_TOKEN` defers to the config's,
+    /// as an unset one does. A set token is trimmed, as the MCP token is.
+    #[test]
+    fn an_empty_admin_token_setting_counts_as_unset() {
+        use super::resolve_admin_token as resolve;
+        let (token, log) = logged_while(|| resolve(Some(""), None));
+        assert_eq!(token, None);
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("ADMIN_TOKEN is set but empty"), "{log}");
+        let (token, log) = logged_while(|| resolve(Some(" \n"), Some("from-config")));
+        assert_eq!(token.as_deref(), Some("from-config"));
+        assert!(log.contains("ADMIN_TOKEN is set but empty"), "{log}");
+        let (token, log) = logged_while(|| resolve(None, Some("\t ")));
+        assert_eq!(token, None);
+        assert!(
+            log.contains("[server] admin_token is set but empty"),
+            "{log}"
+        );
+        let (token, log) = logged_while(|| resolve(Some("s3cret\n"), Some("from-config")));
+        assert_eq!(token.as_deref(), Some("s3cret"));
+        assert!(log.is_empty(), "{log}");
+        assert_eq!(logged_while(|| resolve(None, None)), (None, String::new()));
+    }
+
+    /// The admin guard treats an empty or whitespace-only token as none,
+    /// whatever built the state: every request is a 403, as with no token,
+    /// and no `Authorization` value authenticates.
+    #[tokio::test]
+    async fn an_empty_admin_token_authenticates_nothing() {
+        use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n",
+        )
+        .unwrap();
+        let mut state = crate::watcher::tests::build_state(&config_path);
+        let refusal = |state: &super::ServerState, authorization: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = authorization {
+                headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            }
+            super::require_admin_token(state, &headers)
+                .err()
+                .map(|refusal| refusal.into_response().status())
+        };
+        for token in ["", "   "] {
+            Arc::get_mut(&mut state).unwrap().admin_token = Some(token.into());
+            for presented in [None, Some("Bearer "), Some("Bearer    "), Some("Bearer x")] {
+                assert_eq!(
+                    refusal(&state, presented),
+                    Some(StatusCode::FORBIDDEN),
+                    "token {token:?}, presented {presented:?}"
+                );
+            }
+        }
+        Arc::get_mut(&mut state).unwrap().admin_token = Some("s3cret".into());
+        assert_eq!(refusal(&state, Some("Bearer s3cret")), None);
+        for near in ["Bearer s3cre", "Bearer s3crett", "Bearer S3CRET"] {
+            assert_eq!(
+                refusal(&state, Some(near)),
+                Some(StatusCode::UNAUTHORIZED),
+                "{near}"
+            );
+        }
+        assert_eq!(
+            refusal(&state, Some("Bearer ")),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(refusal(&state, None), Some(StatusCode::UNAUTHORIZED));
+    }
+
+    /// Failed admin attempts spend a budget (#1609): past it they are 429
+    /// with `Retry-After`, on every admin endpoint, while the right token is
+    /// still accepted; the next window answers 401 again. The metric counts
+    /// both refusals.
+    #[tokio::test]
+    async fn failed_admin_attempts_are_rate_limited() {
+        use axum::http::{header, StatusCode};
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n",
+        )
+        .unwrap();
+        let mut state = crate::watcher::tests::build_state(&config_path);
+        Arc::get_mut(&mut state).unwrap().admin_token = Some("s3cret".into());
+        let call = |token: Option<&'static str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(token) = token {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+            }
+            crate::cache_plan::handler(axum::extract::State(state.clone()), headers)
+        };
+        // Other tests of this process fail admin requests too: at least.
+        let counted = |outcome| {
+            super::ADMIN_AUTH_FAILURES
+                .with_label_values(&[outcome])
+                .get()
+        };
+        let before = (counted("unauthorized"), counted("rate_limited"));
+        tokio::time::pause();
+
+        let budget = api_mcp::auth::FAILED_AUTH_PER_MIN;
+        for i in 0..budget {
+            // The right token spends nothing.
+            assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+            let token = (i % 2 == 0).then_some("wrong");
+            assert_eq!(call(token).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        for token in [Some("wrong"), None] {
+            let refused = call(token).await;
+            assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry_after = &refused.headers()[header::RETRY_AFTER];
+            assert_eq!(retry_after, "60");
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
+        let reload = super::reload_handler(axum::extract::State(state.clone()), headers).await;
+        assert_eq!(reload.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+        assert!(counted("unauthorized") >= before.0 + budget);
+        assert!(counted("rate_limited") >= before.1 + 3);
+
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert_eq!(call(Some("wrong")).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(Some("s3cret")).await.status(), StatusCode::OK);
+    }
+
+    /// The load log names a collection's source without its credentials or
+    /// signature (#1609), and so does everything the failed load logs.
+    #[test]
+    fn a_collections_load_log_has_no_url_secrets() {
+        let logs = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[server]\nhost = \"127.0.0.1\"\nport = 8000\n\
+             [[collections]]\nid = \"signed\"\ntitle = \"t\"\ndescription = \"d\"\n\
+             data_path = \"https://user:hunter2@files.invalid:8443/obs.csv?sig=hunter2\"\n",
+        )
+        .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            crate::watcher::tests::build_state(&config_path)
+        });
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("'signed' (csv) from https://files.invalid:8443/obs.csv"),
+            "{log}"
+        );
+        assert!(!log.contains("hunter2"), "{log}");
     }
 
     /// Shared-root routes (#789) carry no API segment: metrics label them
@@ -13554,6 +15270,46 @@ prewarm_sweeps = 0
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             assert_eq!(counter.get(), before + 1, "{uri}");
         }
+    }
+
+    /// A panicking handler answers the generic 500 and is counted, instead
+    /// of dropping the connection unseen (#1500 M5); the panic message
+    /// stays out of the body, and the response still carries its request id.
+    #[tokio::test]
+    async fn a_handler_panic_is_a_counted_generic_500() {
+        use tower::ServiceExt;
+        let template = "/edr/collections/{id}/position";
+        let app = super::with_request_layers(axum::Router::new().route(
+            template,
+            axum::routing::get(|| async {
+                if true {
+                    panic!("internal detail /data/secret.grib2");
+                }
+                "unreachable"
+            }),
+        ));
+        let counter =
+            super::HTTP_REQUESTS_TOTAL.with_label_values(&["GET", template, "500", "edr"]);
+        let before = counter.get();
+        let request = axum::http::Request::builder()
+            .uri("/edr/collections/boom/position")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(response.headers().contains_key("x-request-id"));
+        assert_eq!(counter.get(), before + 1);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"code": "ServerError", "description": "Internal server error"})
+        );
     }
 
     /// `(api, outcome, sample count)` of each `render_duration_seconds`
@@ -14246,6 +16002,102 @@ prewarm_sweeps = 0
         assert_eq!(series_of(&text, kept).get(&line(kept, 503)), Some(&2.0));
     }
 
+    /// #1560: the operations a collection's fallback source served are on
+    /// `/metrics` by collection and pair of sources, until a reload removes
+    /// the collection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failovers_are_counted_per_collection_and_pruned_on_reload() {
+        use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+        use ds_storage::test_util::ThrottledBucket;
+
+        let radar = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/radar-tm35fin");
+        let config = |ids: &[&str]| {
+            let mut config = "[server]\nhost = \"127.0.0.1\"\nport = 8000\n".to_string();
+            for id in ids {
+                config += &format!(
+                    "[[collections]]\nid = \"{id}\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                     data_path = \"{radar}\"\nengine_type = \"geotiff\"\napis = [\"wms\"]\n\
+                     [collections.geotiff]\nfilename_template = \"radar_tm35_%Y%m%dT%H%MZ.tif\"\n\
+                     parameter = \"reflectivity\"\nunit = \"dBZ\"\n"
+                );
+            }
+            config
+        };
+        let (kept, gone) = ("failover-kept", "failover-gone");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, config(&[kept, gone])).unwrap();
+        let state = crate::watcher::tests::build_state(&config_path);
+
+        let objects = Arc::new(InMemory::new());
+        let path = "object".into();
+        objects.put(&path, "abcd".into()).await.unwrap();
+        let first = ThrottledBucket::new("first.test/forecasts");
+        first.slow_down();
+        let read = |id: &str| {
+            let second = ThrottledBucket::new("second.test/forecasts");
+            let store = first
+                .store(objects.clone())
+                .with_fallback(second.store(objects.clone()))
+                .for_collection(id);
+            assert_eq!(store.get(&path).unwrap(), &b"abcd"[..]);
+        };
+        let line = |id: &str| {
+            format!(
+                "storage_failovers_total{{collection=\"{id}\",\
+                 fallback=\"second.test/forecasts\",reason=\"throttled\",\
+                 store=\"first.test/forecasts\"}}"
+            )
+        };
+        read(kept);
+        read(gone);
+        read(gone);
+        let text = scrape(&state).await;
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&1.0));
+        assert_eq!(series_of(&text, gone).get(&line(gone)), Some(&2.0));
+
+        std::fs::write(&config_path, config(&[kept])).unwrap();
+        super::do_reload(&state).unwrap();
+        read(kept);
+        let text = scrape(&state).await;
+        assert!(!text.contains(&format!("collection=\"{gone}\"")), "{text}");
+        assert_eq!(series_of(&text, kept).get(&line(kept)), Some(&2.0));
+    }
+
+    /// An S3 bucket a store is built on reports its request limit and
+    /// gauges under `host[:port]/bucket` (#1530), and its series go once no
+    /// store is built on it, as after a reload removed its collections.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bucket_without_a_store_leaves_the_host_series() {
+        let radar = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/radar-tm35fin");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\n[[collections]]\n\
+                 id = \"bucket-series\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 data_path = \"{radar}\"\nengine_type = \"geotiff\"\napis = [\"wms\"]\n\
+                 [collections.geotiff]\nfilename_template = \"radar_tm35_%Y%m%dT%H%MZ.tif\"\n\
+                 parameter = \"reflectivity\"\nunit = \"dBZ\"\n"
+            ),
+        )
+        .unwrap();
+        let state = crate::watcher::tests::build_state(&config_path);
+        let store =
+            ds_storage::build_s3_store_from_parts("http://bucket-series.test:9000", "radar")
+                .unwrap();
+        let line = "storage_host_request_limit{host=\"bucket-series.test:9000/radar\"}";
+        let text = scrape(&state).await;
+        assert!(text.contains(&format!("{line} 16")), "{text}");
+        assert!(
+            text.contains("storage_host_throttled_total{host=\"bucket-series.test:9000/radar\"} 0")
+        );
+        drop(store);
+        let text = scrape(&state).await;
+        assert!(!text.contains("bucket-series.test"), "{text}");
+    }
+
     #[test]
     fn classifies_collection_id_by_template_position_under_any_mount() {
         let (api, coll, _) = classify_route(
@@ -14859,7 +16711,7 @@ colormap = "radar_dbz"
             &[c],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -14918,7 +16770,7 @@ max = 30.0
             &[collection],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -15022,7 +16874,7 @@ max = 30.0
             ],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -15139,7 +16991,7 @@ max = 30.0
             &[csv, radar, nc],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -15402,7 +17254,7 @@ colormap = "no_such_map"
             &[],
             &[],
             "http://x",
-            false,
+            Default::default(),
             &Default::default(),
             crate::memory_caches::RenderCacheSizes::mb(
                 0,
@@ -15442,14 +17294,14 @@ colormap = "no_such_map"
         assert!(super::init_render_concurrency(Some(4)).is_err());
     }
 
-    /// #1000, #1002: `[server] state_dir` reaches the CAP and BUFR engines
-    /// `load_collections` builds — a WIS2 collection snapshots into it.
-    /// Runs in a child process: the state directory is process-global and
-    /// fixed at boot.
+    /// #1000, #1002, #1559: `[server] state_dir` reaches the CAP, BUFR and
+    /// GRIB engines `load_collections` builds — a WIS2 collection and a
+    /// GRIB catalog snapshot into it. Runs in a child process: the state
+    /// directory is process-global and fixed at boot.
     #[test]
-    fn state_dir_reaches_wis2_engines() {
+    fn state_dir_reaches_the_engines_that_snapshot() {
         const CHILD: &str = "MC_TEST_SERVER_STATE_DIR_CHILD";
-        const NAME: &str = "admin::tests::state_dir_reaches_wis2_engines";
+        const NAME: &str = "admin::tests::state_dir_reaches_the_engines_that_snapshot";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
@@ -15461,17 +17313,23 @@ colormap = "no_such_map"
         }
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("config.toml");
+        let grib_local = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/grib-local");
         std::fs::write(
             &config_path,
-            "[server]\nhost = \"127.0.0.1\"\nport = 8000\nstate_dir = \"var/state\"\n\
-             [[collections]]\nid = \"cap-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
-             engine_type = \"cap\"\napis = [\"features\"]\n\
-             [collections.cap]\n[collections.cap.wis2]\n\
-             topics = [\"cache/a/wis2/test/data/core/weather/advisories-warnings\"]\n\
-             [[collections]]\nid = \"obs-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
-             engine_type = \"bufr\"\napis = [\"edr\", \"features\"]\n\
-             [collections.bufr]\nretention = \"P36500D\"\n[collections.bufr.wis2]\n\
-             topics = [\"cache/a/wis2/test/data/core/weather/surface-based-observations/synop\"]\n",
+            format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\nstate_dir = \"var/state\"\n\
+                 [[collections]]\nid = \"cap-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"cap\"\napis = [\"features\"]\n\
+                 [collections.cap]\n[collections.cap.wis2]\n\
+                 topics = [\"cache/a/wis2/test/data/core/weather/advisories-warnings\"]\n\
+                 [[collections]]\nid = \"obs-wis2\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"bufr\"\napis = [\"edr\", \"features\"]\n\
+                 [collections.bufr]\nretention = \"P36500D\"\n[collections.bufr.wis2]\n\
+                 topics = [\"cache/a/wis2/test/data/core/weather/surface-based-observations/synop\"]\n\
+                 [[collections]]\nid = \"nwp\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"grib\"\napis = [\"edr\"]\n\
+                 [collections.grib]\ndata_path = \"{grib_local}\"\n",
+            ),
         )
         .unwrap();
         let (config, _) =
@@ -15488,7 +17346,7 @@ colormap = "no_such_map"
                 &config.collections,
                 &[],
                 "http://x",
-                false,
+                Default::default(),
                 &Default::default(),
                 crate::memory_caches::RenderCacheSizes::mb(
                     0,
@@ -15535,6 +17393,25 @@ colormap = "no_such_map"
         let restored = load();
         assert_eq!(restored.bufr_engines[0].gauges(), (1, ingested));
         restored.bufr_engines[0].shutdown();
+
+        // A GRIB source's catalog, under `<state_dir>/nwp.grib.state`
+        // (gzip-compressed): its poll loop writes it after a scan, and its
+        // shutdown flushes it (#1559).
+        assert_eq!(result.grib_engines.len(), 1);
+        let file = dir.join("nwp.grib.state");
+        assert!(!file.exists(), "no poll has run");
+        result.grib_engines[0].shutdown();
+        assert!(std::fs::read(&file).unwrap().starts_with(&[0x1f, 0x8b]));
+        // The next build restores it and catalogues the same runs.
+        let extent = |engine: &engine_grib::GribEngine| {
+            ds_core::edr_engine::EdrEngine::get_temporal_extent(engine)
+        };
+        let again = load();
+        assert!(extent(&again.grib_engines[0]).is_some());
+        assert_eq!(
+            extent(&again.grib_engines[0]),
+            extent(&result.grib_engines[0])
+        );
     }
 
     /// #1036: a reload that rebuilds a WIS2 CAP or BUFR collection hands
@@ -15799,7 +17676,10 @@ colormap = "no_such_map"
             let shared = api_common::shared::router(api_common::shared::SharedApi::new(
                 "",
                 vec![
-                    Arc::new(api_maps::MapsBlock::new(state.maps.clone())),
+                    Arc::new(super::shared_maps_block(
+                        state.maps.clone(),
+                        state.tiles.clone(),
+                    )),
                     Arc::new(api_tiles::TilesBlock::new(state.tiles.clone())),
                     Arc::new(api_features::FeaturesBlock::new(state.features.clone())),
                 ],
@@ -16026,9 +17906,12 @@ colormap = "no_such_map"
 
     async fn health_json(state: &super::AdminState) -> serde_json::Value {
         use axum::response::IntoResponse;
-        let response = super::health_handler(axum::extract::State(state.clone()))
-            .await
-            .into_response();
+        let response = super::health_handler(
+            axum::extract::State(state.clone()),
+            api_common::JsonQuery(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
             .await
@@ -16053,6 +17936,7 @@ colormap = "no_such_map"
             healthy,
             degraded,
             failed,
+            loading: 0,
         }
     }
 
@@ -16541,6 +18425,11 @@ mod station_grid_corrections_tests;
 #[cfg(test)]
 #[path = "pvol_metrics_tests.rs"]
 mod pvol_metrics_tests;
+
+/// PVOL sites registered after the load (#1462), in a file of its own.
+#[cfg(test)]
+#[path = "pvol_registration_tests.rs"]
+mod pvol_registration_tests;
 
 /// The reload lock's lifetime (#1402), in a file of its own.
 #[cfg(test)]

@@ -37,7 +37,7 @@ impl IndexAudit {
             .completed
             .get_or_try_init(|| async {
                 let findings = inspect(pool, &self.mappings).await?;
-                let mut seen = self.warnings.lock().expect("index warning lock");
+                let mut seen = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
                 for finding in findings {
                     let diagnostic = finding.diagnostic;
                     if diagnostic.verdict == Verdict::Found || !seen.insert(diagnostic.clone()) {
@@ -85,7 +85,7 @@ fn warnings_for_pool(pool: &Arc<Pool>) -> Arc<Mutex<HashSet<Diagnostic>>> {
     let mut registry = REGISTRY
         .get_or_init(Mutex::default)
         .lock()
-        .expect("index registry lock");
+        .unwrap_or_else(|e| e.into_inner());
     registry.retain(|_, (p, w)| p.strong_count() != 0 && w.strong_count() != 0);
     let key = Arc::as_ptr(pool) as usize;
     if let Some(warnings) = registry.get(&key).and_then(|(_, w)| w.upgrade()) {

@@ -31,6 +31,11 @@ updates:
       # user-facing Features/Fixes sections of the changelog.
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
+    ignore:
+      # Vendored in third-party/libaec-sys and applied through
+      # [patch.crates-io]: a crates.io bump would silently stop the patch
+      # applying. Update the vendored copy instead (its README says how).
+      - dependency-name: libaec-sys
     groups:
       # One PR for the routine churn, separate PRs for majors — a major bump
       # usually needs code changes and deserves its own review.

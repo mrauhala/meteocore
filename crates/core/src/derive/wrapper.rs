@@ -20,7 +20,7 @@ use crate::map_engine::{
 };
 use crate::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
-    QueryResult,
+    ParameterDescriptions, QueryResult,
 };
 use crate::vertical::{VerticalDimension, VerticalKind};
 use crate::wind::{OutcomeLog, WindFacts, WindSource};
@@ -42,16 +42,24 @@ type TimeAndRun = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 ///   humidity, dew point), as extra `RasterInfo::parameters`. A derived
 ///   tile is its input tiles of the same request (bbox, size, time, z,
 ///   run), combined per pixel: no second projection, and the engine's own
-///   sampling. A formula that reads the level's pressure
+///   sampling. The level is first resolved, `z` or the default, to the
+///   one the engine draws the first input at
+///   ([`MapEngine::resolve_elevation`]), and every input is drawn at that
+///   one level; an input that cannot draw it leaves no level to draw,
+///   never each input at a nearest level of its own (#1477). A formula that reads the level's pressure
 ///   ([`super::Formula::reads_level_pressure`]) takes the isobaric level
 ///   the engine draws its first input at ([`MapEngine::resolve_elevation`]).
 /// - **EDR**: every derived parameter in `parameter_names` and every
-///   query. The inputs are queried in place of the derived names and
+///   query; the wrapped engine's 400 for an unknown `parameter-name` lists
+///   them too (`relist`, #1500). The inputs are queried in place of the
+///   derived names and
 ///   combined per value; inputs the client did not ask for are dropped
 ///   again. The response, derived values included, must fit the shared
 ///   value budget ([`MAX_AREA_VALUES`]); it is counted before anything is
 ///   derived. An engine that fits an area grid to that budget leaves room
-///   for the derived ranges ([`AreaShare::extra_parameters`], #1436). A
+///   for the derived ranges, and one refusing a position response before it
+///   reads counts the response's ranges, not the inputs only the derivation
+///   asked for ([`AreaShare::derived`], #1436, #1500). A
 ///   formula that reads the level's pressure takes each value's level from
 ///   the coverage's `z`.
 ///
@@ -64,7 +72,8 @@ type TimeAndRun = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 ///
 /// Every capability accessor stays O(1) (Critical Rule 10): the plan is
 /// rebuilt only when the source's [`WindFacts`] snapshot changes, and the
-/// extended `RasterInfo` only when the plan or the engine's snapshot does.
+/// extended `RasterInfo` and parameter descriptions only when the plan or
+/// the engine's snapshot does.
 pub struct Derived {
     collection_id: String,
     map: Arc<dyn MapEngine>,
@@ -74,6 +83,7 @@ pub struct Derived {
     log: DerivationLog,
     plan: RwLock<Option<(Arc<WindFacts>, Arc<Plan>)>>,
     raster: RwLock<Option<RasterSnapshot>>,
+    descriptions: RwLock<Option<DescriptionSnapshot>>,
     axes: RwLock<HashMap<String, AxisSnapshot>>,
     logged: Mutex<HashMap<OutcomeKey, Outcome>>,
 }
@@ -82,6 +92,14 @@ struct RasterSnapshot {
     inner: Arc<RasterInfo>,
     plan: Arc<Plan>,
     info: Arc<RasterInfo>,
+}
+
+/// The engine's parameter descriptions with the derived ones added, and
+/// the snapshots they were built from (#1500).
+struct DescriptionSnapshot {
+    inner: Arc<ParameterDescriptions>,
+    plan: Arc<Plan>,
+    descriptions: Arc<ParameterDescriptions>,
 }
 
 struct AxisSnapshot {
@@ -137,6 +155,7 @@ impl Derived {
             log,
             plan: RwLock::new(None),
             raster: RwLock::new(None),
+            descriptions: RwLock::new(None),
             axes: RwLock::new(HashMap::new()),
             logged: Mutex::new(HashMap::new()),
         };
@@ -192,6 +211,7 @@ impl Derived {
     ) -> Result<RasterTile, DataServerError> {
         let names: Vec<&str> = d.inputs.iter().map(String::as_str).collect();
         let (time, reference_time) = self.input_frame(d, &names, time, reference_time)?;
+        let z = self.input_level(d, &names, z, time, reference_time)?;
         // The pressure of the level the inputs are drawn at, in Pa.
         let pressure = if d.formula.reads_level_pressure() {
             Some(self.level_pressure(d, names[0], z, time, reference_time)?)
@@ -303,6 +323,62 @@ impl Derived {
         Ok((time, reference_time))
     }
 
+    /// The one level every input of a derived parameter is drawn at for `z`
+    /// (#1477): the level the engine draws the first of `names` at
+    /// ([`MapEngine::resolve_elevation`]), for `z` or, without one, by
+    /// default, which every other input must draw as itself. Inputs drawn
+    /// from one request share one level even where the engine would pick
+    /// a nearest level for each on its own. `Ok(None)` when the engine
+    /// names no level for the first input (no vertical axis, or none to
+    /// draw); `Err` with the input that cannot draw the first's level:
+    /// then there is no level to draw, never inputs at different levels.
+    fn shared_level<'n>(
+        &self,
+        names: &[&'n str],
+        z: Option<f64>,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<Option<f64>, &'n str> {
+        let Some((&first, others)) = names.split_first() else {
+            return Ok(None);
+        };
+        let Some(level) = self
+            .map
+            .resolve_elevation(Some(first), z, time, reference_time)
+        else {
+            return Ok(None);
+        };
+        match others.iter().find(|&&other| {
+            self.map
+                .resolve_elevation(Some(other), Some(level), time, reference_time)
+                != Some(level)
+        }) {
+            None => Ok(Some(level)),
+            Some(&other) => Err(other),
+        }
+    }
+
+    /// The `z` every input of `d` is drawn at: [`Self::shared_level`], else
+    /// `z` itself when the engine names no level for the first input, so
+    /// the inputs fail as the engine fails, or have no levels. An input
+    /// that cannot draw the first input's level is the error.
+    fn input_level(
+        &self,
+        d: &DerivedParameter,
+        names: &[&str],
+        z: Option<f64>,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<Option<f64>, DataServerError> {
+        match self.shared_level(names, z, time, reference_time) {
+            Ok(level) => Ok(level.or(z)),
+            Err(other) => Err(DataServerError::InvalidParameter(format!(
+                "'{}' has no level to draw: '{other}' is not at the level '{}' is drawn at",
+                d.name, names[0]
+            ))),
+        }
+    }
+
     /// The pressure, in Pa, of the isobaric level the engine draws `input`
     /// at for this request: its own level selection
     /// ([`MapEngine::resolve_elevation`]), in hPa on a pressure axis.
@@ -362,6 +438,41 @@ impl Derived {
         common
     }
 
+    /// The EDR parameters: the wrapped engine's, then each derived one
+    /// whose inputs it serves under EDR.
+    fn edr_parameters(&self, plan: &Plan) -> Vec<String> {
+        let mut names = self.edr.get_parameters();
+        let derived = derived_edr_names(plan, &names);
+        names.extend(derived);
+        names
+    }
+
+    /// The wrapped engine's refusal of a `parameter-name`, listing the
+    /// derived parameters too (#1500). The engine applies the shared rule
+    /// over its stored parameters, so its 400 lists those alone: a client
+    /// never learns of the derived ones, and the EDR HTML error page, which
+    /// checks the message against `get_parameters`, offered no choices.
+    /// Only that refusal is rewritten, after the engine made it: an engine
+    /// may take names it does not list (QueryData's short names, #1215),
+    /// which a check here against the listed names would refuse. Its own
+    /// list is kept as it gave it: a run older than the latest, or a
+    /// catalog replaced mid-request, may list other names than
+    /// `get_parameters` does now.
+    fn relist(&self, plan: &Plan, error: DataServerError) -> DataServerError {
+        let DataServerError::InvalidParameter(message) = &error else {
+            return error;
+        };
+        if plan.derived.is_empty() {
+            return error;
+        }
+        let derived = derived_edr_names(plan, &self.edr.get_parameters());
+        let derived: Vec<&str> = derived.iter().map(String::as_str).collect();
+        match crate::edr_engine::relist_parameters(message, &derived) {
+            Some(message) => DataServerError::InvalidParameter(message),
+            None => error,
+        }
+    }
+
     /// Run an EDR query, deriving the requested derived parameters from the
     /// inputs the wrapped engine returns.
     fn derive_query(
@@ -371,16 +482,33 @@ impl Derived {
     ) -> Result<CoverageResponse, DataServerError> {
         let plan = self.plan();
         match EdrSelection::new(&plan, parameters) {
-            None => query(parameters),
+            None => query(parameters).map_err(|e| self.relist(&plan, e)),
             Some(selection) => {
                 // An area grid fitted to the budget leaves room for the
                 // ranges added here, or the response check below would
                 // refuse what a coarser grid serves (#1436).
-                let _share = AreaShare::extra_parameters(selection.added_ranges());
-                selection.finish(query(selection.inner.as_deref())?)
+                let _share = selection.share();
+                let response =
+                    query(selection.inner.as_deref()).map_err(|e| self.relist(&plan, e))?;
+                selection.finish(response)
             }
         }
     }
+}
+
+/// The derived parameters EDR serves over the stored `names`, in plan
+/// order: each whose inputs they all hold, unless they hold it already.
+fn derived_edr_names(plan: &Plan, names: &[String]) -> Vec<String> {
+    let mut derived: Vec<String> = Vec::new();
+    for d in &plan.derived {
+        if d.edr_inputs.iter().all(|input| names.contains(input))
+            && !names.contains(&d.name)
+            && !derived.contains(&d.name)
+        {
+            derived.push(d.name.clone());
+        }
+    }
+    derived
 }
 
 /// `parameters` with each derived one replaced by its inputs, each name
@@ -469,11 +597,12 @@ impl EdrSelection {
         })
     }
 
-    /// How many more ranges the response has than the wrapped engine
-    /// answers at most: a range per derived parameter, less the inputs only
-    /// the derivation asked for.
-    fn added_ranges(&self) -> usize {
-        self.derive.len().saturating_sub(self.drop.len())
+    /// The response's ranges against the wrapped engine's, for the engines
+    /// that fit an area grid or refuse a position response to the value
+    /// budget: a range per derived parameter more, the inputs only the
+    /// derivation asked for fewer.
+    fn share(&self) -> AreaShare {
+        AreaShare::derived(self.derive.len(), self.drop.len())
     }
 
     fn finish(&self, response: CoverageResponse) -> Result<CoverageResponse, DataServerError> {
@@ -999,8 +1128,15 @@ impl MapEngine for Derived {
                 .content_version_for(parameter, time, reference_time, z);
         };
         let names: Vec<&str> = d.inputs.iter().map(String::as_str).collect();
-        match self.input_frame(d, &names, time, reference_time) {
-            Ok((time, reference_time)) => combined_version(names.iter().map(|&input| {
+        // The one frame and level `derived_tile` draws every input at.
+        let frame =
+            self.input_frame(d, &names, time, reference_time)
+                .and_then(|(time, reference_time)| {
+                    let z = self.input_level(d, &names, z, time, reference_time)?;
+                    Ok((time, reference_time, z))
+                });
+        match frame {
+            Ok((time, reference_time, z)) => combined_version(names.iter().map(|&input| {
                 self.map
                     .content_version_for(Some(input), time, reference_time, z)
             })),
@@ -1029,16 +1165,28 @@ impl MapEngine for Derived {
 
     /// A derived parameter has its first input's times in the run: the
     /// render then picks the step every input has, as
-    /// `resolve_parameter_time` does. Every other layer is the wrapped
-    /// engine's.
+    /// `resolve_parameter_time` does, and a map of an interval whose step
+    /// that puts outside it draws nothing (`api_common::subset`, #1451).
+    /// A run without one of the inputs has no times for it, so a map naming
+    /// that run is no data with a time or without, never the inputs' "share
+    /// no timestep". Every other layer is the wrapped engine's. One `Arc`
+    /// clone per input, no allocation (Critical Rule 10).
     fn run_times(&self, parameter: Option<&str>, run: DateTime<Utc>) -> Option<Times> {
         let plan = self.plan();
-        match parameter.and_then(|p| plan.get(p)) {
-            Some(d) => self
-                .map
-                .run_times(d.inputs.first().map(String::as_str), run),
-            None => self.map.run_times(parameter, run),
+        let Some(d) = parameter.and_then(|p| plan.get(p)) else {
+            return self.map.run_times(parameter, run);
+        };
+        let mut first = None;
+        for (i, input) in d.inputs.iter().enumerate() {
+            let times = self.map.run_times(Some(input), run);
+            if times.as_ref().is_some_and(|times| times.is_empty()) {
+                return times;
+            }
+            if i == 0 {
+                first = times;
+            }
         }
+        first
     }
 
     fn resolve_parameter_time(
@@ -1106,9 +1254,12 @@ impl MapEngine for Derived {
         self.map.pick_features(pick)
     }
 
-    /// A derived parameter is drawn from its inputs at the `z` it is passed,
-    /// so it is drawn at the level the wrapped engine draws its first input
-    /// (u, geopotential) at; every other layer is the wrapped engine's.
+    /// A derived parameter is drawn at the level the wrapped engine draws
+    /// its first input (u, geopotential) at, which every other input must
+    /// draw too ([`Derived::shared_level`], #1477): `None`, no level to
+    /// draw, when one cannot, never inputs at different levels. At the
+    /// frame `derived_tile` draws; a frame that fails echoes `z`, as the
+    /// render then fails. Every other layer is the wrapped engine's.
     fn resolve_elevation(
         &self,
         parameter: Option<&str>,
@@ -1117,12 +1268,19 @@ impl MapEngine for Derived {
         reference_time: Option<DateTime<Utc>>,
     ) -> Option<f64> {
         let plan = self.plan();
-        let parameter = match parameter.and_then(|p| plan.get(p)) {
-            Some(d) => d.inputs.first().map(String::as_str),
-            None => parameter,
+        let Some(d) = parameter.and_then(|p| plan.get(p)) else {
+            return self
+                .map
+                .resolve_elevation(parameter, z, time, reference_time);
         };
-        self.map
-            .resolve_elevation(parameter, z, time, reference_time)
+        let names: Vec<&str> = d.inputs.iter().map(String::as_str).collect();
+        match self.input_frame(d, &names, time, reference_time) {
+            Ok((time, reference_time)) => self
+                .shared_level(&names, z, time, reference_time)
+                .ok()
+                .flatten(),
+            Err(_) => z,
+        }
     }
 }
 
@@ -1154,6 +1312,10 @@ impl EdrEngine for Derived {
         self.edr.instance_reference_times()
     }
 
+    fn latest_reference_time(&self) -> Option<DateTime<Utc>> {
+        self.edr.latest_reference_time()
+    }
+
     fn find_instance(&self, reference_time: DateTime<Utc>) -> Option<RunInfo> {
         self.edr.find_instance(reference_time)
     }
@@ -1173,28 +1335,40 @@ impl EdrEngine for Derived {
     }
 
     fn get_parameters(&self) -> Vec<String> {
-        let mut names = self.edr.get_parameters();
-        let plan = self.plan();
-        for d in &plan.derived {
-            if d.edr_inputs.iter().all(|input| names.contains(input)) && !names.contains(&d.name) {
-                names.push(d.name.clone());
-            }
-        }
-        names
+        self.edr_parameters(&self.plan())
     }
 
-    fn get_parameter_descriptions(&self) -> HashMap<String, ParameterDescription> {
-        let mut descriptions = self.edr.get_parameter_descriptions();
+    /// The engine's descriptions and every derived parameter whose inputs
+    /// it describes, built again only when the engine's `Arc` or the plan
+    /// changes (#1500).
+    fn get_parameter_descriptions(&self) -> Arc<ParameterDescriptions> {
+        let inner = self.edr.get_parameter_descriptions();
         let plan = self.plan();
+        if let Some(snapshot) = &*read(&self.descriptions) {
+            if Arc::ptr_eq(&snapshot.inner, &inner) && Arc::ptr_eq(&snapshot.plan, &plan) {
+                return snapshot.descriptions.clone();
+            }
+        }
+        let mut extended = (*inner).clone();
         for d in &plan.derived {
             if d.edr_inputs
                 .iter()
-                .all(|input| descriptions.contains_key(input))
-                && !descriptions.contains_key(&d.name)
+                .all(|input| extended.contains_key(input))
+                && !extended.contains_key(&d.name)
             {
-                descriptions.insert(d.name.clone(), description(d));
+                extended.insert(d.name.clone(), description(d));
             }
         }
+        let descriptions = if extended.len() == inner.len() {
+            inner.clone()
+        } else {
+            Arc::new(extended)
+        };
+        *write(&self.descriptions) = Some(DescriptionSnapshot {
+            inner,
+            plan,
+            descriptions: descriptions.clone(),
+        });
         descriptions
     }
 
@@ -1303,16 +1477,22 @@ impl EdrEngine for Derived {
         let Some(selection) = EdrSelection::new(&plan, parameters) else {
             return self
                 .edr
-                .query_positions(points, datetime, parameters, z, reference_time, emit);
+                .query_positions(points, datetime, parameters, z, reference_time, emit)
+                .map_err(|e| self.relist(&plan, e));
         };
-        self.edr.query_positions(
-            points,
-            datetime,
-            selection.inner.as_deref(),
-            z,
-            reference_time,
-            &mut |response| emit(selection.finish(response)?),
-        )
+        // An engine refusing an oversize response before it reads counts
+        // the response's ranges, not its inputs (#1500).
+        let _share = selection.share();
+        self.edr
+            .query_positions(
+                points,
+                datetime,
+                selection.inner.as_deref(),
+                z,
+                reference_time,
+                &mut |response| emit(selection.finish(response)?),
+            )
+            .map_err(|e| self.relist(&plan, e))
     }
 
     fn query_cube(

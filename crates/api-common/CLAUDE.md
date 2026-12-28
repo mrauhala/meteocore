@@ -19,6 +19,21 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
 - Adapters supply metadata and extents from their registry snapshot. Time bounds
   and advertised collection metadata must agree. Preserve EDR's distinct extent
   representation. Do not infer a sampling grid from feature interval endpoints.
+- `caching::conditional_get` is the one conditional-GET middleware (EDR,
+  Features, the shared root's metadata). Its ETag is weak, `caching::etag`
+  (`W/` + FNV-1a): the server's `CompressionLayer` gzips outside the router,
+  so one tag names the plain and the gzipped body (#1500). A handler that
+  sets its own tag uses `caching::etag` too; the middleware then leaves the
+  body alone. `If-None-Match` is compared weakly
+  (`ds_core::http_cache::if_none_match_matches`), here and in every API,
+  over every line of the field: `caching::if_none_match` (or
+  `if_none_match_list` to compare later), never `headers.get`. Every 304
+  repeats its 200's `Vary` (RFC 9110 §15.4.5): the compression layer adds
+  `accept-encoding` to a 200 it compresses but never to an empty 304, so a
+  304 whose 200 `compressed_by_server` (tower-http's default predicate:
+  32 bytes or more, not an image but SVG, not gRPC or an event stream)
+  gets it from `vary_as_compressed`. A 304 states no `Content-Length`:
+  hyper sends none without a body.
 - Never hard-code an API path such as `/maps/…` in a Maps/Tiles/Features link, OpenAPI key
   or HTML URL: build it from `Mount::root(base)` (the `Mount` extension added by
   `router_at`). Cross-API links use `mounts::*`. Pass the workbench a `Surface`;
@@ -33,7 +48,9 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   field precedence; discovery bounds follow the kept extent. Blocks must keep
   overlapping OpenAPI components identical — or namespace them, as Features
   does — and operation ids unique (tested); one route per path across blocks
-  (the legend belongs to Maps). Tag every block router with its API kind
+  (the legend belongs to Maps: `MapsBlock::with_style_fallback` answers it
+  for a raster collection only Tiles draws from Tiles' registry, and Tiles'
+  shared-layout styles link it, #792). Tag every block router with its API kind
   (`tag_api_kind`). The per-API Maps/Tiles/Features services stay routed but
   are not advertised: not in the landing links (`related_services()` in
   `server/src/main.rs`) nor the workbench switcher (`SUPERSEDED`).
@@ -96,9 +113,10 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   a query parameter: `/items` rejects unknown ones (#1143).
 - Static assets (#1220): `style.css`, `map.css`, `app.js` and `map.js` are
   served by `workbench::assets::router()` (server root) at
-  `{base}/workbench/{fnv-hash}/{file}`, immutable with a strong ETag. Pages
+  `{base}/workbench/{fnv-hash}/{file}`, immutable with a weak ETag of the
+  same hash (gzipped by the server's compression layer, #1500). Pages
   link them via `assets::href(base, name)` from the base URL, never a mount;
-  never inline them. Only `theme.js` and the request-bar fold stay inline.
+  never inline them. Only `theme.js` stays inline.
 - The map's look (#1220): every map colour is a `--map-*` token in
   style.css's `:root`/`[data-theme=dark]` blocks; `map.js` reads them with
   `getComputedStyle`, holds no hex colour (map.test.cjs checks) and re-reads

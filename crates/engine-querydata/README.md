@@ -74,10 +74,12 @@ Each file is one model run, and the newest run is the default.
 | EDR | `/instances` | one instance per retained run |
 | WMS, Maps, Tiles | map | one layer per parameter: WMS child layer `<collection>/<name>`, Maps and Tiles `parameter-name`; `wms_parameter` is the default |
 
-- EDR without an instance, and WMS without `DIM_REFERENCE_TIME`, use the
-  latest run. An EDR instance that is not retained is a 404; a WMS
-  `DIM_REFERENCE_TIME` that is not retained is an `InvalidDimensionValue`
-  error. Maps and Tiles always render the latest run.
+- EDR without an instance, WMS without `DIM_REFERENCE_TIME` and Maps and
+  Tiles without `subset=reference_time(…)` use the latest run. An EDR
+  instance that is not retained is a 404; a WMS `DIM_REFERENCE_TIME` that
+  is not retained is an `InvalidDimensionValue` error. A run named, the
+  latest included, is drawn exactly on every map API: a time outside it
+  is WMS `InvalidDimensionValue`, a Maps 404 or an empty map tile.
 - EDR `datetime` selects the run's timesteps inside the interval, both ends
   included; without it every timestep is returned. A window with no
   timestep is a 404.
@@ -181,9 +183,12 @@ max_runs = 4                         # default 4; 1 keeps only the latest run
   the later name is kept.
 - An unloadable file is skipped but still takes a place in the `max_runs`
   window.
-- Files are memory-mapped and matched by path. Publish each run under a new
-  name, written under a temporary name and then renamed. A file rewritten
-  in place under the same name is not re-read.
+- Files are memory-mapped. Publish each run under a new name, written
+  under a temporary name and then renamed. A file whose size, mtime or
+  inode changes is loaded again at the next poll. Until then a file cut in
+  place answers 503 to every query that reads it, from a length check made
+  before each read. A file cut while a query is reading it can still end
+  the server process, which only replacing it by rename avoids.
 - A directory with no loadable `.sqd` file at startup fails the collection
   in `/health`.
 - No EDR `locations`, `cube` or `corridor` query.
