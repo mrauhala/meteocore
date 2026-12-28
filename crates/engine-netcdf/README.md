@@ -27,8 +27,13 @@ or downloaded whole.
   server's THREDDS catalogs answer instead of the HEADs (below). Each poll
   opens new and changed files and keeps them open: the newest `max_runs`
   runs, at most `max_files` files. A run counts once a file of it is open:
-  the runs served stay served until newer ones have opened. Requests never
-  open a file. An open file keeps the metadata it was read through, about
+  the runs served stay served until newer ones have opened. In a local
+  directory `max_runs` counts the runs that have finished arriving: the
+  newest run is kept on top of them until no new or rewritten file of it
+  has been found for 30 minutes, so its first leads do not shorten the
+  horizon, and up to `max_runs + 1` runs stay open meanwhile (`max_files`
+  still bounds them; with no room for the extra run, the oldest goes at
+  once). Requests never open a file. An open file keeps the metadata it was read through, about
   0.8 MB for a MEPS surface file; `netcdf_open_file_bytes` estimates what
   a collection's open files hold.
 - **Time comes from the file, never its name:** valid times from the
@@ -311,7 +316,7 @@ URL-only fields on a local `data_path`, are a load error.
 | `variables` | every variable on the first file's grid | Variables served, in order; the first is the default layer |
 | `titles` | `long_name`, else the name | Layer titles by variable name (a table) |
 | `member` | `0` | Ensemble member read from files with an ensemble axis |
-| `max_runs` | `4` | Newest model runs kept |
+| `max_runs` | `4` | Newest model runs kept; in a local directory a newest run still arriving is kept on top of them |
 | `max_files` | `1024` | Most files kept open, over all runs |
 | `poll_interval_secs` | `60` | Poll period in seconds |
 | `prefix_pattern` | none | URL only: strftime path of one run's files, with `{run}` |

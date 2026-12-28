@@ -393,6 +393,8 @@ fn area_radius_cube_and_trajectory_sample_as_positions_do() {
         for (iy, &lat) in y.iter().enumerate() {
             for (ix, &lon) in x.iter().enumerate() {
                 let k = iy * x.len() + ix;
+                // A position takes a longitude within ±180°.
+                let lon = ds_core::geo::crs84_lon(lon);
                 cells.push((lon, lat, column[k].zip(row[k])));
             }
         }

@@ -1790,9 +1790,9 @@ mod tests {
     }
 
     /// Past its time no instant starts and the list is `DeadlineExceeded`,
-    /// EDR's 504: once the list's budget has expired (the first instant
-    /// expires it here, so only the two started together run), and once
-    /// the request deadline passes mid-list.
+    /// EDR's 504: once the list's budget has expired (each of the first two
+    /// instants expires it here, but only once both have started, so only
+    /// those two run), and once the request deadline passes mid-list.
     #[test]
     fn past_its_time_a_list_starts_no_more_instants() {
         let instants: Vec<_> = (1..=8).map(at).collect();
@@ -1810,6 +1810,13 @@ mod tests {
                 let (expired, flight) = (expired.clone(), flight.clone());
                 move |(t, _): Window| {
                     flight.during(|| {
+                        // Expired by the first before the scheduler reached
+                        // the second, the list would start only one.
+                        let give_up = Instant::now() + Duration::from_secs(10);
+                        while flight.started.load(Ordering::SeqCst) < 2 && Instant::now() < give_up
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                         expired.store(true, Ordering::SeqCst);
                         Ok(CoverageResponse::Single(series(24.0, &[(t.hour(), 1.0)])))
                     })

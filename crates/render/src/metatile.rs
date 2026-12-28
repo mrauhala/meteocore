@@ -55,7 +55,7 @@ use ds_core::map_engine::{OutputCrs, RasterTile};
 
 use crate::background::Background;
 use crate::colorize;
-use crate::encode::{encode_png_rgba, IndexedImage};
+use crate::encode::{encode_png_rgba, EncodedFormat, EncodedImage, IndexedImage};
 use crate::{ColorMap, CompositeSpec, ContourPlan, ContourStyle, ImageFormat};
 
 /// Tile edge length in pixels (WebMercatorQuad standard).
@@ -394,6 +394,8 @@ pub struct MetaTileStats {
     pub tiles: u32,
     /// Of those, how many were cache misses (rendered via the engine closure).
     pub misses: u32,
+    /// Of the misses, how many had pixels to draw; the others are all nodata.
+    pub colorized: u32,
     /// Wall time of the whole tile loop: engine `get_raster_tile` (file read +
     /// decode + reproject) plus colorize for the `misses`, plus cache lookups
     /// for hits (normally negligible). For a cold render (all misses) this is
@@ -401,13 +403,18 @@ pub struct MetaTileStats {
     pub tile_loop: Duration,
     /// Of `tile_loop`, the time inside the engine closure for the `misses`.
     pub engine: Duration,
-    /// Of `tile_loop`, the time colorizing the misses that had data.
+    /// Of `tile_loop`, the time colorizing the misses that had data:
+    /// through the colormap, composing bands, or tracing contour lines.
     pub colorize: Duration,
     /// Time assembling the mosaic into the output (nearest-neighbour
     /// resample). For a view not assembled yet ([`MetaTilePixels::Image`]),
     /// the time mapping its axes.
     pub assemble: Duration,
-    /// Time encoding the final image (PNG/JPEG/WebP). 0 for an all-nodata render.
+    /// PNG only: painting the background and scanning for a palette
+    /// ([`EncodedImage::palette`]). 0 until the image is encoded.
+    pub palette: Duration,
+    /// Time in the image encoder ([`EncodedImage::encode`]). 0 for an
+    /// all-nodata render.
     pub encode: Duration,
 }
 
@@ -466,11 +473,11 @@ pub struct MetaTileView {
 }
 
 /// An encoded [`MetaTileView`], and what copying its pixels out of the tiles
-/// and encoding them took.
+/// took: `assemble`, never part of the image's own times, though a PNG
+/// alternates the copy and the palette scan line by line.
 pub struct EncodedView {
-    pub bytes: Vec<u8>,
+    pub image: EncodedImage,
     pub assemble: Duration,
-    pub encode: Duration,
 }
 
 impl MetaTileView {
@@ -502,47 +509,49 @@ impl MetaTileView {
     ) -> Result<EncodedView, DataServerError> {
         let (width, height) = (self.width, self.height);
         let mut assemble = Duration::ZERO;
-        let mut encode = Duration::ZERO;
+        let mut palette = Duration::ZERO;
+        let background = Background::from(background);
         if format == ImageFormat::Png {
-            if let Some(image) = self.indexed(background, &mut assemble, &mut encode) {
+            if let Some(image) = self.indexed(background, &mut assemble, &mut palette) {
                 let start = Instant::now();
                 let bytes = image.encode()?;
-                encode += start.elapsed();
-                return Ok(EncodedView {
+                let image = EncodedImage {
                     bytes,
-                    assemble,
-                    encode,
-                });
+                    format: EncodedFormat::Png8,
+                    palette: Some(palette),
+                    encode: start.elapsed(),
+                };
+                return Ok(EncodedView { image, assemble });
             }
         }
         let start = Instant::now();
         let mut rgba = self.rgba();
         assemble += start.elapsed();
-        let start = Instant::now();
-        let bytes = if format == ImageFormat::Png {
+        let image = if format == ImageFormat::Png {
             // Over 256 colours, as the lines showed: no second palette scan.
-            Background::from(background).paint(&mut rgba, width, None);
-            encode_png_rgba(&rgba, width, height)?
+            let start = Instant::now();
+            background.paint(&mut rgba, width, None);
+            let painted = Instant::now();
+            EncodedImage {
+                bytes: encode_png_rgba(&rgba, width, height)?,
+                format: EncodedFormat::PngRgba,
+                palette: Some(palette + (painted - start)),
+                encode: painted.elapsed(),
+            }
         } else {
-            crate::encode_rgba(&mut rgba, width, height, format, background)?
+            crate::encode_image(&mut rgba, width, height, format, background, None)?
         };
-        encode += start.elapsed();
-        Ok(EncodedView {
-            bytes,
-            assemble,
-            encode,
-        })
+        Ok(EncodedView { image, assemble })
     }
 
     /// The view as a palette image over `background`, or `None` when it has
     /// more than 256 colours.
     fn indexed(
         &self,
-        background: Option<[u8; 3]>,
+        background: Background,
         assemble: &mut Duration,
-        encode: &mut Duration,
+        palette: &mut Duration,
     ) -> Option<IndexedImage> {
-        let background = Background::from(background);
         let mut image = IndexedImage::new(self.width, self.height);
         let mut line = vec![0u8; self.width as usize * 4];
         let mut start = Instant::now();
@@ -554,7 +563,7 @@ impl MetaTileView {
             background.paint(&mut line, self.width, None);
             let fits = image.push(&line);
             start = Instant::now();
-            *encode += start - copied;
+            *palette += start - copied;
             if !fits {
                 return None;
             }
@@ -575,9 +584,10 @@ impl MetaTilePixels {
             MetaTilePixels::Image { view, mut stats } => {
                 let encoded = view.encode(format, background)?;
                 stats.assemble += encoded.assemble;
-                stats.encode = encoded.encode;
+                stats.palette = encoded.image.palette.unwrap_or_default();
+                stats.encode = encoded.image.encode;
                 MetaTile::Image {
-                    bytes: encoded.bytes,
+                    bytes: encoded.image.bytes,
                     stats,
                 }
             }
@@ -932,6 +942,7 @@ where
     };
     let mut any_data = false;
     let mut misses: u32 = 0;
+    let mut colorized: u32 = 0;
     let mut times = TileTimes::default();
     let tiles_count = (ncols * nrows) as u32;
     let t_loop = Instant::now();
@@ -1015,6 +1026,7 @@ where
                             )));
                         }
                         any_data = true;
+                        colorized += 1;
                         Some(Arc::<[u8]>::from(rgba.into_boxed_slice()))
                     }
                 };
@@ -1037,6 +1049,7 @@ where
             stats: MetaTileStats {
                 tiles: tiles_count,
                 misses,
+                colorized,
                 tile_loop,
                 engine: times.engine,
                 colorize: times.colorize,
@@ -1076,11 +1089,12 @@ where
         stats: MetaTileStats {
             tiles: tiles_count,
             misses,
+            colorized,
             tile_loop,
             engine: times.engine,
             colorize: times.colorize,
             assemble,
-            encode: Duration::ZERO,
+            ..MetaTileStats::default()
         },
     })
 }
@@ -1616,7 +1630,29 @@ mod tests {
                     let mut rgba = whole.into_rgba();
                     let want =
                         crate::encode_rgba(&mut rgba, width, height, format, background).unwrap();
-                    let got = view(colours).encode(format, background).unwrap().bytes;
+                    let image = view(colours).encode(format, background).unwrap().image;
+                    let encoded_as = match format {
+                        ImageFormat::Png if colours == 40 => EncodedFormat::Png8,
+                        ImageFormat::Png => EncodedFormat::PngRgba,
+                        ImageFormat::Jpeg { .. } => EncodedFormat::Jpeg,
+                        ImageFormat::Webp { .. } => EncodedFormat::Webp,
+                    };
+                    assert_eq!(image.format, encoded_as);
+                    // The whole buffer reports the same steps as the view.
+                    let mut rgba = view(colours).into_rgba();
+                    let whole = crate::encode_image(
+                        &mut rgba,
+                        width,
+                        height,
+                        format,
+                        background.into(),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(whole.format, encoded_as);
+                    assert_eq!(whole.palette.is_some(), format == ImageFormat::Png);
+                    assert_eq!(image.palette.is_some(), whole.palette.is_some());
+                    let got = image.bytes;
                     assert!(got == want, "{colours} colours, {format:?}, {background:?}");
                     if format == ImageFormat::Png {
                         assert_eq!(got[25], colour_type, "the PNG's colour type");

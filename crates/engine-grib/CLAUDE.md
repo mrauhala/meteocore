@@ -363,10 +363,12 @@ modification times (`rsync -t` or `-a`) or move finished files into
 place by rename. Once judged
 finished a run stays finished until a newer run is catalogued: a rewrite
 or a stalled run's late step neither keeps an extra run again nor has the
-hourly re-list read back an evicted one. While it publishes, or on a
-restart (an empty catalog, which cannot tell), the scan lists one more run
-prefix, so a restart during publication finds the run being replaced; a
-restart afterwards reads one more run and keeps it for the grace. A scan
+hourly re-list read back an evicted one. While it publishes, or on a cold
+start (an empty catalog, which cannot tell), the scan lists one more run
+prefix, so a start during publication finds the run being replaced; a cold
+start afterwards reads one more run and keeps it for the grace. A restart
+whose snapshot names the newest run as finished does neither (#1603,
+"Catalog snapshot" below). A scan
 without new indexes still evicts once the grace passes. A settled run
 prefix the scan skips counts toward that budget as when it was listed
 (#1567): without it, each poll after a restart listed, read and evicted
@@ -450,12 +452,24 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   collection or source settings (`SourceRepr`: store, index format and
   suffixes, `parameters`) differ, or it is malformed: the first scan then
   reads every index file. Bump `VERSION` on any non-additive change.
+- **`finished_run`** (#1603) names the newest run once `Publication` has
+  judged it finished; absent while it publishes, and in an older build's
+  snapshot (an additive field, so no `VERSION` bump). A restart takes it
+  into `Publication::restored`, so no extra run is kept for the grace, and
+  its first scan lists `max_runs` runs, not one more, once the newest prefix
+  with files lists that run's files as the snapshot holds them
+  (`Restored::holds_run`): no GET for the run below the kept ones. A newer
+  run, a file written again or the kept runs gone from the store fall back
+  to one run more. `Publication` keeps its run over a scan that finds the
+  catalog empty, so an outage at boot does not lose it. Never store the
+  evicted runs' files for this instead (next bullet). Pinned by
+  `a_quiet_restart_does_not_read_the_run_below_the_kept_ones` and the three
+  tests after it.
 - **Not in it**: `evicted_indexes` (#1567), `refused`, the files `time_window`
   dropped (read once more after a restart; an entry without messages would
-  keep one unread when its step enters the window), the publication state (#1562),
+  keep one unread when its step enters the window),
   the settled prefixes and the deferred reads (#1530). A restart rebuilds
-  them as a cold start does: it still lists, reads and keeps one run more
-  than `max_runs` for the grace when the snapshot lacks that run, and a
+  them as a cold start does: a
   fixed-prefix source reads its evicted runs' index files once more
   (`a_restart_reads_the_runs_max_runs_evicted_once`). Persisting the
   evicted memory would make a restart skip older runs even when the runs
@@ -1319,7 +1333,9 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   across it. Only a bbox that leaves out the grid's middle has two runs, in
   the requester's longitudes (`GridSubset::x_runs`; a rectangle masks each
   run alone, since footprints reach halfway to a neighbour). The cube's axis
-  test therefore also looks one turn back. A bbox that itself crosses
+  test therefore also looks one turn back. Both are the axes
+  `ds_core::geo::ascending_longitudes` gives every engine (#1679), which
+  `seam_tests.rs` asserts. A bbox that itself crosses
   (`west > east`) is still a 400 (#667).
 - Steps come from `grid_steps`: no datetime is the run's last step, an
   instant its exact step, an interval every step inside it. They are always

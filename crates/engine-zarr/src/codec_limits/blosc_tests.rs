@@ -699,9 +699,9 @@ async fn plain_multichunk_reads_fit_one_scratch_allowance_with_cold_and_cached_p
         crate::build_store("scratch", &config).unwrap(),
     ));
     let array = bounded_array(Array::open(store, "/a").unwrap()).unwrap();
-    // 64 source values * 24 bytes, plus four 64-byte native buffers. Temporary
-    // capacity fits one chunk's encoded copies and one native scratch buffer.
-    let baseline = 1536 + 256;
+    // 64 source values * 24 bytes, plus four 64-byte native buffers and the
+    // decoders' state. Temporary capacity fits one chunk's encoded copies and one native scratch buffer.
+    let baseline = 1536 + 256 + crate::read_budget::DECODER_STATE;
     let budget = Arc::new(crate::read_budget::Budget::new(
         baseline + encoded_bytes + scratch,
     ));

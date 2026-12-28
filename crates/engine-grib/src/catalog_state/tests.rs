@@ -214,6 +214,95 @@ fn a_restart_reads_no_index_file_the_snapshot_holds() {
     engine.shutdown();
 }
 
+/// `three_runs`' engine once 00Z has finished publishing: 18Z and 00Z are
+/// kept, 12Z was evicted, and the snapshot is flushed.
+fn settled() -> (Bucket, GribEngine, DateTime<Utc>) {
+    let bucket = three_runs();
+    let boot = t("2026-04-06T12:00:00Z");
+    let engine = bucket.start(boot);
+    let later = boot + PUBLISHING_GRACE;
+    engine.scan_at(later).unwrap();
+    assert_eq!(runs(&engine), [reference(R18), reference(R00)]);
+    engine.shutdown();
+    assert_eq!(bucket.snapshot_indexes(), 10);
+    poll_reads(&bucket.store);
+    (bucket, engine, later)
+}
+
+/// A restart once the newest run has finished publishing reads no index
+/// file (#1603): the snapshot says it has, so the run below the kept ones,
+/// evicted before the restart, is neither listed nor read, by the first
+/// scan or a later one, and its own snapshot says so again.
+#[test]
+fn a_quiet_restart_does_not_read_the_run_below_the_kept_ones() {
+    let (bucket, before, later) = settled();
+    let mut at = later;
+    for _ in 0..2 {
+        at += minutes(5);
+        let restarted = bucket.start(at);
+        for poll in 0..3 {
+            let (lists, gets) = poll_reads(&bucket.store);
+            assert_eq!(gets, Vec::<String>::new(), "poll {poll}");
+            assert!(!lists.iter().any(|prefix| prefix.starts_with("20260405/12")));
+            assert_eq!(runs(&restarted), runs(&before));
+            at += minutes(10);
+            restarted.scan_at(at).unwrap();
+        }
+        poll_reads(&bucket.store);
+        restarted.shutdown();
+    }
+}
+
+/// A new run that appeared while the server was down publishes: it is kept
+/// on top of the runs the snapshot holds, and only its files are read.
+#[test]
+fn a_run_published_while_down_is_kept_on_top_of_the_settled_ones() {
+    let (bucket, _, later) = settled();
+    let r06 = "2026040606";
+    bucket.write(r06, 0, "TMP");
+    let restarted = bucket.start(later + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1, ["20260406/06/f000.idx"]);
+    let kept = [R18, R00, r06].map(reference);
+    assert_eq!(runs(&restarted), kept);
+    restarted
+        .scan_at(later + minutes(5) + PUBLISHING_GRACE)
+        .unwrap();
+    assert_eq!(runs(&restarted), kept[1..]);
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+}
+
+/// Were the runs kept gone from the store, a restart serves the older run
+/// it evicted, as a cold start does.
+#[test]
+fn a_restart_serves_an_older_run_when_the_kept_ones_are_gone() {
+    let (bucket, _, later) = settled();
+    for folder in ["20260405/18", "20260406/00"] {
+        for step in (0..=24).step_by(6) {
+            bucket.remove(&format!("{folder}/f{step:03}.idx"));
+        }
+    }
+    let restarted = bucket.start(later + minutes(5));
+    assert_eq!(poll_reads(&bucket.store).1.len(), 5);
+    assert_eq!(runs(&restarted), [reference(R12)]);
+}
+
+/// A boot while the store fails every LIST forgets neither the runs nor
+/// that the newest has finished.
+#[test]
+fn an_outage_at_boot_keeps_the_newest_run_finished() {
+    let (bucket, before, later) = settled();
+    let down = Arc::new(TestStore {
+        fail_lists: true,
+        ..Default::default()
+    });
+    let during = bucket.start_over(&bucket.config, down, later + minutes(5));
+    assert!(runs(&during).is_empty());
+    during.shutdown();
+    let restarted = bucket.start(later + minutes(10));
+    assert_eq!(poll_reads(&bucket.store).1, Vec::<String>::new());
+    assert_eq!(runs(&restarted), runs(&before));
+}
+
 /// The shutdown flush writes the catalog whatever the write policy says:
 /// a redeploy right after a poll that read new index files keeps them, and
 /// the next start fetches none.
@@ -597,6 +686,17 @@ fn restored_entries_are_taken_at_their_version_and_expire() {
         since: None,
         generation: 0,
     };
+    let listed = |files: &[(&str, u64)]| -> HashMap<String, Version> {
+        files
+            .iter()
+            .map(|&(path, size)| (path.to_string(), (size, at)))
+            .collect()
+    };
+    // A file the snapshot does not hold says nothing; one written again does.
+    assert!(restored.holds_run(at, &listed(&[("r/a.idx", 100), ("r/new.idx", 1)])));
+    assert!(!restored.holds_run(at, &listed(&[("r/a.idx", 100), ("r/b.idx", 101)])));
+    assert!(!restored.holds_run(at, &listed(&[("r/new.idx", 1)])));
+    assert!(!restored.holds_run(at + minutes(60), &listed(&[("r/a.idx", 100)])));
     assert_eq!(
         restored.take("r/a.idx", (100, at)).map(|r| r.step),
         Some(Step::ZERO)
@@ -708,15 +808,32 @@ fn the_snapshot_round_trips_every_entry() {
     let config = GribConfig::auto_local("x".into(), ".idx".into(), ".grib2".into(), None);
     let source = SourceRepr::of(&config, IndexFormat::Wgrib2);
     let none = Restored::default();
-    let (bytes, count) =
-        encode(ID, &source, &catalog, &known, &passed_over, &none, modified).unwrap();
+    let (bytes, count) = encode(
+        ID,
+        &source,
+        &catalog,
+        &known,
+        &passed_over,
+        &none,
+        (modified, Some(run)),
+    )
+    .unwrap();
     assert_eq!(count, 3);
     // Same state, same bytes.
-    let again = encode(ID, &source, &catalog, &known, &passed_over, &none, modified);
+    let again = encode(
+        ID,
+        &source,
+        &catalog,
+        &known,
+        &passed_over,
+        &none,
+        (modified, Some(run)),
+    );
     assert_eq!(again.unwrap().0, bytes);
 
     let decoded = decode(&bytes, ID, &source).unwrap();
     assert_eq!(decoded.written_at, modified);
+    assert_eq!(decoded.finished_run, Some(run));
     assert_eq!(decoded.runs, 1);
     let shape = |m: &MessageEntry| {
         (
@@ -768,7 +885,7 @@ fn snapshot_size_of_an_ecmwf_run() {
             known,
             &PassedOver::default(),
             &none,
-            Utc::now(),
+            (Utc::now(), None),
         )
         .unwrap();
         let encoded = started.elapsed();

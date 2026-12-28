@@ -407,8 +407,10 @@ impl StyleContext {
 
     /// Per-parameter layer style maps (`"{collection}/{param}"` keys) for
     /// multi-parameter engines. Each parameter's default style uses its
-    /// `[[wms.parameters]]` entry when configured, else the collection
-    /// default; named styles are shared, except styles tagged with a
+    /// `[[wms.parameters]]` entry when configured, else its built-in default,
+    /// else the collection default. The one parameter of a single-parameter
+    /// collection takes the collection's configured palette before the
+    /// built-in default (#1160). Named styles are shared, except styles tagged with a
     /// specific `parameter` or a `parameters` list, which are offered only
     /// on the layers they name.
     ///
@@ -432,12 +434,15 @@ impl StyleContext {
         // slot resolved independently, first level that defines it wins:
         //   1. inline [[wms.parameters]] entry
         //   2. bundle [[style_bundles.parameters]] entry
-        //   3. built-in / [[parameter_defaults]] match (multi-param
-        //      collections; the match REPLACES levels 4-5 as one atomic
-        //      base so a default palette can't pick up an unrelated
-        //      collection-level min/max)
+        //   3. built-in / [[parameter_defaults]] match (the match REPLACES
+        //      levels 4-5 as one atomic base so a default palette can't
+        //      pick up an unrelated collection-level min/max)
         //   4. inline [wms] collection fields
         //   5. bundle default
+        // A collection with one parameter configures that parameter at
+        // levels 4-5 (#1160): a palette there drops level 3, and without
+        // one, a min/max there wins its slot over the match's, as in
+        // `base_layer_default`.
         // A collection can opt out of level 3 with
         // `[wms] parameter_defaults = false`.
         let param_configs: HashMap<&str, &WmsParameterConfig> = collection
@@ -456,6 +461,9 @@ impl StyleContext {
 
         let collection_spec = self.collection_default_spec(collection, bundle);
         let fallback = self.build_colormap(&collection_spec)?;
+        let single = param_names.len() == 1;
+        let palette_configured =
+            collection_spec.colormap.is_some() || !collection_spec.color_stops.is_empty();
 
         fn param_spec(pc: &WmsParameterConfig) -> StyleSpec<'_> {
             StyleSpec {
@@ -482,12 +490,20 @@ impl StyleContext {
             };
             let r = if inline_pc.is_some() || bundle_pc.is_some() || matched.is_some() {
                 let base = match &matched {
-                    Some(d) => StyleSpec {
-                        colormap: Some(&d.palette),
-                        color_stops: &[],
-                        min: d.range.map(|r| r.0),
-                        max: d.range.map(|r| r.1),
-                    },
+                    Some(_) if single && palette_configured => collection_spec,
+                    Some(d) => {
+                        let default = StyleSpec {
+                            colormap: Some(&d.palette),
+                            color_stops: &[],
+                            min: d.range.map(|r| r.0),
+                            max: d.range.map(|r| r.1),
+                        };
+                        if single {
+                            merge_specs(collection_spec, default)
+                        } else {
+                            default
+                        }
+                    }
                     None => collection_spec,
                 };
                 let mut spec = base;

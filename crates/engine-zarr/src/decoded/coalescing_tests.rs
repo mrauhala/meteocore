@@ -1,6 +1,9 @@
 //! Same-chunk contention must not acquire a second decode workspace.
 use super::*;
 
+/// One cold chunk: 768 native bytes, 484 encoded, and the decoders' state.
+const COLD: u64 = 1252 + crate::read_budget::DECODER_STATE;
+
 fn fixture(
     dir: &std::path::Path,
     budget: Arc<Budget>,
@@ -52,9 +55,9 @@ fn release(probe: &Probe) {
 fn coalesced_reader_reserves_only_the_result_and_keeps_its_deadline() {
     let _exclusive = GATED_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // Two 24-byte source reservations + one 1252-byte cold allowance + a
-    // 192-byte waiter pin. There is no room for a second 768-byte workspace.
-    let budget = Arc::new(Budget::new(1492));
+    // Two 24-byte source reservations + one cold allowance + a 192-byte
+    // waiter pin. There is no room for a second cold workspace.
+    let budget = Arc::new(Budget::new(COLD + 240));
     let (array, reader, probe, ready) = fixture(dir.path(), budget.clone(), Outcome::Success);
     let subset = ArraySubset::new_with_ranges(&[0..1, 0..1, 0..1]);
     let options = crate::catalog::single_threaded_opts();
@@ -68,7 +71,7 @@ fn coalesced_reader_reserves_only_the_result_and_keeps_its_deadline() {
             reader.read(&array, &subset, &options, owner_source.parallelism())
         });
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(budget.metrics(), (1300, 1492, 0));
+        assert_eq!(budget.metrics(), (COLD + 48, COLD + 240, 0));
         {
             let _encoded = crate::encoded::enter(Some(budget.clone()));
             let _deadline = deadline::enter(Some(Instant::now() + Duration::from_millis(20)));
@@ -79,7 +82,7 @@ fn coalesced_reader_reserves_only_the_result_and_keeps_its_deadline() {
         }
         // The waiter reached its own deadline rather than rejecting admission,
         // taking over the fill, or cancelling the owner's storage operation.
-        assert_eq!(budget.metrics(), (1300, 1492, 0));
+        assert_eq!(budget.metrics(), (COLD + 48, COLD + 240, 0));
         assert_eq!(probe.active.load(Ordering::SeqCst), 1);
         scope.spawn(|| {
             let _encoded = crate::encoded::enter(Some(budget.clone()));
@@ -92,7 +95,7 @@ fn coalesced_reader_reserves_only_the_result_and_keeps_its_deadline() {
             result.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
-        assert_eq!(budget.metrics(), (1300, 1492, 0));
+        assert_eq!(budget.metrics(), (COLD + 48, COLD + 240, 0));
         release(&probe);
         for bytes in [
             owner.join().unwrap().unwrap(),
@@ -107,7 +110,7 @@ fn coalesced_reader_reserves_only_the_result_and_keeps_its_deadline() {
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     assert_eq!(reader.cache.metrics().misses, 1);
     assert_eq!(reader.cache.metrics().hits, 1);
-    assert_eq!(budget.metrics(), (48, 1492, 0));
+    assert_eq!(budget.metrics(), (48, COLD + 240, 0));
     drop((owner_source, waiter_source));
     assert_eq!(budget.metrics().0, 0);
 }
@@ -119,7 +122,7 @@ fn failed_or_panicking_owner_releases_admission_before_waiter_retries() {
         let dir = tempfile::tempdir().unwrap();
         // Exactly one cold allowance plus both source buffers. A successor
         // cannot reserve until the failed owner's workspace/headroom is gone.
-        let budget = Arc::new(Budget::new(1300));
+        let budget = Arc::new(Budget::new(COLD + 48));
         let (array, reader, probe, ready) = fixture(dir.path(), budget.clone(), outcome);
         let subset = ArraySubset::new_with_ranges(&[0..1, 0..1, 0..1]);
         let options = crate::catalog::single_threaded_opts();
@@ -146,7 +149,7 @@ fn failed_or_panicking_owner_releases_admission_before_waiter_retries() {
                 result.recv_timeout(Duration::from_millis(50)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ));
-            assert_eq!(budget.metrics(), (1300, 1300, 0));
+            assert_eq!(budget.metrics(), (COLD + 48, COLD + 48, 0));
             release(&probe);
             let failed = owner.join().unwrap();
             match outcome {
@@ -167,7 +170,7 @@ fn failed_or_panicking_owner_releases_admission_before_waiter_retries() {
         assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
         assert_eq!(probe.peak.load(Ordering::SeqCst), 1);
         assert_eq!(reader.cache.metrics().misses, 2);
-        assert_eq!(budget.metrics(), (48, 1300, 0));
+        assert_eq!(budget.metrics(), (48, COLD + 48, 0));
         drop((owner_source, waiter_source));
         assert_eq!(budget.metrics().0, 0);
     }
@@ -177,7 +180,7 @@ fn failed_or_panicking_owner_releases_admission_before_waiter_retries() {
 fn successor_with_only_pin_capacity_rejects_before_decoding_and_releases_claim() {
     let _exclusive = GATED_TESTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let budget = Arc::new(Budget::new(1276));
+    let budget = Arc::new(Budget::new(COLD + 24));
     let (array, reader, probe, ready) = fixture(dir.path(), budget.clone(), Outcome::Error);
     let subset = ArraySubset::new_with_ranges(&[0..1, 0..1, 0..1]);
     let options = crate::catalog::single_threaded_opts();

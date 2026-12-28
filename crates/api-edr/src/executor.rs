@@ -177,6 +177,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::task::Poll;
+
     use super::*;
 
     #[tokio::test]
@@ -247,50 +250,46 @@ mod tests {
     /// one free, the last, once the waiting query has its own, so the
     /// running query still takes none; had they gone to it, it would take
     /// one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// The test polls the waiting query by hand: once, which queues it, and
+    /// not again until the running query has counted. It therefore owns its
+    /// slot without having started, and cannot finish and free that slot
+    /// before the count.
+    #[tokio::test]
     async fn spare_slots_never_overtake_a_waiting_query() {
-        let executor = Arc::new(Executor {
+        let executor = Executor {
             slots: Arc::new(Semaphore::new(4)),
             admitted: Arc::new(Semaphore::new(8)),
-        });
-        let held: Vec<_> = (0..3)
-            .map(|_| executor.slots.clone().try_acquire_owned().unwrap())
-            .collect();
-        let (give, given) = std::sync::mpsc::channel::<Vec<OwnedSemaphorePermit>>();
-        let running = tokio::spawn({
-            let executor = executor.clone();
-            async move {
-                run_on(&executor, false, QUERY_TIMEOUT, move |budget| {
-                    let mut held = given.recv_timeout(Duration::from_secs(10)).unwrap();
-                    let queued = budget.spare_slots(3).count();
-                    held.truncate(1);
-                    let after = budget.spare_slots(3).count();
-                    (queued, after)
-                })
-                .await
-                .unwrap()
-            }
-        });
-        while executor.slots.available_permits() > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        let waiting = tokio::spawn({
-            let executor = executor.clone();
-            async move { run_on(&executor, false, QUERY_TIMEOUT, |_| ()).await }
-        });
-        // Admitted, the waiting query is queued for a slot in the same poll.
-        while executor.admitted.available_permits() > 6 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        give.send(held).unwrap();
+        };
+        let mut held = executor.slots.clone().try_acquire_many_owned(3).unwrap();
+        let (queue, queued) = std::sync::mpsc::channel::<()>();
+        let mut running = std::pin::pin!(run_on(&executor, false, QUERY_TIMEOUT, move |budget| {
+            queued.recv_timeout(Duration::from_secs(10)).unwrap();
+            let queued = budget.spare_slots(3).count();
+            drop(held.split(2).unwrap());
+            (queued, budget.spare_slots(3).count())
+        }));
+        assert!(poll_once(running.as_mut()).await.is_none());
+        assert_eq!(executor.slots.available_permits(), 0, "it has its slot");
+        let mut waiting = std::pin::pin!(run_on(&executor, false, QUERY_TIMEOUT, |_| ()));
+        assert!(poll_once(waiting.as_mut()).await.is_none(), "it waits");
+        queue.send(()).unwrap();
         let (queued, after) = running.await.unwrap();
         assert_eq!(queued, 0, "a query waits: no slot is free");
         assert_eq!(
             after, 0,
             "the given-back slots went to the waiting query first"
         );
-        waiting.await.unwrap().unwrap();
+        waiting.await.unwrap();
+    }
+
+    /// Poll `future` once: its output, or `None` while it is pending.
+    async fn poll_once<F: Future>(mut future: std::pin::Pin<&mut F>) -> Option<F::Output> {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Ready(output) => Poll::Ready(Some(output)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
     }
 
     #[tokio::test]

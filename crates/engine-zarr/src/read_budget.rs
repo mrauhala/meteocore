@@ -16,6 +16,12 @@ pub(crate) static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| {
     Arc::new(budget)
 });
 
+/// What decoding a chunk allocates beside its buffers, whatever its size: a
+/// zstd context (about 96 KB, inside Blosc too), gzip's or zlib's window and
+/// tables (about 45 KB), and the partial decoders of nested shards. A chain
+/// of compressors holds one for each. `decoded/peak_tests.rs` measures them.
+pub(crate) const DECODER_STATE: u64 = 256 * 1024;
+
 /// Zarr's admission planning and deadline checks over the shared fail-fast
 /// [`ByteBudget`], which keeps the account.
 pub(crate) struct Budget {
@@ -60,11 +66,10 @@ impl Budget {
         }))
     }
 
-    /// For optional reads, such as fetching ahead (#1353): only while at
-    /// least half the budget stays free for requests, so a request's
-    /// admission meets at most half the budget held by them; never waiting,
-    /// and a refusal is not a rejected request.
-    #[cfg_attr(not(feature = "icechunk"), allow(dead_code))]
+    /// For work a request can do without: fetching ahead (#1353), and
+    /// decoding a second chunk beside its first (#777). Only while at least
+    /// half the budget stays free for what requests cannot do without; never
+    /// waiting, and a refusal is not a rejected request.
     pub(crate) fn try_reserve_spare(&self, bytes: u64) -> Option<Arc<Permit>> {
         self.bytes.try_reserve_background(bytes).map(|permit| {
             Arc::new(Permit {
@@ -143,8 +148,9 @@ pub fn metrics() -> (u64, u64, u64) {
 // The decoded reader admits chunk buffers separately after the cache lookup;
 // other paths reserve one decode workspace together with the source window.
 // Encoded reads consume prepaid headroom or reserve additional bytes at collection.
-// Other codec-private scratch, persistent metadata, caches, and API outputs remain
-// separate from this estimate; it is not an allocator-enforced RSS limit.
+// The workspace includes the decoders' own state. Persistent metadata, caches,
+// and API outputs remain separate from this estimate; it is not an
+// allocator-enforced RSS limit.
 struct Plan {
     source: u64,
     workspace: u64,
@@ -192,7 +198,8 @@ fn plan(
     })
 }
 
-/// Four native/index buffers for a cold read. Use full stored shapes even
+/// Four native/index buffers for a cold read, and [`DECODER_STATE`]. Use full
+/// stored shapes even
 /// when the requested region clips a padded chunk. Cached reads skip this
 /// estimate and instead reserve the capacity of the buffer they keep alive.
 pub(crate) fn workspace_bytes(
@@ -245,7 +252,7 @@ pub(crate) fn workspace_bytes(
             .ok_or_else(exhausted)?;
         workspace = workspace.max(current);
     }
-    Ok(workspace)
+    workspace.checked_add(DECODER_STATE).ok_or_else(exhausted)
 }
 
 fn bytes(shape: &[u64], element_size: u64) -> Result<u64, DataServerError> {

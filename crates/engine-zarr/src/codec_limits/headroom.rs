@@ -15,11 +15,6 @@ use zarrs::metadata_ext::codec::blosc::BloscCodecConfiguration;
 /// `blosc::validate_and_admit` reserves by each frame's own header.
 const BLOSC_AUTO_BLOCK: u64 = 1024 * 1024;
 
-/// What a decoder allocates for itself, which the encoder bounds' slack used
-/// to cover: a zstd context, about 96 KB and also inside Blosc, or gzip's
-/// window and tables. `decoded/estimate_tests.rs` measures it.
-const DECODER_CONTEXT: u64 = 256 * 1024;
-
 pub(crate) enum Plan {
     Chunk(Chain),
     Shard {
@@ -31,29 +26,6 @@ pub(crate) enum Plan {
 }
 
 pub(crate) struct Chain(Vec<Step>);
-
-/// One cold chunk's allowance beside its native workspace.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Estimate {
-    /// Prepaid for what storage and codecs admit at its actual size.
-    pub(crate) credit: u64,
-    /// The decoders' own state, which nothing admits: reserved, but never
-    /// spent as credit.
-    pub(crate) context: u64,
-}
-
-impl Estimate {
-    pub(crate) fn total(self) -> Option<u64> {
-        self.credit.checked_add(self.context)
-    }
-
-    fn checked_add(self, other: Self) -> Option<Self> {
-        Some(Self {
-            credit: self.credit.checked_add(other.credit)?,
-            context: self.context.checked_add(other.context)?,
-        })
-    }
-}
 
 struct Step {
     codec: Arc<dyn BytesToBytesCodecTraits>,
@@ -91,15 +63,19 @@ impl Plan {
     /// `encoded` is the stored length of the one inner chunk `subset` lies
     /// in, where its shard's resident index gives it: the read then fetches
     /// exactly that range, so it stands in for the encoder's bound.
+    ///
+    /// The result is prepaid for what storage and codecs admit at its actual
+    /// size. The decoders' own state, which nothing admits, is in the native
+    /// workspace (`read_budget::DECODER_STATE`), never in this credit.
     pub(crate) fn bytes(
         &self,
         array: &Array<EngineStore>,
         subset: &ArraySubset,
         encoded: Option<u64>,
-    ) -> Option<Estimate> {
+    ) -> Option<u64> {
         let element = array.data_type().fixed_size()? as u64;
         let chunks = array.chunks_in_array_subset(subset).ok()??;
-        let mut total = Estimate::default();
+        let mut total = 0u64;
         for indices in chunks.indices() {
             deadline::check().ok()?;
             let outer = array.chunk_shape(&indices).ok()?;
@@ -167,7 +143,7 @@ impl Chain {
         Some(Self(steps))
     }
 
-    fn bytes(&self, native: u64, encoded: Option<u64>) -> Option<Estimate> {
+    fn bytes(&self, native: u64, encoded: Option<u64>) -> Option<u64> {
         let mut representation = BytesRepresentation::FixedSize(native);
         let mut codec_bytes = 0u64;
         let mut whole_scratch = 0u64;
@@ -205,19 +181,8 @@ impl Chain {
         let known = codec_bytes
             .checked_add(encoded.unwrap_or(bound).checked_mul(2)?)?
             .checked_add(scratch)?;
-        // Never more than the bounds alone give, whose slack has room for the
-        // decoder's own state.
-        Some(if known.checked_add(DECODER_CONTEXT)? < loose {
-            Estimate {
-                credit: known,
-                context: DECODER_CONTEXT,
-            }
-        } else {
-            Estimate {
-                credit: loose,
-                context: 0,
-            }
-        })
+        // Never more than the bounds alone give.
+        Some(known.min(loose))
     }
 }
 

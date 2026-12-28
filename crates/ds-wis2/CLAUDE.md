@@ -25,7 +25,8 @@ serde data); everything with a socket lives here.
   downloaded from `rel=canonical` (fallback `rel=update`); `rel=deletion`
   means "forget `data_id`".
 - `properties.integrity` = sha256/384/512 (verified) or sha3-* (accepted,
-  counted in `integrity_unverified_total` — no sha3 dependency on purpose).
+  counted in `integrity_unverified_total` — no sha3 dependency on purpose);
+  either base64 alphabet.
 - Producer-specific properties (MeteoAlarm `alertId`/`indexInfo`/
   `indexArea`, `gts`, …) are kept verbatim in `Notification::extra`; this
   crate never interprets them.
@@ -38,7 +39,8 @@ serde data); everything with a socket lives here.
   statements. A collection may subscribe several centres or a `+` centre
   level, so every WIS2 control decision is bound to it: `Dedup` scopes its
   keys with `Notification::scoped`, engine-bufr's deletion index likewise,
-  and engine-cap binds held alerts and tombstones to their centre. A new
+  with its tombstones, and engine-cap binds held alerts and tombstones to
+  their centre. A new
   consumer that keys state on `data_id` or deletes, replaces or withdraws
   by it does the same. Never trust a `data_id` prefix or a payload field
   as the producer.
@@ -72,14 +74,42 @@ serde data); everything with a socket lives here.
   OS certificate store.
 - **Packet size:** rumqttc defaults to 10 KiB and would silently reject
   every notification carrying inline content; we set 1 MiB.
-- **Download policy** (`policy.rs`): https only, DNS-name host (no IP
-  literals / localhost / `.local` / `.internal`), resolved addresses must be
-  public, redirects off, size cap streamed. `download_allowlist` switches to
-  strict prefix mode — recommended for `origin/` subscriptions (canonical
-  links point at arbitrary producer servers). There is deliberately **no
-  built-in cache-host allowlist**: the Global Cache hostnames vary per cache
-  and change without notice. DNS-rebinding TOCTOU is accepted and
-  documented in the module.
+- **Download policy** (`policy.rs`, #1612): https only, DNS-name host (no IP
+  literals in any spelling the URL parser reads / localhost / `.local` /
+  `.internal`), redirects off, size cap streamed, 30 s per request, name
+  lookup and body included.
+  - **The address check is the client's resolver** (`CheckedResolver`): one
+    lookup per connection, the addresses `is_public` refuses dropped, the
+    rest handed to the connector, none left ⇒ a `policy` drop. So the
+    address checked is the address connected to, whatever the name answers
+    next. Never add a check that resolves on its own, and never give the
+    client another way to connect: redirects stay off (an IP literal in a
+    `Location` never reaches a resolver) and `no_proxy()` stays on (a proxy
+    from `HTTPS_PROXY` would resolve the name itself).
+  - `is_public` refuses IANA's special-purpose ranges. IPv6 is by what is
+    allowed: 2000::/3 less its reserved parts, plus IPv4-mapped and
+    `64:ff9b::/96` as public as the IPv4 address they carry. The latter is
+    how an IPv6-only network with DNS64 reaches an IPv4-only cache, so
+    keep it. A NAT64 prefix a network picked from its own global space
+    looks like any other address and is not recognised.
+  - `download_allowlist` switches to strict prefix mode — recommended for
+    `origin/` subscriptions (canonical links point at arbitrary producer
+    servers). Prefix and link are compared as parsed, the link's dot
+    segments resolved; a path with a `..` behind an escaped slash
+    (`..%2f`), which some servers decode, is refused. There is deliberately
+    **no built-in cache-host allowlist**: the Global Cache hostnames vary
+    per cache and change without notice.
+- **Off-filter topics** (`subscriber::Intake`): a `PUBLISH` on a topic none
+  of the collection's filters matches is dropped before parsing
+  (`reason="topic"`, the first one logged at WARN), since every decision is
+  bound to the topic's centre.
+- **An `integrity` block that is there but unreadable** (no method, no
+  value, not base64) drops the notification as `reason="integrity"`, first
+  per centre at WARN, before `Dedup` records it, so another cache's sound
+  copy still passes. `null` is no block, and a deletion has no object to
+  verify.
+- **WCMP2 records** (`records.rs`): `metadata_id` is learned only when its
+  centre-id is the topic's.
 - **URL cache** (`fetch.rs`, `UrlCache`): a downloaded body is remembered
   by URL for 60 s, so the CAP document a burst of notifications names, or
   a `rel=geometry` link, downloads once. At most 256 bodies and

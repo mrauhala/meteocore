@@ -162,6 +162,11 @@ pub struct CellTrackParams {
     /// frames with no cells too (default 24, max 48 — the whole ~4 h
     /// retention at 5-minute cadence).
     pub samples: Option<usize>,
+    /// Cell properties to return per frame, e.g. ["max_dbz", "severity"].
+    /// Omit for all of them (~35 per frame). id, lon, lat and observed are
+    /// always returned. A name the cell does not have is an error listing
+    /// the ones it has.
+    pub properties: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +480,8 @@ impl MeteoCoreMcp {
                        newest first. Shows how it moved and whether it intensified. Walks the \
                        newest `samples` retained frames, quiet ones included, looking the id up \
                        in each; `stopped_because` says whether older retained frames were left \
-                       unread. Cells are analysis-only — this never returns future positions."
+                       unread. Every frame carries ~35 properties: name the ones you need in \
+                       `properties` for a shorter answer. Cells are analysis-only — this never returns future positions."
     )]
     fn get_cell_track(
         &self,
@@ -483,6 +489,7 @@ impl MeteoCoreMcp {
             collection,
             cell_id,
             samples,
+            properties,
         }): Parameters<CellTrackParams>,
     ) -> Result<String, ErrorData> {
         let state = self.state.load();
@@ -498,6 +505,12 @@ impl MeteoCoreMcp {
             }
             None => DEFAULT_TRACK_SAMPLES,
         };
+        if properties.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ErrorData::invalid_params(
+                "properties must name at least one property; omit it for all of them",
+                None,
+            ));
+        }
 
         // The engine's own frame instants, oldest first: the walk steps from
         // one retained frame to the next (#646). No cadence is assumed, and
@@ -554,6 +567,9 @@ impl MeteoCoreMcp {
         } else {
             "samples_reached"
         };
+        if let Some(names) = &properties {
+            select_properties(&mut history, names)?;
+        }
 
         Ok(json!({
             "collection": collection,
@@ -568,6 +584,41 @@ impl MeteoCoreMcp {
         })
         .to_string())
     }
+}
+
+/// What every `get_cell_track` frame keeps whatever `properties` names: which
+/// cell, where and when. Without them a value cannot be placed.
+const TRACK_KEYS: [&str; 4] = ["id", "lon", "lat", "observed"];
+
+/// Cut each frame of a cell's `history` to `names` and [`TRACK_KEYS`] (#652).
+///
+/// A name no frame has is an error naming the ones they do have, never a
+/// silently missing key: an absent property means its source is not
+/// configured, which a misspelling must not read as. A name only some frames
+/// have stays absent from the others, for the same reason. An empty history
+/// has nothing to check the names against.
+fn select_properties(history: &mut [Value], names: &[String]) -> Result<(), ErrorData> {
+    let frames = || history.iter().filter_map(Value::as_object);
+    let unknown = names
+        .iter()
+        .find(|name| !frames().any(|frame| frame.contains_key(name.as_str())));
+    if let Some(unknown) = unknown.filter(|_| !history.is_empty()) {
+        let known: std::collections::BTreeSet<&str> = frames()
+            .flat_map(|frame| frame.keys().map(String::as_str))
+            .filter(|key| !TRACK_KEYS.contains(key))
+            .collect();
+        return Err(ErrorData::invalid_params(
+            format!(
+                "Unknown property '{unknown}'. This cell's properties: {}",
+                known.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+            None,
+        ));
+    }
+    for frame in history.iter_mut().filter_map(Value::as_object_mut) {
+        frame.retain(|key, _| TRACK_KEYS.contains(&key.as_str()) || names.contains(key));
+    }
+    Ok(())
 }
 
 /// `get_storm_cells`' note: anything about this answer a model could misread,

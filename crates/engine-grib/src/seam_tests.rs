@@ -201,6 +201,25 @@ fn a_trajectory_reads_through_the_antimeridian() {
     }
 }
 
+/// `x` is the axis every gridded engine answers a box starting at `west`
+/// with (`ds_core::geo::ascending_longitudes`, #1679). The grid's nodes are
+/// 1° apart.
+fn assert_shared_rule(x: &[f64], west: f64, what: &str) {
+    assert_eq!(
+        x,
+        ds_core::geo::ascending_longitudes(x.to_vec(), west, 1.0),
+        "{what}"
+    );
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{what}: {x:?}");
+}
+
+fn polygon_west(coords: &str) -> f64 {
+    ds_core::feature::parse_area_coords(coords)
+        .unwrap()
+        .bbox
+        .west
+}
+
 #[test]
 fn an_area_answers_the_columns_east_of_the_antimeridian() {
     let (_source, engine) = engine(ccsds(), 16);
@@ -232,6 +251,7 @@ fn an_area_answers_the_columns_east_of_the_antimeridian() {
             panic!("expected a grid")
         };
         assert_eq!(actual, &x, "{coords}");
+        assert_shared_rule(actual, polygon_west(coords), coords);
         if coords.starts_with("-160.2") {
             // 161°W's cell ends at 160.5°W, west of the bbox.
             let values = &result.ranges["TMP"].values;
@@ -298,8 +318,23 @@ fn a_cube_answers_the_columns_east_of_the_antimeridian() {
         ([-180.0, 62.0, 180.0, 64.0], None, world),
     ] {
         let result = single(cube(bbox, resolution).unwrap());
+        assert_shared_rule(&x, bbox[0], &format!("{bbox:?}"));
         assert_eq!(assert_cells(&result), (x, degrees(62..=64)), "{bbox:?}");
     }
+    // Both ends of the grid without its middle: its columns there, in two
+    // runs with a gap, ascending within ±180°, and no column of nulls
+    // between them.
+    let ends = single(cube([-160.2, 62.0, 162.0, 64.0], None).unwrap());
+    let DomainDescription::Grid { x, .. } = &ends.domain else {
+        panic!("expected a grid")
+    };
+    assert_eq!(
+        *x,
+        [degrees(-160..=-160), degrees(160..=162)].concat(),
+        "both ends"
+    );
+    assert_shared_rule(x, -160.2, "both ends");
+    assert_cells(&ends);
     assert!(matches!(
         cube([-150.0, 62.0, -140.0, 64.0], None),
         Err(DataServerError::LocationNotFound(_))

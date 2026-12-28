@@ -71,6 +71,7 @@ use std::sync::Arc;
 use ds_core::config::GeoTiffConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
+use ds_core::geo::crs84_lon;
 use ds_core::model::*;
 use ds_core::redact::SourceUrl;
 
@@ -2892,12 +2893,19 @@ fn mask_area(
 ) {
     let inside: Vec<bool> = match &plan.read {
         // A geographic source's cells are its pixels, each in when its
-        // centre is: the axes are those centres, in CRS84.
-        area::AreaRead::Native(_) => plan
-            .y
-            .iter()
-            .flat_map(|&lat| plan.x.iter().map(move |&lon| polygon.contains(lon, lat)))
-            .collect(),
+        // centre is: the axes are those centres, `x` on past 180° across
+        // the antimeridian. A centre on ±180° is in by either name.
+        area::AreaRead::Native(_) => {
+            let contains = |lon: f64, lat: f64| {
+                let lon = crs84_lon(lon);
+                polygon.contains(lon, lat) || (lon.abs() == 180.0 && polygon.contains(-lon, lat))
+            };
+            let cells = plan
+                .y
+                .iter()
+                .flat_map(|&lat| plan.x.iter().map(move |&lon| (lon, lat)));
+            cells.map(|(lon, lat)| contains(lon, lat)).collect()
+        }
         area::AreaRead::Sampled { .. } => polygon.mask_cells(&plan.x, &plan.y),
     };
     for (i, value) in values.iter_mut().enumerate() {

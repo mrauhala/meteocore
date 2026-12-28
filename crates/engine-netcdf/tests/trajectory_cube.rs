@@ -17,6 +17,7 @@ use ds_core::cube::CubeResolution;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::Bbox;
+use ds_core::geo::crs84_lon;
 use ds_core::model::{CoverageResponse, DomainDescription, QueryResult};
 use engine_netcdf::NetcdfEngine;
 
@@ -216,7 +217,7 @@ fn assert_cube_reads_like_position(
     };
     let points: Vec<(f64, f64)> = y
         .iter()
-        .flat_map(|&lat| x.iter().map(move |&lon| (lon, lat)))
+        .flat_map(|&lat| x.iter().map(move |&lon| (crs84_lon(lon), lat)))
         .collect();
     let mut checked = 0;
     for (ti, &time) in times.iter().enumerate() {
@@ -885,8 +886,8 @@ fn a_cube_off_the_grid_or_over_the_budget_reads_nothing() {
     };
     assert_eq!(
         x,
-        &[172.5, 177.5, -177.5, -172.5],
-        "the 5° nodes, eastwards"
+        &[172.5, 177.5, 182.5, 187.5],
+        "the 5° nodes, eastwards on past 180°"
     );
     assert_eq!(y, &[17.5, 12.5]);
     assert_eq!(

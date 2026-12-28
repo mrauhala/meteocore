@@ -178,7 +178,7 @@ path can leave the WMS symptom unchanged (#448 vs #452).
 `ds_render::RenderedCache`, shared with Maps and Tiles, holds encoded images
 under the request as resolved (`CacheKey`): the style layer and style name
 `ds_render::resolve_layer_style` returns, not the raw `LAYERS`/`STYLES`, so
-`STYLES=` and `STYLES=default`, and a multi-parameter collection's root
+`STYLES=` and `STYLES=default`, and a collection's root
 layer and `coll/<default>`, share entries (#1133); the meta-tile
 `TileKeyPrefix` keys the same pair. Maps keys the same way into the same
 instance, so a WMS view and a Maps request whose keys match (CRS code,
@@ -723,6 +723,10 @@ as `wms_error_tiles_total` (#1375), since no status code sees a 200. A 304
 revalidating one carries it too. Maps and Tiles report `hit`/`cold` the same way.
 Its render phases (#147) reuse the slow-render log's measurements, never a
 second timer: `sem_wait` is `queue`; a meta-tiled view reports
-`MetaTileStats.engine` (uncached tiles only) as `engine`, `assemble`, and
-`colorize + encode` as `encode`, matching the direct path's `render_tile`.
-An all-nodata view skips assemble/encode; a hit reports no phase.
+`MetaTileStats.engine` and `colorize` (uncached tiles only) and `assemble`,
+which includes the line copies `MetaTileView::encode` interleaves with the
+palette scan; the one image's `palette` and `encode` come from
+`ds_render::EncodedImage` on every path (`ds-executor`'s CLAUDE.md says what
+each phase means). An all-nodata view skips assemble, palette and encode; a
+hit reports no phase. `RenderPhases::view_tiles` sums the layers' covering
+tiles by source.

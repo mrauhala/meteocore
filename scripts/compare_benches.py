@@ -29,7 +29,8 @@ from pathlib import Path
 # A benchmark slower than the base by more than this fails the check, when
 # both the median of the rounds and their fastest say so (see compare).
 # Three hosted-runner runs of identical code gave ratios of 0.987 to 1.040,
-# single rounds 0.934 to 1.191.
+# single rounds 0.934 to 1.191. With the shorter runs of CRITERION_ARGS below,
+# eight unchanged benches gave 0.973 to 1.000, single rounds 0.863 to 1.030.
 MAX_SLOWDOWN = 0.15
 
 # Crates of the render path. Every bench target they have is run; one without
@@ -38,12 +39,18 @@ PACKAGES = ("ds-core", "ds-render", "api-wms")
 
 # Base and head alternate, so a runner that slows down or speeds up for a
 # while affects both. Many short rounds resist that better than few long ones.
+#
+# A bench costs some 0.8 s a run, so ROUNDS x 2 sides x 0.8 s = 11 s of the job,
+# more when one iteration takes over 30 ms. The job should stay under 10
+# minutes, 1.5 to 4.5 of them building. Only the median is read, so the
+# resampling behind Criterion's confidence intervals is cut to its minimum.
 ROUNDS = 7
 CRITERION_ARGS = (
     "--bench", "--noplot",
-    "--sample-size", "30",
-    "--warm-up-time", "0.5",
-    "--measurement-time", "1.5",
+    "--sample-size", "15",
+    "--warm-up-time", "0.1",
+    "--measurement-time", "0.5",
+    "--nresamples", "1000",
 )
 
 

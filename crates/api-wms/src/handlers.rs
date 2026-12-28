@@ -12,7 +12,9 @@ use ds_core::config::CollectionConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::{DataServerError, ErrorClass};
 use ds_core::map_engine::{MapEngine, OutputCrs};
-use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming};
+use ds_executor::{
+    RenderOutcome, RenderPhase, RenderPhases, RenderTiming, RenderedImage, ViewTiles,
+};
 use ds_render::{
     CacheKey, CachedRendered, ColorMap, CompositeSpec, ImageFormat, RenderedCache, StyleInfo,
 };
@@ -30,15 +32,15 @@ const SLOW_RENDER_LOG_MS: u64 = 400;
 /// render, a meta render that *fell back* to direct, and a genuine non-meta
 /// render) rather than conflating the last three under one "direct" label.
 enum RenderPath {
-    /// Web Mercator meta-tiling, with per-phase stats. Its `encode` is 0 and
-    /// its `assemble` only the mapping of its axes: its pixels are copied out
-    /// and encoded with the others' ([`MapRender`]).
+    /// Web Mercator meta-tiling, with per-phase stats. Its `palette` and
+    /// `encode` are 0 and its `assemble` only the mapping of its axes: its
+    /// pixels are copied out and encoded with the others' ([`MapRender`]).
     Meta(ds_render::MetaTileStats),
     /// Meta-tiling path, every covered pixel nodata — carries the tile-loop
     /// timing (assemble/encode skipped).
     MetaEmpty(ds_render::MetaTileStats),
     /// Meta-tiling declined (degenerate bbox / over tile budget / extreme
-    /// zoom) → direct, with its engine and colorize (`encode`) phases.
+    /// zoom) → direct, with its engine and colorize phases.
     Fallback(RenderPhases),
     /// Genuine non-meta path (non-3857 CRS, or meta cache disabled).
     Direct(RenderPhases),
@@ -58,9 +60,9 @@ impl RenderPath {
     }
 
     /// The layer's render phases (#147), from the same measurements the
-    /// slow-render log reads. A meta-tiled view's `engine` is the uncached
-    /// tiles' engine reads, and its `encode` counts colorizing them, as the
-    /// direct path's does. Phases a path skipped stay unset.
+    /// slow-render log reads. A meta-tiled view's `engine` and `colorize` are
+    /// its uncached tiles' engine reads and colourising. Phases a path
+    /// skipped stay unset.
     fn phases(&self) -> RenderPhases {
         match self {
             RenderPath::Meta(stats) | RenderPath::MetaEmpty(stats) => {
@@ -68,11 +70,18 @@ impl RenderPath {
                 if stats.misses > 0 {
                     phases.add(RenderPhase::Engine, stats.engine);
                 }
-                // An all-nodata view skips assembly and encoding.
+                if !stats.colorize.is_zero() {
+                    phases.add(RenderPhase::Colorize, stats.colorize);
+                }
+                // An all-nodata view skips assembly.
                 if matches!(self, RenderPath::Meta(_)) {
                     phases.add(RenderPhase::Assemble, stats.assemble);
-                    phases.add(RenderPhase::Encode, stats.colorize + stats.encode);
                 }
+                phases.add_view_tiles(ViewTiles {
+                    cached: stats.tiles - stats.misses,
+                    colorized: stats.colorized,
+                    empty: stats.misses - stats.colorized,
+                });
                 phases
             }
             RenderPath::Fallback(phases) | RenderPath::Direct(phases) => *phases,
@@ -91,8 +100,9 @@ struct MapRender {
     /// Copying meta-tiled layers' pixels into the image, and drawing layers
     /// over the ones below them.
     assemble: Duration,
-    /// Encoding the image; `None` for an all-nodata view, which is not.
-    encode: Option<Duration>,
+    /// The encoded image, its palette scan and its encode; empty for an
+    /// all-nodata view, which encodes nothing.
+    output: RenderPhases,
 }
 
 impl MapRender {
@@ -111,21 +121,22 @@ impl MapRender {
         }
     }
 
-    /// The render's phases (#147): its layers' phases summed, making one
-    /// image of them as `assemble`, and the one encode as `encode`. A
-    /// single layer's are what its path measured, its encode included.
+    /// The render's phases (#147): its layers' phases and meta-tiles
+    /// summed, making one image of them as `assemble`, and the one image's
+    /// `palette` and `encode`.
     fn phases(&self) -> RenderPhases {
-        let mut phases = RenderPhases::default();
+        let mut phases = self.output;
         for path in &self.layers {
-            for (phase, elapsed) in path.phases().iter() {
+            let layer = path.phases();
+            for (phase, elapsed) in layer.iter() {
                 phases.add(phase, elapsed);
+            }
+            if let Some(tiles) = layer.view_tiles {
+                phases.add_view_tiles(tiles);
             }
         }
         if !self.assemble.is_zero() {
             phases.add(RenderPhase::Assemble, self.assemble);
-        }
-        if let Some(encode) = self.encode {
-            phases.add(RenderPhase::Encode, encode);
         }
         phases
     }
@@ -567,8 +578,8 @@ fn resolve_map_layer(state: &WmsState, layer: &str, style: &str) -> Result<MapLa
     // Look up style, through the resolution Maps and Tiles share: a
     // "collection/param" layer (e.g. "ecmwf-kenya/2t") styles from that
     // parameter's own style layer, else the collection's. The root layer
-    // "collection" of a multi-parameter collection draws the default
-    // parameter with that parameter's style layer when it has one (#1133),
+    // "collection" draws the default parameter with that parameter's
+    // style layer when it has one (#1133, #1160),
     // as `collection/<default>` does.
     let (style_layer, paint, style_name, parameter) = match &composite {
         Some(spec) => {
@@ -1193,8 +1204,8 @@ pub async fn wms_handler(
             // Spans spawn_blocking *dispatch* + execution, so `render_ms`
             // includes any wait for a free blocking-pool thread (itself a
             // useful signal: if render_ms greatly exceeds the internal phase
-            // sum tile_render_ms+assemble_ms+encode_ms, the gap is scheduling
-            // latency). The job also finishes the image: an empty view's
+            // sum tile_loop_ms+assemble_ms+palette_ms+encode_ms, the gap is
+            // scheduling latency). The job also finishes the image: an empty view's
             // empty image and a failed render's error tile are encoded there
             // too (#1093), and the request worker only reads the result.
             let t_render = Instant::now();
@@ -1386,7 +1397,7 @@ pub async fn wms_handler(
             // (`ds_render::resolve_layer_style`): a "{collection}/{param}"
             // layer carries its own style map (the parameter's colormap from
             // `[[wms.parameters]]`, a bundle parameter entry, or a built-in
-            // default), and a multi-parameter collection's root layer draws
+            // default), and a collection's root layer draws
             // its default parameter from that parameter's map (#1133).
             // Falling straight through to the collection made the legend
             // describe a different palette than the GetMap of the same LAYER
@@ -1569,24 +1580,28 @@ fn render_layers(
             }
         });
     }
-    let bytes = match image {
+    let (width, height) = (frame.width, frame.height);
+    let encoded = match image {
         None => return Ok((None, render)),
         Some(LayerImage::Rgba(mut rgba)) => {
-            let encode_start = Instant::now();
-            let (width, height) = (frame.width, frame.height);
-            let bytes = ds_render::encode_rgba(&mut rgba, width, height, format, background)?;
-            render.encode = Some(encode_start.elapsed());
-            bytes
+            ds_render::encode_image(&mut rgba, width, height, format, background.into(), None)?
         }
         // A single meta-tiled layer, assembled as it is encoded.
         Some(LayerImage::Tiled(view)) => {
             let encoded = view.encode(format, background)?;
             render.assemble += encoded.assemble;
-            render.encode = Some(encoded.encode);
-            encoded.bytes
+            encoded.image
         }
     };
-    Ok((Some(bytes), render))
+    let rendered = RenderedImage {
+        format: encoded.format.as_str(),
+        width,
+        height,
+    };
+    render
+        .output
+        .add_image(rendered, encoded.palette, encoded.encode);
+    Ok((Some(encoded.bytes), render))
 }
 
 /// One layer's background-free image: meta-tiled for a supported
@@ -1651,7 +1666,7 @@ fn render_layer(
                 }
                 let colorize_start = Instant::now();
                 let rgba = ds_render::render_tile_rgba(&tile, colormap.as_ref())?;
-                phases.add(RenderPhase::Encode, colorize_start.elapsed());
+                phases.add(RenderPhase::Colorize, colorize_start.elapsed());
                 rgba
             }
             Paint::Contour(contour) => {
@@ -1674,10 +1689,11 @@ fn render_layer(
                 };
                 phases.add(RenderPhase::Engine, engine_start.elapsed());
                 let draw_start = Instant::now();
-                let Some(rgba) = contour.draw(&plan, &tile)? else {
+                let drawn = contour.draw(&plan, &tile)?;
+                phases.add(RenderPhase::Colorize, draw_start.elapsed());
+                let Some(rgba) = drawn else {
                     return Ok((None, phases));
                 };
-                phases.add(RenderPhase::Encode, draw_start.elapsed());
                 rgba
             }
             Paint::Composite(spec) => {
@@ -1699,10 +1715,11 @@ fn render_layer(
                 };
                 phases.add(RenderPhase::Engine, engine_start.elapsed());
                 let compose_start = Instant::now();
-                let Some(rgba) = ds_render::render_composite_tiles_rgba(&tiles, spec)? else {
+                let composed = ds_render::render_composite_tiles_rgba(&tiles, spec)?;
+                phases.add(RenderPhase::Colorize, compose_start.elapsed());
+                let Some(rgba) = composed else {
                     return Ok((None, phases));
                 };
-                phases.add(RenderPhase::Encode, compose_start.elapsed());
                 rgba
             }
         };
@@ -1813,7 +1830,12 @@ fn log_slow_render(
     format: ImageFormat,
 ) {
     let content_type = format.content_type();
-    let encode_ms = render.encode.unwrap_or_default().as_millis() as u64;
+    let phases = render.phases();
+    let phase_ms = |phase| phases.get(phase).unwrap_or_default().as_millis() as u64;
+    let colorize_ms = phase_ms(RenderPhase::Colorize);
+    let palette_ms = phase_ms(RenderPhase::Palette);
+    let encode_ms = phase_ms(RenderPhase::Encode);
+    let encoded_as = phases.image.map(|image| image.format);
     match render.layers.as_slice() {
         [RenderPath::Meta(s)] => tracing::info!(
             layer,
@@ -1822,8 +1844,11 @@ fn log_slow_render(
             tiles = s.tiles,
             misses = s.misses,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
+            colorize_ms,
             assemble_ms = (s.assemble + render.assemble).as_millis() as u64,
+            palette_ms,
             encode_ms,
+            encoded_as,
             width,
             height,
             format = content_type,
@@ -1882,8 +1907,11 @@ fn log_slow_render(
                 render_ms,
                 tiles,
                 misses,
+                colorize_ms,
                 compose_ms = render.assemble.as_millis() as u64,
+                palette_ms,
                 encode_ms,
+                encoded_as,
                 width,
                 height,
                 format = content_type,

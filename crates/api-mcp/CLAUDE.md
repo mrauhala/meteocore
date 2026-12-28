@@ -128,6 +128,12 @@ postgis engine issues a COUNT against the database.
   `stopped_because` is `reached_earliest_retained_frame` or
   `samples_reached`, and only the first licenses the note "not present in
   any retained frame".
+- **`get_cell_track`'s `properties` cuts each frame to the named ones**
+  (#652), since 24 frames of ~35 properties fill a context. `id`, `lon`,
+  `lat` and `observed` always stay. A name no walked frame has is an error
+  listing the ones they have, never a missing key: absent means "source not
+  configured", which a misspelling must not read as. So is an empty list.
+  With an empty history there is nothing to check a name against.
 
 ## Writing for a model, not a person
 

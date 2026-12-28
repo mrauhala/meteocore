@@ -15,7 +15,8 @@ pub enum DropReason {
     Duplicate,
     /// Download URL rejected by the [`crate::DownloadPolicy`].
     Policy,
-    /// Checksum in `properties.integrity` did not match the payload.
+    /// Checksum in `properties.integrity` did not match the payload, or
+    /// could not be read.
     Integrity,
     /// Inline content or download exceeded the size cap.
     Size,
@@ -26,10 +27,12 @@ pub enum DropReason {
     /// `pubtime` more than [`crate::notification::MAX_PUBTIME_SKEW`] past
     /// receipt.
     Pubtime,
+    /// Topic matched by none of the subscription's filters.
+    Topic,
 }
 
 impl DropReason {
-    pub const ALL: [DropReason; 8] = [
+    pub const ALL: [DropReason; 9] = [
         DropReason::Parse,
         DropReason::Duplicate,
         DropReason::Policy,
@@ -38,6 +41,7 @@ impl DropReason {
         DropReason::Download,
         DropReason::Decode,
         DropReason::Pubtime,
+        DropReason::Topic,
     ];
 
     pub fn label(self) -> &'static str {
@@ -50,6 +54,7 @@ impl DropReason {
             DropReason::Download => "download",
             DropReason::Decode => "decode",
             DropReason::Pubtime => "pubtime",
+            DropReason::Topic => "topic",
         }
     }
 
@@ -63,9 +68,12 @@ impl DropReason {
             DropReason::Download => 5,
             DropReason::Decode => 6,
             DropReason::Pubtime => 7,
+            DropReason::Topic => 8,
         }
     }
 }
+
+const REASONS: usize = DropReason::ALL.len();
 
 /// Counters and connection flags. All fields are monotonic counters or
 /// last-value gauges; the engine layer turns them into Prometheus series.
@@ -80,7 +88,7 @@ pub struct Status {
     /// Epoch millis of the `pubtime` of the last accepted notification.
     last_pubtime_millis: AtomicU64,
     messages_received_total: AtomicU64,
-    dropped: [AtomicU64; 8],
+    dropped: [AtomicU64; REASONS],
     reconnects_total: AtomicU64,
     downloads_total: AtomicU64,
     download_failures_total: AtomicU64,
@@ -106,7 +114,7 @@ pub struct StatusSnapshot {
     /// `now − pubtime` of the last accepted notification, seconds.
     pub last_lag_secs: Option<u64>,
     pub messages_received_total: u64,
-    pub dropped_total: [u64; 8],
+    pub dropped_total: [u64; REASONS],
     pub reconnects_total: u64,
     pub downloads_total: u64,
     pub download_failures_total: u64,
@@ -207,7 +215,7 @@ impl Status {
         let now = now_millis();
         let age = |millis: u64| (millis > 0).then(|| now.saturating_sub(millis) / 1000);
         let connected = self.is_connected();
-        let mut dropped_total = [0u64; 8];
+        let mut dropped_total = [0u64; REASONS];
         for (i, c) in self.dropped.iter().enumerate() {
             dropped_total[i] = c.load(Ordering::Relaxed);
         }

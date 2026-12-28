@@ -53,6 +53,8 @@ use icechunk::storage::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt as _, ReadBuf};
 
+use crate::read_budget::Permit;
+
 /// Object paths of chunk payloads, below the repository root.
 const CHUNKS: &str = icechunk::format::CHUNKS_FILE_PATH;
 
@@ -150,6 +152,9 @@ pub(crate) struct Ahead {
     /// `None` until the fetch ends, else its outcome: `Skipped` for a fetch
     /// that ended without staging, `Serial` or `Failed`.
     ended: std::sync::Mutex<Option<Prefetched>>,
+    /// The read budget's reservation for the body, which goes with it into
+    /// staging.
+    body: std::sync::Mutex<Option<Arc<Permit>>>,
 }
 
 impl Ahead {
@@ -157,9 +162,16 @@ impl Ahead {
     const STAGED: u8 = 1;
     const ON_HAND: u8 = 2;
 
-    /// How the fetch ended, short of staging.
+    /// How the fetch ended, short of staging: a body it did not stage is
+    /// gone, and its reservation with it.
     pub(crate) fn end(&self, outcome: Prefetched) {
+        drop(self.body.lock().unwrap_or_else(|e| e.into_inner()).take());
         *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+    }
+
+    /// Keep `body`, the reservation for the range's bytes, while they live.
+    pub(crate) fn hold(&self, body: Arc<Permit>) {
+        *self.body.lock().unwrap_or_else(|e| e.into_inner()) = Some(body);
     }
 
     fn found(&self, found: u8) {
@@ -237,6 +249,7 @@ impl Meter {
             weight,
             found: AtomicU8::new(Ahead::NOT_READ),
             ended: Default::default(),
+            body: Default::default(),
         })
     }
 
@@ -517,9 +530,11 @@ impl Storage for MeteredStorage {
                 return Ok(cached(bytes));
             }
             let (bytes, version) = self.read_payload(ctx, path, range).await?;
-            let staged = meter
-                .staging
-                .stage(key, bytes.clone(), ahead.weight, Instant::now());
+            let body = ahead.body.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let staged =
+                meter
+                    .staging
+                    .stage(key, bytes.clone(), body, ahead.weight, Instant::now());
             ahead.found(if staged {
                 Ahead::STAGED
             } else {

@@ -191,6 +191,31 @@ engine reports `LocationNotFound` (a PVOL site not in the catalog yet) is
 an empty one (`location_inventory`): a 200 empty `/locations` list, and a
 404 for each id in it.
 
+## Grid longitudes across the antimeridian (#1679)
+
+A `Grid`'s `x` ascends. CoverageJSON (21-069r2, "Axis objects") says the
+values of a `primitive` axis whose reference system orders them "MUST be
+ordered monotonically", and states no ±180° bound on a longitude, so an
+answer across the antimeridian runs on past 180° (170…190) instead of
+stepping back to −180°. `schemas/coveragejson.json` does not check it: an
+engine's test must. RFC 7946 §3.1.9's cut at the antimeridian is about
+GeoJSON geometries, not this axis.
+
+- One rule for every engine: `ds_core::geo::ascending_longitudes(x, west,
+  cell)`. It moves the whole axis by whole turns, within ±180° where it
+  fits, else starting at the box's west edge. `QueryPolygon::grid_axes`
+  applies it, so every `fit_grid` engine has it; a cube or a native window
+  calls it itself. Never wrap an axis value by value.
+- A lookup not periodic in longitude takes an axis value through
+  `ds_core::geo::crs84_lon` (`QueryPolygon::contains`, a store window, a
+  raw forward transform). `SourceGrid::position` takes any turn.
+- Native columns side by side stay in the grid's own order; two runs with
+  a gap only where the box leaves out the grid's middle (GRIB, station-grid
+  cube). Null-filling that gap would add the rest of the world to the
+  answer and its budget. README "Grid longitudes" has the client's view.
+- Point, trajectory and section domains report the longitudes of the path
+  asked for, within ±180°: their axes are not an ordered `x`.
+
 ## Trajectory (#926)
 
 `EdrEngine::trajectory_shape` decides what `/trajectory` is for a

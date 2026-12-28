@@ -45,8 +45,8 @@ disk, no TOML needed.
   (its station symbol layers, #1204, stay opt-in although the allowlist
   accepts wms/maps/tiles), geojson gets features+tiles. Rendering works without a `[wms]` block: each
   parameter layer takes its built-in default when its name and unit match
-  one, and a multi-parameter collection's root layer draws its default
-  parameter's layer (#1161). A root layer on the collection's own style
+  one, and the root layer of an engine that lists parameters draws its default
+  parameter's layer (#1161, #1160). A root layer on the collection's own style
   layer with no palette configured takes the built-in default of the
   engine's `RasterInfo.parameter`/`unit` (`default_generic_root_layers`,
   after every registry is built: the style builders don't see the engine).
@@ -452,8 +452,10 @@ slot) or `render` (after admission), and an expired memory wait is also
 `ds_executor::RenderTiming` extension in `metrics_middleware`; `apply_load`
 drops the series of `(api, collection)` pairs a reload removes (#446). The
 same extension's phases feed `render_phase_seconds{api,phase}` (#147):
-queue, engine, assemble (WMS meta-tiles), encode, one sample per phase a
-served render ran. No `collection` label: queue wait belongs to the shared
+queue, engine, colorize, assemble (WMS), palette (PNG), encode, one sample
+per phase a served render ran. The last four also feed
+`render_image_seconds{phase,format,megapixels}`, at most 70 label sets, and a
+meta-tiled view's tiles `wms_view_tiles{source}`. No `collection` label: queue wait belongs to the shared
 slots, the per-collection tail is `render_duration_seconds`, and fixed labels
 need no reload pruning.
 

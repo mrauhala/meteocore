@@ -667,9 +667,11 @@ selection.
   then its first, a near-global one each piece clamped. No column is read
   twice, nor more than the raster's width: on a seam half a pixel off ±180°
   (ERA5/GFS edges at -180.5°/179.5°) the pixel centred on ±180° meets both
-  ends of a whole-world arc and is read once. That pixel's `x` is the name
-  the bbox gives it (`area::antimeridian_name`: 180° from the west, -180°
-  from the east), so the axis steps on and the centre-in mask keeps it.
+  ends of a whole-world arc and is read once. `x` ascends from the
+  bbox's west, on past 180° across the antimeridian
+  (`ds_core::geo::ascending_longitudes`, #1679), which names that pixel
+  180° from the west and -180° from the east; the centre-in mask reads it
+  through `crs84_lon` and keeps it.
   The budgets count those columns.
 - **Projected source:** a regular CRS84 grid, `QueryPolygon::grid_axes`'
   cell centres over the bbox clipped to the raster's CRS84 envelope

@@ -338,6 +338,30 @@ before the change it should judge. Judge a render change by this table, not by
 an arm64 laptop: #1645 was faster on one and slower in production. Locally:
 `python3 scripts/compare_benches.py --base <checkout> --head .`
 
+What covers which part of `render_phase_seconds{api="wms"}`, in
+`crates/render/benches/`:
+
+| Phase | Work | Bench |
+|---|---|---|
+| `encode` | colourising a tile or a direct view, per `RasterValues` variant and colormap | `colorize/*` (`encode.rs`) |
+| `encode` | writing an RGBA image: direct views, several layers, JPEG, WebP | `encode_png/*`, `encode_jpeg/*`, `encode_webp_*/*` (`encode.rs`) |
+| `encode` | a meta-tiled PNG's line-wise palette scan and writing | `metatile_view_png_warm/encode/*` (`metatile_view.rs`) |
+| `assemble` + `encode` | a meta-tiled PNG from cached tiles, also with a background and past 256 colours | `metatile_view_png_warm/total*` |
+| `assemble` | the whole RGBA view for several layers, JPEG and WebP | `metatile_assembly_warm_jemalloc/*`; `metatile_assembly_warm/*` (`metatile.rs`) on the system allocator |
+| all but `engine` and `queue` | a view with no tile cached | `metatile_view_png_cold/*` |
+
+- Not covered: contour drawing, RGB composites, and drawing one layer over
+  another (`draw_over`). `engine` is the engines' own.
+- A PR that adds a render path adds its bench here, on synthetic data
+  (`benches/support/mod.rs`).
+- The allocator is the process's, so it is chosen per bench target: jemalloc,
+  the server's, except in `metatile.rs`. A buffer of a few MiB is fresh pages
+  on every render there, which can cost more than the work on it. Never move a
+  bench to a target with the other allocator under its old name.
+- Add a bench at the end of its target: what ran before it decides which pages
+  the allocator still holds.
+- Each bench adds about 11 s to the job, which should stay under 10 minutes.
+
 ## Project Tracking
 
 Backlog is in GitHub Issues: https://github.com/mrauhala/meteocore/issues
@@ -958,7 +982,7 @@ one never implies the other.
 | `engine_grib::MAX_INDEX_BYTES` | bytes of one GRIB index file a scan reads, eight at once | 16 MiB (the largest seen is 2.1 MB) | never at serve time: the file is skipped with a WARN until it is listed changed |
 | `engine_grib::reader::MAX_GRID_NODES` | nodes of one GRIB2 message's grid (Section 3), before anything is decoded | 64 M (a global 0.1° grid has 6.5 M) | never for a request, which cannot change it: the message is undecodable data, an `Engine` error as for an unsupported grid (WMS red tile, 500 elsewhere, a null EDR position field) |
 | `engine_geotiff::decode_budget::BUDGET` (a `ByteBudget`) | bytes per source tile fetched or decoded | `[memory.caches] geotiff_decode`, 1024 MiB | 503 in every API |
-| engine-zarr `read_budget::BUDGET` (over a `ByteBudget`) | bytes of native reads + conversion buffers | `[memory.caches] zarr_read`, 1024 MiB | 503 |
+| engine-zarr `read_budget::BUDGET` (over a `ByteBudget`) | bytes of native reads + conversion buffers; per chunk decoded, four native copies, two of its stored bytes, Blosc scratch and 256 KiB of decoder state; ranges fetched ahead until their decode takes them. A chunk an Icechunk read decodes beside its first, like a range fetched ahead, only while half the budget stays free (#777); coordinate reads not counted (capped) | `[memory.caches] zarr_read`, 1024 MiB | 503; a refused extra chunk waits for the read's next batch, not counted |
 | engine-netcdf `decode_budget::BUDGET` (a `ByteBudget`) | bytes of one field read in progress: 3 × decoded + 3 × compressed, the decoded chunk bounding the compressed one (~24 MB per MEPS field); cache waiters and hits reserve nothing; a remote fill detached from its request and a poll's prewarm reserve it too | `[memory.caches] netcdf_read`, 1024 MiB | 503 |
 | engine-odim `read_budget::BUDGET` (a `ByteBudget`) | bytes a PVOL EDR walk (`walk_volumes`, GetFeatureInfo's position query included) holds per volume, reserved before its file is read: the bytes fetched (a read ahead's whole file, else the moments' byte ranges or the whole file) until decoded, and the moments decoded at 4 B/sample until the walk moves on; resident moments cost nothing; at most four volumes per walk. Also each COMP EDR composite read beside a query's first, its file and 1.25 × its decoded grid until cached, in the background half (#1495); map, 3D Tiles and cell reads not counted | `[memory.caches] pvol_read`, 1024 MiB: an all-quantity profile of a 41 MB FMI volume reserves ~196 MB, ~750 MB for a walk reading three ahead | 503 in EDR and GetFeatureInfo; a read ahead with no room is not started, not rejected; a COMP read with no room waits for the query's unbudgeted read, never refused |
 | engine-netcdf `edr::QUERY_BYTES` | decoded bytes of the reads one EDR query plans (`edr::Job::bytes`), from the file metadata: a whole field `FieldRead::decoded_bytes` (4.06 MB for MEPS), an OPeNDAP window its cells × the stored levels of its hyperslab × 4 B; only fields read count (a trajectory each (step, level) its plan reads, a cube the levels its z positions take, a per-step amount's steps before) | `MC_NETCDF_EDR_QUERY_MB`, 544 MiB: read whole, one parameter over one MEPS run (67 leads) as the client sees it, including a derived wind speed, which reads both components (134 fields); not three variables over a run, nor one over a run at all 13 MEPS pressure levels (871 fields). OPeNDAP windows hardly count | 400 "Query too large: Query would decode N fields …", before any read |
@@ -1017,6 +1041,9 @@ one never implies the other.
   `ds_core::cf`, engine-odim projdefs and engine-geotiff GeoKeys pass the
   figure their source states, an unknown or unrepresentable one an error;
   engine-querydata the one newbase master computes on, #1243),
+  `ascending_longitudes` (#1679: the one rule for an EDR grid's `x`, which
+  ascends on past 180° across the antimeridian; `crates/api-edr/CLAUDE.md`)
+  and `crs84_lon` (such a value within ±180°),
   `GeoTransform`, `geometry_to_pixels`, `destination_point`,
   `geodetic_to_ecef`, `OutputCrs::footprint_pixel_window` (low-zoom ghost
   guard, #453). `Crs::WebMercator`'s northing is unbounded at the poles.
@@ -1230,12 +1257,12 @@ one never implies the other.
 - **`ds_render::resolve_layer_style`** — the one style lookup for WMS GetMap
   and GetLegendGraphic, and the Maps and Tiles map, tile and legend routes
   (#1133). A named parameter styles from `"{collection}/{param}"`, else the
-  collection; on a multi-parameter collection (`RasterInfo.parameters`
-  longer than one) a request naming none draws the engine's default
+  collection; where the engine lists parameters (`RasterInfo.parameters`
+  not empty) a request naming none draws the engine's default
   parameter with its own layer's style, so `LAYERS=coll` and Maps/Tiles
   without `parameter-name` match `coll/<default>`. A single-parameter
-  collection keeps its collection style, the one WMS advertises for its
-  one layer. The rendered and meta-tile caches key on the `LayerStyle` it
+  collection's `[wms]` palette is that parameter's: it wins over the
+  built-in default on the parameter's layer too (#1160). The rendered and meta-tile caches key on the `LayerStyle` it
   returns (layer, style, parameter), never the raw request. Never resolve
   the style a map, tile or legend is drawn with by hand; the capability
   and collection-metadata style listings read the style maps directly.

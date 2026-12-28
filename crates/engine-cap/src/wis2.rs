@@ -111,6 +111,11 @@ impl Entry {
 pub(crate) struct Tombstone {
     pub(crate) pubtime: DateTime<Utc>,
     pub(crate) received: DateTime<Utc>,
+    /// Validity end of what was withdrawn, once known: until then, plus
+    /// `retention_grace`, a copy delivered late would be a held alert again
+    /// (#1612). `None` for a withdrawal of something not received yet, or
+    /// without a validity end.
+    pub(crate) valid_until: Option<DateTime<Utc>>,
 }
 
 /// A tombstone's key with the centre-id whose notification withdrew it: it
@@ -174,23 +179,49 @@ fn remember<K: Eq + std::hash::Hash>(
     map: &mut HashMap<K, Tombstone>,
     key: K,
     pubtime: DateTime<Utc>,
+    valid_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
     let t = map.entry(key).or_insert(Tombstone {
         pubtime,
         received: now,
+        valid_until,
     });
     t.pubtime = t.pubtime.max(pubtime);
     t.received = now;
+    t.valid_until = t.valid_until.max(valid_until);
 }
 
+/// A copy of what `key` withdrew arrived and states its validity end: keep
+/// the tombstones that keep it out that long. Whether one was extended.
+fn extend_tombstones<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<Scoped<K>, Tombstone>,
+    centre: &str,
+    key: &K,
+    valid_until: Option<DateTime<Utc>>,
+) -> bool {
+    let mut extended = false;
+    for scope in [Some(centre.to_owned()), None] {
+        if let Some(t) = map.get_mut(&(scope, key.clone())) {
+            extended |= valid_until > t.valid_until;
+            t.valid_until = t.valid_until.max(valid_until);
+        }
+    }
+    extended
+}
+
+/// Forget the tombstones that have nothing left to keep out: past an hour
+/// (`grace` if longer) since receipt, and past the withdrawn alert's own
+/// validity end plus `grace` where that is known.
 fn prune_tombstones<K: Eq + std::hash::Hash + Clone>(
     map: &mut HashMap<K, Tombstone>,
     now: DateTime<Utc>,
     grace: Duration,
 ) {
     let lifetime = grace.max(Duration::hours(1));
-    map.retain(|_, t| t.received + lifetime >= now);
+    map.retain(|_, t| {
+        t.received + lifetime >= now || t.valid_until.is_some_and(|end| end + grace >= now)
+    });
     // Same cadence as the alert cap: bound retained withdrawal history even
     // for a feed that only sends cancellations/deletions of unknown objects.
     const MAX_TOMBSTONES: usize = 100_000;
@@ -658,10 +689,18 @@ impl Wis2CapSource {
             (None, None, None)
         };
         let mut acc = self.acc.lock().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Relaxed)
-            || withdrawn_at(&acc.data_tombstones, centre, &n.data_id)
-                .is_some_and(|t| n.pubtime <= t)
-        {
+        if self.sealed.load(Ordering::Relaxed) {
+            return;
+        }
+        if withdrawn_at(&acc.data_tombstones, centre, &n.data_id).is_some_and(|t| n.pubtime <= t) {
+            let end = alerts
+                .iter()
+                .filter_map(|a| validity_end(a, self.cfg.default_ttl))
+                .max();
+            if extend_tombstones(&mut acc.data_tombstones, centre, &n.data_id, end) {
+                // Only the snapshot is behind: no alert changed.
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            }
             return;
         }
         let mut contributed: Vec<AlertKey> = Vec::new();
@@ -673,6 +712,8 @@ impl Wis2CapSource {
             let identifier = AlertKey::of(&alert);
             let message = MessageKey::of(&alert);
             if withdrawn_at(&acc.tombstones, centre, &message).is_some_and(|t| n.pubtime <= t) {
+                let end = validity_end(&alert, self.cfg.default_ttl);
+                extend_tombstones(&mut acc.tombstones, centre, &message, end);
                 continue;
             }
             // A held identifier belongs to the centre that holds it: another
@@ -690,14 +731,18 @@ impl Wis2CapSource {
                             && MessageKey::of(&e.alert) == withdrawn
                             && e.pubtime <= n.pubtime
                     });
+                    let mut end = None;
                     if current {
-                        acc.remove_alert(&withdrawn.alert);
+                        end = acc
+                            .remove_alert(&withdrawn.alert)
+                            .and_then(|e| validity_end(&e.alert, self.cfg.default_ttl));
                         self.stats.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     remember(
                         &mut acc.tombstones,
                         (Some(centre.to_owned()), withdrawn),
                         n.pubtime,
+                        end,
                         now,
                     );
                 }
@@ -850,6 +895,7 @@ impl Wis2CapSource {
             &mut acc.data_tombstones,
             (Some(centre.to_owned()), data_id.to_owned()),
             pubtime,
+            None,
             now,
         );
         self.touch();
@@ -861,10 +907,14 @@ impl Wis2CapSource {
             });
             if current {
                 let entry = acc.remove_alert(&identifier).unwrap();
+                let end = validity_end(&entry.alert, self.cfg.default_ttl);
+                let key = data_id.to_owned();
+                extend_tombstones(&mut acc.data_tombstones, centre, &key, end);
                 remember(
                     &mut acc.tombstones,
                     (Some(centre.to_owned()), MessageKey::of(&entry.alert)),
                     pubtime,
+                    end,
                     now,
                 );
                 removed += 1;
@@ -1327,6 +1377,53 @@ mod tests {
         )
         .await;
         assert_eq!(src.len(), 1);
+    }
+
+    /// A withdrawn alert's copy delivered after the duplicate filter forgot
+    /// it stays out for as long as the alert would have been held, whether
+    /// it was cancelled or deleted, and whichever arrived first.
+    #[test]
+    fn a_withdrawn_alert_stays_out_until_it_would_have_expired() {
+        // `at(0)` is 07:40Z; the alerts expire at 20:00Z, held to 21:00Z.
+        let expires = "2026-09-12T20:00:00+00:00";
+        let end = Utc.with_ymd_and_hms(2026, 9, 12, 20, 0, 0).unwrap();
+        let alert = |now| ("d-a", 0, Some(cap_xml("A", "Alert", "", expires)), now);
+        // The Cancel states no expiry of its own.
+        let cancel = |now| {
+            let refs = "t@x,A,2026-09-12T10:00:00+00:00";
+            ("d-x", 10, Some(cap_xml("X", "Cancel", refs, "")), now)
+        };
+        let deletion = |now| ("d-a", 10, None, now);
+        for (case, first, second) in [
+            ("cancelled", alert(at(0)), cancel(at(10))),
+            ("deleted", alert(at(0)), deletion(at(10))),
+            ("cancelled first", cancel(at(10)), alert(at(11))),
+            ("deleted first", deletion(at(10)), alert(at(11))),
+        ] {
+            let src = Wis2CapSource::new(cfg());
+            let apply = |(data_id, published, xml, now): (&str, i64, Option<String>, _)| {
+                src.apply_with_hint(resolved(data_id, published, xml), None, "t", now);
+            };
+            apply(first);
+            apply(second);
+            assert_eq!(src.len(), 0, "{case}");
+            for now in [
+                at(2 * 3600),
+                end - Duration::minutes(1),
+                end + Duration::minutes(59),
+            ] {
+                src.snapshot(now);
+                apply(alert(now));
+                assert_eq!(src.len(), 0, "{case}: redelivered at {now}");
+            }
+            // Past it the withdrawal is forgotten.
+            src.snapshot(end + Duration::minutes(61));
+            let state = src.export();
+            assert!(
+                state.tombstones.is_empty() && state.data_tombstones.is_empty(),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

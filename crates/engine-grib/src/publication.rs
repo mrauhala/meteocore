@@ -8,7 +8,8 @@
 //! runs ahead or behind changes nothing. Once judged finished, a run stays
 //! finished: a later rewrite, or a stalled run resuming, does not keep an
 //! extra run again, nor have a full re-list read back a run already
-//! evicted. Only a newer run publishes again.
+//! evicted. Only a newer run publishes again. The catalog snapshot keeps
+//! the finished run (#1603), so a restart takes it as finished too.
 //!
 //! An index a scan left unread because its source backed off (#1530) is
 //! still to come, not unreadable: while a scan lists one, the run is still
@@ -50,7 +51,8 @@ pub(crate) struct Reads<R, D, N> {
 /// What the scans have seen of the newest run's publication.
 #[derive(Debug, Default)]
 pub(crate) struct Publication {
-    /// The catalog's newest run; `None` before one.
+    /// The catalog's newest run; `None` before one. Kept while a scan
+    /// finds the catalog empty, as after a boot during a store's outage.
     run: Option<DateTime<Utc>>,
     /// When, by the engine's clock, a scan last saw a new or rewritten index
     /// of it, or first catalogued it.
@@ -66,6 +68,21 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    /// The state a catalog snapshot kept: `finished` is the newest run, if
+    /// it had finished publishing.
+    pub(crate) fn restored(finished: Option<DateTime<Utc>>) -> Self {
+        Self {
+            run: finished,
+            finished: finished.is_some(),
+            ..Self::default()
+        }
+    }
+
+    /// The newest run, once judged finished.
+    pub(crate) fn finished_run(&self) -> Option<DateTime<Utc>> {
+        self.run.filter(|_| self.finished)
+    }
+
     /// Whether the newest run publishes at `now`, as the last scan left it.
     pub(crate) fn publishing(&self, now: DateTime<Utc>) -> bool {
         !self.finished && self.seen.is_some_and(|seen| now - seen < PUBLISHING_GRACE)
@@ -96,12 +113,12 @@ impl Publication {
             // A newer run (or the first since a restart).
             self.seen = Some(now);
             self.finished = false;
-        } else if newest < self.run {
+        } else if newest.is_some() && newest < self.run {
             // The newest run left the catalog (retention): what is left
             // has finished.
             self.finished = true;
         }
-        self.run = newest;
+        self.run = newest.or(self.run);
         if let Some(listed) = listed {
             let changed = listed.iter().any(|(path, version)| {
                 let unread = !read(path);
@@ -182,6 +199,24 @@ mod tests {
         assert!(!publication.publishing(t(32)));
         let newer = Some(t(-100));
         assert!(publication.observe(t(40), newer, Some(&rewritten), reads(|_| true, |_| false)));
+    }
+
+    /// A run restored as finished stays so, over a scan that finds the
+    /// catalog empty too; a newer run publishes.
+    #[test]
+    fn a_restored_finished_run_stays_finished() {
+        let run = Some(t(-460));
+        let listed = listing(&[("a", 1, 0)]);
+        let mut publication = Publication::restored(run);
+        assert!(!publication.observe(t(0), None, None, reads(|_| true, |_| true)));
+        assert!(!publication.observe(t(5), run, Some(&listed), reads(|_| true, |_| true)));
+        assert_eq!(publication.finished_run(), run);
+        let newer = Some(t(-100));
+        assert!(publication.observe(t(10), newer, None, reads(|_| true, |_| true)));
+        assert_eq!(publication.finished_run(), None);
+
+        let mut unknown = Publication::restored(None);
+        assert!(unknown.observe(t(0), run, Some(&listed), reads(|_| true, |_| true)));
     }
 
     /// A file read into an older run is not the newest run publishing; one
