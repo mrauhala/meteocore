@@ -33,6 +33,8 @@ tokio-postgres-rustls = { version = "0.14", default-features = false }
 percent-encoding = "2"
 arc-swap = "1"
 tracing = "0.1"
+# The default pool label on `/metrics` (#586).
+sha2 = "0.11"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 
