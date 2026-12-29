@@ -40,6 +40,10 @@ poll_interval_secs = 300
 # Skip a volume whose NOD is not the radar its key names, here the folder it
 # is in. For sources spanning several producers; off by default.
 # nod_key_pattern = "{nod}/*"
+# Drop the collection of a radar absent this long while others deliver, at
+# least a day; longer than any outage of one radar. Off by default: it stays
+# until a reload.
+# forget_sites_after = "P30D"
 
 [wms]
 # Collection-level fallback; per-quantity colormaps follow (the bare

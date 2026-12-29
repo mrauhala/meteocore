@@ -226,6 +226,7 @@ async fn pvol_sources_export_their_scans_and_catalog() {
     assert!(duration > 0.0, "{duration}");
     assert_eq!(series("pvol_catalog_volumes", BASE)["}"], 2.0);
     assert_eq!(series("pvol_catalog_sites", BASE)["}"], 1.0);
+    assert_eq!(series("pvol_sites_over_cap", BASE)["}"], 0.0);
     // A local source reads nothing from remote storage.
     assert_eq!(series("storage_bytes_read_total", BASE), BTreeMap::new());
 

@@ -1847,6 +1847,12 @@ static PVOL_CATALOG_SITES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         "Radar sites a PVOL source's catalog holds",
     )
 });
+static PVOL_SITES_OVER_CAP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    collection_gauge(
+        "pvol_sites_over_cap",
+        "Radar sites the last good scan of a PVOL source left out, past its max_sites",
+    )
+});
 static PVOL_READ_USED: LazyLock<IntGauge> = LazyLock::new(|| {
     int_gauge(
         "pvol_read_reserved_bytes",
@@ -3305,6 +3311,9 @@ pub struct RegisteredSite {
     pub label: String,
     /// The quantities its layer styles were resolved for.
     pub parameters: Vec<ds_core::map_engine::ParameterInfo>,
+    /// Its place in the source's `[odim] max_sites` (#1619), held as long as
+    /// the site is listed here, whichever APIs serve it.
+    pub slot: Arc<engine_odim::SiteSlot>,
 }
 
 impl LoadResult {
@@ -5593,10 +5602,11 @@ fn load_collections_scoped(
                     .into_iter()
                     .map(|(nod, label)| (nod, label, None))
                     .collect();
-                // A recovery pass never drops a site (#1462): one the live
-                // registry holds that the catalog no longer does, its
-                // volumes aged out during an outage, is registered again as
-                // it was. An explicit reload hands over none.
+                // A recovery pass drops no site for an outage (#1462): one
+                // the live registry holds that the catalog no longer does,
+                // its volumes aged out, is registered again as it was. Not
+                // handed over is one absent for `forget_sites_after`
+                // (#1619). An explicit reload hands over none.
                 for (nod, site) in kept {
                     if !sites.iter().any(|(known, ..)| *known == nod) {
                         sites.push((nod, site.label, Some(site.parameters)));
@@ -5661,6 +5671,7 @@ fn load_collections_scoped(
                             RegisteredSite {
                                 label: label.clone(),
                                 parameters: kept_parameters.clone().unwrap_or_default(),
+                                slot: engine.hold_site(nod),
                             },
                         );
                         health.push(CollectionHealth {
@@ -5698,6 +5709,7 @@ fn load_collections_scoped(
                         RegisteredSite {
                             label: label.clone(),
                             parameters: raster_params.clone(),
+                            slot: engine.hold_site(nod),
                         },
                     );
 
@@ -8576,7 +8588,8 @@ fn netcdf_registration_changed(state: &AdminState) -> bool {
 /// its engine reused (#1462). Only an added site counts: one whose volumes
 /// left the catalog keeps its collection, and the recovery pass registers
 /// it again as it was ([`EngineReuse::pvol_sites`]), so an outage never
-/// removes collections one by one.
+/// removes collections one by one. The exception is opt-in: a site absent for
+/// `[odim] forget_sites_after` ([`sites_to_forget`], #1619).
 fn pvol_registration_changed(state: &AdminState) -> bool {
     let engines = state
         .odim_volume_engines
@@ -8589,7 +8602,24 @@ fn pvol_registration_changed(state: &AdminState) -> bool {
             .sites()
             .iter()
             .any(|(nod, _)| !known.is_some_and(|sites| sites.contains_key(nod)))
-    })
+    }) || !sites_to_forget(&engines, &registered).is_empty()
+}
+
+/// The registered radar sites absent from a source that goes on delivering
+/// for its `[odim] forget_sites_after` (#1619), as (source id, `nod`): the
+/// next recovery pass drops them.
+fn sites_to_forget(
+    engines: &[Arc<engine_odim::PolarVolumeEngine>],
+    registered: &PvolSites,
+) -> std::collections::HashSet<(String, String)> {
+    let due = engines.iter().flat_map(|engine| {
+        let base = engine.collection_id();
+        let sites = registered.get(base);
+        let mut due = engine.sites_to_forget();
+        due.retain(|nod| sites.is_some_and(|sites| sites.contains_key(nod)));
+        due.into_iter().map(move |nod| (base.to_owned(), nod))
+    });
+    due.collect()
 }
 
 fn apply_load(
@@ -8654,6 +8684,19 @@ fn apply_load(
         });
         reusable_collections(&old_collections, &config.collections, &live)
     };
+    // Sites a recovery pass drops (#1619); an explicit reload drops every
+    // site the catalog lacks.
+    let mut forgotten = if recovery {
+        sites_to_forget(
+            &state
+                .odim_volume_engines
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+            &state.pvol_sites.read().unwrap_or_else(|e| e.into_inner()),
+        )
+    } else {
+        Default::default()
+    };
     let engine_reuse = EngineReuse {
         engines: live_handles
             .iter()
@@ -8669,8 +8712,8 @@ fn apply_load(
             .map(|(id, w)| (id.clone(), w.clone()))
             .collect(),
         plan_sized: config.plans_sizes(),
-        // A recovery pass adds radar sites and never drops one (#1462); an
-        // explicit reload registers what each catalog holds.
+        // A recovery pass adds radar sites and drops none (#1462) but the
+        // forgotten; an explicit reload registers what each catalog holds.
         pvol_sites: if recovery {
             state
                 .pvol_sites
@@ -8678,7 +8721,11 @@ fn apply_load(
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter(|(id, _)| reusable.contains(id.as_str()))
-                .map(|(id, sites)| (id.clone(), sites.clone()))
+                .map(|(id, sites)| {
+                    let mut sites = sites.clone();
+                    sites.retain(|nod, _| !forgotten.contains(&(id.clone(), nod.clone())));
+                    (id.clone(), sites)
+                })
                 .collect()
         } else {
             HashMap::new()
@@ -8777,10 +8824,26 @@ fn apply_load(
     // Push a `Degraded` entry so monitoring can see it — but only when the
     // site's base source is still configured (a fully-removed source is a
     // config change, not a data gap). Degraded, so it doesn't affect the
-    // `ready` guard above. A recovery pass, which never drops a site, keeps
-    // the entry of one an explicit reload dropped until it serves the site
-    // again (#1511).
+    // `ready` guard above. A recovery pass keeps the entry of a site an
+    // explicit reload dropped until it serves the site again (#1511). A site
+    // it drops itself, forgotten after `forget_sites_after`, leaves
+    // `/health` too: a stray one would stay there until a reload (#1619).
     {
+        // One whose volumes came back meanwhile is registered as usual.
+        forgotten.retain(|(base, nod)| {
+            let sites = result.pvol_sites.get(base);
+            !sites.is_some_and(|sites| sites.contains_key(nod))
+        });
+        let forgotten: std::collections::HashSet<String> = forgotten
+            .iter()
+            .map(|(base, nod)| format!("{base}-{nod}"))
+            .collect();
+        for id in &forgotten {
+            tracing::warn!(
+                "Radar site collection '{id}' dropped: no volumes for `forget_sites_after` \
+                 while its source delivered others. It is registered again if they return"
+            );
+        }
         let old_health = state.health.read().unwrap_or_else(|e| e.into_inner());
         let new_ids: std::collections::HashSet<&str> =
             result.health.iter().map(|h| h.id.as_str()).collect();
@@ -8795,7 +8858,7 @@ fn apply_load(
                 (h.engine_type == "odim-volume" && h.status == CollectionStatus::Ready)
                     || (recovery && is_absent_radar_site(h))
             })
-            .filter(|h| !new_ids.contains(h.id.as_str()))
+            .filter(|h| !new_ids.contains(h.id.as_str()) && !forgotten.contains(&h.id))
             .filter(|h| {
                 // `{base}-{nod}` where `nod` is plain alphanumeric (no `-`).
                 // Require the suffix after the base to be exactly `-{nod}`,
@@ -10567,6 +10630,9 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             PVOL_CATALOG_SITES
                 .with_label_values(&[collection])
                 .set(scans.sites.min(i64::MAX as u64) as i64);
+            PVOL_SITES_OVER_CAP
+                .with_label_values(&[collection])
+                .set(scans.sites_over_cap.min(i64::MAX as u64) as i64);
             feed_storage_bytes(collection, "odim-volume", engine.storage_bytes_read());
         }
     }

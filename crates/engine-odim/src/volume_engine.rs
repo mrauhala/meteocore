@@ -2602,6 +2602,8 @@ fn list_and_build(
     let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
     // What is remembered of the files this pass reads back.
     let mut returning: HashMap<FileId, LeftOut> = HashMap::new();
+    // A file no read got: whose site it is, the scan cannot tell.
+    let mut unread_files = false;
     loop {
         let (read, failed) =
             build_catalog(collection_id, to_read, source, cache, prewarm, cells_after);
@@ -2616,6 +2618,7 @@ fn list_and_build(
 
         let store_failing = matches!(source, Source::Remote { .. })
             && failed.iter().any(|id| returning.contains_key(id));
+        unread_files |= !failed.is_empty();
         // A failed read says nothing of the file: it stays remembered.
         for id in failed {
             if let Some(volume) = returning.remove(&id) {
@@ -2662,6 +2665,20 @@ fn list_and_build(
     *cache.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
     let mut catalog = derive_catalog(by_site, cache, rules.max_files);
     catalog.sites_over_cap = over.len();
+    if rules.forget_after.is_some() {
+        let now = Utc::now();
+        // A volume stamped in the future would stand still as the newest.
+        let newest = catalog.by_site_meta.values().filter_map(|meta| {
+            let mut times = meta.times.iter().rev();
+            times.find(|time| **time <= now).copied()
+        });
+        cache.sites.note_scan(
+            |nod| catalog.by_site.contains_key(nod),
+            listing.unlisted.is_empty() && !unread_files,
+            newest.max(),
+            std::time::Instant::now(),
+        );
+    }
     Ok(catalog)
 }
 
@@ -6041,7 +6058,8 @@ impl PolarVolumeEngine {
     /// background poll swaps the catalog mid-registration. Snapshot — the
     /// server's recovery loop compares it with the sites it registered and
     /// re-runs the expansion once a poll brings a new one (#1462); a site
-    /// that leaves the catalog keeps its collection until an admin reload.
+    /// that leaves the catalog keeps its collection until an admin reload, or
+    /// until [`Self::sites_to_forget`] names it.
     pub fn sites(&self) -> Vec<(String, String)> {
         let catalog = self.catalog.load();
         let mut sites: Vec<(String, String)> = catalog
@@ -6115,8 +6133,34 @@ impl PolarVolumeEngine {
             nod: nod.to_string(),
             collection_id: collection_id.to_string(),
             resampling: self.resampling,
-            _slot: self.parse_cache.sites.hold(nod),
+            _slot: self.hold_site(nod),
         }
+    }
+
+    /// Radar `nod`'s place in the source's cap (`[odim] max_sites`, #1619),
+    /// kept until the last holder drops it. The server holds one per site it
+    /// lists as registered, so a source whose `apis` names only `features`,
+    /// which keeps no views, is capped too.
+    pub fn hold_site(&self, nod: &str) -> Arc<SiteSlot> {
+        self.parse_cache.sites.hold(nod)
+    }
+
+    /// The held sites absent from the catalog for `[odim]
+    /// forget_sites_after`, for the server to drop (#1619). Empty without
+    /// the setting.
+    pub fn sites_to_forget(&self) -> HashSet<String> {
+        let sites = &self.parse_cache.sites;
+        self.rules
+            .forget_after
+            .map(|limit| sites.absent_for(limit))
+            .unwrap_or_default()
+    }
+
+    /// Lengthen every absence the scans have counted, for tests: the least
+    /// `forget_sites_after` is a day.
+    #[doc(hidden)]
+    pub fn lengthen_absences(&self, time: Duration) {
+        self.parse_cache.sites.lengthen_absences(time);
     }
 }
 
@@ -12191,6 +12235,7 @@ mod tests {
             prewarm_quantities: None,
             max_sites: ds_core::config::DEFAULT_MAX_SITES,
             nod_key_pattern: None,
+            forget_sites_after: None,
         }
     }
 
@@ -15776,6 +15821,43 @@ mod tests {
         assert_eq!((metrics.sites, metrics.sites_over_cap), (2, 0));
     }
 
+    /// #1619: a registered site whose volumes are gone is one to forget once
+    /// it has been absent for the time configured, and none while it is there,
+    /// nor without the setting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_absent_site_is_one_to_forget_only_when_configured() {
+        for forget in [None, Some("P2D")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |nod: &str, i: i64| dir.path().join(stamped(nod, minute(i)));
+            let write = |nod: &str, i: i64| {
+                std::fs::write(path(nod, i), volume_at(nod, minute(i))).unwrap();
+            };
+            let config = ds_core::config::OdimConfig {
+                forget_sites_after: forget.map(str::to_string),
+                prewarm_sweeps: 0,
+                ..empty_config()
+            };
+            write("sita", 0);
+            write("sitb", 0);
+            let engine =
+                PolarVolumeEngine::new("pvol-forget-1619", dir.path().to_str(), &config).unwrap();
+            let day = Duration::from_secs(24 * 3600);
+            let _held = (engine.hold_site("sita"), engine.hold_site("sitb"));
+
+            std::fs::remove_file(path("sitb", 0)).unwrap();
+            engine.poll_once().await;
+            engine.lengthen_absences(day);
+            assert!(engine.sites_to_forget().is_empty(), "too soon");
+            engine.lengthen_absences(day);
+            let due: Vec<String> = engine.sites_to_forget().into_iter().collect();
+            assert_eq!(due, forget.map(|_| "sitb").as_slice(), "{forget:?}");
+
+            write("sitb", 1);
+            engine.poll_once().await;
+            assert!(engine.sites_to_forget().is_empty(), "back");
+        }
+    }
+
     /// #1619: without views, a site the replaced catalog holds goes before a
     /// new one with more volumes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15848,6 +15930,13 @@ mod tests {
         let error = load(pattern("*/{NOD}")).err().unwrap();
         assert!(error.to_string().contains("exactly once"), "{error}");
         assert!(load(pattern("{nod}/*")).is_ok());
+        let forget = |after: &str| ds_core::config::OdimConfig {
+            forget_sites_after: Some(after.to_string()),
+            ..empty_config()
+        };
+        let error = load(forget("PT1H")).err().unwrap();
+        assert!(error.to_string().contains("at least a day"), "{error}");
+        assert!(load(forget("P7D")).is_ok());
     }
 
     /// #1619: a site whose volumes lie below a prefix that failed to list is
@@ -15886,5 +15975,29 @@ mod tests {
         let polled = poll(Some(&served));
         assert_eq!(polled.by_site.keys().collect::<Vec<_>>(), ["sitb"]);
         assert_eq!(polled.sites_over_cap, 1);
+    }
+    /// #1619: a scan that could not list a prefix says nothing of a site's
+    /// absence, whose volumes may lie below it; the next clean one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_list_starts_no_absence() {
+        let now = Utc::now();
+        let yesterday = (now - chrono::Duration::days(1)).format("%Y%m%d");
+        let mut rig = CountedRig::new("%Y%m%d/", Some("-P2D"), 5);
+        rig.rules.forget_after = Some(Duration::from_secs(24 * 3600));
+        rig.put_for("sita", &format!("{}/a.h5", now.format("%Y%m%d")), now)
+            .await;
+        let _held = rig.cache.sites.hold("sitb");
+        let absent = || {
+            let depth = ScanDepth::Full;
+            let prewarm = Prewarm::default_quantity(0);
+            let (source, cache) = (&rig.source, &rig.cache);
+            scan_source("rig", source, cache, &rig.rules, depth, &prewarm, None).unwrap();
+            cache.sites.absent_for(Duration::ZERO)
+        };
+        let failing = &rig.counted.failing_lists;
+        failing.lock().unwrap().insert(yesterday.to_string());
+        assert!(absent().is_empty());
+        failing.lock().unwrap().clear();
+        assert_eq!(absent(), HashSet::from(["sitb".to_string()]));
     }
 }

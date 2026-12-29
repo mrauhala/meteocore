@@ -38,6 +38,18 @@ fn deliver(volumes: &Path, nod: &str) {
 /// API a site serves, and the source's engine, its poll loop running every
 /// second on the background runtime as `main` runs it.
 fn pvol_server(root: &Path, base: &str, volumes: &Path) -> (AdminState, Arc<PolarVolumeEngine>) {
+    let apis = ["edr", "wms", "maps", "tiles", "3dtiles", "features"];
+    pvol_server_with(root, base, volumes, &apis, "")
+}
+
+/// [`pvol_server`] serving `apis`, with `settings` in its `[odim]` table.
+fn pvol_server_with(
+    root: &Path,
+    base: &str,
+    volumes: &Path,
+    apis: &[&str],
+    settings: &str,
+) -> (AdminState, Arc<PolarVolumeEngine>) {
     let config_path = root.join("config.toml");
     std::fs::write(
         &config_path,
@@ -52,12 +64,13 @@ id = "{base}"
 title = "Radar volumes"
 description = "test"
 engine_type = "odim-volume"
-apis = ["edr", "wms", "maps", "tiles", "3dtiles", "features"]
+apis = {apis:?}
 data_path = {volumes:?}
 
 [collections.odim]
 prewarm_sweeps = 0
 poll_interval_secs = 1
+{settings}
 "#,
             volumes = volumes.to_str().unwrap()
         ),
@@ -355,6 +368,114 @@ async fn a_site_that_leaves_the_catalog_keeps_its_collection() {
     );
     assert!(served(&state, &gone) && ready(&state, &gone));
     assert_eq!(health_of(&state, &gone).await, Some(("ready".into(), None)));
+    engine.shutdown();
+}
+
+/// Wait until the source's scans have counted `nod` absent for `time`, given
+/// by hand: the least `forget_sites_after` is a day.
+async fn absent_for(engine: &PolarVolumeEngine, nod: &str, time: Duration) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !engine.sites_to_forget().contains(nod) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            engine.lengthen_absences(time);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{nod} is never absent for long"));
+}
+
+/// #1619: with `forget_sites_after`, a site absent that long is dropped by a
+/// recovery pass, from every API and from `/health`, and registered again
+/// once it returns. Until then it is kept as #1511 has it, a pass another
+/// site starts included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_absent_for_longer_than_configured_is_dropped_without_a_reload() {
+    const BASE: &str = "pvol-forget";
+    let gone = format!("{BASE}-tes2");
+    let (root, volumes) = volumes_dir();
+    deliver(&volumes, "test");
+    deliver(&volumes, "tes2");
+    let apis = ["edr", "wms", "maps", "tiles", "3dtiles"];
+    let forget = "forget_sites_after = \"P7D\"";
+    let (state, engine) = pvol_server_with(root.path(), BASE, &volumes, &apis, forget);
+    assert!(served(&state, &gone));
+
+    std::fs::remove_file(volumes.join("tes2.h5")).unwrap();
+    deliver(&volumes, "tes3");
+    polled(&engine, &["tes3", "test"]).await;
+    assert_eq!(
+        recover_radar_once(&state).unwrap(),
+        RecoveryOutcome::Recovered
+    );
+    assert!(served(&state, &gone), "kept by another site's pass");
+    assert_eq!(health_of(&state, &gone).await, absent());
+    assert_eq!(recover_radar_once(&state).unwrap(), RecoveryOutcome::Idle);
+
+    absent_for(&engine, "tes2", Duration::from_secs(8 * 24 * 3600)).await;
+    assert_eq!(
+        recover_radar_once(&state).unwrap(),
+        RecoveryOutcome::Recovered
+    );
+    assert!(!served(&state, &gone));
+    assert_eq!(health_of(&state, &gone).await, None);
+    for kept in ["test", "tes3"] {
+        let kept = format!("{BASE}-{kept}");
+        assert!(served(&state, &kept) && ready(&state, &kept));
+    }
+    assert!(Arc::ptr_eq(
+        &engine,
+        &state.odim_volume_engines.read().unwrap()[0]
+    ));
+    assert_eq!(recover_radar_once(&state).unwrap(), RecoveryOutcome::Idle);
+
+    deliver(&volumes, "tes2");
+    polled(&engine, &["tes2", "tes3", "test"]).await;
+    assert_eq!(
+        recover_radar_once(&state).unwrap(),
+        RecoveryOutcome::Recovered
+    );
+    assert!(served(&state, &gone));
+    assert_eq!(health_of(&state, &gone).await, Some(("ready".into(), None)));
+    engine.shutdown();
+}
+
+/// #1619: a source serving only its site inventory lists its sites in
+/// `/health`, and each holds a place in `max_sites` there although no API
+/// holds a view of it: a changing `NOD` cannot add entries one by one. An
+/// explicit reload drops the absent site and frees its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_features_only_source_counts_its_health_entries_under_the_cap() {
+    const BASE: &str = "pvol-inventory";
+    let entry = |nod: &str| format!("{BASE}-{nod}");
+    let (root, volumes) = volumes_dir();
+    deliver(&volumes, "test");
+    deliver(&volumes, "tes1");
+    let cap = "max_sites = 2";
+    let (state, engine) = pvol_server_with(root.path(), BASE, &volumes, &["features"], cap);
+    assert!(ready(&state, &entry("tes1")));
+
+    std::fs::remove_file(volumes.join("tes1.h5")).unwrap();
+    deliver(&volumes, "tes2");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while engine.scan_metrics().sites_over_cap == 0 {
+            assert!(!engine.sites().iter().any(|(nod, _)| nod == "tes2"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("tes2 is left out");
+    assert_eq!(recover_radar_once(&state).unwrap(), RecoveryOutcome::Idle);
+    assert_eq!(health_of(&state, &entry("tes1")).await, absent());
+    assert_eq!(health_of(&state, &entry("tes2")).await, None);
+
+    let accepted = state.accepted_load.read().unwrap().clone().unwrap();
+    super::apply_load(&state, accepted, false).unwrap();
+    polled(&engine, &["tes2", "test"]).await;
+    assert_eq!(
+        recover_radar_once(&state).unwrap(),
+        RecoveryOutcome::Recovered
+    );
+    assert!(ready(&state, &entry("tes2")));
     engine.shutdown();
 }
 

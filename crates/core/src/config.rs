@@ -3822,8 +3822,9 @@ pub struct OdimConfig {
     /// registers, each a collection of its own (#1619). A site past it is
     /// left out with a rate-limited WARN, so a producer writing a changing or
     /// garbled `NOD` cannot add collections without end. A registered site
-    /// keeps its place while its volumes are gone, until a reload drops its
-    /// collection. Default `256`, well above a national network; `0` is a load error.
+    /// keeps its place while its volumes are gone, until a reload or
+    /// `forget_sites_after` drops its collection. Default `256`, well above
+    /// a national network; `0` is a load error.
     #[serde(default = "default_max_sites")]
     pub max_sites: usize,
 
@@ -3837,6 +3838,18 @@ pub struct OdimConfig {
     /// under another's radar. Unset: the `NOD` comes from the file alone.
     #[serde(default)]
     pub nod_key_pattern: Option<String>,
+
+    /// How long a registered radar site of a PVOL source (`engine_type =
+    /// "odim-volume"`) may be absent from its catalog before the server drops
+    /// its collection without a reload (#1619): an ISO 8601 duration of at
+    /// least a day, such as `"P7D"`; a shorter one is a load error. Only time
+    /// in which the source goes on delivering other radars' volumes counts,
+    /// so an outage of the whole source, or a prefix that fails to list,
+    /// drops nothing. A site that comes back is registered again. Set it
+    /// longer than the longest outage of one radar: past it the site's URLs
+    /// are 404 instead of empty maps. Unset: a site stays until a reload.
+    #[serde(default)]
+    pub forget_sites_after: Option<String>,
 }
 
 /// Default [`OdimConfig::max_sites`]. Exposed so the COMP engine, which
@@ -12420,14 +12433,19 @@ mod netcdf_tests {
         assert!(error.contains("[collections.netcdf] is set"), "{error}");
     }
 
-    /// #1619: an `[odim]` table that names neither registers up to 256 sites
+    /// #1619: an `[odim]` table that names none of them registers up to 256
+    /// sites, forgets none
     /// and takes a volume's `NOD` from its file alone.
     #[test]
     fn odim_site_settings_default_to_a_cap_and_no_key_check() {
         let odim: super::OdimConfig = toml::from_str("").unwrap();
         assert_eq!((odim.max_sites, odim.nod_key_pattern), (256, None));
-        let odim: super::OdimConfig =
-            toml::from_str("max_sites = 12\nnod_key_pattern = \"{nod}/*\"").unwrap();
+        assert_eq!(odim.forget_sites_after, None);
+        let odim: super::OdimConfig = toml::from_str(
+            "max_sites = 12\nnod_key_pattern = \"{nod}/*\"\nforget_sites_after = \"P7D\"",
+        )
+        .unwrap();
+        assert_eq!(odim.forget_sites_after.as_deref(), Some("P7D"));
         assert_eq!(odim.max_sites, 12);
         assert_eq!(odim.nod_key_pattern.as_deref(), Some("{nod}/*"));
     }

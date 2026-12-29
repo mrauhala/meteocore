@@ -107,6 +107,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "collections.odim.discovery",
     "collections.odim.filename_pattern",
     "collections.odim.filename_template",
+    "collections.odim.forget_sites_after",
     "collections.odim.nod_key_pattern",
     "collections.odim.parameter",
     "collections.odim.prefix_pattern",
