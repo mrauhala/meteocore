@@ -325,8 +325,11 @@ async fn landing_page(
             .map(|r| link(format!("{base}{}", r.path), r.rel, r.media_type, &r.title)),
     );
     with_vary(match wanted {
-        Wanted::Json => Json(json!({"title": title, "description": description, "links": links}))
-            .into_response(),
+        Wanted::Json => {
+            links.push(crate::html_landing_link(&format!("{root}/")));
+            Json(json!({"title": title, "description": description, "links": links}))
+                .into_response()
+        }
         Wanted::Html => {
             let mut views: Vec<LinkView> = links
                 .iter()
