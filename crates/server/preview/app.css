@@ -387,6 +387,11 @@ li.collection:last-child { margin-bottom: 4px; }
     color: var(--text-dim);
 }
 
+/* The style picker of a parameter with one style. */
+.control-row[hidden] {
+    display: none;
+}
+
 .control-label {
     font-size: 10px;
     font-weight: 600;
