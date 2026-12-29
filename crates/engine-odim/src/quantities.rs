@@ -34,6 +34,7 @@ pub fn quantity_info(quantity: &str) -> Option<(&'static str, &'static str)> {
         "WRADH" => ("Spectral width (horizontal)", "m/s"),
         "WRADV" => ("Spectral width (vertical)", "m/s"),
         "WRAD" => ("Spectral width", "m/s"),
+        "HCLASS" => ("Hydrometeor class", ""), // integer class codes
         "QIND" => ("Quality index", ""),
         "RATE" => ("Precipitation rate", "mm/h"),
         "ACRR" => ("Accumulated precipitation", "mm"),

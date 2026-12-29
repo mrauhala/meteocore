@@ -23,7 +23,9 @@ around `ds-storage` calls (Critical Rules 6–7).
   `"features"`, the owning engine is registered as a `FeatureEngine` under
   the base id — one Point Feature per radar site (id = NOD, geometry =
   antenna, properties = `name`/`wmo`/`quantities`/`elevation_angles`/
-  `coverage_radius_m`/`latest_volume_time`/`volume_count`/`collection`).
+  `coverage_radius_m`/`beamwidth_h_deg`/`beamwidth_v_deg`/
+  `nyquist_velocities`/`quality_tasks`/`latest_volume_time`/`volume_count`/
+  `collection`). A new property also goes into `feature_version_of`.
   `quantities`/`elevation_angles` use `PropertyValue::List`.
   `GET /features/collections/{base}/items[/{nod}]` supports
   bbox/limit/offset/datetime (`datetime` = a volume inside the interval,
@@ -130,6 +132,27 @@ around `ds-storage` calls (Critical Rules 6–7).
   ODIM_H5 specification), and kilometres when the root `Conventions` is
   missing or unrecognised. `Sweep::rstart` is always metres; `rscale` is
   metres in every version. Tested on `testdata/pvol-rstart.h5`.
+
+## `how` attributes and quality groups (#653)
+
+- `pvol::read_how` fills `Sweep::how`: `beamwidth_h`/`beamwidth_v`
+  (`beamwH`/`beamwV`, else `beamwidth`) and `nyquist` (`NI`). The sweep's
+  `how` group overrides the root's, and within one level the specific name
+  comes before `beamwidth`. Absent, an array, non-finite or ≤ 0 is `None`.
+  Never fill it with a typical width or a velocity computed from the PRF and
+  wavelength.
+- Producers differ: FMI and SMHI state `NI` per sweep, single-sweep files
+  often at the root, MET Norway's reflectivity volumes nowhere.
+- `Sweep::quality` and `PolarMoment::quality` hold each `qualityK` group's
+  `how/task` and `what/quantity`, not its array, gain or offset: provenance
+  only. They are no parameter and no map layer.
+- Of these only the vertical width leaves the crate besides the Features
+  properties: `RadarSiteInfo::lowest_beamwidth_v_deg`, for #642. Nothing
+  reads it yet. `SWEEP_ENVELOPE_TOL_DEG` (1°) is a sampling policy and does
+  not follow the stated width.
+- Composites' `how` and quality groups are not read.
+- Fixture: `testdata/pvol-how-quality.h5`. `pvol-cold-batch.h5`,
+  `pvol-rstart.h5` and the DMI composite carry none of these.
 
 ## Parameters & labels
 
@@ -629,7 +652,8 @@ in `crates/api-3dtiles/CLAUDE.md`.
 gates of the exact requested quantity. `voxel_diagnostics` contains the offline
 range-band comparison and declared beam-support integration model, with
 fixture-free regression tests. See [method and measured baseline](../../docs/odim-voxel-validation.md).
-The beam width is an assumption; its VIL-like integrals are not ground truth.
+The beam width is the one the file states or the one given to it as an
+assumption; its VIL-like integrals are not ground truth.
 Nearest sampling can miss peaks and extend echoes vertically; larger grids do
 not guarantee monotonic improvement. This baseline does not enable #642.
 

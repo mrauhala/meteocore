@@ -133,6 +133,15 @@ fn segments(
     out
 }
 
+/// The vertical beam width the volume file states for every one of `sweeps`,
+/// degrees. `None` when a sweep states none or they differ: [`compare`]
+/// takes one width.
+pub fn stated_beamwidth<'a>(sweeps: impl IntoIterator<Item = &'a Sweep>) -> Option<f64> {
+    let mut widths = sweeps.into_iter().map(|s| s.how.beamwidth_v);
+    let first = widths.next()??;
+    widths.all(|w| w == Some(first)).then_some(first)
+}
+
 /// Compare the actual engine grid with all decoded native gates and the beam
 /// model, in ground-range bands 0–50, 50–100, 100–150, 150+ km. Native peaks/tops
 /// are restricted to the grid's radius/height domain for a fair comparison.
@@ -285,6 +294,8 @@ mod tests {
             rscale: 1000.0,
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![PolarMoment {
                 quantity: "DBZH".into(),
                 gain: 1.0,
@@ -294,8 +305,28 @@ mod tests {
                 dataset_path: "test".into(),
                 cell_bytes: 2,
                 spans: None,
+                quality: Vec::new(),
             }],
         }
+    }
+
+    #[test]
+    fn stated_beamwidth_is_one_width_every_sweep_states() {
+        let sweeps = |widths: &[Option<f64>]| {
+            let how = |w: &Option<f64>| crate::pvol::SweepHow {
+                beamwidth_v: *w,
+                ..Default::default()
+            };
+            let with = |w| Sweep {
+                how: how(w),
+                ..sweep(0.5)
+            };
+            stated_beamwidth(&widths.iter().map(with).collect::<Vec<_>>())
+        };
+        assert_eq!(sweeps(&[Some(0.9), Some(0.9)]), Some(0.9));
+        assert_eq!(sweeps(&[Some(0.9), None]), None);
+        assert_eq!(sweeps(&[Some(0.9), Some(1.0)]), None);
+        assert_eq!(sweeps(&[]), None);
     }
 
     fn grid(values: Vec<f32>) -> VoxelGrid {

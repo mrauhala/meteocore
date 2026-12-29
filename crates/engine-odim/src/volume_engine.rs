@@ -2313,6 +2313,17 @@ pub(crate) struct SiteMeta {
     /// lowest tilt ever samples. `None` when that sweep's geometry is
     /// malformed.
     lowest_sweep_range_m: Option<f64>,
+    /// The beam widths the lowest sweep's file states (#653).
+    beamwidth_h_deg: Option<f64>,
+    beamwidth_v_deg: Option<f64>,
+    /// Each sweep of the latest volume, lowest first: its elevation, rounded
+    /// as `vertical`'s levels are, and the Nyquist velocity (m/s) its file
+    /// states. One entry per sweep, so an angle scanned twice is listed
+    /// twice: its scans may differ in velocity.
+    nyquist: Vec<(f64, Option<f64>)>,
+    /// The tasks named by the latest volume's quality groups, sorted
+    /// distinct.
+    quality_tasks: Vec<String>,
     /// This site's sweep elevation angles (degrees).
     vertical: Option<VerticalDimension>,
     /// Pre-built 3D Tiles metadata snapshot, so `VolumeEngine::volume_info`
@@ -2387,6 +2398,8 @@ fn site_meta_bytes(meta: &SiteMeta) -> usize {
         + meta.quantities.heap_size()
         + meta.descriptions.heap_size()
         + meta.times.heap_size()
+        + meta.nyquist.capacity() * size_of::<(f64, Option<f64>)>()
+        + meta.quality_tasks.heap_size()
         + vertical
         + volume_info
         + meta.location.heap_size()
@@ -3746,13 +3759,27 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
         let r = s.nbins as f64 * s.rscale + s.rstart;
         (s.rscale.is_finite() && s.rscale > 0.0 && r.is_finite() && r > 0.0).then_some(r)
     };
-    let lowest_sweep_range_m = latest
-        .volume
-        .sweeps
+    let sweeps = &latest.volume.sweeps;
+    let lowest_sweep = sweeps
         .iter()
         .filter(|s| s.elangle.is_finite())
-        .min_by(|a, b| a.elangle.total_cmp(&b.elangle))
-        .and_then(sweep_range);
+        .min_by(|a, b| a.elangle.total_cmp(&b.elangle));
+    let lowest_sweep_range_m = lowest_sweep.and_then(sweep_range);
+    let nyquist = sweeps
+        .iter()
+        .filter(|s| s.elangle.is_finite())
+        .map(|s| (round_elevation(s.elangle), s.how.nyquist))
+        .collect();
+    let mut quality_tasks: Vec<String> = sweeps
+        .iter()
+        .flat_map(|s| {
+            let moments = s.moments.iter().flat_map(|m| &m.quality);
+            s.quality.iter().chain(moments)
+        })
+        .filter_map(|q| q.task.clone())
+        .collect();
+    quality_tasks.sort_unstable();
+    quality_tasks.dedup();
 
     let mut times: Vec<DateTime<Utc>> = list.iter().map(|e| e.volume.time).collect();
     times.sort_unstable();
@@ -3887,6 +3914,10 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
         spatial_extent,
         coverage_radius_m,
         lowest_sweep_range_m,
+        beamwidth_h_deg: lowest_sweep.and_then(|s| s.how.beamwidth_h),
+        beamwidth_v_deg: lowest_sweep.and_then(|s| s.how.beamwidth_v),
+        nyquist,
+        quality_tasks,
         vertical,
         volume_info,
         location,
@@ -5380,7 +5411,8 @@ fn beam_height_at_ground(elangle_deg: f64, ground_distance_m: f64) -> f64 {
 }
 
 /// Tolerance (degrees) for the sweep-envelope guard in
-/// `sample_polar_slant`. ~Half a typical beam width — wide enough that
+/// `sample_polar_slant`: a sampling policy, not a beam width, and the same
+/// for every radar whatever width its files state. Wide enough that
 /// cells slightly outside the surveyed angle still snap to the nearest
 /// sweep, narrow enough that surface cells far from the radar (whose
 /// 4/3-Earth-inverted el drops below the horizon) and over-cone cells
@@ -6098,6 +6130,7 @@ impl PolarVolumeEngine {
                         .filter(|x| x.is_finite())
                         .min_by(f64::total_cmp)
                 }),
+                lowest_beamwidth_v_deg: meta.beamwidth_v_deg,
             })
             .collect();
         sites.sort_by(|a, b| a.id.cmp(&b.id));
@@ -6151,16 +6184,30 @@ impl PolarVolumeEngine {
             "antenna_height_m".into(),
             PropertyValue::Float(meta.height_m),
         );
+        let opt_float = |v: Option<f64>| v.map_or(PropertyValue::Null, PropertyValue::Float);
+        let strings = |list: &[String]| {
+            PropertyValue::List(list.iter().cloned().map(PropertyValue::String).collect())
+        };
+        props.insert("quantities".into(), strings(&meta.quantities));
+        // What the files state of the antenna, the sweeps and their quality
+        // processing (#653); null or empty where they state nothing.
+        props.insert("beamwidth_h_deg".into(), opt_float(meta.beamwidth_h_deg));
+        props.insert("beamwidth_v_deg".into(), opt_float(meta.beamwidth_v_deg));
         props.insert(
-            "quantities".into(),
+            "nyquist_velocities".into(),
             PropertyValue::List(
-                meta.quantities
+                meta.nyquist
                     .iter()
-                    .cloned()
-                    .map(PropertyValue::String)
+                    .map(|&(angle, ni)| {
+                        PropertyValue::Object(vec![
+                            ("elevation_angle".into(), PropertyValue::Float(angle)),
+                            ("nyquist_velocity_ms".into(), opt_float(ni)),
+                        ])
+                    })
                     .collect(),
             ),
         );
+        props.insert("quality_tasks".into(), strings(&meta.quality_tasks));
         let angles = meta
             .vertical
             .as_ref()
@@ -6169,9 +6216,7 @@ impl PolarVolumeEngine {
         props.insert("elevation_angles".into(), PropertyValue::List(angles));
         props.insert(
             "coverage_radius_m".into(),
-            meta.coverage_radius_m
-                .map(PropertyValue::Float)
-                .unwrap_or(PropertyValue::Null),
+            opt_float(meta.coverage_radius_m),
         );
         props.insert(
             "latest_volume_time".into(),
@@ -6285,6 +6330,8 @@ fn feature_version_of(nods: &[String], by_site_meta: &HashMap<String, SiteMeta>)
             meta.lat,
             meta.height_m,
             meta.coverage_radius_m.unwrap_or(f64::NAN),
+            meta.beamwidth_h_deg.unwrap_or(f64::NAN),
+            meta.beamwidth_v_deg.unwrap_or(f64::NAN),
         ] {
             h = fnv1a_update(h, &f.to_bits().to_le_bytes());
         }
@@ -6311,6 +6358,15 @@ fn feature_version_of(nods: &[String], by_site_meta: &HashMap<String, SiteMeta>)
         for a in levels {
             h = fnv1a_update(h, &a.to_bits().to_le_bytes());
         }
+        h = fnv1a_update(h, &(meta.nyquist.len() as u64).to_le_bytes());
+        for (angle, ni) in &meta.nyquist {
+            h = fnv1a_update(h, &angle.to_bits().to_le_bytes());
+            h = fnv1a_update(h, &ni.unwrap_or(f64::NAN).to_bits().to_le_bytes());
+        }
+        for task in &meta.quality_tasks {
+            h = fnv1a_update(h, task.as_bytes());
+            h = fnv1a_update(h, b"\x1f");
+        }
     }
     h
 }
@@ -6336,6 +6392,9 @@ impl FeatureEngine for PolarVolumeEngine {
                         "quantities",
                         "elevation_angles",
                         "coverage_radius_m",
+                        "beamwidth_h_deg",
+                        "beamwidth_v_deg",
+                        "quality_tasks",
                         "latest_volume_time",
                         "volume_count",
                         "collection",
@@ -9138,6 +9197,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let pix = test_pixels();
         assert!(pix
@@ -11396,6 +11456,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -11404,6 +11465,8 @@ mod tests {
             rscale: 1_000.0, // 1 km per bin
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         PolarVolume {
@@ -11698,6 +11761,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         (moment, RawPixels::U16(data))
     }
@@ -11983,6 +12047,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -11991,6 +12056,8 @@ mod tests {
             rscale: 1_000.0,
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         let vol = PolarVolume {
@@ -12072,6 +12139,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -12080,6 +12148,8 @@ mod tests {
             rscale: 1_000.0,
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         let vol = PolarVolume {
@@ -14208,6 +14278,77 @@ mod tests {
         );
     }
 
+    /// #653: a site's properties and its entry in the beam-geometry join
+    /// carry what its files state of beam widths, Nyquist velocities and
+    /// quality processing, and null or nothing where they state nothing.
+    #[test]
+    fn site_metadata_states_only_what_the_files_do() {
+        use ds_core::radar_sites::RadarSiteSource;
+        let volume = |bytes: &'static [u8]| {
+            crate::pvol::read_polar_volume(&Bytes::from_static(bytes)).unwrap()
+        };
+        let by_site = HashMap::from([
+            (
+                "stated".to_string(),
+                vec![entry(volume(crate::pvol::tests::HOW_QUALITY), "v0")],
+            ),
+            (
+                "silent".to_string(),
+                vec![entry(volume(crate::pvol::tests::COLD_BATCH), "v0")],
+            ),
+        ]);
+        let engine = engine_for(by_site, "radar");
+        let property = |nod: &str, name: &str| {
+            let site = FeatureEngine::get_feature(&engine, nod).unwrap();
+            site.properties.get(name).cloned().unwrap()
+        };
+        let sweep = |angle: f64, ni: PropertyValue| {
+            PropertyValue::Object(vec![
+                ("elevation_angle".into(), PropertyValue::Float(angle)),
+                ("nyquist_velocity_ms".into(), ni),
+            ])
+        };
+        use PropertyValue::{Float, List, Null};
+        assert_eq!(property("stated", "beamwidth_h_deg"), Float(1.1));
+        assert_eq!(property("stated", "beamwidth_v_deg"), Float(0.9));
+        assert_eq!(
+            property("stated", "nyquist_velocities"),
+            List(vec![
+                sweep(0.5, Float(24.0)),
+                sweep(1.0, Float(40.125)),
+                sweep(1.5, Null),
+            ])
+        );
+        assert_eq!(
+            property("stated", "quality_tasks"),
+            List(
+                [
+                    "fi.fmi.rack.AnDRe.Detector.OverallQuality",
+                    "pl.imgw.quality.qi_total",
+                    "se.smhi.detector.beamblockage",
+                ]
+                .map(|t| PropertyValue::String(t.into()))
+                .to_vec()
+            )
+        );
+        assert_eq!(property("silent", "beamwidth_h_deg"), Null);
+        assert_eq!(property("silent", "beamwidth_v_deg"), Null);
+        assert_eq!(
+            property("silent", "nyquist_velocities"),
+            List(vec![sweep(0.5, Null), sweep(1.0, Null)])
+        );
+        assert_eq!(property("silent", "quality_tasks"), List(vec![]));
+        let widths: Vec<_> = engine
+            .radar_sites()
+            .into_iter()
+            .map(|s| (s.id, s.lowest_beamwidth_v_deg))
+            .collect();
+        assert_eq!(
+            widths,
+            [("silent".into(), None), ("stated".into(), Some(0.9))]
+        );
+    }
+
     /// #1143: the inventory's temporal extent spans its volumes, the
     /// times `datetime` selects sites by; each site links to its own
     /// collection; the collection says its items are sites.
@@ -14424,6 +14565,10 @@ mod tests {
                 spatial_extent: None,
                 coverage_radius_m: None,
                 lowest_sweep_range_m: None,
+                beamwidth_h_deg: None,
+                beamwidth_v_deg: None,
+                nyquist: Vec::new(),
+                quality_tasks: Vec::new(),
                 vertical: None,
                 volume_info: Arc::default(),
                 location: Arc::default(),
@@ -14444,6 +14589,20 @@ mod tests {
         .into_iter()
         .collect();
         assert_ne!(v0, feature_version_of(&nods, &plc_fixed), "PLC change");
+
+        // #653: each of the properties read from `how` and quality groups.
+        let changes: [fn(&mut SiteMeta); 4] = [
+            |m| m.beamwidth_h_deg = Some(1.0),
+            |m| m.beamwidth_v_deg = Some(1.0),
+            |m| m.nyquist = vec![(0.5, Some(48.0))],
+            |m| m.quality_tasks = vec!["task".into()],
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut meta = meta_with(Some("Vihti"), 100.0);
+            change(&mut meta);
+            let changed = HashMap::from([("fivih".to_string(), meta)]);
+            assert_ne!(v0, feature_version_of(&nods, &changed), "change {i}");
+        }
 
         let height_fixed: HashMap<String, SiteMeta> =
             [("fivih".to_string(), meta_with(Some("Vihti"), 101.0))]

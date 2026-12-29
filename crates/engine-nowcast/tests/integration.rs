@@ -126,6 +126,7 @@ fn radar_source_exposes_beam_geometry() {
         max_range_m: Some(250_000.0),
         lowest_sweep_range_m: Some(250_000.0),
         lowest_elevation_deg: Some(0.3),
+        lowest_beamwidth_v_deg: None,
     };
     let config = NowcastConfig {
         source: "mock".into(),

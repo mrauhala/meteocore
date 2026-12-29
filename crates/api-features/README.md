@@ -303,7 +303,10 @@ api-tiles vector-tile cache key.
 - Every `bbox` test above handles a box that crosses the antimeridian.
 - ODIM PVOL site filters: `nod`, `name`, `wmo`, `longitude`, `latitude`,
   `antenna_height_m`, `quantities`, `elevation_angles`,
-  `coverage_radius_m`, `latest_volume_time`, `volume_count`, `collection`.
+  `coverage_radius_m`, `beamwidth_h_deg`, `beamwidth_v_deg`,
+  `quality_tasks`, `latest_volume_time`, `volume_count`, `collection`. The
+  property `nyquist_velocities`, a list of records, is served but is not a
+  filter.
 - Nowcast sorts on `significance`, `significance_rank`, `max_dbz`,
   `area_km2`, `track_age`, `speed_ms`, `bearing_deg`,
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and

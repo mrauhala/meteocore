@@ -72,6 +72,7 @@ mod tests {
             max_range_m: range_km.map(|r| r * 1000.0),
             lowest_sweep_range_m: range_km.map(|r| r * 1000.0),
             lowest_elevation_deg: el,
+            lowest_beamwidth_v_deg: None,
         }
     }
 
