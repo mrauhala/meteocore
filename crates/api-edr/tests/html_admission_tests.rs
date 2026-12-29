@@ -307,6 +307,7 @@ fn app_with(engine: Fixed) -> axum::Router {
         engine_type: "postgis".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

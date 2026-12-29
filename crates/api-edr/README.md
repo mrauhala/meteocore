@@ -485,7 +485,9 @@ set of builders and follow Requirement 7 of the Metocean EDR profile:
   values. QueryData takes each unit from the FMI parameter number, and gives
   none where the number has no known unit; its `parameter-name` also accepts
   a descriptor's short name, such as `2t` for `2 Metre Temperature (2t)`,
-  keyed as asked. A station grid takes its source's units.
+  keyed as asked. ODIM polar volumes give `1` for a dimensionless moment
+  (`RHOHV`, `SQIH`, `SQIV`, `QIND`) and none for a class code. A station grid
+  takes its source's units.
 - `unit.symbol` is the QUDT unit when `ds_core::units` knows one, else
   UCUM-typed for a UCUM unit, else a plain string (`dBZ`, `gpm`).
 - `observedProperty.id` is the NERC CF standard-name URI when the engine

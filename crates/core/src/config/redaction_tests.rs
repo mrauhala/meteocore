@@ -29,6 +29,7 @@ use super::ServerConfig;
 /// password or token.
 const NOT_LOCATIONS: &[&str] = &[
     "collections.apis",
+    "collections.attribution.title",
     "collections.bufr.map.max_age",
     "collections.bufr.map.time_step",
     "collections.bufr.parameters.descriptors",

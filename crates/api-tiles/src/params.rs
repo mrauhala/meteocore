@@ -28,14 +28,6 @@ pub const TILE_SIZE: u32 = 256;
 /// The fix is to raise the collection's `minzoom`, not to silently encode.
 pub const MAX_FEATURES_PER_TILE: usize = 50_000;
 
-/// Supported raster output formats for map tiles.
-///
-/// `image/png` auto-selects an 8-bit indexed-palette encoding ("PNG8") when
-/// the rendered tile carries ≤256 distinct colours (every colormap layer);
-/// the encoder falls back to 32-bit RGBA above that. Content-type is
-/// `image/png` either way — no second `f=` value is needed.
-const SUPPORTED_FORMATS: &[&str] = &["image/png", "image/jpeg", "image/webp"];
-
 /// MVT format aliases. Either form works in `?f=` for clients that prefer
 /// a short token or the canonical MIME.
 pub const MVT_FORMAT_TOKENS: &[&str] = &["mvt", "application/vnd.mapbox-vector-tile"];
@@ -282,17 +274,12 @@ impl TileQueryParams {
         runs: bool,
     ) -> Result<ValidatedTileParams, TilesError> {
         let format_str = self.format.as_deref().unwrap_or("image/png");
-        if !SUPPORTED_FORMATS.contains(&format_str) {
-            return Err(bad(format!(
+        let format = ds_render::ImageFormat::from_mime(format_str).ok_or_else(|| {
+            bad(format!(
                 "Format '{format_str}' is not supported. Supported: {}",
-                SUPPORTED_FORMATS.join(", ")
-            )));
-        }
-        let format = match format_str {
-            "image/jpeg" => ds_render::ImageFormat::JPEG,
-            "image/webp" => ds_render::ImageFormat::WEBP,
-            _ => ds_render::ImageFormat::Png,
-        };
+                ds_render::ImageFormat::MIME_TYPES.join(", ")
+            ))
+        })?;
         // QUALITY — JPEG/WebP only; a value on PNG is an error, not ignored.
         let quality = ds_render::parse_quality("quality", self.quality.as_deref(), format)
             .map_err(TilesError::BadRequest)?;

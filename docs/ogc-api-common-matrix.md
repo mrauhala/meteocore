@@ -184,7 +184,7 @@ collection.
 | Collection `themes`: WIS2 topic | Yes — configuration or WIS2 subscription [13] | Yes — same [13] | Yes — same [13] | Yes — same [13] |
 | `describedby` link to a WCMP2 discovery record | Yes — configured, or learned from WIS2 notifications [13] | Yes — same [13] | Yes — same [13] | Yes — same [13] |
 | License links | Yes — when configured with a resolvable URL; `type` `text/html` or the configured `type` | Yes — same | Yes — same | Yes — same |
-| `attribution` / `attributionMediaType` | No | No | No | No |
+| `attribution` / `attributionMediaType` | Yes — configuration: `text/html` with a provider URL, else `text/plain` | Yes — same | Yes — same | Yes — same |
 | `itemType` for individually accessible items | Omitted; EDR locations require applicability review | N/A — map access | N/A — tile access | Yes — `feature` |
 | Links to data access mechanisms | Yes — EDR `data_queries`, repeated as typed `rel=data` collection links | Yes — map/styles, tiles when enabled | Yes — tilesets | Yes — items, vector tiles when enabled |
 | `self` links on collection list/detail | Yes | Yes | Yes | Yes |
@@ -257,9 +257,9 @@ collection.
    (#1132); JSON requests keep the JSON body.
 3. Maps and Tiles cache rendered data responses; their Common metadata handlers
    lack the EDR/Features metadata caching middleware. This row is about metadata.
-4. Shared collection metadata now adds HTML alternate links to JSON list/detail
-   responses. HTML pages link to JSON. List self/next/prev links explicitly retain
-   the negotiated format and all supported filters, even when the original client
+4. JSON landing pages, collection lists and collection documents carry an HTML
+   `alternate` link (#307). HTML pages link to JSON. List self/next/prev links
+   explicitly retain the negotiated format and all supported filters, even when the original client
    selected HTML using only an Accept header.
 5. Features and vector-only Tiles now supply feature temporal extents to both
    metadata and collection search. Tiles prefers available raster times and falls
@@ -491,8 +491,7 @@ Related implementation work: [#739](https://github.com/mrauhala/meteocore/issues
 [#296](https://github.com/mrauhala/meteocore/issues/296) (Part 2 metadata),
 [#303](https://github.com/mrauhala/meteocore/issues/303) (search metadata),
 [#301](https://github.com/mrauhala/meteocore/issues/301) (hierarchy),
-[#302](https://github.com/mrauhala/meteocore/issues/302) (sorting/CQL2),
-[#325](https://github.com/mrauhala/meteocore/issues/325) (attribution), and
+[#302](https://github.com/mrauhala/meteocore/issues/302) (sorting/CQL2), and
 [#686](https://github.com/mrauhala/meteocore/issues/686) (Features schemas/filtering).
 Older issue descriptions may target superseded drafts.
 

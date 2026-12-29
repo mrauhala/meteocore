@@ -267,7 +267,11 @@ impl MeteoCoreMcp {
                        warning. Each cell carries the reasons it ranked where it did, and \
                        `significance_contributions` gives every term's signed share of the \
                        score: a negative value (`clutter`, `weakening`) is a reason it ranked \
-                       LOWER."
+                       LOWER. `impact_over` and `impact_approaching` name areas such as \
+                       municipalities, not towns: `impact_boundary_eta_minutes` (and \
+                       `impact_eta_minutes`, the same value under its older name) is the time \
+                       until the cell's centre crosses the EDGE of the approaching area, never \
+                       its arrival at the town of that name, which can be much further away."
     )]
     fn get_storm_cells(
         &self,
@@ -679,7 +683,8 @@ impl ServerHandler for MeteoCoreMcp {
                  it as one. Report only values present in the response: no rainfall rates, hail \
                  sizes or probabilities, none of which are in this data. A null property means \
                  unknown, not zero. Cells describe observed frames only and never forecast \
-                 positions.",
+                 positions. An impact ETA is the time to the edge of a named area, not to the \
+                 town it is named after.",
         )
     }
 }

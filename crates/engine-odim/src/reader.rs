@@ -1263,6 +1263,45 @@ pub(crate) mod tests {
         assert_eq!(px.sample(0, 1, 1.0, 0.0, sentinel, None), Some(25.0));
     }
 
+    /// #393: a composite stored as float32 decodes into [`RawPixels::F32`]
+    /// from its HDF5 type, in rows of north to south, its edge chunks
+    /// included. Both sentinels mask: `nodata` is an f64 no f32 holds.
+    /// From `testdata/make_odim_f32_composite.py`.
+    #[test]
+    fn a_float32_composite_decodes_as_stored() {
+        const FILE: &[u8] = include_bytes!("../../../testdata/odim-f32-composite.h5");
+        let composite = read_composite(&Bytes::from_static(FILE)).unwrap();
+        assert_eq!((composite.xsize, composite.ysize), (7, 5));
+        assert_eq!(composite.bbox, [20.0, 60.0, 23.5, 62.5]);
+        assert_eq!(composite.quantity, "DBZH");
+        assert_ne!(f64::from(composite.nodata as f32), composite.nodata);
+
+        let RawPixels::F32(stored) = &composite.pixels else {
+            panic!("not float32: {:?}", composite.pixels);
+        };
+        assert_eq!(stored.dim(), (5, 7));
+        let class = |row, col| {
+            composite.pixels.sample_class(
+                row,
+                col,
+                composite.gain,
+                composite.offset,
+                composite.nodata,
+                composite.undetect,
+            )
+        };
+        for row in 0..5 {
+            for col in 0..7 {
+                let expected = match (row, col) {
+                    (0, 0) => PixelClass::Masked,
+                    (4, 6) => PixelClass::Undetect,
+                    _ => PixelClass::Value(f64::from((row * 7 + col) as f32 * 0.3 - 10.0)),
+                };
+                assert_eq!(class(row, col), expected, "row {row}, column {col}");
+            }
+        }
+    }
+
     /// The decode before #1316: `read_array`, f64 narrowed afterwards.
     #[allow(clippy::disallowed_methods)]
     fn read_array_pixels(file: &Hdf5File, path: &str) -> RawPixels {
@@ -1298,8 +1337,8 @@ pub(crate) mod tests {
 
     /// #1316: composites and volume batches decode bit for bit as
     /// `read_array` did, f64 OPERA bands and edge chunks included: the
-    /// committed DMI composite (chunked) and volume (contiguous), and the
-    /// first file of each uncommitted radar fixture directory when present.
+    /// committed composites (DMI's, and the float32 one of #393, both
+    /// chunked) and volume (contiguous), and the first file of each uncommitted radar fixture directory when present.
     #[test]
     fn decodes_as_read_array_did() {
         use crate::layout::tests::same_pixels;
@@ -1316,7 +1355,10 @@ pub(crate) mod tests {
         };
         let read = |path: std::path::PathBuf| Bytes::from(std::fs::read(path).unwrap());
 
-        let mut composites = vec![root.join("odim-dmi-fixture.h5")];
+        let mut composites = vec![
+            root.join("odim-dmi-fixture.h5"),
+            root.join("odim-f32-composite.h5"),
+        ];
         composites.extend(
             ["radar-opera", "radar-dwd", "radar-dmi", "radar-smhi"]
                 .into_iter()

@@ -36,7 +36,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use ds_core::error::DataServerError;
-use ds_core::geo::Crs;
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{ParameterDescription, ParameterDescriptions};
 use ds_core::native_grid::NativeGrid;
@@ -855,7 +854,9 @@ impl OdimEngine {
         // composite: every timestep shares the same grid, so the metadata
         // needs neither the render cache nor a warmed one.
         let info = RasterInfo {
-            native_crs: crs_label(&composite.crs),
+            // The generic label, never an EPSG code: composites in the
+            // wild use spheres.
+            native_crs: composite.crs.label().to_string(),
             spatial_extent: Some(seed_spatial_extent),
             times: Vec::new(),
             parameter: parameter.clone(),
@@ -1754,28 +1755,6 @@ impl MapEngine for OdimEngine {
     }
 }
 
-/// Human-readable identifier for a `Crs`. Used by the catalog's `RasterInfo` —
-/// approximate, not an authoritative EPSG mapping. ODIM composites in the wild
-/// use spheres, so EPSG codes don't strictly apply; this engine deliberately
-/// never claims one (unlike engine-geotiff, which upgrades TM35FIN/ETRS89-LAEA
-/// ellipsoidal grids to their EPSG codes).
-///
-/// The generic (non-EPSG) labels must match engine-geotiff's vocabulary so
-/// that `ds_core::geo::native_crs_uri` — the single source of truth for
-/// `storageCrs` — maps both engines' output consistently.
-fn crs_label(crs: &Crs) -> String {
-    match crs {
-        Crs::Wgs84 => "CRS:84".into(),
-        Crs::TransverseMercator { .. } => "TM".into(),
-        Crs::LambertAzimuthalEqualArea { .. } => "LAEA".into(),
-        Crs::LambertConformalConic { .. } => "LCC".into(),
-        Crs::Stereographic { .. } => "stere".into(),
-        Crs::RotatedLatLon { .. } => "rotated_ll".into(),
-        Crs::Geostationary { .. } => "geos".into(),
-        Crs::WebMercator => "EPSG:3857".into(),
-    }
-}
-
 #[cfg(test)]
 #[path = "composite_read_failure_tests.rs"]
 mod composite_read_failure_tests;
@@ -1787,33 +1766,6 @@ mod composite_frame_read_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crs_label_covers_every_variant() {
-        // If a new `Crs` variant lands without a label, this test
-        // forces the addition by triggering an unhandled-match
-        // compile error first, not a silent "unknown" at runtime.
-        assert_eq!(crs_label(&Crs::Wgs84), "CRS:84");
-        let stere = Crs::Stereographic {
-            lat0: 0.0,
-            lon0: 0.0,
-            k0: 1.0,
-            false_e: 0.0,
-            false_n: 0.0,
-            figure: ds_core::geo::Ellipsoid::WGS84,
-        };
-        // Generic labels must match engine-geotiff's vocabulary (no EPSG claim
-        // for spherical composites) so native_crs_uri maps both consistently.
-        assert_eq!(crs_label(&stere), "stere");
-        let rot = Crs::RotatedLatLon {
-            south_pole_lat: 0.0,
-            south_pole_lon: 0.0,
-        };
-        assert_eq!(crs_label(&rot), "rotated_ll");
-        // None of the generic projected labels resolve to a storageCrs URI.
-        assert!(ds_core::geo::native_crs_uri("stere").is_none());
-        assert!(ds_core::geo::native_crs_uri("rotated_ll").is_none());
-    }
 
     /// #180: the ghost guard keeps an antimeridian-crossing footprint
     /// (160°E..170°W) on either side of the seam, in viewports crossing

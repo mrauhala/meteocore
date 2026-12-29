@@ -227,6 +227,7 @@ mod tests {
             u: vec![2.0, 0.0, -1.0, 0.0, 0.0, 0.0],
             v: vec![0.0, 3.0, 0.0, 0.0, 0.0, 0.0],
             measured: vec![true, false, true, false, false, false],
+            matched: vec![true, false, true, false, false, false],
         };
         let spec = GridSpec {
             west: 20.0,

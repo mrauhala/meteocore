@@ -18,7 +18,7 @@
 //!   corners have a top; clear air is a hole), smooth normals. The flat 2-D
 //!   height-field product — cheaper, but floats at echo-top height with no sides.
 //!
-//! Both draw the same lightly smoothed height field ([`echo_tops`], #384).
+//! Both draw the same height field, its notches filled ([`echo_tops`], #384).
 //!
 //! Both reuse the isosurface's cell-index → ground/azimuth/height → ECEF →
 //! glTF-Y-up mapping ([`crate::isosurface::index_to_gltf_pos`]) and pair with
@@ -78,12 +78,14 @@ fn echo_top_index(grid: &VoxelGrid, threshold: f64, i_r: usize, i_a: usize) -> O
 /// column, `i_r · n_a + i_a`, `NaN` where the column has no echo top.
 ///
 /// The raw field steps from cell to cell, which reads as coarse blocks and hard
-/// colour edges, so it is lightly smoothed over radius and azimuth (#384). Only
-/// columns with a top take part: a column without one stays without, and its
-/// neighbours average only each other, so clear air neither gains a top nor
-/// pulls a storm's edge down. The result stays within the heights around a cell,
-/// so a lone peak is lowered: the one pass keeps a quarter of its height above
-/// flat surroundings (half per axis). A second pass would keep a seventh.
+/// colour edges. So each column is drawn at the **higher** of its measured top and
+/// the field smoothed once over radius and azimuth (#384): notches between and
+/// shoulders beside higher columns fill in, and no column is ever drawn below
+/// what was measured, so peaks stay exact. (Smoothing alone keeps only a quarter
+/// of a lone peak's height above its surroundings.)
+///
+/// Only columns with a top take part: a column without one stays without, so
+/// clear air never gains a top.
 fn echo_tops(grid: &VoxelGrid, threshold: f64) -> Vec<f32> {
     const SMOOTH_PASSES: usize = 1;
     let [n_r, n_a, _] = grid.dims;
@@ -94,7 +96,13 @@ fn echo_tops(grid: &VoxelGrid, threshold: f64) -> Vec<f32> {
             tops.push(top.map_or(f32::NAN, |fh| fh as f32));
         }
     }
-    crate::smoothing::smooth_grid_nan_aware(tops, [n_r, n_a, 1], SMOOTH_PASSES)
+    let mut drawn =
+        crate::smoothing::smooth_grid_nan_aware(tops.clone(), [n_r, n_a, 1], SMOOTH_PASSES);
+    for (drawn, measured) in drawn.iter_mut().zip(tops) {
+        // Both are `NaN` where there is no top, and `max` keeps that.
+        *drawn = drawn.max(measured);
+    }
+    drawn
 }
 
 /// Physical height (metres above the origin) of fractional height index `fh`,
@@ -106,7 +114,7 @@ fn height_at(grid: &VoxelGrid, fh: f64) -> f64 {
 
 /// Encode a [`VoxelGrid`] as an **echo-top-height draped surface**: a glTF 2.0
 /// `.glb` triangle mesh at the per-column echo-top height (highest cell with
-/// reflectivity ≥ `threshold`, lightly smoothed by [`echo_tops`]), with each vertex coloured by `height_colormap`
+/// reflectivity ≥ `threshold`, notches filled by [`echo_tops`]), with each vertex coloured by `height_colormap`
 /// applied to its **height in metres** (e.g. a blue→red ramp over 0–15 km).
 ///
 /// Returns [`Tiles3dError::Empty`] when no column reaches the threshold (caller
@@ -279,8 +287,8 @@ const COLUMN_FACES: [[usize; 4]; 6] = [
 /// `(radius, azimuth)` cell that has an echo, from the **ground** up to that
 /// cell's echo-top height (highest cell ≥ `threshold`), vertices coloured by
 /// height (`height_colormap`, metres) so each bar runs from the ground colour
-/// up to its top colour. The heights are lightly smoothed ([`echo_tops`]), so a
-/// lone peak is drawn a little low. Unlike [`encode_echo_top_glb`] (a thin draped sheet),
+/// up to its top colour. Notches between higher columns are filled, never a
+/// column lowered ([`echo_tops`]). Unlike [`encode_echo_top_glb`] (a thin draped sheet),
 /// the columns have side walls and sit on the ground — no open edges, nothing
 /// floating. Flat-shaded (per-face normals) for crisp blocky bars.
 ///
@@ -672,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn smoothing_narrows_steps_and_invents_no_tops() {
+    fn notches_fill_no_column_sinks_and_clear_air_gains_no_top() {
         // A 2/8 checkerboard with one bare column and a bare outer ring.
         let dims = [6, 12, 12];
         let bare = |i_r: usize, i_a: usize| i_r == 5 || (i_r, i_a) == (2, 6);
@@ -690,23 +698,29 @@ mod tests {
                 assert_eq!(top.is_nan(), bare(i_r, i_a), "column ({i_r}, {i_a})");
                 if !top.is_nan() {
                     // Clear air is not averaged in as a height of zero.
-                    assert!(top >= low && top <= high, "({i_r}, {i_a}): {top}");
+                    let measured = raw(i_r, i_a).unwrap() as f32;
+                    assert!(top >= measured && top <= high, "({i_r}, {i_a}): {top}");
                 }
             }
         }
         let step = (tops[12 + 1] - tops[12 + 2]).abs();
-        assert!(step < 0.1 * (high - low), "step still {step} cells");
+        assert!(step < 0.55 * (high - low), "step still {step} cells");
     }
 
     #[test]
-    fn a_lone_peak_keeps_a_quarter_of_its_excess() {
+    fn a_lone_peak_keeps_its_height_and_raises_its_shoulders() {
         let grid = grid_with_tops([7, 12, 12], |i_r, i_a| {
             Some(if (i_r, i_a) == (3, 6) { 10 } else { 2 })
         });
         let raw = |i_r, i_a| echo_top_index(&grid, 20.0, i_r, i_a).unwrap() as f32;
         let (peak, around) = (raw(3, 6), raw(0, 0));
-        let kept = (echo_tops(&grid, 20.0)[3 * 12 + 6] - around) / (peak - around);
-        assert!((kept - 0.25).abs() < 1e-5, "kept {kept}");
+        let tops = echo_tops(&grid, 20.0);
+        let share = |i_r: usize, i_a: usize| (tops[i_r * 12 + i_a] - around) / (peak - around);
+        assert_eq!(tops[3 * 12 + 6], peak);
+        // One pass: an eighth of the peak on each side, a sixteenth diagonally.
+        for (i_r, i_a, expected) in [(2, 6, 0.125), (3, 7, 0.125), (4, 5, 0.0625), (1, 6, 0.0)] {
+            assert!((share(i_r, i_a) - expected).abs() < 1e-5, "({i_r}, {i_a})");
+        }
     }
 
     #[test]

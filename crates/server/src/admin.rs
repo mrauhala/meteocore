@@ -3188,8 +3188,26 @@ pub struct CollectionHealth {
     pub id: String,
     pub engine_type: String,
     pub status: CollectionStatus,
+    /// Why the collection is not `Ready`. A `Failed` one's is the load error
+    /// as logged, for the log and the authenticated reload's answer: it can
+    /// name paths, hosts and buckets, so `/health` shows
+    /// [`load_error_class`] of it instead (#586). Any other status's is
+    /// shown to everyone as it is, so it never quotes an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// What the public `/health` says of a failed load's `error` (#586): one of
+/// a fixed set of texts, told apart by the prefix `DataServerError`'s
+/// `Display` gives its variants. Anything else is only `failed to load`, so
+/// an unknown message is never shown.
+fn load_error_class(error: &str) -> &'static str {
+    match error.split_once(": ") {
+        Some(("Config error", _)) => "invalid configuration",
+        Some(("Data source unavailable", _)) => "source unavailable",
+        Some(("Storage error" | "IO error", _)) => "source could not be read",
+        _ => "failed to load",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -7180,6 +7198,11 @@ fn load_collections_scoped(
         ],
         &mut edr_styles,
     );
+    drop_foreign_root_styles([
+        (&map_engines, &map_collections, &mut map_styles),
+        (&maps_engines, &maps_collections, &mut maps_styles),
+        (&tiles_engines, &tiles_collections, &mut tiles_styles),
+    ]);
     default_root_contours(
         style_ctx,
         &bundle_index,
@@ -7645,6 +7668,52 @@ fn default_generic_root_layers(
     for (id, default) in decided {
         if let (Some(default), Some(layer)) = (default, edr_styles.get_mut(&id)) {
             layer.insert("default".to_string(), default);
+        }
+    }
+}
+
+/// Take off the root layer of every map collection that draws one parameter
+/// the named styles tagged with another one (`parameter = "..."`, #97). A
+/// style bundle shared by several collections tags a style for the
+/// collections that have its parameter; elsewhere it would paint this
+/// collection's data with another quantity's colours. A multi-parameter
+/// collection keeps its tagged styles on the root layer, where each draws
+/// its own parameter ([`ds_render::resolve_layer_style`]).
+fn drop_foreign_root_styles(registries: [MapRegistry<'_>; 3]) {
+    let mut logged: HashSet<String> = HashSet::new();
+    for (engines, collections, styles) in registries {
+        for (id, engine) in engines {
+            let (Some(collection), Some(layer)) = (collections.get(id), styles.get_mut(id)) else {
+                continue;
+            };
+            let info = engine.raster_info_shared();
+            // GRIB lists no parameters only while it has no data, and then
+            // names a placeholder default: nothing says what it will draw.
+            let unknown = info.parameter.is_empty()
+                || (info.parameters.is_empty() && collection.engine_type == "grib");
+            if unknown || info.parameters.len() > 1 {
+                continue;
+            }
+            let drawn = |p: &str| {
+                p == info.parameter || info.parameters.iter().any(|listed| listed.name == p)
+            };
+            let mut dropped: Vec<String> = Vec::new();
+            layer.retain(|name, style| {
+                let foreign = style.parameter.as_deref().is_some_and(|p| !drawn(p));
+                if foreign {
+                    dropped.push(name.clone());
+                }
+                !foreign
+            });
+            if !dropped.is_empty() && logged.insert(id.clone()) {
+                dropped.sort_unstable();
+                info!(
+                    "Collection '{id}': style(s) {} not offered, their 'parameter' is not '{}', \
+                     the one the collection draws",
+                    dropped.join(", "),
+                    info.parameter
+                );
+            }
         }
     }
 }
@@ -10525,6 +10594,10 @@ pub async fn health_handler(
         .iter()
         .map(|h| {
             let mut entry = serde_json::to_value(h).unwrap_or_default();
+            // The endpoint is public: the load error stays in the log.
+            if let (CollectionStatus::Failed, Some(error)) = (h.status, &h.error) {
+                entry["error"] = json!(load_error_class(error));
+            }
             if let Some(age_secs) = data_ages.get(&h.id) {
                 entry["data_age_secs"] = json!(*age_secs);
             }
@@ -11894,6 +11967,20 @@ pub async fn correlation_id_middleware(
 /// keeps one client from inflating every log line it causes.
 const MAX_LOGGED_HEADER_LEN: usize = 256;
 
+/// Longest query string the request log keeps whole, in bytes (#586). A
+/// longer one is cut at a char boundary and ends in `…`, so that a cut
+/// query is not taken for the request as sent.
+const MAX_LOGGED_QUERY_LEN: usize = 1024;
+
+/// The query string as the request log records it ([`MAX_LOGGED_QUERY_LEN`]),
+/// empty when there is none.
+fn logged_query(query: Option<&str>) -> String {
+    let query = query.unwrap_or_default();
+    let shown = truncate_on_char_boundary(query, MAX_LOGGED_QUERY_LEN);
+    let cut = if shown.len() < query.len() { "…" } else { "" };
+    format!("{shown}{cut}")
+}
+
 /// `s` cut to at most `max` bytes, never inside a multi-byte character.
 fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -11928,7 +12015,8 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
 /// Middleware that emits one structured INFO log line per HTTP request.
 ///
 /// Fields: request_id, method, path, route (template), api, collection,
-/// query_type, query (raw query string), user_agent, referer (without its
+/// query_type, query (raw query string, cut to [`MAX_LOGGED_QUERY_LEN`]
+/// bytes), user_agent, referer (without its
 /// query string and fragment), status, duration_ms, result_size (bytes from
 /// Content-Length header if present), and on an error response `error`.
 /// `user_agent` and `referer` are cut to [`MAX_LOGGED_HEADER_LEN`] bytes and
@@ -11942,7 +12030,7 @@ pub async fn request_logging_middleware(
     let start = Instant::now();
     let method = req.method().to_string();
     let uri_path = req.uri().path().to_string();
-    let query = req.uri().query().map(|q| q.to_string());
+    let query = logged_query(req.uri().query());
     let user_agent = logged_header(req.headers(), header::USER_AGENT, |ua| ua);
     let referer = logged_header(req.headers(), header::REFERER, strip_referer_query);
     let matched = matched_path.as_ref().map(|p| p.as_str().to_string());
@@ -11980,7 +12068,6 @@ pub async fn request_logging_middleware(
     let duration_str = format!("{duration_ms:.3}");
     let route_str = matched.as_deref().unwrap_or("");
     let collection_str = collection_id.unwrap_or("");
-    let query_str = query.as_deref().unwrap_or("");
 
     // Local macro keeps the field list in one place: future fields like
     // `cache_hit` get added once and apply to both arms.
@@ -11997,7 +12084,7 @@ pub async fn request_logging_middleware(
                 api = api,
                 collection = collection_str,
                 query_type = query_type,
-                query = query_str,
+                query = query.as_str(),
                 user_agent = user_agent.as_str(),
                 referer = referer.as_str(),
                 status = status,
@@ -12155,6 +12242,7 @@ mod tests {
             engine_type: engine_type.to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -15139,6 +15227,32 @@ prewarm_sweeps = 0
             .unwrap()
     }
 
+    /// #586: a query string is logged whole up to 1 KiB, then cut on a char
+    /// boundary and marked, whatever the client sends.
+    #[test]
+    fn a_long_query_is_cut_and_marked_in_the_request_log() {
+        let logged = super::logged_query;
+        assert_eq!(logged(None), "");
+        let whole = "q".repeat(1024);
+        assert_eq!(logged(Some(&whole)), whole);
+        assert_eq!(logged(Some(&format!("{whole}q"))), format!("{whole}…"));
+        // `ä` would straddle the bound.
+        let cut = logged(Some(&format!("{}ä", "q".repeat(1023))));
+        assert_eq!(cut, format!("{}…", "q".repeat(1023)));
+    }
+
+    /// The request line holds the cut query, not the sent one.
+    #[tokio::test]
+    async fn the_request_log_bounds_the_query() {
+        let coords = "1".repeat(5000);
+        let uri = format!("/wms?coords={coords}");
+        let (_, log) = served_log(answering_400_with("bad"), get(&uri), true).await;
+        let query = the_request_line(&log)["query"].as_str().unwrap().to_owned();
+        assert!(query.starts_with("coords=111") && query.ends_with('…'));
+        assert_eq!(query.len(), 1024 + '…'.len_utf8());
+        assert!(log.len() < 2000, "the query is nowhere else in the log");
+    }
+
     /// A request no route matched logs `query_type` `unmatched`, the value
     /// its metrics `path` label has, whatever its path; the path itself
     /// stays in the line's `path`.
@@ -17710,6 +17824,117 @@ max = 30.0
         assert!(!layers["obs-params/msl"].contains_key(ds_render::CONTOUR_STYLE));
     }
 
+    /// #97: a bundle style tagged with one parameter is not offered on the
+    /// root layer of a collection drawing another one, in any map API. The
+    /// collection drawing that parameter, a multi-parameter collection and a
+    /// GRIB collection without data yet keep it.
+    #[test]
+    fn root_layers_of_one_parameter_drop_styles_tagged_with_another() {
+        use ds_core::map_engine::{MapEngine, ParameterInfo, RasterInfo};
+        struct Info(RasterInfo);
+        impl MapEngine for Info {
+            fn get_raster_tile(
+                &self,
+                _: [f64; 4],
+                _: u32,
+                _: u32,
+                _: Option<chrono::DateTime<chrono::Utc>>,
+                _: &ds_core::map_engine::OutputCrs,
+                _: Option<&str>,
+                _: Option<f64>,
+                _: Option<chrono::DateTime<chrono::Utc>>,
+            ) -> Result<ds_core::map_engine::RasterTile, ds_core::error::DataServerError>
+            {
+                unreachable!("styles never render")
+            }
+            fn raster_info(&self) -> RasterInfo {
+                self.0.clone()
+            }
+        }
+        let info = |parameter: &str, listed: &[&str]| RasterInfo {
+            native_crs: "CRS:84".into(),
+            spatial_extent: None,
+            times: Vec::new(),
+            parameter: parameter.into(),
+            unit: String::new(),
+            parameters: listed
+                .iter()
+                .map(|name| ParameterInfo {
+                    name: name.to_string(),
+                    title: name.to_string(),
+                    unit: String::new(),
+                })
+                .collect(),
+            vertical: None,
+            grid_size: None,
+            layer_subtitle: None,
+            reference_times: Vec::new(),
+            native_grid: None,
+        };
+        let bundle: StyleBundle = toml::from_str(
+            r#"
+id = "shared"
+[default]
+colormap = "radar_dbz"
+[[extras]]
+name = "wind"
+colormap = "wind_speed"
+parameter = "wind_speed"
+[[extras]]
+name = "gray"
+colormap = "grayscale"
+"#,
+        )
+        .unwrap();
+        let bundles = HashMap::from([("shared", &bundle)]);
+        let ctx = ds_render::StyleContext::with_builtins();
+        let mut engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::new();
+        let mut collections = HashMap::new();
+        let mut cache = HashMap::new();
+        let mut styles = HashMap::new();
+        for (id, engine_type, info) in [
+            ("radar", "geotiff", info("reflectivity", &[])),
+            ("listed", "netcdf", info("t2m", &["t2m"])),
+            ("wind", "geotiff", info("wind_speed", &[])),
+            ("many", "grib", info("t2m", &["t2m", "wind_speed"])),
+            ("empty", "grib", info("2t", &[])),
+        ] {
+            let config: CollectionConfig = toml::from_str(&format!(
+                "id = \"{id}\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"{engine_type}\"\n[wms]\nstyle_bundle = \"shared\"\n"
+            ))
+            .unwrap();
+            styles.extend(collection_layer_styles(
+                &ctx,
+                &mut cache,
+                &config,
+                &info.parameters,
+                &bundles,
+            ));
+            engines.insert(id.to_string(), Arc::new(Info(info)));
+            collections.insert(id.to_string(), config);
+        }
+        let (mut maps, mut tiles) = (styles.clone(), styles.clone());
+        super::drop_foreign_root_styles([
+            (&engines, &collections, &mut styles),
+            (&engines, &collections, &mut maps),
+            (&engines, &collections, &mut tiles),
+        ]);
+        for registry in [&styles, &maps, &tiles] {
+            let names = |layer: &str| {
+                let mut names: Vec<&str> = registry[layer].keys().map(String::as_str).collect();
+                names.sort_unstable();
+                names
+            };
+            for without in ["radar", "listed", "listed/t2m", "many/t2m"] {
+                assert_eq!(names(without), ["default", "gray"], "{without}");
+            }
+            for with in ["wind", "many", "many/wind_speed", "empty"] {
+                assert_eq!(names(with), ["default", "gray", "wind"], "{with}");
+            }
+        }
+    }
+
     #[test]
     fn validate_style_colormaps_rejects_unknown_names() {
         // A typo'd colormap name is a config error at load, not a silent
@@ -18554,10 +18779,59 @@ colormap = "no_such_map"
         for (entry, h) in entries.iter().zip(effective) {
             assert_eq!(entry["id"], h.id.as_str());
             assert_eq!(entry["status"], serde_json::to_value(h.status).unwrap());
-            assert_eq!(
-                entry.get("error").and_then(|e| e.as_str()),
-                h.error.as_deref()
-            );
+            let error = match h.status {
+                super::CollectionStatus::Failed => h.error.as_deref().map(super::load_error_class),
+                _ => h.error.as_deref(),
+            };
+            assert_eq!(entry.get("error").and_then(|e| e.as_str()), error);
+        }
+    }
+
+    /// #586: `/health` is public, so a failed collection shows the class of
+    /// its load error, never its text, which stays in the state for the
+    /// authenticated reload's answer. A degraded one's reason is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_shows_a_failed_loads_class_not_its_error() {
+        use super::CollectionStatus::{Degraded, Failed};
+        let (_dir, state) = live_health_state();
+        let secret = "/srv/internal/obs.csv on db.internal";
+        state.health.write().unwrap().push(super::CollectionHealth {
+            id: "broken".into(),
+            engine_type: "csv".into(),
+            status: Failed,
+            error: Some(format!("IO error: {secret}: permission denied")),
+        });
+        set_snapshot(&state, "cap-wis2", Degraded, Some("a reason"));
+        let json = health_json(&state).await;
+        assert!(!json.to_string().contains("internal"), "{json}");
+        let entries = json["collections"].as_array().unwrap();
+        let broken = entries.iter().find(|c| c["id"] == "broken").unwrap();
+        assert_eq!(broken["status"], "failed");
+        assert_eq!(broken["error"], "source could not be read");
+        assert!(super::effective_health(&state)
+            .iter()
+            .any(|h| h.error.as_deref().is_some_and(|e| e.contains(secret))));
+    }
+
+    /// The classes follow `DataServerError`'s own messages, and any other
+    /// text has the one that says nothing.
+    #[test]
+    fn a_load_error_has_a_fixed_class() {
+        use ds_core::error::DataServerError as E;
+        let s = || "x: y".to_string();
+        for (error, class) in [
+            (E::Config(s()).to_string(), "invalid configuration"),
+            (E::Unavailable(s()).to_string(), "source unavailable"),
+            (E::Storage(s()).to_string(), "source could not be read"),
+            (
+                E::Io(std::io::Error::other("x")).to_string(),
+                "source could not be read",
+            ),
+            (E::Engine(s()).to_string(), "failed to load"),
+            (s(), "failed to load"),
+            (String::new(), "failed to load"),
+        ] {
+            assert_eq!(super::load_error_class(&error), class, "{error}");
         }
     }
 
