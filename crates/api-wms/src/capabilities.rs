@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -131,6 +132,11 @@ pub fn get_capabilities_xml(
                     .first()
                     .map(|p| p.name.as_str())
                     .or(Some(info.parameter.as_str()).filter(|p| !p.is_empty()));
+                // The parameter GetMap settles for the layer's default style.
+                let drawn =
+                    ds_render::resolve_layer_style(styles, id, None, Some(&info), "default")
+                        .ok()
+                        .and_then(|resolved| resolved.parameter);
                 write_layer(
                     &mut writer,
                     id,
@@ -139,8 +145,7 @@ pub fn get_capabilities_xml(
                     styles.get(id.as_str()),
                     base_url,
                     None,
-                    engine.default_time(),
-                    None,
+                    &LayerAxes::of(engine.as_ref(), &info, drawn),
                     layer_is_queryable(point_engines, id, engine.as_ref(), parameter),
                 );
             }
@@ -282,7 +287,7 @@ fn write_parent_layer(
     base_url: &str,
     engine: &dyn MapEngine,
 ) {
-    let default_time = engine.default_time();
+    let axes = LayerAxes::of(engine, info, None);
     let _ = writer.write_event(Event::Start(BytesStart::new("Layer")));
 
     // Parent has no Name element — makes it non-requestable per WMS spec
@@ -291,7 +296,7 @@ fn write_parent_layer(
     write_keyword_list(writer, &config.keywords);
 
     // CRS, bbox, time on parent — inherited by children
-    write_layer_metadata(writer, info, default_time);
+    write_layer_metadata(writer, info, &axes);
 
     // Attribution (license) after Dimension, before nested child Layers.
     write_attribution(writer, config.license.as_ref());
@@ -313,13 +318,10 @@ fn write_parent_layer(
         // parameter-scoped bundle extras); the collection's otherwise — which
         // is what GetMap resolves for this LAYER.
         let child_styles = styles.get(&child_layer_name).or_else(|| styles.get(id));
-        // A parameter with its own time axis re-declares the `time`
-        // dimension, replacing the parent's union of all parameters' times
-        // (WMS 1.3.0 Table 7: Dimension inheritance is "replace").
-        let own_times = engine.parameter_times(short_name).map(|times| {
-            let default = default_request_time(engine, info, Some(short_name));
-            (times, default)
-        });
+        // A parameter with its own time axis, runs or default run
+        // re-declares that dimension, replacing the parent's (WMS 1.3.0
+        // Table 7: Dimension inheritance is "replace").
+        let child_axes = LayerAxes::of(engine, info, Some(short_name)).replacing(&axes);
         write_layer(
             writer,
             &child_layer_name,
@@ -328,10 +330,7 @@ fn write_parent_layer(
             child_styles,
             base_url,
             Some(&child_title),
-            default_time,
-            own_times
-                .as_ref()
-                .map(|(times, default)| (&times[..], *default)),
+            &child_axes,
             layer_is_queryable(point_engines, id, engine, Some(short_name)),
         );
     }
@@ -345,10 +344,7 @@ fn write_parent_layer(
             Some(subtitle) => format!("{subtitle} — {}", composite.title),
             None => composite.title.clone(),
         };
-        let own_times = engine.parameter_times(&composite.name).map(|times| {
-            let default = default_request_time(engine, info, Some(&composite.name));
-            (times, default)
-        });
+        let child_axes = LayerAxes::of(engine, info, Some(&composite.name)).replacing(&axes);
         let spec = CompositeSpec::from(composite);
         let queryable = composite_is_queryable(point_engines, id, engine, &spec.parameters);
         write_composite_layer(
@@ -357,9 +353,7 @@ fn write_parent_layer(
             &child_title,
             &spec,
             base_url,
-            own_times
-                .as_ref()
-                .map(|(times, default)| (&times[..], *default)),
+            &child_axes,
             queryable,
         );
     }
@@ -368,8 +362,8 @@ fn write_parent_layer(
 }
 
 /// Write an RGB composite's child layer: its name and title, an abstract
-/// naming what each channel reads, its own `time` dimension and its one
-/// style, `default`, with a LegendURL to the channel-list legend.
+/// naming what each channel reads, the dimensions it re-declares (`axes`,
+/// as [`write_layer`]'s: its own `time`) and its one style, `default`, with a LegendURL to the channel-list legend.
 /// `queryable`: GetFeatureInfo answers each band's value there
 /// ([`composite_is_queryable`], #1100).
 fn write_composite_layer(
@@ -378,7 +372,7 @@ fn write_composite_layer(
     title: &str,
     spec: &CompositeSpec,
     base_url: &str,
-    own_times: Option<OwnTimes<'_>>,
+    axes: &LayerAxes<'_>,
     queryable: bool,
 ) {
     let mut layer = BytesStart::new("Layer");
@@ -398,9 +392,8 @@ fn write_composite_layer(
         "Abstract",
         &format!("RGB composite: {}", channels.join(", ")),
     );
-    if let Some((times, default)) = own_times {
-        write_time_dimension(writer, times, default);
-    }
+    axes.write_time(writer);
+    axes.write_reference_time(writer);
     write_style(
         writer,
         layer_name,
@@ -412,15 +405,103 @@ fn write_composite_layer(
     let _ = writer.write_event(Event::End(BytesEnd::new("Layer")));
 }
 
-/// A child layer's own `time` axis: its values and default.
-type OwnTimes<'a> = (&'a [DateTime<Utc>], Option<DateTime<Utc>>);
+/// A layer's `time` and `reference_time` dimensions: their values and
+/// defaults. An axis without values is not written.
+///
+/// The defaults are what a GetMap naming neither draws, so all of a layer's
+/// advertised defaults, the elevation's included, draw together (#1528).
+/// Not the latest run: the default time is the latest over every run, which
+/// a shorter or still arriving latest run does not reach, and a named run is
+/// drawn exactly (#1451).
+struct LayerAxes<'a> {
+    times: Cow<'a, [DateTime<Utc>]>,
+    /// Whether `times` are the parameter's own (`MapEngine::parameter_times`).
+    own_times: bool,
+    default_time: Option<DateTime<Utc>>,
+    /// The runs that have the layer, ascending: a run without a time step
+    /// for it is `InvalidDimensionValue` when named.
+    runs: Cow<'a, [DateTime<Utc>]>,
+    default_run: Option<DateTime<Utc>>,
+}
+
+impl<'a> LayerAxes<'a> {
+    /// The axes of the layer drawing `parameter` (or the composite of that
+    /// name), `None` the engine's default, through the methods GetMap
+    /// resolves a layer with (`api_common::subset::resolve_time_and_run`):
+    /// snapshot reads, one per run.
+    fn of(engine: &dyn MapEngine, info: &'a RasterInfo, parameter: Option<&str>) -> Self {
+        let own = parameter.and_then(|p| engine.parameter_times(p));
+        let own_times = own.is_some();
+        let times = own.map_or(Cow::Borrowed(&info.times[..]), |own| {
+            Cow::Owned(own.to_vec())
+        });
+        let default_time = default_request_time(engine, info, parameter);
+        let has_layer = |run: &DateTime<Utc>| {
+            !engine
+                .run_times(parameter, *run)
+                .is_some_and(|times| times.is_empty())
+        };
+        let every = &info.reference_times;
+        let mut runs = Cow::Borrowed(&every[..]);
+        if !every.iter().all(has_layer) {
+            let own: Vec<_> = every.iter().copied().filter(has_layer).collect();
+            // None of them: a catalog swapped since `info` was read.
+            if !own.is_empty() {
+                runs = Cow::Owned(own);
+            }
+        }
+        let default_run = (!runs.is_empty())
+            .then(|| engine.resolve_parameter_reference_time(parameter, default_time, None))
+            .flatten()
+            .filter(|run| runs.binary_search(run).is_ok())
+            .or_else(|| runs.last().copied());
+        Self {
+            times,
+            own_times,
+            default_time,
+            runs,
+            default_run,
+        }
+    }
+
+    /// The axes a child layer re-declares: its own times, and its runs and
+    /// default run where they differ from its parent's. The others are
+    /// emptied, so inherited.
+    fn replacing(mut self, parent: &LayerAxes<'_>) -> Self {
+        if !self.own_times {
+            self.times = Cow::Borrowed(&[]);
+        }
+        if (&self.runs, self.default_run) == (&parent.runs, parent.default_run) {
+            self.runs = Cow::Borrowed(&[]);
+        }
+        self
+    }
+
+    fn write_time(&self, writer: &mut Writer<Vec<u8>>) {
+        write_time_axis(writer, "time", &self.times, self.default_time, true);
+    }
+
+    /// The model run dimension, beside `time`, the *valid* time axis: the
+    /// de-facto ncWMS/THREDDS convention, requested as
+    /// `DIM_REFERENCE_TIME`. No `nearestValue`: the run must match an
+    /// advertised value exactly.
+    fn write_reference_time(&self, writer: &mut Writer<Vec<u8>>) {
+        write_time_axis(
+            writer,
+            "reference_time",
+            &self.runs,
+            self.default_run,
+            false,
+        );
+    }
+}
 
 /// Write a single requestable layer.
 /// If `param_title` is Some, this is a child of a multi-param parent and we
-/// skip inherited metadata (CRS, bbox, time) since the parent already has it —
-/// except a `time` dimension of the child's own, `own_times` (its values and
-/// default), which replaces the inherited one. `queryable`: GetFeatureInfo
-/// answers for the layer ([`layer_is_queryable`]).
+/// skip inherited metadata (CRS, bbox, dimensions) since the parent already
+/// has it, and `axes` are only those that replace the inherited ones
+/// ([`LayerAxes::replacing`]). `queryable`: GetFeatureInfo answers for the
+/// layer ([`layer_is_queryable`]).
 #[allow(clippy::too_many_arguments)]
 fn write_layer(
     writer: &mut Writer<Vec<u8>>,
@@ -430,8 +511,7 @@ fn write_layer(
     layer_styles: Option<&HashMap<String, StyleInfo>>,
     base_url: &str,
     param_title: Option<&str>,
-    default_time: Option<DateTime<Utc>>,
-    own_times: Option<OwnTimes<'_>>,
+    axes: &LayerAxes<'_>,
     queryable: bool,
 ) {
     let mut layer = BytesStart::new("Layer");
@@ -454,11 +534,12 @@ fn write_layer(
     // For top-level (non-nested) layers, write full metadata.
     // For nested child layers, parent already has CRS/bbox/time.
     if param_title.is_none() {
-        write_layer_metadata(writer, info, default_time);
+        write_layer_metadata(writer, info, axes);
         // Attribution (license) after Dimension, before Style.
         write_attribution(writer, config.license.as_ref());
-    } else if let Some((times, default)) = own_times {
-        write_time_dimension(writer, times, default);
+    } else {
+        axes.write_time(writer);
+        axes.write_reference_time(writer);
     }
 
     // Styles
@@ -467,36 +548,37 @@ fn write_layer(
     let _ = writer.write_event(Event::End(BytesEnd::new("Layer")));
 }
 
-/// Write a `time` dimension for `times` (nothing when empty), with `default`
-/// as its default value. A long axis is written as Annex C ranges
-/// ([`ds_core::time_axis::wms_extent`], #1006); a short one stays the list.
-fn write_time_dimension(
+/// Write the dimension `name` of the instants `times` (nothing when empty),
+/// with `default` as its default value. A long axis is written as Annex C
+/// ranges ([`ds_core::time_axis::wms_extent`], #1006), every value of which
+/// is one of `times`; a short one stays the list.
+fn write_time_axis(
     writer: &mut Writer<Vec<u8>>,
+    name: &str,
     times: &[DateTime<Utc>],
     default: Option<DateTime<Utc>>,
+    nearest: bool,
 ) {
     if times.is_empty() {
         return;
     }
     let mut dim = BytesStart::new("Dimension");
-    dim.push_attribute(("name", "time"));
+    dim.push_attribute(("name", name));
     dim.push_attribute(("units", "ISO8601"));
     if let Some(default) = default {
         dim.push_attribute(("default", default.to_rfc3339().as_str()));
     }
-    dim.push_attribute(("nearestValue", "1"));
+    if nearest {
+        dim.push_attribute(("nearestValue", "1"));
+    }
     let _ = writer.write_event(Event::Start(dim));
     let extent = ds_core::time_axis::wms_extent(times);
     let _ = writer.write_event(Event::Text(BytesText::new(&extent)));
     let _ = writer.write_event(Event::End(BytesEnd::new("Dimension")));
 }
 
-/// Write CRS, bbox, and time dimension for a layer.
-fn write_layer_metadata(
-    writer: &mut Writer<Vec<u8>>,
-    info: &RasterInfo,
-    default_time: Option<DateTime<Utc>>,
-) {
+/// Write CRS, bbox and the dimensions for a layer.
+fn write_layer_metadata(writer: &mut Writer<Vec<u8>>, info: &RasterInfo, axes: &LayerAxes<'_>) {
     // CRS
     for crs in params::supported_crs_list() {
         write_text_element(writer, "CRS", crs);
@@ -510,12 +592,7 @@ fn write_layer_metadata(
         write_bounding_boxes(writer, extent);
     }
 
-    // Time dimension
-    write_time_dimension(
-        writer,
-        &info.times,
-        default_time.or_else(|| info.times.last().copied()),
-    );
+    axes.write_time(writer);
 
     // Elevation dimension — advertised only for layers with a vertical axis.
     if let Some(vertical) = &info.vertical {
@@ -535,29 +612,7 @@ fn write_layer_metadata(
         }
     }
 
-    // Forecast reference-time (model run) dimension — advertised only for
-    // forecast collections that retain multiple runs. The standard `time`
-    // dimension stays the *valid* time axis; this custom `reference_time`
-    // dimension selects the run (the de-facto ncWMS/THREDDS convention,
-    // requested as `DIM_REFERENCE_TIME`). Default = latest run. No
-    // `nearestValue` — the run must match an advertised value exactly (the
-    // handler validates membership and the engine requires an exact match).
-    // An archive's long run axis is written as Annex C ranges (#1006): every
-    // value a range names is a run, so it validates as it did listed.
-    if !info.reference_times.is_empty() {
-        let mut dim = BytesStart::new("Dimension");
-        dim.push_attribute(("name", "reference_time"));
-        dim.push_attribute(("units", "ISO8601"));
-        if let Some(latest) = info.reference_times.last() {
-            dim.push_attribute(("default", latest.to_rfc3339().as_str()));
-        }
-        let _ = writer.write_event(Event::Start(dim));
-
-        let extent = ds_core::time_axis::wms_extent(&info.reference_times);
-        let _ = writer.write_event(Event::Text(BytesText::new(&extent)));
-
-        let _ = writer.write_event(Event::End(BytesEnd::new("Dimension")));
-    }
+    axes.write_reference_time(writer);
 }
 
 /// Write a layer's `EX_GeographicBoundingBox` and its `CRS:84`
