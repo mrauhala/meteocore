@@ -1832,21 +1832,38 @@ fn raster_tile_between_cell_centres_still_renders() {
 }
 
 #[test]
-fn off_grid_position_is_nodata() {
+fn off_grid_position_is_not_found() {
     let e = engine();
     let only_t2m = ["t2m".to_string()];
+    let positions = |points: &[&str]| {
+        let points: Vec<String> = points.iter().map(|p| p.to_string()).collect();
+        let mut values = Vec::new();
+        e.query_positions(&points, None, Some(&only_t2m), None, None, &mut |r| {
+            values.push(single(r).ranges["t2m"].values.clone());
+            Ok(())
+        })
+        .map(|()| values)
+    };
     // Both axes out of range, only longitude out (lat in 48.5..60.5), and only
-    // latitude out — each must yield all-nodata (the sample path requires both
-    // axes to locate).
-    for coords in ["POINT(100.0 0.0)", "POINT(100.0 54.5)", "POINT(5.5 0.0)"] {
-        let qr = single(
-            e.query_position(coords, None, Some(&only_t2m), None, None)
-                .unwrap(),
-        );
-        let nd = qr.ranges.get("t2m").unwrap();
+    // latitude out — each is the 404 of a point off the grid (#809).
+    let off = ["POINT(100.0 0.0)", "POINT(100.0 54.5)", "POINT(5.5 0.0)"];
+    for coords in off {
         assert!(
-            nd.values.iter().all(|v| v.is_none()),
-            "{coords}: out-of-grid → nodata"
+            matches!(
+                e.query_position(coords, None, Some(&only_t2m), None, None),
+                Err(ds_core::error::DataServerError::LocationNotFound(_))
+            ),
+            "{coords}"
         );
     }
+    assert!(positions(&off).is_err(), "every point off the grid");
+    // One on the grid: the others are null.
+    let mixed = positions(&[off[0], "POINT(5.5 54.5)", off[2]]).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert!(mixed[0].iter().chain(&mixed[2]).all(Option::is_none));
+    assert!(mixed[1].iter().all(Option::is_some));
+    // The outer half of the edge cell is on the grid and has no value
+    // between cell centres (lon starts at 0, its edge at -0.5).
+    let rim = positions(&["POINT(-0.4 54.5)"]).unwrap();
+    assert!(rim[0].iter().all(Option::is_none));
 }

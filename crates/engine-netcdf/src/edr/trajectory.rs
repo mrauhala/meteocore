@@ -119,7 +119,6 @@ impl NetcdfEngine {
             },
             reads.params.len(),
         )?;
-        plan.require_extent(extent)?;
 
         // Each sample projected once, and reused by every field and
         // variable that reads it.
@@ -128,6 +127,7 @@ impl NetcdfEngine {
             .iter()
             .map(|&(lon, lat)| on_grid(&layout.source, lon, lat))
             .collect();
+        ds_core::footprint::require_any(projected.iter().map(Option::is_some), "trajectory")?;
         let fields: Vec<Sampling> = plan
             .fields()
             .iter()

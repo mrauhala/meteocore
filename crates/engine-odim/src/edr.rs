@@ -272,26 +272,6 @@ fn parse_point_coords(coords: &str) -> Result<(f64, f64), DataServerError> {
     Ok((lat, lon))
 }
 
-/// Bilinearly interpolate the composite's physical value at a WGS84
-/// `(lon, lat)`. Returns `None` when the point falls outside the
-/// grid, projects to a non-finite coordinate, or any of the four
-/// surrounding pixels is `nodata`/`undetect` — in the last case it
-/// degrades to a nearest-neighbour sample (matching what
-/// `MapEngine::get_raster_tile` would return) rather than dropping
-/// the point entirely.
-fn sample_bilinear(
-    composite: &OdimComposite,
-    lon: f64,
-    lat: f64,
-    gain: f64,
-    offset: f64,
-    nodata: f64,
-    undetect: Option<f64>,
-) -> Option<f64> {
-    let (col, row) = source_px(composite, lon, lat)?;
-    sample_px(composite, col, row, gain, offset, nodata, undetect)
-}
-
 /// The composite's fractional pixel `(col, row)` at a WGS84 `(lon, lat)`,
 /// measured from the grid's north-west *corner* (pixel `c` spans
 /// `[c, c + 1)`): `None` where the point projects to a non-finite
@@ -307,8 +287,19 @@ fn source_px(composite: &OdimComposite, lon: f64, lat: f64) -> Option<(f64, f64)
     Some(((x - src_w) / src_dx, (src_n - y) / src_dy))
 }
 
-/// [`sample_bilinear`] at the fractional pixel `(col, row)` [`source_px`]
-/// measures.
+/// Whether the fractional pixel `(col, row)` [`source_px`] measures lies on
+/// the composite's grid.
+fn on_grid(composite: &OdimComposite, (col, row): (f64, f64)) -> bool {
+    let (rows, cols) = composite.pixels.shape();
+    (0.0..cols as f64).contains(&col) && (0.0..rows as f64).contains(&row)
+}
+
+/// Bilinearly interpolate the composite's physical value at the fractional
+/// pixel `(col, row)` [`source_px`] measures. `None` off the grid or at a
+/// pixel without a value; where one of the four surrounding pixels is
+/// `nodata`/`undetect` or off the grid it degrades to a nearest-neighbour
+/// sample (matching what `MapEngine::get_raster_tile` would return) rather
+/// than dropping the point entirely.
 fn sample_px(
     composite: &OdimComposite,
     col: f64,
@@ -391,30 +382,45 @@ struct AreaFrames {
     axes: AreaGridAxes,
     mask: Vec<bool>,
     seed_spatial_extent: [f64; 4],
-    placed: Mutex<Option<(Geometry, Arc<Positions>)>>,
+    placed: Mutex<Option<(Geometry, Arc<Placed>)>>,
+}
+
+/// An area's cells on one composite geometry.
+struct Placed {
+    positions: Positions,
+    /// Whether any part of the polygon lies on the composite's grid (#809).
+    reached: bool,
 }
 
 impl AreaFrames {
     /// Each cell's pixel of `composite`, placed for its geometry by the
     /// first frame read of it while the others wait. The wait is for that
     /// computation alone, never for I/O.
-    fn positions(&self, composite: &OdimComposite) -> Arc<Positions> {
+    fn positions(&self, composite: &OdimComposite) -> Arc<Placed> {
         let key = geometry(composite);
         let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((geometry, positions)) = placed.as_ref() {
+        if let Some((geometry, cells)) = placed.as_ref() {
             if *geometry == key {
-                return Arc::clone(positions);
+                return Arc::clone(cells);
             }
         }
-        let positions = Arc::new(area_positions(
+        let positions = area_positions(
             self.seed_spatial_extent,
             composite,
             &self.polygon,
             &self.axes,
             &self.mask,
-        ));
-        *placed = Some((key, Arc::clone(&positions)));
-        positions
+        );
+        let reached = ds_core::footprint::require_polygon(
+            &self.polygon,
+            Some(self.seed_spatial_extent),
+            positions.iter().flatten().map(|&px| on_grid(composite, px)),
+            |lon, lat| source_px(composite, lon, lat).is_some_and(|px| on_grid(composite, px)),
+        )
+        .is_ok();
+        let cells = Arc::new(Placed { positions, reached });
+        *placed = Some((key, Arc::clone(&cells)));
+        cells
     }
 }
 
@@ -560,6 +566,9 @@ impl OdimEngine {
 
         let times: Vec<DateTime<Utc>> = entries.iter().map(|entry| entry.time).collect();
         let mut values = vec![None; entries.len()];
+        // Per composite read, whether its grid holds the point (#809). A
+        // file that could not be read does not say.
+        let mut on_grids = Vec::with_capacity(entries.len());
         let collection: Arc<str> = Arc::from(self.collection_id.as_str());
         let calibration = self.calibration();
         let admission = self.frame_admission();
@@ -574,15 +583,12 @@ impl OdimEngine {
             {
                 Ok(composite) => {
                     let (gain, offset, nodata) = calibration.of(&composite);
-                    Ok(sample_bilinear(
-                        &composite,
-                        lon,
-                        lat,
-                        gain,
-                        offset,
-                        nodata,
-                        composite.undetect,
-                    ))
+                    let px = source_px(&composite, lon, lat).filter(|&px| on_grid(&composite, px));
+                    let value = px.and_then(|(col, row)| {
+                        let undetect = composite.undetect;
+                        sample_px(&composite, col, row, gain, offset, nodata, undetect)
+                    });
+                    Ok(Some((value, px.is_some())))
                 }
                 // The request's time is up (#1399), or the read failed
                 // (#1496): no gap stands in for it, since a null would be
@@ -599,8 +605,16 @@ impl OdimEngine {
                     Ok(None)
                 }
             },
-            |index, value| values[index] = value,
+            |index, read| {
+                if let Some((value, on_grid)) = read {
+                    values[index] = value;
+                    on_grids.push(on_grid);
+                }
+            },
         )?;
+        if !on_grids.is_empty() {
+            ds_core::footprint::require_any(on_grids.into_iter(), "position")?;
+        }
 
         let mut ranges = HashMap::new();
         ranges.insert(
@@ -677,6 +691,8 @@ impl OdimEngine {
             placed: Mutex::new(None),
         });
         let frame_area = Arc::clone(&area);
+        // Per composite read, whether its grid meets the polygon (#809).
+        let mut reached = Vec::with_capacity(entries.len());
         let collection: Arc<str> = Arc::from(self.collection_id.as_str());
         let calibration = self.calibration();
         let admission = self.frame_admission();
@@ -705,9 +721,10 @@ impl OdimEngine {
                     }
                 };
                 ds_core::deadline::check()?;
-                let positions = frame_area.positions(&composite);
+                let placed = frame_area.positions(&composite);
                 let (gain, offset, nodata) = calibration.of(&composite);
-                let values: Vec<Option<f64>> = positions
+                let values: Vec<Option<f64>> = placed
+                    .positions
                     .iter()
                     .map(|position| {
                         position.and_then(|(col, row)| {
@@ -723,10 +740,11 @@ impl OdimEngine {
                         })
                     })
                     .collect();
-                Ok(Some(values))
+                Ok(Some((values, placed.reached)))
             },
-            |index, values| {
-                if let Some(values) = values {
+            |index, read| {
+                if let Some((values, on_grid)) = read {
+                    reached.push(on_grid);
                     let step = &mut all_values[index * cells..(index + 1) * cells];
                     for (cell, value) in step.iter_mut().zip(values) {
                         *cell = value;
@@ -734,6 +752,10 @@ impl OdimEngine {
                 }
             },
         )?;
+
+        if !reached.is_empty() {
+            ds_core::footprint::require_any(reached.into_iter(), "polygon")?;
+        }
 
         // Every catalog entry is a timestamped scan, so the scans served are
         // always on a `t` axis, one scan included (#1412).

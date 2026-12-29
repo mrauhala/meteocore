@@ -57,7 +57,7 @@ pub(crate) fn query(
         },
         selected.len(),
     )?;
-    plan.require_extent(Some(cat.extent))?;
+    plan.require_inside(|lon, lat| cat.covers(lon, lat))?;
     let values = sample(cat, run, &plan, &time_idx, &selected)?;
     let descriptions: Vec<(String, ParameterDescription)> = selected
         .iter()

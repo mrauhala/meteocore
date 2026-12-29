@@ -48,19 +48,14 @@ fn fields() -> Vec<String> {
 }
 
 /// `(column, row)` an EDR position query reads at `(lon, lat)`; `None`
-/// where both are null.
+/// off the grid, a 404 (#809).
 fn edr(engine: &NetcdfEngine, lon: f64, lat: f64) -> Read {
-    let result = single(
-        engine
-            .query_position(
-                &format!("POINT({lon} {lat})"),
-                None,
-                Some(&fields()),
-                None,
-                None,
-            )
-            .unwrap(),
-    );
+    let point = format!("POINT({lon} {lat})");
+    let result = match engine.query_position(&point, None, Some(&fields()), None, None) {
+        Ok(response) => single(response),
+        Err(DataServerError::LocationNotFound(_)) => return None,
+        Err(e) => panic!("{point}: {e}"),
+    };
     let value = |field: &str| result.ranges[field].values[0];
     match (value("column"), value("row")) {
         (Some(c), Some(r)) => Some((c, r)),

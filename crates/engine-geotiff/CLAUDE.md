@@ -704,7 +704,7 @@ selection.
 - **Projected source:** a regular CRS84 grid, `QueryPolygon::grid_axes`'
   cell centres over the bbox clipped to the raster's CRS84 envelope
   (`footprint_envelope`: a bbox past the raster answers the raster's part,
-  one missing the envelope is the 400), masked by `cell_mask`. Each cell is
+  one missing the envelope is the 404 of #809), masked by `cell_mask`. Each cell is
   the native pixel holding its centre, through a coarse `ProjectionGrid` and
   `resample_nearest`: never one CRS transform per cell (root Critical Rule
   5), never interpolated (radar classes stay the file's values). Axes along
@@ -727,9 +727,10 @@ selection.
 - **Read window:** `area::source_window`, the pixels the cells take, from
   the projection grid's own positions: exact by construction. No cell on
   the raster, a bbox in a corner of the envelope that a rotated raster
-  leaves empty, is the same 400 "Requested bbox does not intersect the
-  raster" from `plan`, before any read or STAC load, never a 200 grid of
-  nulls. Never `GeoTransform::bbox_to_pixels` of the bbox: its 21 samples
+  leaves empty, is the same 404 from `plan`
+  (`ds_core::footprint::require_polygon`, #809), before any read or STAC
+  load, never a 200 grid of nulls. A polygon that reaches the raster between
+  cell centres is a 200 of nulls. A position off every frame is a 404. Never `GeoTransform::bbox_to_pixels` of the bbox: its 21 samples
   per edge miss a parallel's projected bulge at the central meridian on a
   wide bbox, and the rows it missed answered as nulls.
 - **Frame:** `area::lon_arc` intersects the bbox's and the envelope's

@@ -253,6 +253,23 @@ fn edr_location_series_position_and_parameter_filter() {
         e.query_position("POINT(20.0 58.5)", None, None, None, None),
         Err(DataServerError::LocationNotFound(_))
     ));
+    // A MULTIPOINT leaves the point without a station out; without any
+    // station it is the 404 (#809).
+    let series = |points: &[&str]| {
+        let points: Vec<String> = points.iter().map(|p| p.to_string()).collect();
+        let mut answers = 0;
+        e.query_positions(&points, None, None, None, None, &mut |_| {
+            answers += 1;
+            Ok(())
+        })
+        .map(|()| answers)
+    };
+    let (far, near) = ("POINT(20.0 58.5)", "POINT(19.05 57.40)");
+    assert_eq!(series(&[far, near]).unwrap(), 1);
+    assert!(matches!(
+        series(&[far, far]),
+        Err(DataServerError::LocationNotFound(_))
+    ));
     // Unknown station / empty window → 404.
     assert!(matches!(
         e.query_location("0-0-0-nope", None, None, None, None),

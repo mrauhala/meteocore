@@ -135,9 +135,16 @@ impl GribEngine {
             })
         })?;
         ds_core::deadline::check()?;
-        let subset = grid.bbox_subset(bbox).ok_or_else(|| {
-            DataServerError::InvalidParameter("Bbox does not intersect grid".to_string())
-        })?;
+        if bbox[0] > bbox[2] {
+            return Err(DataServerError::InvalidParameter(
+                "An area across the antimeridian (west > east) is not supported".into(),
+            ));
+        }
+        // The collection's area is its grid's cells (#809). A bbox can reach
+        // a grid its polygon does not.
+        let subset = grid
+            .bbox_subset(bbox)
+            .ok_or_else(|| ds_core::footprint::outside("polygon"))?;
         let (x_coords, y_coords) = (&subset.x, &subset.y);
 
         // The shared per-response budget (#673): every selected step and
@@ -182,11 +189,12 @@ impl GribEngine {
         } else {
             polygon.mask_native_cells(&x_wrapped, y_coords, native)
         };
-        if !mask.iter().any(|&m| m) {
-            return Err(DataServerError::LocationNotFound(
-                "The polygon contains no grid cell".into(),
-            ));
-        }
+        ds_core::footprint::require_polygon(
+            &polygon,
+            Some(bbox),
+            mask.iter().copied(),
+            |lon, lat| grid.holds_cell(lon, lat),
+        )?;
 
         ds_core::deadline::check()?;
         let mut first_values = grid.subset_values(&subset);

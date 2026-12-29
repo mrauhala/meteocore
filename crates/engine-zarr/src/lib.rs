@@ -47,6 +47,7 @@ use ds_core::config::ZarrConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{check_area_budget, parse_area_coords};
+use ds_core::footprint;
 use ds_core::geo::crs84_lon;
 use ds_core::instances::{self, RunInfo};
 
@@ -596,11 +597,12 @@ impl EdrEngine for ZarrEngine {
 
         // A polygon entirely outside the store's coverage is a 404, not an
         // all-null 200 (GRIB and QueryData answer the same way).
-        if !polygon.bbox.intersects_bbox(&cat.extent) {
-            return Err(DataServerError::LocationNotFound(
-                "The polygon lies outside the collection's spatial extent".into(),
-            ));
-        }
+        footprint::require_polygon(
+            &polygon,
+            Some(cat.extent),
+            std::iter::empty(),
+            |lon, lat| cat.covers(lon, lat),
+        )?;
 
         // Native cell size in degrees from the (half-cell-expanded) extent and
         // the grid dimensions; a store with no grid size gets one cell.
@@ -823,6 +825,10 @@ impl EdrEngine for ZarrEngine {
         // A response the API will refuse for its size reads nothing: every
         // point carries a value per variable and step (#1500).
         ds_core::feature::check_position_budget(points.len(), selected.len(), time_idx.len())?;
+        footprint::require_any(
+            points.iter().map(|&(lon, lat)| cat.covers(lon, lat)),
+            "position",
+        )?;
         let mut reads = Vec::new();
         for &(lon, lat) in &points {
             for &v in &selected {

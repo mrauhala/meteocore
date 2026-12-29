@@ -362,6 +362,47 @@ pub enum CoverageResponse {
     Collection(Vec<QueryResult>),
 }
 
+impl CoverageResponse {
+    /// This position answer's coverages at another point, every value null:
+    /// what a point of a MULTIPOINT outside the collection's area answers
+    /// beside one inside it (#809).
+    pub fn nulls_at(&self, lon: f64, lat: f64) -> Self {
+        let nulls = |coverage: &QueryResult| {
+            let mut domain = coverage.domain.clone();
+            match &mut domain {
+                DomainDescription::Point { x, y, .. }
+                | DomainDescription::PointSeries { x, y, .. }
+                | DomainDescription::VerticalProfile { x, y, .. } => (*x, *y) = (lon, lat),
+                // Not a position's domain.
+                DomainDescription::Grid { .. }
+                | DomainDescription::Section { .. }
+                | DomainDescription::Trajectory { .. } => {}
+            }
+            QueryResult {
+                domain,
+                parameters: coverage.parameters.clone(),
+                ranges: coverage
+                    .ranges
+                    .iter()
+                    .map(|(name, range)| {
+                        let range = NdArray {
+                            shape: range.shape.clone(),
+                            axis_names: range.axis_names.clone(),
+                            values: vec![None; range.values.len()],
+                            precision: range.precision,
+                        };
+                        (name.clone(), range)
+                    })
+                    .collect(),
+            }
+        };
+        match self {
+            Self::Single(coverage) => Self::Single(nulls(coverage)),
+            Self::Collection(coverages) => Self::Collection(coverages.iter().map(nulls).collect()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

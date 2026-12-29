@@ -191,6 +191,23 @@ engine reports `LocationNotFound` (a PVOL site not in the catalog yet) is
 an empty one (`location_inventory`): a 200 empty `/locations` list, and a
 404 for each id in it.
 
+## Queries off the collection's area (#809)
+
+A query is `LocationNotFound` (404) only when its whole geometry lies outside
+the collection's area; one partly inside is a 200 with nulls outside.
+`ds_core::footprint` is the one home of the decision (`require_any` for a
+position, a MULTIPOINT and a trajectory's samples, `require_polygon` for an
+area or radius, `require_bbox` for a cube); an engine passes its own test of a
+point, the one its sampling makes, never the CRS84 bbox. Decide it before any
+data read. `EdrEngine::query_positions` answers nulls for the points outside
+while one is inside; an engine overriding it does the same. A station
+collection (`serves_station_series`) leaves such a point out instead.
+`run_position_query` queries the first `limit` points and asks for all of them
+only when those are a 404 or too few coverages, so `limit` never turns a mixed
+MULTIPOINT into a 404. `server/tests/edr_off_area.rs` runs the rule over every
+engine with a fixture: add a new engine there. README.md "Outside the area"
+holds the per-engine table and the exceptions.
+
 ## Grid longitudes across the antimeridian (#1679)
 
 A `Grid`'s `x` ascends. CoverageJSON (21-069r2, "Axis objects") says the

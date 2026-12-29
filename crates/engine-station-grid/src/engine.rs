@@ -1692,12 +1692,6 @@ impl EdrEngine for StationGridEngine {
         let polygon = parse_area_coords(coords)?;
         let params = self.selected(parameters)?;
         let geom = self.inner.geom;
-        if !polygon.bbox.intersects_bbox(&geom.bbox()) {
-            return Err(DataServerError::LocationNotFound(format!(
-                "The polygon lies outside the analysis grid of '{}'",
-                self.collection_id()
-            )));
-        }
         let times = self.query_times(datetime)?;
         // Native resolution while the answer fits the budget, evenly
         // coarser past it (#1436).
@@ -1710,12 +1704,12 @@ impl EdrEngine for StationGridEngine {
             .zip(&mask)
             .map(|((x, y), &inside)| if inside { geom.cell(x, y) } else { None })
             .collect();
-        if cells.iter().all(Option::is_none) {
-            return Err(DataServerError::LocationNotFound(format!(
-                "No cell of the area lies on the analysis grid of '{}'",
-                self.collection_id()
-            )));
-        }
+        ds_core::footprint::require_polygon(
+            &polygon,
+            Some(geom.bbox()),
+            cells.iter().map(Option::is_some),
+            |lon, lat| geom.cell(lon, lat).is_some(),
+        )?;
         self.grid_response(&params, times, (axes.x, axes.y), axes.coarsened, &cells)
     }
 
@@ -1790,12 +1784,12 @@ impl EdrEngine for StationGridEngine {
                 cells.push(geom.cell(lon, lat));
             }
         }
-        if cells.iter().all(Option::is_none) {
-            return Err(DataServerError::LocationNotFound(format!(
-                "The bbox lies outside the analysis grid of '{}'",
-                self.collection_id()
-            )));
-        }
+        ds_core::footprint::require_bbox(
+            bbox,
+            Some(geom.bbox()),
+            cells.iter().map(Option::is_some),
+            |lon, lat| geom.cell(lon, lat).is_some(),
+        )?;
         self.grid_response(&params, times, (x, y), None, &cells)
     }
 }

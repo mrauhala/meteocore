@@ -86,7 +86,7 @@ route answers 404 and `/api` omits the path.
 | Query | Input | Result |
 |---|---|---|
 | `locations` | the location id in the path | the location's data; see [Location lists](#location-lists) |
-| `position` | WKT `POINT` or `MULTIPOINT` (at most 64 points, 16 KiB of coordinates, 256 points × `datetime` instants) | a series or profile per point; a MULTIPOINT is flattened into one CoverageCollection |
+| `position` | WKT `POINT` or `MULTIPOINT` (at most 64 points, 16 KiB of coordinates, 256 points × `datetime` instants) | a series or profile per point; a MULTIPOINT is flattened into one CoverageCollection, a point [outside the area](#outside-the-area) null in it |
 | `area` | WKT `POLYGON` (holes allowed) or `west,south,east,north` | a grid over the polygon's bbox with cells outside it null and a `t` axis of the steps served, or the stations inside it |
 | `radius` | `POINT` + `within` + `within-units` (`km`, `m`, `mi`; at most 1000 km) | the area query over a 64-vertex geodesic circle; a circle containing a pole or crossing the antimeridian is a 400 |
 | `trajectory` | WKT `LINESTRING`, `LINESTRING Z`, `M` or `ZM` | values along the path, or a radar cross-section; see [Trajectory](#trajectory) |
@@ -305,6 +305,35 @@ Metadata resources take `f`, and `/collections` its search parameters too.
 `datetime` keeps the locations with an observation in the window, which
 only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
 
+## Outside the area
+
+One rule for every engine (#809, `ds_core::footprint`): a query whose whole
+geometry lies outside the collection's area is a 404 `NotFound`, whose
+description says so. A query partly inside is a 200.
+
+| Query | 404 | 200 |
+|---|---|---|
+| `position`, one point | the point is outside | the point is inside, its values null where the data is missing |
+| `position`, `MULTIPOINT` | every point is outside | any point is inside; the others are series of nulls in input order, and count towards `limit` |
+| `area`, `radius`, `cube` | the shape does not touch the area | it touches the area; cells outside are null |
+| `trajectory` along a path | every sample is outside | any sample is inside; the others are null |
+
+What the area is, per engine:
+
+| Engine | Area |
+|---|---|
+| QueryData, NetCDF, Zarr, Station grid, Period, Satellite | the grid's cells on its own projection, half a cell past the outer cell centres. A projected grid leaves the corners of its CRS84 bbox empty: a query there is a 404 |
+| GeoTIFF, ODIM composite | the raster's pixels. A series over frames of different grids is a 404 when none of them holds the point |
+| GRIB | the nodes' box and, as its maps draw, one cell past the last column and row for `position` and `trajectory`; half a cell around the outer nodes for `area`, `radius` and `cube` |
+| ODIM PVOL site | the radar's coverage circle for `position` and `trajectory`. Two exceptions: `area` and `radius` keep a station's rule, a 404 unless the antenna is inside, and a position inside the circle that no sweep asked for measured is a 404 |
+| Nowcast | the motion grid (`area` and `radius` only) |
+| CSV | no grid: an `area` or `radius` holding no station with data is a 404 |
+| BUFR, PostGIS stations | no grid: `position` is the nearest station within 25 km (`position_radius_km` on BUFR), a 404 when there is none. In a `MULTIPOINT` a point without a station is left out, since each coverage is its station's. An `area` or `radius` holding no station is a 200 with an empty `CoverageCollection` |
+| PostGIS events | no grid: an `area` or `radius` holding no event is a 200 with an empty `CoverageCollection` |
+
+WMS GetFeatureInfo reads through the position query and does not pass the 404
+on: a pixel off the grid is still a 200 naming no data.
+
 ## Responses and limits
 
 - **Errors.** JSON errors are `{code, description}`. A request that asked for
@@ -323,6 +352,10 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   engine reports not found, as an ODIM PVOL site not in the network
   catalog yet, is an empty `/locations` list, and each of its location ids
   a 404.
+- **Outside the collection's area.** A query is a 404 `NotFound` only when
+  its whole geometry lies outside the area; one partly inside is a 200 with
+  nulls outside. The area is the engine's own grid or coverage circle, not
+  the bbox around it; see [Outside the area](#outside-the-area).
 - **A collection without data yet.** A GRIB or NetCDF collection whose
   source holds no file yet (a fresh source, a store unreachable since the
   start, a mistyped prefix), or a Zarr store whose time axis is still
@@ -611,7 +644,7 @@ need no engine code of their own; items serve the engine's own
 | PostGIS stations | stations inside the polygon, one series each; a polygon holding more than 100 000 stations is a 400, read no further than one station past it; `/locations` holds at most `max_locations` stations (default 200 000); a list derived from the observations counts reports up to now, never rows dated in the future; a value outside its parameter's `valid_range` or equal to one of its `missing_values` is a null, its time kept; position is the nearest station within 25 km, of equally near ones the first id in byte order; see [engine-postgis](../engine-postgis/README.md) |
 | PostGIS events | events inside the polygon as `Point` coverages, newest first, with the same `valid_range` and `missing_values` nulls; at most 100 000 events an answer, and a window holding more is a 400 read no further than one event past it |
 | BUFR | stations inside the polygon over the in-memory retention window; a polygon holding more than 100 000 stations is a 400; position is the nearest station within `position_radius_km` (default 25 km) |
-| Nowcast | the motion field (`motion_u`, `motion_v` in m/s, `motion_quality`) over the polygon's bbox; generations are instances, each valid at its anchor alone: a `datetime` holding no anchor, on an instance route or not, and a polygon off the motion grid are a 404, so a `datetime` list answers the instants that hold one; items are tracked cells, at most 1024 per generation as in the Features API |
+| Nowcast | the motion field (`motion_u`, `motion_v` in m/s, `motion_quality`) over the polygon's bbox; generations are instances, each valid at its anchor alone: a `datetime` holding no anchor, on an instance route or not, is a 404, so a `datetime` list answers the instants that hold one; items are tracked cells, at most 1024 per generation as in the Features API |
 | Station grid | the analysis grid the map draws (each station's latest valid value within `[station_grid] max_age`, interpolated onto a CRS84 grid), read at the cell under each point; without `datetime` the latest analysis; an instant must be an analysis time; at most 96 analyses (times × parameters) per query; an analysis not ready at the deadline is a 503: one already computing goes on for a retry, and one still queued 2 s after the deadline is dropped unstarted. With a terrain, lapse-rate corrected values; with a land/sea mask, null outside it; no analysis time (404) until both are sampled |
 
 | Period | the window grids the map draws (rolling statistics over a gridded observation collection's frames, such as radar rain accumulation in mm; see [engine-period](../engine-period/README.md)), read at the cell under each point; area at the working grid's resolution, coarsened evenly past the value budget; each window serves its end, the source's latest frame, alone: without `datetime` that end, and a `datetime` that does not contain it is a 404; a window below `min_coverage` serves nothing, and `coverage_<window>` serves the share its frames cover |

@@ -2950,11 +2950,17 @@ impl EdrEngine for NowcastEngine {
         // fallback (#671). `MotionGrid` is row-major over y × x.
         ds_core::feature::check_mask_budget(grid.x.len() * grid.y.len(), &polygon)?;
         let mask = polygon.mask_cells(&grid.x, &grid.y);
-        if !mask.iter().any(|&m| m) {
-            return Err(DataServerError::LocationNotFound(
-                "The polygon contains no motion block".into(),
-            ));
-        }
+        // The padding blocks the mask may keep do not count: the polygon
+        // itself must reach the grid (#809).
+        let extent = [geom.west, geom.south, geom.east, geom.north];
+        ds_core::footprint::require_polygon(
+            &polygon,
+            Some(extent),
+            std::iter::empty(),
+            |lon, lat| {
+                (geom.west..=geom.east).contains(&lon) && (geom.south..=geom.north).contains(&lat)
+            },
+        )?;
 
         let mut param_descs = HashMap::new();
         let mut ranges = HashMap::new();

@@ -462,10 +462,14 @@ impl Fixture {
         }
     }
 
-    /// The EDR position query's value at `(lon, lat)`.
+    /// The EDR position query's value at `(lon, lat)`; off the raster, the
+    /// 404 of #809, `None`.
     pub(crate) fn position(&self, lon: f64, lat: f64) -> Option<f64> {
-        let point = self.engine.query_point(lat, lon, None, None).unwrap();
-        point.ranges["value"].values[0]
+        match self.engine.query_point(lat, lon, None, None) {
+            Ok(point) => point.ranges["value"].values[0],
+            Err(DataServerError::LocationNotFound(_)) => None,
+            Err(e) => panic!("({lon}, {lat}): {e}"),
+        }
     }
 
     /// The values a cell centre at `(lon, lat)` may hold: its pixel's, or
@@ -981,7 +985,7 @@ fn a_bbox_across_the_antimeridian_answers_one_grid_through_the_seam() {
     let far = Fixture::new("seam-far", tm35fin(), [24.0, 60.0, 26.0, 61.0], 1_000.0);
     assert!(matches!(
         far.area("170,10,-170,20"),
-        Err(DataServerError::InvalidParameter(_))
+        Err(DataServerError::LocationNotFound(_))
     ));
 }
 
@@ -1047,16 +1051,16 @@ fn a_geographic_area_is_its_native_window_unchanged() {
         .collect();
     assert_eq!(values(&area), &masked[..]);
 
-    // Across the antimeridian, far from the raster: the 400 it always was.
+    // Across the antimeridian, far from the raster: the 404 (#809).
     assert!(matches!(
         engine.query_area("170,10,-170,20", one, None, None, None),
-        Err(DataServerError::InvalidParameter(_))
+        Err(DataServerError::LocationNotFound(_))
     ));
 }
 
 /// Re-review of #1435: a bbox inside the raster's CRS84 envelope but off
 /// the rotated raster, in a corner of the envelope it leaves empty, has no
-/// cell on the raster. It is the 400 it was before, from the plan before
+/// cell on the raster. It is the 404 of #809, from the plan before
 /// any read, not a 200 grid of nulls.
 #[test]
 fn a_bbox_in_an_empty_corner_of_the_envelope_misses_the_raster() {
@@ -1086,12 +1090,12 @@ fn a_bbox_in_an_empty_corner_of_the_envelope_misses_the_raster() {
     for [w, s, e, n] in empty {
         let coords = format!("{w},{s},{e},{n}");
         match fixture.area(&coords) {
-            Err(DataServerError::InvalidParameter(msg)) => {
-                assert!(msg.contains("does not intersect the raster"), "{msg}");
+            Err(DataServerError::LocationNotFound(msg)) => {
+                assert!(msg.contains("outside the collection's area"), "{msg}");
             }
-            Err(e) => panic!("{coords}: expected the 400, got {e:?}"),
+            Err(e) => panic!("{coords}: expected the 404, got {e:?}"),
             Ok(result) => panic!(
-                "{coords}: expected the 400, got {} cells",
+                "{coords}: expected the 404, got {} cells",
                 values(&result).len()
             ),
         }
@@ -1331,16 +1335,16 @@ fn a_regional_geographic_area_answers_the_side_of_the_seam_it_holds() {
         );
     }
 
-    // A raster the bbox misses, by longitude or by latitude: the 400.
+    // A raster the bbox misses, by longitude or by latitude: the 404.
     let far = raster("0–16°E", 0.0, 64);
     let off = raster("170–202°E off", 170.0, 128);
     for (fixture, coords) in [(&far, "170,10,-170,20"), (&off, "170,30,-170,40")] {
         match fixture.area(coords) {
-            Err(DataServerError::InvalidParameter(msg)) => {
-                assert!(msg.contains("does not intersect the raster"), "{msg}");
+            Err(DataServerError::LocationNotFound(msg)) => {
+                assert!(msg.contains("outside the collection's area"), "{msg}");
             }
-            Err(e) => panic!("{coords}: expected the 400, got {e:?}"),
-            Ok(result) => panic!("{coords}: expected the 400, got {:?}", axes(&result)),
+            Err(e) => panic!("{coords}: expected the 404, got {e:?}"),
+            Ok(result) => panic!("{coords}: expected the 404, got {:?}", axes(&result)),
         }
     }
 }

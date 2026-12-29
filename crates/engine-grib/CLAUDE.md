@@ -1320,7 +1320,10 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   misses it (#966), for any other polygon those centred outside it (#671).
   Pass the native spacing: a bbox clamped at a regional grid's edge leaves
   a lone node, whose cell only the spacing sizes. A rectangle no cell meets
-  is a 404; the vertex fallback never applies to it. Keep
+  is a 404, as is any polygon off the grid's cells (`CachedGrid::holds_cell`
+  through `ds_core::footprint`, #809); `west > east` is a 400. The vertex
+  fallback never applies to a rectangle. A position or trajectory wholly
+  outside `GribEngine::in_area` is a 404 before any read. Keep
   `bbox_subset` enclosing (and `extract_bbox` with it): the cube trims its
   own axes from it instead.
 - Section 3 angles convert with one division by the subdivisions, last

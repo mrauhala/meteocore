@@ -2654,6 +2654,16 @@ impl GeoTiffEngine {
         // An entry without metadata stays null.
         let mut values = vec![None; entries.len()];
         let frames = frames::frames(&entries);
+        // Off every raster of the window: the 404, before a file is read
+        // (#809). Entries without metadata do not say.
+        if !frames.is_empty() {
+            ds_core::footprint::require_any(
+                frames
+                    .iter()
+                    .map(|frame| area::on_raster(&frame.metadata.geo_transform, lon, lat)),
+                "position",
+            )?;
+        }
         // The finest of the files read, so no file's values lose digits.
         let precision = frames
             .iter()

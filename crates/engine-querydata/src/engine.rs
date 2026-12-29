@@ -11,6 +11,7 @@ use ds_poll::{FirstTick, Shutdown};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{parse_area_coords, MAX_EXACT_AREA_CELLS};
+use ds_core::footprint;
 use ds_core::instances::{self, RunInfo};
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{
@@ -475,7 +476,6 @@ impl EdrEngine for QueryDataEngine {
             },
             selected.len(),
         )?;
-        plan.require_extent(Some(extent))?;
 
         // Project each sample once (per vertex, never per output pixel).
         let source = data.grid.source();
@@ -484,6 +484,7 @@ impl EdrEngine for QueryDataEngine {
             .iter()
             .map(|&(lon, lat)| source.position(lon, lat))
             .collect();
+        footprint::require_any(pixels.iter().map(|&px| source.covers(px)), "trajectory")?;
         let values: Vec<Vec<Vec<Option<f64>>>> = selected
             .iter()
             .map(|parameter| {
@@ -543,15 +544,7 @@ impl EdrEngine for QueryDataEngine {
 
         let selected = select_parameters(&data, parameters)?;
 
-        // A polygon entirely outside the run's coverage is a 404, not an
-        // all-null 200 (GRIB answers the same way).
         let extent = data.grid.lonlat_extent();
-        if !polygon.bbox.intersects_bbox(&extent) {
-            return Err(DataServerError::LocationNotFound(
-                "The polygon lies outside the collection's spatial extent".into(),
-            ));
-        }
-
         // Native resolution in degrees from the grid's corner coordinates —
         // exact for lat-lon grids, a fair mean cell size for projected ones.
         // An extent across the antimeridian is `west > east` (#1194).
@@ -617,6 +610,15 @@ impl EdrEngine for QueryDataEngine {
                 .collect()
         };
 
+        // The run's area is its grid, half a cell past its outer nodes, not
+        // the bbox of the nodes (#809).
+        footprint::require_polygon(
+            &polygon,
+            Some(extent),
+            cell_px.iter().flatten().map(|&px| source.covers(px)),
+            |lon, lat| source.covers(source.position(lon, lat)),
+        )?;
+
         let times: Vec<DateTime<Utc>> = time_indices.iter().map(|(_, t)| *t).collect();
         let mut params_map = HashMap::new();
         let mut ranges = HashMap::new();
@@ -679,6 +681,13 @@ impl EdrEngine for QueryDataEngine {
 
         let selected = select_parameters(&data, parameters)?;
 
+        // Off the run's grid: no data there (404, #809).
+        let source = data.grid.source();
+        let position = source.position(lon, lat);
+        if !source.covers(position) {
+            return Err(footprint::outside("position"));
+        }
+
         let domain = DomainDescription::PointSeries {
             x: lon,
             y: lat,
@@ -692,7 +701,10 @@ impl EdrEngine for QueryDataEngine {
         for parameter in &selected {
             let values: Vec<Option<f64>> = time_indices
                 .iter()
-                .map(|(ti, _)| interpolate(&data, lon, lat, parameter.index, 0, *ti))
+                .map(|(ti, _)| {
+                    let (col_f, row_f) = position;
+                    sample_grid_bilinear(&data, col_f, row_f, parameter.index, 0, *ti)
+                })
                 .collect();
 
             params_map.insert(parameter.key.to_string(), description(parameter.param));
@@ -1829,19 +1841,18 @@ mod tests {
                     continue;
                 }
                 for (ix, &lon) in x.iter().enumerate().filter(over_crop).step_by(step) {
-                    let CoverageResponse::Single(p) = engine
-                        .query_position(
-                            &format!("POINT({lon} {lat})"),
-                            Some((first, first)),
-                            Some(std::slice::from_ref(&param)),
-                            None,
-                            None,
-                        )
-                        .unwrap()
-                    else {
-                        panic!("one series");
+                    let exact = match engine.query_position(
+                        &format!("POINT({lon} {lat})"),
+                        Some((first, first)),
+                        Some(std::slice::from_ref(&param)),
+                        None,
+                        None,
+                    ) {
+                        Ok(CoverageResponse::Single(p)) => p.ranges[&param].values[0],
+                        // Off the grid (#809).
+                        Err(DataServerError::LocationNotFound(_)) => None,
+                        other => panic!("one series: {other:?}"),
                     };
-                    let exact = p.ranges[&param].values[0];
                     match (values[iy * x.len() + ix], exact) {
                         (Some(v), Some(e)) => {
                             worst = worst.max((v - e).abs());

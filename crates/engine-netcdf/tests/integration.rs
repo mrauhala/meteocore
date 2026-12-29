@@ -929,22 +929,8 @@ fn edr_position_reads_the_stored_values_of_the_selected_run() {
             None,
             None,
         )
-        .map(single)
-        .unwrap();
-    assert!(far
-        .ranges
-        .values()
-        .all(|range| range.values.iter().all(Option::is_none)));
-    assert_eq!(
-        far.ranges.len(),
-        9,
-        "every parameter without parameter-name, the per-step precipitation included"
-    );
-    let DomainDescription::PointSeries { t, .. } = &far.domain else {
-        unreachable!()
-    };
-    assert_eq!(t.len(), 1);
-    assert!(far.ranges.values().all(|range| range.values.len() == 1));
+        .unwrap_err();
+    assert!(matches!(far, DataServerError::LocationNotFound(_)), "{far}");
     assert_eq!(engine.field_decodes(), decodes, "nothing read off the grid");
     // A MULTIPOINT with one point on the grid reads its fields: the point
     // off it stays null.

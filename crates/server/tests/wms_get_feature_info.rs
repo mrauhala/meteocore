@@ -988,6 +988,32 @@ async fn a_zarr_pixel_reads_the_display_unit_value() {
     }
 }
 
+/// A pixel off the grid is no data in GetFeatureInfo, a 200 naming the
+/// layer and its unit, though the EDR position there is a 404 (#809).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pixel_off_the_grid_is_no_data_never_a_404() {
+    for (apis, id, parameter, unit) in [
+        (era5(), "era5", "t2m", "°C"),
+        (radar(), "radar", "reflectivity", "dBZ"),
+    ] {
+        let position = format!("/collections/{id}/position?coords=POINT(120%20-30)");
+        assert_eq!(
+            get(&apis.edr, &position).await.status,
+            StatusCode::NOT_FOUND
+        );
+        let bbox = "119.5,-30.5,120.5,-29.5";
+        let info = feature_info(&apis.wms, id, "CRS:84", bbox, (3, 3), (1, 1), "").await;
+        assert_eq!(info.value, Value::Null, "{id}");
+        if id == "era5" {
+            let layer = format!("{id}/{parameter}");
+            let info = feature_info(&apis.wms, &layer, "CRS:84", bbox, (3, 3), (1, 1), "").await;
+            assert_eq!((info.value, info.unit), (Value::Null, unit.into()));
+        } else {
+            assert_eq!(info.unit, unit);
+        }
+    }
+}
+
 /// The Kenya QueryData fixture, drawing `2t` by default, wrapped in
 /// `DerivedWind` as the server registers it.
 fn kenya() -> Apis {

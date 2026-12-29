@@ -153,11 +153,12 @@ impl NetcdfEngine {
                 .flat_map(|&lat| x.iter().map(move |&lon| on_grid(source, lon, lat)))
                 .collect(),
         );
-        if positions.iter().all(Option::is_none) {
-            return Err(DataServerError::LocationNotFound(
-                "The bbox lies outside the collection's grid".into(),
-            ));
-        }
+        ds_core::footprint::require_bbox(
+            bbox,
+            Some(extent),
+            positions.iter().map(Option::is_some),
+            |lon, lat| on_grid(source, lon, lat).is_some(),
+        )?;
 
         // One field per step and read level, step-major.
         let fields: Vec<Sampling> = reads
