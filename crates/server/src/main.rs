@@ -121,6 +121,8 @@ struct CliArgs {
     /// nor a config file is present, the binary auto-scans for a free port
     /// starting at the default (8000).
     port: Option<u16>,
+    /// Override `[server].ops_listen`. Takes priority over config.
+    ops_listen: Option<String>,
     /// Path to the config file. Takes priority over the `CONFIG_PATH` env var
     /// and the `./config.toml` default. A path given here that does not exist
     /// is a hard error (unlike the default path, which falls back to built-in
@@ -140,12 +142,14 @@ struct CliArgs {
 ///   --collections id1,id2
 ///   --host 0.0.0.0
 ///   --port 8011
+///   --ops-listen 127.0.0.1:9000
 ///   --config /etc/meteocore/config.toml
 ///   -h / --help
 fn parse_cli_args() -> CliArgs {
     let mut collections: Option<Vec<String>> = None;
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
+    let mut ops_listen: Option<String> = None;
     let mut config: Option<String> = None;
     let mut auto_collections: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -159,6 +163,8 @@ fn parse_cli_args() -> CliArgs {
                        --collections <id1,id2,...>   Only load collections with these IDs\n  \
                        --host <HOST>                 Bind host (overrides [server].host)\n  \
                        --port <PORT>                 Bind port (overrides [server].port)\n  \
+                       --ops-listen <IP:PORT>        Serve /metrics there, not on the public port\n                                \
+                                 (overrides [server].ops_listen)\n  \
                        --config <PATH>               Config file path (overrides CONFIG_PATH)\n  \
                        --auto-collections <DIR>      Auto-discover collections from a directory\n                                \
                                  (repeatable; zarr/grib/querydata/csv/geojson)\n  \
@@ -207,6 +213,16 @@ fn parse_cli_args() -> CliArgs {
             s if s.starts_with("--port=") => {
                 port = Some(parse_port(&s["--port=".len()..]));
             }
+            "--ops-listen" => {
+                let Some(value) = args.next() else {
+                    eprintln!("error: --ops-listen requires a value");
+                    std::process::exit(2);
+                };
+                ops_listen = Some(value);
+            }
+            s if s.starts_with("--ops-listen=") => {
+                ops_listen = Some(s["--ops-listen=".len()..].to_string());
+            }
             "--config" => {
                 let Some(value) = args.next() else {
                     eprintln!("error: --config requires a value");
@@ -237,6 +253,7 @@ fn parse_cli_args() -> CliArgs {
         collections,
         host,
         port,
+        ops_listen,
         config,
         auto_collections,
     }
@@ -444,6 +461,23 @@ async fn serve(cli: CliArgs) {
         config.server.port = port;
     }
 
+    // `/metrics` on an address of its own (#586). A config value was
+    // validated at load.
+    let ops_listen = match cli.ops_listen.as_deref() {
+        Some(address) => Some(address),
+        None => {
+            admin::init_ops_listen(config.server.ops_listen.clone());
+            config.server.ops_listen.as_deref()
+        }
+    }
+    .map(|address| match ds_core::config::parse_ops_listen(address) {
+        Ok(address) => address,
+        Err(e) => {
+            eprintln!("error: --ops-listen {e}");
+            std::process::exit(2);
+        }
+    });
+
     // The port is "pinned" when it comes from a config file or an explicit
     // --port: bind exactly that, and a conflict is fatal. With neither (the
     // no-config-file boot), auto-scan upward from the default for a free port.
@@ -488,6 +522,21 @@ async fn serve(cli: CliArgs) {
     let base_url = config.server.base_url();
     info!("Base URL: {base_url}");
     info!("Socket bound to {addr}");
+    // Fails as fast as the public port: without it nothing serves /metrics.
+    let ops_listener = match ops_listen {
+        Some(address) => match tokio::net::TcpListener::bind(address).await {
+            Ok(listener) => {
+                let address = listener.local_addr().unwrap_or(address);
+                info!("Serving /metrics and /health on {address}, /metrics there only");
+                Some(listener)
+            }
+            Err(e) => {
+                tracing::error!("Failed to bind the operations listener {address}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
 
     // Must precede the first load_collections, which sizes the render slots.
     if let Err(e) = admin::init_render_concurrency(config.server.render_concurrency) {
@@ -847,7 +896,7 @@ async fn serve(cli: CliArgs) {
             Arc::new(api_tiles::TilesBlock::new(tiles_swap.clone())),
             Arc::new(api_features::FeaturesBlock::new(features_swap.clone())),
         ],
-        related_services(),
+        related_services(ops_listener.is_none()),
     )
     // Its collection pages read what EDR, WMS and 3D Tiles serve of each
     // collection from their registries (#1228).
@@ -877,14 +926,7 @@ async fn serve(cli: CliArgs) {
         // `/edr/`, `/3dtiles/` and the like need no route of their own:
         // `NormalizePathLayer` below trims the slash before routing.
         .route("/robots.txt", get(robots::handler))
-        .route(
-            "/health",
-            get(admin::health_handler).with_state(server_state.clone()),
-        )
-        .route(
-            "/metrics",
-            get(admin::metrics_handler).with_state(server_state.clone()),
-        )
+        .merge(operational_routes(&server_state, ops_listener.is_none()))
         .route(
             "/preview/manifest.json",
             get(preview::manifest_handler).with_state(server_state.clone()),
@@ -946,6 +988,23 @@ async fn serve(cli: CliArgs) {
 
     // Normalize trailing slashes (e.g., /wms/ → /wms) before routing
     let app = NormalizePathLayer::trim_trailing_slash().layer(app);
+
+    // The operations listener (#586). It never gets the shutdown signal, so
+    // `/metrics` and `/health` answer while requests drain and the state
+    // snapshots are written, until the process exits. The admin routes stay
+    // on the public port: they have a token of their own.
+    if let Some(ops_listener) = ops_listener {
+        let ops = admin::with_ops_request_layers(operational_routes(&server_state, true));
+        tokio::spawn(listener::serve(
+            ops_listener,
+            NormalizePathLayer::trim_trailing_slash().layer(ops),
+            listener::ConnectionLimits {
+                max_connections: listener::OPS_MAX_CONNECTIONS,
+                ..Default::default()
+            },
+            std::future::pending(),
+        ));
+    }
 
     info!("Serving HTTP on {addr}; {configured} collection(s) load behind it");
 
@@ -1036,11 +1095,29 @@ async fn shutdown_signal() {
     }
 }
 
+/// `/health`, and `/metrics` when `metrics`: on the public port, which
+/// leaves `/metrics` out when `[server] ops_listen` serves it, and on that
+/// listener. `/health` is on both, since load balancers and orchestrators
+/// probe the port they send traffic to.
+fn operational_routes(state: &AdminState, metrics: bool) -> Router {
+    let routes = Router::new().route(
+        "/health",
+        get(admin::health_handler).with_state(state.clone()),
+    );
+    if !metrics {
+        return routes;
+    }
+    routes.route(
+        "/metrics",
+        get(admin::metrics_handler).with_state(state.clone()),
+    )
+}
+
 /// Services outside the shared OGC API, linked from its landing page: EDR,
 /// 3D Tiles, WMS and operational endpoints. The per-API Maps, Tiles and
 /// Features services stay routed but are not advertised: the shared root
-/// serves all three (#789).
-fn related_services() -> Vec<api_common::shared::RelatedLink> {
+/// serves all three (#789). `metrics`: whether this port serves `/metrics`.
+fn related_services(metrics: bool) -> Vec<api_common::shared::RelatedLink> {
     let link = |path: &str, rel: &'static str, media_type: &'static str, title: &str| {
         api_common::shared::RelatedLink {
             path: path.to_string(),
@@ -1050,7 +1127,7 @@ fn related_services() -> Vec<api_common::shared::RelatedLink> {
         }
     };
     let json = "application/json";
-    vec![
+    let mut links = vec![
         link("/edr/", "child", json, "EDR API"),
         link("/3dtiles/", "child", json, "3D Tiles API"),
         link(
@@ -1060,8 +1137,16 @@ fn related_services() -> Vec<api_common::shared::RelatedLink> {
             "WMS 1.3.0 Capabilities",
         ),
         link("/health", "health", json, "Health status"),
-        link("/metrics", "metrics", "text/plain", "Prometheus metrics"),
-    ]
+    ];
+    if metrics {
+        links.push(link(
+            "/metrics",
+            "metrics",
+            "text/plain",
+            "Prometheus metrics",
+        ));
+    }
+    links
 }
 
 /// `router` answering a path no route serves (#1132): an HTML 404 page for
@@ -1167,7 +1252,7 @@ mod tests {
     fn related_services_omit_the_superseded_per_api_services() {
         // The shared root serves Maps, Tiles and Features (#789); their
         // per-API services stay routed but are not advertised.
-        let paths: Vec<_> = related_services().into_iter().map(|l| l.path).collect();
+        let paths: Vec<_> = related_services(true).into_iter().map(|l| l.path).collect();
         for mount in [
             api_common::mounts::FEATURES,
             api_common::mounts::MAPS,

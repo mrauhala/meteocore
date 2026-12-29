@@ -150,6 +150,28 @@ jobs:
             exit 1
           fi
 
+      # opsPort takes /metrics off every Service but its own, which the
+      # ServiceMonitor then scrapes under the job it had (#586).
+      - name: The operations port
+        run: |
+          set -euo pipefail
+          rendered=$(helm template other "$CHART" --set opsPort=9000 --set service.type=LoadBalancer \
+            --set serviceMonitor.enabled=true)
+          check() {
+            local expected=$1 got
+            got=$(yq -N "$2" <<<"$rendered")
+            if [ "$got" != "$expected" ]; then
+              echo "::error::$2 is '${got}', expected '${expected}'."
+              exit 1
+            fi
+          }
+          check '0.0.0.0:9000' 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[] | select(test(":"))'
+          check 'http' 'select(.kind == "Service" and .metadata.name == "other-meteocore") | .spec.ports[].name'
+          check 'ClusterIP' 'select(.kind == "Service" and .metadata.name == "other-meteocore-ops") | .spec.type'
+          check 'ops' 'select(.kind == "ServiceMonitor") | .spec.selector.matchExpressions[0].values[]'
+          check 'ops' 'select(.kind == "ServiceMonitor") | .spec.endpoints[0].port'
+          check 'other-meteocore' 'select(.kind == "ServiceMonitor") | .spec.endpoints[0].relabelings[0].replacement'
+
       - name: Rejected values
         run: |
           set -uo pipefail
@@ -172,6 +194,7 @@ jobs:
           expect_failure 'colormaps_dir = "colormaps.d"' --set-string 'colormaps.files.radar\.toml=title = "Radar"' || status=1
           expect_failure 'collections_dir = "collections.d"' --set-string 'config.toml=[server]' || status=1
           expect_failure "the sample collection's file" --set-string 'collections.files.sample-observations\.toml=id = "x"' || status=1
+          expect_failure "opsPort must differ from containerPort" --set opsPort=8000 || status=1
           expect_failure "a/b.toml" --set-string 'collections.files.a/b\.toml=id = "x"' || status=1
           exit $status
 

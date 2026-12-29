@@ -1450,6 +1450,8 @@ port = 8000
                                  # .toml (ColormapDef), GMT .cpt, GRLevelX .pal,
                                  # GDAL color-relief .txt/.clr, SLD .sld (ColorMap). Re-read on reload;
                                  # missing dir = hard error; other extensions skipped.
+# ops_listen = "127.0.0.1:9000"  # optional, /metrics there and not on the public port (#586);
+                                 # /health on both, admin routes unmoved. Fixed at boot.
 # state_dir = "/var/lib/meteocore"  # optional, engine state snapshots (#1000, #1002, #1559): a
                                  # WIS2 CAP collection keeps its alert set in <state_dir>/<id>.cap.state,
                                  # a WIS2 BUFR collection its report store in <id>.bufr.state

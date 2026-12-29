@@ -40,3 +40,24 @@ spec:
   selector:
     {{- include "meteocore.selectorLabels" . | nindent 4 }}
 {{- end }}
+{{- if .Values.opsPort }}
+---
+# The operations port, /metrics and /health. A Service of its own, so that a
+# LoadBalancer or NodePort Service above never publishes it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "meteocore.fullname" . }}-ops
+  labels:
+    {{- include "meteocore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ops
+spec:
+  type: ClusterIP
+  ports:
+    - name: ops
+      port: {{ .Values.opsPort }}
+      targetPort: ops
+      protocol: TCP
+  selector:
+    {{- include "meteocore.selectorLabels" . | nindent 4 }}
+{{- end }}

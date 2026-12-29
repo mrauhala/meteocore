@@ -68,6 +68,9 @@ Config checks that would otherwise fail only at server start, or never:
 directories the config does not point at.
 */}}
 {{- define "meteocore.validate" -}}
+{{- if and .Values.opsPort (eq (int .Values.opsPort) (int .Values.containerPort)) }}
+{{- fail (printf "opsPort must differ from containerPort (%d): the server binds both" (int .Values.containerPort)) }}
+{{- end }}
 {{- if and .Values.sample.enabled (hasKey .Values.collections.files (include "meteocore.sampleFile" .)) }}
 {{- fail (printf "collections.files has %s, the sample collection's file: rename it, or set sample.enabled=false" (include "meteocore.sampleFile" .)) }}
 {{- end }}
