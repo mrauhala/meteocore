@@ -42,6 +42,13 @@ runtime).
   failed read or a full temporary directory is not remembered
   (`QueryDataError::is_in_the_file`). Loading runs on the poll loop, never a
   request. No bzip2: the maintained decoder's licence is not in `deny.toml`.
+- **One level per collection (#41):** `level` names it by the file's own
+  value (`f32` compare, first match), else the first. It is resolved per
+  file at load into `QueryData::level`, which `sample_grid_bilinear` reads
+  itself: no caller passes a level, so no query can read another. A file
+  without it is unloadable (`NoLevel`, naming its levels). There is no
+  `RasterInfo.vertical`. The wind and humidity facts state no level either,
+  since every parameter is on the served one.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.

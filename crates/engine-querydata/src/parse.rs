@@ -41,6 +41,9 @@ pub enum QueryDataError {
     UnsupportedVersion(String),
     #[error("Parse error at offset {offset}: {message}")]
     Parse { offset: usize, message: String },
+    /// The file lacks the level the collection serves (#41).
+    #[error("no level {level}; the file has levels {}", list(available))]
+    NoLevel { level: f64, available: Vec<f32> },
     #[error("Unsupported area type: classId={0}")]
     UnsupportedArea(u32),
     #[error("Data size mismatch: expected {expected} bytes, got {actual}")]
@@ -373,6 +376,12 @@ fn near_central_meridian(crs: &Crs, lon: f64) -> f64 {
     }
 }
 
+/// `values`, comma-separated.
+fn list(values: &[f32]) -> String {
+    let values: Vec<String> = values.iter().map(f32::to_string).collect();
+    values.join(", ")
+}
+
 /// Parsed querydata file providing access to metadata and float data.
 pub struct QueryData {
     /// Parameters in this file.
@@ -381,6 +390,10 @@ pub struct QueryData {
     pub grid: GridInfo,
     /// Vertical levels (level values).
     pub levels: Vec<f32>,
+    /// The index in `levels` of the one level served, which every query and
+    /// map passes to [`Self::value`]: the first unless [`Self::at_level`]
+    /// selected another.
+    pub level: usize,
     /// Time steps (UTC).
     pub times: Vec<DateTime<Utc>>,
     /// Origin (analysis) time (UTC).
@@ -428,6 +441,23 @@ impl QueryData {
             version,
         });
         Ok(data)
+    }
+
+    /// This run serving the level whose value is `level`, the first of that
+    /// value, or its first level for `None`; `NoLevel` when it has none.
+    /// The file stores levels as `f32`, so `level` is compared as one.
+    pub fn at_level(mut self, level: Option<f64>) -> Result<Self, QueryDataError> {
+        if let Some(level) = level {
+            self.level = self
+                .levels
+                .iter()
+                .position(|&l| l == level as f32)
+                .ok_or_else(|| QueryDataError::NoLevel {
+                    level,
+                    available: self.levels.clone(),
+                })?;
+        }
+        Ok(self)
     }
 
     /// `Shortened` when the run's file, read through the handle it was
@@ -579,6 +609,7 @@ impl QueryData {
             params,
             grid,
             levels,
+            level: 0,
             times,
             origin_time,
             mmap,
