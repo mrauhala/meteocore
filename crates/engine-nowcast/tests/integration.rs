@@ -2279,6 +2279,7 @@ fn impact_context_lifts_a_populated_cell_above_a_stronger_one() {
         for key in [
             "impact_over",
             "impact_approaching",
+            "impact_boundary_eta_minutes",
             "impact_eta_minutes",
             "impact_exposure",
         ] {
@@ -2315,6 +2316,7 @@ fn unwired_sources_are_not_advertised_as_sortable() {
         "cg_count",
         "ic_count",
         "positive_cg_fraction",
+        "impact_boundary_eta_minutes",
         "impact_eta_minutes",
     ] {
         assert!(
@@ -2378,11 +2380,13 @@ fn wiring_a_source_adds_exactly_its_sortables() {
     let with_impact = NowcastEngine::new("i", "mock", mk(), &base_config())
         .unwrap()
         .with_impact_source(Arc::new(Areas), "name", None);
-    assert_eq!(with_impact.sortables().len(), n + 1);
-    assert!(with_impact
-        .sortables()
-        .iter()
-        .any(|s| s.name == "impact_eta_minutes"));
+    assert_eq!(with_impact.sortables().len(), n + 2);
+    for name in ["impact_boundary_eta_minutes", "impact_eta_minutes"] {
+        assert!(
+            with_impact.sortables().iter().any(|s| s.name == name),
+            "{name}"
+        );
+    }
     assert!(
         !with_impact
             .sortables()

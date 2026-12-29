@@ -431,6 +431,12 @@ async fn tools_are_advertised() {
     ] {
         assert!(body.contains(tool), "{tool} must be advertised: {body}");
     }
+    // A named area plus a time reads as an arrival there: the tool must say
+    // it is the area's edge (#622).
+    assert!(
+        body.contains("impact_boundary_eta_minutes") && body.contains("crosses the EDGE"),
+        "the impact ETA must be described as a boundary time: {body}"
+    );
 }
 
 /// Unwrap a JSON-RPC response, which the transport frames as SSE when the

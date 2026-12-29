@@ -73,8 +73,8 @@ else none. A by-id request serves the latest generation. The
   `first_flash`, `cg_count`, `ic_count`, `cg_polarity_known`,
   `positive_cg_fraction`, `jump_sigma`, `lightning_jump`,
   `lightning_coverage`), impact (`impact_over`, `impact_approaching`,
-  `impact_eta_minutes`, `impact_exposure`) and radar (`nearest_radar_id`,
-  `nearest_radar_name`, `nearest_radar_distance_km`, `in_radar_coverage`,
+  `impact_boundary_eta_minutes`, `impact_eta_minutes`, `impact_exposure`)
+  and radar (`nearest_radar_id`, `nearest_radar_name`, `nearest_radar_distance_km`, `in_radar_coverage`,
   `beam_height_m`, `beam_elevation_deg`). When a join is skipped for a
   generation, its group is present with `null` values (`lightning_coverage`
   keeps its value). An unmeasured value is `null`, never `0`.
@@ -83,8 +83,8 @@ else none. A by-id request serves the latest generation. The
   `track_age`, `speed_ms`, `bearing_deg`, `intensity_trend_dbz_min`,
   `net_displacement_km`, `path_straightness`, `likely_clutter`, and with
   their sources: lightning properties except `lightning_jump` and
-  `lightning_coverage`, `impact_eta_minutes`, `nearest_radar_distance_km`,
-  `beam_height_m`.
+  `lightning_coverage`, `impact_boundary_eta_minutes`,
+  `impact_eta_minutes`, `nearest_radar_distance_km`, `beam_height_m`.
 - `likely_clutter`: seen for at least 6 frames, slower than 3 m/s and
   within 3 km of its start. Such a cell is demoted, not removed.
 - Label: `Rank 2 · very severe · max 52 dBZ`, from `significance_rank`,
@@ -154,8 +154,14 @@ A named source that is missing or of the wrong kind fails the collection.
   radius, inside the source's `observations.coverage_bbox`
   ([engine-postgis](../engine-postgis/README.md)); elsewhere they are `null`.
 - **Impact.** One fetch per generation, at most 5 000 areas. `impact_over`
-  is the area under the cell; `impact_approaching` and `impact_eta_minutes`
-  the next area along its motion within 60 minutes.
+  is the area under the cell, `impact_approaching` the next area along its
+  motion within 60 minutes, and `impact_boundary_eta_minutes` the time until
+  the cell's centre crosses that area's edge, in steps of 2 minutes. It is
+  not the time to the town the area is named after: with municipalities as
+  areas, a cell 2 minutes from a municipality can be an hour from its
+  centre. Likewise `impact_over` names the area, whose town may be far off.
+  `impact_eta_minutes` is the same value under its older name, kept for
+  existing clients.
 - **Radar.** Read from the volume collection's site catalog, without
   volume reads. `beam_height_m` is the lowest sweep's centre above mean sea
   level (4/3-Earth model), set only within that sweep's range.

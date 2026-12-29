@@ -656,7 +656,8 @@ see `docs/cell-intelligence-plan-amendment.md`).
   `significance_rank`, `max_dbz`, `area_km2`, `track_age`, `speed_ms`,
   `bearing_deg`, `intensity_trend_dbz_min`. `flash_count` /
   `flash_rate_per_min` are added only with `lightning_source` wired, and
-  `impact_eta_minutes` only with `impact_source` — **`sortables()` is
+  `impact_boundary_eta_minutes` and `impact_eta_minutes` only with
+  `impact_source` — **`sortables()` is
   instance-dependent**. A property absent from every feature sorts to a
   no-op (`sort_features` sees it missing everywhere and falls through to
   the id tie-break), so advertising an unwired one would answer 200 in id
@@ -792,6 +793,11 @@ see `docs/cell-intelligence-plan-amendment.md`).
   (60 min, sampled every `STEP_MIN` = 2 min — 30 probes per cell, bbox
   prefiltered). A track with no velocity gets `over` only; inventing an ETA
   from no velocity is worse than no ETA.
+- **The ETA is the time to the area's edge** (#622), never to the town it is
+  named after, which can be an hour further on. `impact_boundary_eta_minutes`
+  says so in its name; `impact_eta_minutes` is the same value under its first
+  name. Any text naming `impact_approaching` with a time says "edge" or
+  "boundary".
 - Exposure: `over` ⇒ the area's weight; `approaching` ⇒ weight × linear ETA
   decay × `APPROACHING_FACTOR` (0.7). Weight is log-scaled between
   `WEIGHT_FLOOR` (100) and `WEIGHT_REFERENCE` (700 000 ≈ a capital) —
@@ -801,8 +807,8 @@ see `docs/cell-intelligence-plan-amendment.md`).
   treating a missing value as zero would silently erase that area from
   every ranking.
 - Feature properties `impact_over` / `impact_approaching` /
-  `impact_eta_minutes` / `impact_exposure` exist ONLY when a source is wired,
-  and are all `null` when this generation's join was skipped (the shared
+  `impact_boundary_eta_minutes` / `impact_eta_minutes` / `impact_exposure`
+  exist ONLY when a source is wired, and are all `null` when this generation's join was skipped (the shared
   group rule above). `impact_exposure` is a number whenever the join ran —
   0.0 when nothing is near — so it tells a null `impact_over` meaning "over
   no area" from one meaning "not joined".
