@@ -2064,6 +2064,20 @@ async fn shared_root_serves_items_only_for_feature_collections() {
     );
     let conformance = get_json(&app, "/base/conformance").await;
     assert!(!conformance.to_string().contains("/conf/sortables"));
+    // Part 8 Sorting depends on that class, so it is not declared either; a
+    // `sortby` is read by its rules all the same. The fixture sorts on
+    // nothing, so a conforming value gets as far as that.
+    assert!(!conformance.to_string().contains("ogcapi-features-8"));
+    for (value, problem) in [
+        ("+name", "does not support sorting"),
+        ("%2Bname", "does not support sorting"),
+        ("%20name", "contains a space"),
+    ] {
+        let url = format!("/base/collections/c-match/items?sortby={value}");
+        let (status, _, body) = get(&app, &url, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert!(body.contains(problem), "{value}: {body}");
+    }
     let listed = get_json(&app, "/base/collections").await;
     let feature_collections = listed["collections"]
         .as_array()

@@ -28,10 +28,14 @@ without reading code.
 - **`FeatureEngine::sortables` is published (#683)**: each `Sortable`'s type
   is the served property's JSON type in `/collections/{id}/sortables`. An
   engine's test holds its features to them (`SortableType::admits`). The
-  Schemas and Sortables classes are `/features`' own claim
-  (`PER_API_CONFORMANCE`), never the shared root's; Part 8 is undeclared
-  because `parse_sortby` accepts spaces around a name, which its
-  `/req/sorting/sortby-response` B makes a 400. Keep accepting them (#683).
+  Schemas and Sortables classes, and Part 8's `sorting` and
+  `features-sorting`, which depend on them, are `/features`' own claim
+  (`PER_API_CONFORMANCE`), never the shared root's.
+- **`sortby` takes exactly Part 8's pattern (#683).** A space anywhere is a
+  400, a wire `+` is the ascending sign. Form decoding makes both a space, so
+  `/items` decodes its query with `params::items_query_pairs`, never axum's
+  `Query`, and never trim in `parse_sortby`. A link rebuilt with
+  `form_urlencoded::Serializer` writes a space as `+`: replace it by `%20`.
 - **Pagination links carry the caller's filters and sort** (`preserved_query`).
   A `next` link that drops them serves page 2 unfiltered. Past the end,
   `prev` is the last page with features, not another empty one (#1143).

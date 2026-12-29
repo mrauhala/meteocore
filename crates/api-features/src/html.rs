@@ -355,7 +355,7 @@ fn picker_bounds(datetime: &str) -> (String, String) {
 fn sort_fields(current: &str, sortables: &[String]) -> (String, String) {
     let (descending, key) = match current.strip_prefix('-') {
         Some(key) => (true, key),
-        None => (false, current.trim_start_matches(['+', ' '])),
+        None => (false, current.strip_prefix('+').unwrap_or(current)),
     };
     let single = sortables.iter().any(|name| name == key);
     let mut options = String::from("<option value=\"\">Default order</option>");
