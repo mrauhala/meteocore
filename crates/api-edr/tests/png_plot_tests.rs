@@ -170,6 +170,7 @@ fn router_with_styles(engine: Arc<dyn EdrEngine>, styles: StyleLayers) -> axum::
             engine_type: "csv".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

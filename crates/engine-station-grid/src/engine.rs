@@ -1009,7 +1009,8 @@ impl Inner {
         drop(current);
         let first = self.params.first();
         let info = RasterInfo {
-            native_crs: "EPSG:4326".into(),
+            // Lon-first, as `native_grid` below (#262).
+            native_crs: ds_core::geo::Crs::Wgs84.label().into(),
             spatial_extent: Some(self.geom.bbox()),
             times: times.clone(),
             parameter: first.map(|p| p.name.clone()).unwrap_or_default(),

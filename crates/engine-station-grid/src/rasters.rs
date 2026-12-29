@@ -70,6 +70,45 @@ pub(crate) struct Reading {
     factor: f64,
 }
 
+/// Why an engine has no analysis time yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotReady {
+    /// For `/health`, which is public: never another engine's error (#586).
+    pub shown: String,
+    /// For the log: with that error.
+    pub logged: String,
+}
+
+impl NotReady {
+    /// `what` failed with `error`.
+    pub fn read(what: impl std::fmt::Display, error: impl std::fmt::Display) -> Self {
+        Self {
+            shown: format!("{what} (the server log has the reason)"),
+            logged: format!("{what}: {error}"),
+        }
+    }
+
+    /// Every one of `reasons`.
+    pub fn all(reasons: &[Self]) -> Self {
+        let join =
+            |text: fn(&Self) -> &str| reasons.iter().map(text).collect::<Vec<_>>().join("; ");
+        Self {
+            shown: join(|r| &r.shown),
+            logged: join(|r| &r.logged),
+        }
+    }
+}
+
+/// A reason of the grid's own, which quotes no error.
+impl From<String> for NotReady {
+    fn from(reason: String) -> Self {
+        Self {
+            shown: reason.clone(),
+            logged: reason,
+        }
+    }
+}
+
 /// A raster collection named in the config.
 pub(crate) struct RasterSource {
     pub id: String,
@@ -110,7 +149,7 @@ impl RasterSource {
         geom: &GridGeom,
         block_cells: usize,
         mut put: impl FnMut(usize, f64, f64),
-    ) -> Result<(), String> {
+    ) -> Result<(), NotReady> {
         let id = &self.id;
         let key = self.kind.key();
         let reading = self
@@ -148,14 +187,15 @@ impl RasterSource {
                         None,
                         None,
                     )
-                    .map_err(|e| format!("{key} '{id}' could not be read: {e}"))?;
+                    .map_err(|e| NotReady::read(format!("{key} '{id}' could not be read"), e))?;
                 if (tile.width as usize, tile.height as usize) != (cols, rows)
                     || tile.values.len() != cols * rows
                 {
                     return Err(format!(
                         "{key} '{id}' answered {} × {} values for a {cols} × {rows} block",
                         tile.width, tile.height
-                    ));
+                    )
+                    .into());
                 }
                 for r in 0..rows {
                     for c in 0..cols {
@@ -171,14 +211,14 @@ impl RasterSource {
             }
         }
         if !any {
-            return Err(format!("{key} '{id}' has no value over the analysis grid"));
+            return Err(format!("{key} '{id}' has no value over the analysis grid").into());
         }
         Ok(())
     }
 
     /// Terrain heights in metres over `geom` (NaN for nodata), `f32` from
     /// the engine's tiles with no intermediate copy.
-    pub fn sample_metres(&self, geom: &GridGeom) -> Result<Vec<f32>, String> {
+    pub fn sample_metres(&self, geom: &GridGeom) -> Result<Vec<f32>, NotReady> {
         debug_assert_eq!(self.kind, Kind::Elevation);
         let mut metres = vec![f32::NAN; geom.cells()];
         self.sample_into(geom, SAMPLE_BLOCK_CELLS, |i, v, metres_per_unit| {
@@ -189,7 +229,7 @@ impl RasterSource {
 
     /// Per cell of `geom`, whether it is inside the mask: a value at or
     /// above the threshold. Nodata is outside.
-    pub fn sample_inside(&self, geom: &GridGeom) -> Result<Vec<bool>, String> {
+    pub fn sample_inside(&self, geom: &GridGeom) -> Result<Vec<bool>, NotReady> {
         debug_assert_eq!(self.kind, Kind::LandMask);
         let mut inside = vec![false; geom.cells()];
         self.sample_into(geom, SAMPLE_BLOCK_CELLS, |i, v, threshold| {
@@ -542,7 +582,7 @@ mod tests {
 
         fn raster_info(&self) -> RasterInfo {
             RasterInfo {
-                native_crs: "EPSG:4326".into(),
+                native_crs: "CRS:84".into(),
                 spatial_extent: None,
                 times: Vec::new(),
                 parameter: "h".into(),

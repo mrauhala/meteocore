@@ -340,7 +340,7 @@ api-tiles vector-tile cache key.
 |---|---|---|---|---|---|---|---|
 | CSV | one station (Point), in first-observation order | point inside the box | stations with an observation in the interval | 400 | `name`, `latitude`, `longitude` | bounding box of every row / first to last observation | 0 (static) |
 | GeoJSON | each feature of the file | geometry intersects the box | 400: no time dimension | 400 | every property name in the loaded file | yes / – | the file's modification time |
-| CAP | one alert area (Polygon, MultiPolygon or null) | area's bounding box intersects the box; null geometry excluded | alert active window intersects the interval | 400 | the standard CAP alert, info and area properties and derived ones (always), plus producer parameter and `eventCode:` names from loaded alerts | yes / earliest window start to latest window end, extended to the catalog time; none when every window is open | changes with the alert set |
+| CAP | one alert area (Polygon, MultiPolygon or null) | area's bounding box intersects the box; null geometry excluded | alert active window intersects the interval, a window with no end being open (below). Without `datetime`: every loaded alert, expired and future ones included | 400 | the standard CAP alert, info and area properties and derived ones (always), plus producer parameter and `eventCode:` names from loaded alerts | yes / earliest window start to latest window end, extended to the catalog time; none when every window is open | changes with the alert set |
 | PostGIS stations | one station (Point) from the cached station list | point inside the box | 400: no time dimension | 400 | configured `stations.property_cols` (always), plus names the loaded rows carry | yes / – | changes per metadata refresh |
 | PostGIS events | one event (Point, or null for a degenerate geometry), read from the table per request, newest first, paged by cursor | point inside the box, edges included | events whose time is in the interval. Without `datetime`: the `default_datetime` window ending now, as EDR | 400 | 400: none | `extent_bbox` / first to latest event, per metadata refresh | changes per metadata refresh |
 | BUFR | one station (Point) | point inside the box | stations with a report in the interval | `last_report`, `first_report`, `report_count`, `name` | `name`, `wigos_station_identifier`, `elevation`, `first_report`, `last_report`, `report_count` | yes / oldest to newest report | changes per snapshot |
@@ -355,6 +355,15 @@ api-tiles vector-tile cache key.
   `quality_tasks`, `latest_volume_time`, `volume_count`, `collection`. The
   property `nyquist_velocities`, a list of records, is served but is not a
   filter.
+- CAP (#956): an alert without `<expires>` has no end unless the
+  collection sets `default_ttl`, so it matches every `datetime` from its
+  start on for as long as it is loaded. Without `datetime`, `/items` lists every loaded
+  alert, while the CAP map layer draws only those active now. For those, ask
+  with the current time as `datetime`. How long an alert stays loaded
+  depends on the source: a directory or feed keeps it while it lists the
+  document, a WIS2 subscription for `retention_grace` after its end, or
+  after seven days from receipt when it has none
+  ([engine-cap](../engine-cap/README.md)).
 - Nowcast sorts on `significance`, `significance_rank`, `max_dbz`,
   `area_km2`, `track_age`, `speed_ms`, `bearing_deg`,
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and

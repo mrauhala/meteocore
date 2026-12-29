@@ -58,7 +58,7 @@ impl WmsError {
     pub fn invalid_format(format: &str) -> Self {
         WmsError::InvalidFormat(format!(
             "Format '{format}' is not supported. Use {}.",
-            crate::params::SUPPORTED_FORMATS.join(", ")
+            ds_render::ImageFormat::MIME_TYPES.join(", ")
         ))
     }
 
@@ -446,16 +446,16 @@ mod tests {
         }
     }
 
-    /// Lock the `InvalidFormat` message to `params::SUPPORTED_FORMATS` so a
-    /// future format addition can't leave the error hint stale. The
-    /// drift-guard test in params.rs only asserts the slice round-trips
-    /// through `parse_image_format`; the rejection message lives here.
+    /// Lock the `InvalidFormat` message to `ds_render::ImageFormat::MIME_TYPES`
+    /// so a future format addition can't leave the error hint stale. ds-render
+    /// tests that the list and the parser agree; the rejection message lives
+    /// here.
     #[test]
     fn invalid_format_message_lists_every_supported_format() {
         let WmsError::InvalidFormat(msg) = WmsError::invalid_format("image/gif") else {
             panic!("invalid_format() must produce InvalidFormat");
         };
-        for fmt in crate::params::SUPPORTED_FORMATS {
+        for fmt in ds_render::ImageFormat::MIME_TYPES {
             assert!(
                 msg.contains(fmt),
                 "InvalidFormat message {msg:?} should mention {fmt:?}"

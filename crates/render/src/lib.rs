@@ -105,6 +105,27 @@ impl ImageFormat {
         quality: MAX_QUALITY,
     };
 
+    /// Every media type a request can name, in the order the APIs advertise
+    /// them: WMS `FORMAT`, Maps and map tiles `f` (#167). The one list their
+    /// validation, error messages, capabilities and OpenAPI documents read;
+    /// [`Self::from_mime`] parses exactly these.
+    ///
+    /// `image/png` covers both encodings (see the type's docs), so it needs
+    /// no second value.
+    pub const MIME_TYPES: &'static [&'static str] = &["image/png", "image/jpeg", "image/webp"];
+
+    /// The format a media type names, at its default quality; `None` for one
+    /// not in [`Self::MIME_TYPES`]. Exact, so another case or a parameter is
+    /// `None` too. The inverse of [`Self::content_type`].
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        match mime {
+            "image/png" => Some(ImageFormat::Png),
+            "image/jpeg" => Some(ImageFormat::JPEG),
+            "image/webp" => Some(ImageFormat::WEBP),
+            _ => None,
+        }
+    }
+
     pub fn content_type(&self) -> &'static str {
         match self {
             ImageFormat::Png => "image/png",
@@ -1482,6 +1503,36 @@ pub(crate) fn colorize_window(
 mod tests {
     use super::*;
     use ds_core::map_engine::RasterTile;
+
+    /// The advertised list, the parser and the served `Content-Type` agree
+    /// (#161, #167). The match has no wildcard, so a new variant fails to
+    /// compile until it is listed here.
+    #[test]
+    fn every_media_type_parses_to_the_format_served_as_it() {
+        let listed = |format: ImageFormat| match format {
+            ImageFormat::Png | ImageFormat::Jpeg { .. } | ImageFormat::Webp { .. } => {
+                ImageFormat::MIME_TYPES.contains(&format.content_type())
+            }
+        };
+        for format in [ImageFormat::Png, ImageFormat::JPEG, ImageFormat::WEBP] {
+            assert!(listed(format), "{format:?}");
+            assert_eq!(ImageFormat::from_mime(format.content_type()), Some(format));
+        }
+        for mime in ImageFormat::MIME_TYPES {
+            let format = ImageFormat::from_mime(mime).unwrap_or_else(|| panic!("{mime}"));
+            assert_eq!(format.content_type(), *mime);
+        }
+        for other in [
+            "",
+            "png",
+            "IMAGE/PNG",
+            "image/png ",
+            "image/gif",
+            "image/png; mode=8bit",
+        ] {
+            assert_eq!(ImageFormat::from_mime(other), None, "{other:?}");
+        }
+    }
 
     /// Build a `StyleInfo` over a builtin palette for the legend tests.
     fn style_over(palette: &str, name: &str, title: &str, min: f64, max: f64) -> StyleInfo {

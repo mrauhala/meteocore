@@ -168,7 +168,9 @@ Opened from disk, the viewer targets the public instance.
   restyles a quantity must miss) **plus a data-version hashed from
   `VolumeInfo.times`** (new volume ⇒ new version — "latest"/nearest-time
   invalidate without duplicating engine selection logic). Exact advertised
-  times use a stable version so new arrivals retain archived frames.
+  times use a stable version so new arrivals retain archived frames, except
+  a volume replaced in place (`VolumeInfo::revisions`, #294): it is not
+  exact, so it takes the data-version, which hashes the revisions too.
   Voxel content keys the volume the engine selects instead of the requested
   instant: `VolumeEngine::resolve_volume_time` (the PVOL view's is
   `MapEngine::resolve_time`, one `select_volume_entry`), and the computation
@@ -185,7 +187,8 @@ Opened from disk, the viewer targets the public instance.
 - **Cache-Control:** a `?datetime=` exactly matching an advertised volume
   time → `max-age=86400, immutable` (the viewer pins frames from the `times`
   manifest, so reloads hit the browser cache). Between-volumes datetimes and
-  "latest" → `max-age=60`. A 304 costs two cache lookups, never a recompute.
+  "latest" → `max-age=60`, and so does a volume replaced in place (#294). A
+  304 costs two cache lookups, never a recompute.
 - Cache metrics: `tiles3d_content_cache_*`, `pvol_voxel_grid_cache_*` in
   `/metrics`.
 

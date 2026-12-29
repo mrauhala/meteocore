@@ -542,7 +542,8 @@ parent layer). They have no `StyleInfo`: `composite_layer` in
   layer names carry parameter names from the data. A new href with a name
   in it encodes it the same way.
 - Collection `keywords` → `<KeywordList>` (after `<Abstract>`, WMS 1.3.0
-  schema order); license → `<Attribution>` (after `<Dimension>` elements).
+  schema order); attribution and license → one `<Attribution>` (after
+  `<Dimension>` elements).
 - ODIM per-site layers: `<Title>` is prefixed with the site place name via
   `RasterInfo.layer_subtitle` so flat clients can tell per-site layers apart.
 

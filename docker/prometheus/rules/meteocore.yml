@@ -36,7 +36,7 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $value }} collection(s) failed on {{ $labels.instance }}"
-          description: "Collections failed to load or lost their source. /health names them and their errors."
+          description: "Collections failed to load or lost their source. /health names them, the server log has their errors."
 
       # The server serves from boot and builds its collections behind it
       # (#317): a source that keeps a collection loading for 15 minutes is

@@ -55,7 +55,7 @@ tests:
               instance: a:8000
             exp_annotations:
               summary: "2 collection(s) failed on a:8000"
-              description: "Collections failed to load or lost their source. /health names them and their errors."
+              description: "Collections failed to load or lost their source. /health names them, the server log has their errors."
 
   # A panic at minute 10: fires while it is within the hour, for that
   # collection only.

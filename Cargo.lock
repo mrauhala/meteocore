@@ -1748,6 +1748,7 @@ dependencies = [
  "chrono",
  "ds-core",
  "ds-poll",
+ "flate2",
  "memmap2",
  "tempfile",
  "thiserror",

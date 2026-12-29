@@ -841,7 +841,7 @@ impl GeoTiffEngine {
                 // (all entries in a collection share the same grid), in its
                 // own CRS with the EPSG code its GeoKeys state (#1237).
                 Some(m) => (
-                    crs_label(&m.geo_transform.crs),
+                    crs_label(&m.geo_transform.crs).to_string(),
                     Some([m.width, m.height]),
                     NativeGrid::from_geo_transform(&m.geo_transform, m.epsg),
                 ),
@@ -3016,16 +3016,14 @@ fn filter_by_datetime(
 /// match a grid with a stable code (TM35FIN → EPSG:3067, ETRS89-LAEA Europe →
 /// EPSG:3035) on its earth figure, GRS 1980, or WGS 84 within the 0.1 mm
 /// between them (#1192); any other zone, or the same parameters on a sphere
-/// or another ellipsoid, gets a generic label so the API layer omits
-/// `storageCrs` rather than asserting a wrong code. WGS84 maps to `"CRS:84"`
-/// (lon-first), not `"EPSG:4326"` (lat-first), to match the engine's internal
-/// axis order. Rotated lat/lon has no standard EPSG code.
-fn crs_label(crs: &ds_core::geo::Crs) -> String {
+/// or another ellipsoid, and every other CRS, gets the shared generic
+/// [`Crs::label`](ds_core::geo::Crs::label) (#262), so the API layer omits
+/// `storageCrs` rather than asserting a wrong code.
+fn crs_label(crs: &ds_core::geo::Crs) -> &'static str {
     // Parameter tolerances: angles compared in radians, offsets in metres.
     const ANG: f64 = 1e-9;
     const OFF: f64 = 1e-3;
     match crs {
-        ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
         ds_core::geo::Crs::TransverseMercator {
             lat0,
             lon0,
@@ -3041,9 +3039,7 @@ fn crs_label(crs: &ds_core::geo::Crs) -> String {
                 && (false_e - 500_000.0).abs() < OFF
                 && false_n.abs() < OFF;
             if is_tm35fin {
-                "EPSG:3067".to_string()
-            } else {
-                "TM".to_string()
+                return "EPSG:3067";
             }
         }
         ds_core::geo::Crs::LambertAzimuthalEqualArea {
@@ -3059,21 +3055,12 @@ fn crs_label(crs: &ds_core::geo::Crs) -> String {
                 && (false_e - 4_321_000.0).abs() < OFF
                 && (false_n - 3_210_000.0).abs() < OFF;
             if is_etrs89_laea {
-                "EPSG:3035".to_string()
-            } else {
-                "LAEA".to_string()
+                return "EPSG:3035";
             }
         }
-        // No stable EPSG code for arbitrary LCC/Stereographic params; use the
-        // same descriptive labels as engine-odim so native_crs_uri (the single
-        // storageCrs source of truth) treats both engines identically.
-        ds_core::geo::Crs::LambertConformalConic { .. } => "LCC".to_string(),
-        ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
-        // Rotated lat/lon is NOT EPSG:4326 — it has no standard EPSG code.
-        ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
-        ds_core::geo::Crs::Geostationary { .. } => "geos".to_string(),
-        ds_core::geo::Crs::WebMercator => "EPSG:3857".to_string(),
+        _ => {}
     }
+    crs.label()
 }
 
 /// A map request's output CRS for a log line: its code, and for a projected
@@ -4221,7 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn crs_label_lcc_and_stereographic_match_odim_vocabulary() {
+    fn crs_label_lcc_and_stereographic_are_generic() {
         let lcc = ds_core::geo::Crs::LambertConformalConic {
             lat1: 0.0,
             lat2: 0.0,

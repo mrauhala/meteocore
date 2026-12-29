@@ -11,8 +11,8 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 memmap2 = "0.9"
+# Unpacks `.sqd.gz` runs (#39) into an unlinked temporary file.
+flate2 = "1"
+tempfile = "3"
 arc-swap = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
-
-[dev-dependencies]
-tempfile = "3"
