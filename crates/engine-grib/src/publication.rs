@@ -11,15 +11,20 @@
 //! evicted. Only a newer run publishes again. The catalog snapshot keeps
 //! the finished run (#1603), so a restart takes it as finished too.
 //!
+//! With `[grib] expected_steps` (#1569) the run also finishes, without the
+//! grace, on the scan that has read its last expected step ([`Schedule`]).
+//!
 //! An index a scan left unread because its source backed off (#1530) is
 //! still to come, not unreadable: while a scan lists one, the run is still
 //! publishing, however long the source throttles, until it is read. An
 //! index that cannot be read (not UTF-8, rejected by the parser) counts
 //! once, when first listed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
+
+use crate::step::Step;
 
 /// How long after a scan last saw a new or rewritten index of the newest
 /// run that run counts as still publishing: the 30 minutes the template
@@ -37,6 +42,35 @@ pub(crate) type Version = (u64, DateTime<Utc>);
 /// UTF-8, an index the parser rejects, a GET that keeps failing) is then
 /// new once, not again after every listing that misses it.
 const UNREAD_MEMORY: chrono::Duration = chrono::Duration::days(2);
+
+/// The steps the producer publishes, by run hour: `[grib] expected_steps`
+/// (#1569). Empty without it.
+#[derive(Debug, Default)]
+pub(crate) struct Schedule(BTreeMap<u32, BTreeSet<Step>>);
+
+impl Schedule {
+    /// The steps of [`ds_core::config::GribConfig::expected_step_hours`].
+    pub(crate) fn new(hours: BTreeMap<u32, BTreeSet<u32>>) -> Self {
+        let steps = |hours: BTreeSet<u32>| hours.into_iter().map(Step::hours).collect();
+        Self(hours.into_iter().map(|(run, h)| (run, steps(h))).collect())
+    }
+
+    /// The steps expected of `run`; `None` when its run hour is not listed.
+    pub(crate) fn of(&self, run: DateTime<Utc>) -> Option<&BTreeSet<Step>> {
+        self.0.get(&run.hour())
+    }
+}
+
+/// `steps` for a log line: the first dozen, and how many more.
+pub(crate) fn listed_steps(steps: &[Step]) -> String {
+    const NAMED: usize = 12;
+    let named: Vec<String> = steps.iter().take(NAMED).map(Step::to_string).collect();
+    let named = named.join(", ");
+    match steps.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
 
 /// What a scan knows of the index files it listed.
 pub(crate) struct Reads<R, D, N> {
@@ -81,6 +115,17 @@ impl Publication {
     /// The newest run, once judged finished.
     pub(crate) fn finished_run(&self) -> Option<DateTime<Utc>> {
         self.run.filter(|_| self.finished)
+    }
+
+    /// The newest run, until judged finished.
+    pub(crate) fn unfinished_run(&self) -> Option<DateTime<Utc>> {
+        self.run.filter(|_| !self.finished)
+    }
+
+    /// The newest run is known complete: it has finished, whatever is left
+    /// of the grace.
+    pub(crate) fn finish(&mut self) {
+        self.finished = self.run.is_some();
     }
 
     /// Whether the newest run publishes at `now`, as the last scan left it.
@@ -217,6 +262,14 @@ mod tests {
 
         let mut unknown = Publication::restored(None);
         assert!(unknown.observe(t(0), run, Some(&listed), reads(|_| true, |_| true)));
+    }
+
+    #[test]
+    fn a_log_line_names_a_dozen_steps() {
+        let steps: Vec<Step> = (0..14).map(|i| Step::hours(3 * i)).collect();
+        assert_eq!(listed_steps(&steps[..2]), "0 h, 3 h");
+        assert!(listed_steps(&steps[..12]).ends_with(", 33 h"));
+        assert!(listed_steps(&steps).ends_with(", 33 h and 2 more"));
     }
 
     /// A file read into an older run is not the newest run publishing; one

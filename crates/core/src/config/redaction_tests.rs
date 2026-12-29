@@ -74,6 +74,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "collections.grib.azure.container",
     "collections.grib.bucket",
     "collections.grib.data_suffix",
+    "collections.grib.expected_steps.key",
     "collections.grib.fallback.azure.account",
     "collections.grib.fallback.azure.container",
     "collections.grib.fallback.bucket",

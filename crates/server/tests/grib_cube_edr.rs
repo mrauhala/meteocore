@@ -44,6 +44,7 @@ fn grib_config() -> GribConfig {
         data_suffix: None,
         poll_interval_secs: 600,
         max_runs: None,
+        expected_steps: None,
         time_window: None,
         parameters: None,
         grid_cache_mb: Some(ds_core::config::CacheSize::Mib(64)),

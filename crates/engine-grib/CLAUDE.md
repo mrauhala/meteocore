@@ -360,7 +360,17 @@ grace. A sync that rewrites every file on each pass (`rsync -r` without
 `-t`, a `cp` cron job) never lets the newest run finish: the collection
 keeps one extra run for good, always the one just below the newest. Keep
 modification times (`rsync -t` or `-a`) or move finished files into
-place by rename. Once judged
+place by rename. With `[grib] expected_steps` (#1569,
+`publication::Schedule`, parsed by `GribConfig::expected_step_hours`, which
+config load validates) a run of a listed run hour also finishes on the scan
+that has read its last expected step: a step in the catalog, in
+`passed_over`, or just dropped by `time_window` (`outside`), and no listed
+index a back-off left unread. A run that ends its grace without them all
+logs one WARN naming them. The setting only ends the grace early, never extends it,
+and gives no response a longer cache lifetime: a finished run's files may
+still be rewritten. It is not in the snapshot's `SourceRepr`, since it does
+not change what an index gives; the snapshot keeps its result,
+`finished_run`. Once judged
 finished a run stays finished until a newer run is catalogued: a rewrite
 or a stalled run's late step neither keeps an extra run again nor has the
 hourly re-list read back an evicted one. While it publishes, or on a cold
@@ -453,8 +463,8 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   suffixes, `parameters`) differ, or it is malformed: the first scan then
   reads every index file. Bump `VERSION` on any non-additive change.
 - **`finished_run`** (#1603) names the newest run once `Publication` has
-  judged it finished; absent while it publishes, and in an older build's
-  snapshot (an additive field, so no `VERSION` bump). A restart takes it
+  judged it finished, by the grace or by `expected_steps`; absent while it
+  publishes, and in an older build's snapshot (an additive field, so no `VERSION` bump). A restart takes it
   into `Publication::restored`, so no extra run is kept for the grace, and
   its first scan lists `max_runs` runs, not one more, once the newest prefix
   with files lists that run's files as the snapshot holds them
