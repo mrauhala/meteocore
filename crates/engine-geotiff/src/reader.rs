@@ -1039,7 +1039,10 @@ impl TiffMetadata {
             .send()
             .await
             .map_err(|e| {
-                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+                DataServerError::Engine(format!(
+                    "HTTP header read failed: {}",
+                    ds_core::redact::error_chain(&e.without_url())
+                ))
             })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
@@ -1851,7 +1854,10 @@ fn read_http_range_answer(
             .send()
             .await
             .map_err(|e| {
-                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+                DataServerError::Engine(format!(
+                    "HTTP range read failed: {}",
+                    ds_core::redact::error_chain(&e.without_url())
+                ))
             })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
@@ -1921,7 +1927,12 @@ pub(crate) fn http_status_error(read: &str, status: reqwest::StatusCode) -> Data
 async fn read_range_body(resp: reqwest::Response, limit: usize) -> Result<Bytes, DataServerError> {
     read_body_within(resp, limit)
         .await
-        .map_err(|e| DataServerError::Engine(format!("Failed to read body: {e}")))?
+        .map_err(|e| {
+            DataServerError::Engine(format!(
+                "Failed to read body: {}",
+                ds_core::redact::error_chain(&e)
+            ))
+        })?
         .ok_or_else(|| DataServerError::Engine("HTTP range body exceeds requested size".into()))
 }
 

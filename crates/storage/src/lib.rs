@@ -2569,7 +2569,12 @@ fn no_redirect_client(base_url: &url::Url) -> Result<reqwest::Client, DataServer
         .no_zstd()
         .no_deflate()
         .build()
-        .map_err(|e| DataServerError::Storage(format!("Cannot create HTTP client: {e}")))
+        .map_err(|e| {
+            DataServerError::Storage(format!(
+                "Cannot create HTTP client: {}",
+                redact::error_chain(&e)
+            ))
+        })
 }
 
 /// An HTTP object store on `base_url` sending every request, object_store's
