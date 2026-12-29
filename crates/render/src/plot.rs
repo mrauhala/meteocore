@@ -116,6 +116,55 @@ impl fmt::Debug for Heatmap {
     }
 }
 
+/// One time of a [`TimeHeight`] panel: a vertical profile on its own levels.
+#[derive(Debug, Clone)]
+pub struct TimeHeightColumn {
+    /// Epoch seconds.
+    pub time: f64,
+    /// The profile's levels, in any order. Empty when the panel's parameter
+    /// has no profile at this time: the column stays blank.
+    pub levels: Vec<f64>,
+    /// One value per level.
+    pub values: Vec<Option<f64>>,
+}
+
+/// A time-height section for [`render_time_height`]: time along x, the level
+/// along y, the value as colour. Each column keeps the levels of its own
+/// profile, so profiles on different vertical axes are drawn without
+/// interpolation. A `None` value draws in the colormap's nodata colour.
+#[derive(Clone)]
+pub struct TimeHeight {
+    /// Centred title (the parameter label).
+    pub title: String,
+    /// Vertical-axis caption.
+    pub y_label: String,
+    /// When true the y axis grows downward (pressure / model level).
+    pub y_invert: bool,
+    /// Caption for the colour bar (the value unit).
+    pub value_label: String,
+    /// The profiles, by ascending distinct time.
+    pub columns: Vec<TimeHeightColumn>,
+    /// Colours this panel's cells and colour bar.
+    pub colormap: Arc<dyn ColorMap>,
+    /// Colour-bar lower / upper bounds (the colormap's value range).
+    pub value_min: f64,
+    pub value_max: f64,
+}
+
+impl fmt::Debug for TimeHeight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimeHeight")
+            .field("title", &self.title)
+            .field("y_label", &self.y_label)
+            .field("y_invert", &self.y_invert)
+            .field("value_label", &self.value_label)
+            .field("columns", &self.columns)
+            .field("value_min", &self.value_min)
+            .field("value_max", &self.value_max)
+            .finish_non_exhaustive()
+    }
+}
+
 const BLACK: [u8; 3] = [0x20, 0x20, 0x20];
 const FRAME: [u8; 3] = [0x55, 0x55, 0x55];
 const GRID: [u8; 3] = [0xe2, 0xe2, 0xe2];
@@ -281,18 +330,39 @@ pub fn render_heatmap(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, DataServerError> {
-    if heatmaps.is_empty() {
+    render_stacked(heatmaps, width, height, draw_heatmap_panel)
+}
+
+/// Render one or more [`TimeHeight`] sections (stacked vertically) to PNG
+/// bytes, sized as [`render_heatmap`] sizes its panels.
+pub fn render_time_height(
+    sections: &[TimeHeight],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, DataServerError> {
+    render_stacked(sections, width, height, draw_time_height_panel)
+}
+
+/// Stack one colour-mapped panel per item, each drawn by
+/// `draw(canvas, item, top, panel height)`.
+fn render_stacked<T>(
+    panels: &[T],
+    width: u32,
+    height: u32,
+    draw: impl Fn(&mut Canvas, &T, i32, i32),
+) -> Result<Vec<u8>, DataServerError> {
+    if panels.is_empty() {
         return Err(DataServerError::Render("no heatmaps to plot".into()));
     }
     let width = width.clamp(160, 2000);
     let height = height.clamp(120, HEATMAP_MAX_HEIGHT_PX);
 
     // Each stacked panel needs room for its top/bottom margins plus a few
-    // plot rows; below that `draw_heatmap_panel` would silently skip
+    // plot rows; below that the panel would silently skip
     // drawing and return an all-white PNG. Fail loudly with an actionable
     // message instead (raise `height` or filter to one parameter).
     const MIN_PANEL_PX: u32 = HEATMAP_MIN_PANEL_PX;
-    let n = heatmaps.len() as u32;
+    let n = panels.len() as u32;
     if height < n * MIN_PANEL_PX {
         return Err(DataServerError::Render(format!(
             "image height {height}px is too small for {n} stacked panel(s) \
@@ -305,9 +375,9 @@ pub fn render_heatmap(
 
     let n = n as i32;
     let panel_h = cv.h / n;
-    for (i, hm) in heatmaps.iter().enumerate() {
+    for (i, panel) in panels.iter().enumerate() {
         let top = i as i32 * panel_h;
-        draw_heatmap_panel(&mut cv, hm, top, panel_h);
+        draw(&mut cv, panel, top, panel_h);
     }
     encode_png(&cv.buf, width, height)
 }
@@ -350,7 +420,7 @@ fn draw_heatmap_panel(cv: &mut Canvas, hm: &Heatmap, top: i32, panel_h: i32) {
         let msg = "NO DATA";
         let w = text_width(msg, 2);
         cv.text((x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - 7, msg, FRAME, 2);
-        draw_heatmap_captions(cv, hm, x0, x1, y1, top);
+        draw_captions(cv, &hm.x_label, &hm.y_label, x0, x1, y1, top);
         return;
     }
 
@@ -433,8 +503,204 @@ fn draw_heatmap_panel(cv: &mut Canvas, hm: &Heatmap, top: i32, panel_h: i32) {
         cv.text(xx - lw / 2, y1 + 6, &label, BLACK, 1);
     }
 
-    draw_colorbar(cv, hm, x1, y0, y1);
-    draw_heatmap_captions(cv, hm, x0, x1, y1, top);
+    let bar = ColorBar {
+        colormap: hm.colormap.as_ref(),
+        min: hm.value_min,
+        max: hm.value_max,
+        label: &hm.value_label,
+    };
+    draw_colorbar(cv, &bar, x1, y0, y1);
+    draw_captions(cv, &hm.x_label, &hm.y_label, x0, x1, y1, top);
+}
+
+/// The edges of the cells around the ascending `centres`: midway between
+/// neighbours, and each outer cell as deep outwards as inwards. A lone cell
+/// reaches `lone_half` either side.
+fn cell_edges(centres: &[f64], lone_half: f64) -> Vec<f64> {
+    let n = centres.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![centres[0] - lone_half, centres[0] + lone_half];
+    }
+    let mut edges = Vec::with_capacity(n + 1);
+    edges.push(centres[0] - (centres[1] - centres[0]) / 2.0);
+    edges.extend(centres.windows(2).map(|w| (w[0] + w[1]) / 2.0));
+    edges.push(centres[n - 1] + (centres[n - 1] - centres[n - 2]) / 2.0);
+    edges
+}
+
+/// The cell of ascending `edges` holding `v`; `None` outside them all.
+fn cell_at(edges: &[f64], v: f64) -> Option<usize> {
+    let above = edges.partition_point(|&e| e <= v);
+    (above > 0 && above < edges.len()).then(|| above - 1)
+}
+
+/// Round UTC times over `[min, max]`, at the closest spacing that leaves
+/// `label_px` between them on an axis `axis_px` long.
+fn round_time_ticks(min: f64, max: f64, axis_px: i32, label_px: i32) -> Vec<f64> {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const STEPS: [i64; 16] = [
+        MINUTE,
+        2 * MINUTE,
+        5 * MINUTE,
+        10 * MINUTE,
+        15 * MINUTE,
+        30 * MINUTE,
+        HOUR,
+        2 * HOUR,
+        3 * HOUR,
+        6 * HOUR,
+        12 * HOUR,
+        DAY,
+        2 * DAY,
+        5 * DAY,
+        10 * DAY,
+        30 * DAY,
+    ];
+    if !(min.is_finite() && max.is_finite()) || max <= min || axis_px <= 0 {
+        return vec![];
+    }
+    let seconds_per_label = (max - min) * f64::from(label_px) / f64::from(axis_px);
+    let step = STEPS
+        .iter()
+        .map(|&s| s as f64)
+        .find(|&s| s >= seconds_per_label)
+        // Past a month per label: whole months of 30 days.
+        .unwrap_or_else(|| {
+            let month = (30 * DAY) as f64;
+            (seconds_per_label / month).ceil() * month
+        });
+    let first = (min / step).ceil();
+    let last = (max / step).floor();
+    // No more ticks than labels fit, so the axis length bounds them.
+    (0..=(last - first).max(-1.0) as i64)
+        .map(|i| (first + i as f64) * step)
+        .filter(|t| (min..=max).contains(t))
+        .collect()
+}
+
+fn draw_time_height_panel(cv: &mut Canvas, th: &TimeHeight, top: i32, panel_h: i32) {
+    // The margins of `draw_heatmap_panel`, the colour bar's on the right.
+    let x0 = 58;
+    let x1 = cv.w - 64;
+    let y0 = top + 26;
+    let y1 = top + panel_h - 30;
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return;
+    }
+    let title = th.title.to_ascii_uppercase();
+    let tw = text_width(&title, 2);
+    cv.text((cv.w - tw) / 2, top + 6, &title, BLACK, 2);
+    draw_captions(cv, "Time (UTC)", &th.y_label, x0, x1, y1, top);
+
+    // The y axis runs over every profile's levels, as `render_heatmap`'s
+    // does over its one axis: the outermost cells end at their level.
+    let (lo, hi) = th
+        .columns
+        .iter()
+        .flat_map(|c| &c.levels)
+        .filter(|l| l.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &l| {
+            (lo.min(l), hi.max(l))
+        });
+    let times: Vec<f64> = th.columns.iter().map(|c| c.time).collect();
+    let time_edges = cell_edges(&times, 1800.0);
+    if lo >= hi || times.iter().any(|t| !t.is_finite()) {
+        cv.rect(x0, y0, x1, y1, FRAME);
+        let msg = "NO DATA";
+        let w = text_width(msg, 2);
+        cv.text((x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - 7, msg, FRAME, 2);
+        return;
+    }
+    let (tmin, tmax) = (time_edges[0], time_edges[time_edges.len() - 1]);
+    let most_levels = th.columns.iter().map(|c| c.levels.len()).max();
+    let lone_half = (hi - lo) / (2.0 * most_levels.unwrap_or(1).max(1) as f64);
+
+    let (pw, ph) = (x1 - x0, y1 - y0);
+    // The pixels of the column last drawn, top row first.
+    let mut drawn: Option<(usize, Vec<[u8; 3]>)> = None;
+    for sx in 0..pw {
+        let t = tmin + (sx as f64 + 0.5) / pw as f64 * (tmax - tmin);
+        let Some(i) = cell_at(&time_edges, t) else {
+            continue;
+        };
+        if drawn.as_ref().is_none_or(|(j, _)| *j != i) {
+            let column = &th.columns[i];
+            let mut cells: Vec<(f64, Option<f64>)> = column
+                .levels
+                .iter()
+                .copied()
+                .zip(column.values.iter().copied())
+                .filter(|(level, _)| level.is_finite())
+                .collect();
+            cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let levels: Vec<f64> = cells.iter().map(|&(level, _)| level).collect();
+            let level_edges = cell_edges(&levels, lone_half);
+            let colours: Vec<[u8; 3]> = cells
+                .iter()
+                .map(|&(_, v)| over_white(th.colormap.color(v)))
+                .collect();
+            let pixels = (0..ph)
+                .map(|sy| {
+                    let frac = (sy as f64 + 0.5) / ph as f64;
+                    let level = if th.y_invert {
+                        lo + frac * (hi - lo)
+                    } else {
+                        hi - frac * (hi - lo)
+                    };
+                    // Beyond the profile's own levels nothing is drawn.
+                    cell_at(&level_edges, level).map_or([0xff; 3], |k| colours[k])
+                })
+                .collect();
+            drawn = Some((i, pixels));
+        }
+        if let Some((_, pixels)) = &drawn {
+            for (sy, &rgb) in pixels.iter().enumerate() {
+                cv.put(x0 + sx, y0 + sy as i32, rgb);
+            }
+        }
+    }
+    cv.rect(x0, y0, x1, y1, FRAME);
+
+    for l in nice_ticks(lo, hi, 5) {
+        if l < lo || l > hi {
+            continue;
+        }
+        let down = (l - lo) / (hi - lo) * ph as f64;
+        let yy = if th.y_invert {
+            y0 + down.round() as i32
+        } else {
+            y1 - down.round() as i32
+        };
+        cv.hline(x0 - 3, x0, yy, FRAME);
+        let label = format_value(l);
+        let lw = text_width(&label, 1);
+        cv.text(x0 - 6 - lw, yy - 3, &label, BLACK, 1);
+    }
+
+    // Bare times are ambiguous once the profiles span two UTC days.
+    let day = |t: f64| (t / 86_400.0).floor();
+    let with_date = day(times[0]) != day(times[times.len() - 1]);
+    let label_px = text_width(&format_time(tmin, with_date), 1) + 8;
+    for t in round_time_ticks(tmin, tmax, pw, label_px) {
+        let xx = x0 + ((t - tmin) / (tmax - tmin) * pw as f64).round() as i32;
+        cv.vline(xx, y1, y1 + 3, FRAME);
+        let label = format_time(t, with_date);
+        let lw = text_width(&label, 1);
+        cv.text(xx - lw / 2, y1 + 6, &label, BLACK, 1);
+    }
+
+    let bar = ColorBar {
+        colormap: th.colormap.as_ref(),
+        min: th.value_min,
+        max: th.value_max,
+        label: &th.value_label,
+    };
+    draw_colorbar(cv, &bar, x1, y0, y1);
 }
 
 /// Draw a heatmap's [`OverlayLine`]s over the plot area `(x0..x1, y0..y1)`
@@ -528,9 +794,18 @@ fn draw_heatmap_overlays(
     }
 }
 
+/// What a panel's colour bar shows: its colormap over `min..max`, and the
+/// value unit as its caption.
+struct ColorBar<'a> {
+    colormap: &'a dyn ColorMap,
+    min: f64,
+    max: f64,
+    label: &'a str,
+}
+
 /// Vertical colour bar just right of the plot frame, with min/mid/max
 /// value ticks.
-fn draw_colorbar(cv: &mut Canvas, hm: &Heatmap, x1: i32, y0: i32, y1: i32) {
+fn draw_colorbar(cv: &mut Canvas, bar: &ColorBar<'_>, x1: i32, y0: i32, y1: i32) {
     let bar_x = x1 + 10;
     let bar_w = 12;
     let h = y1 - y0;
@@ -540,8 +815,8 @@ fn draw_colorbar(cv: &mut Canvas, hm: &Heatmap, x1: i32, y0: i32, y1: i32) {
     for sy in 0..h {
         // Top = max value.
         let frac = 1.0 - (sy as f64 + 0.5) / h as f64;
-        let v = hm.value_min + frac * (hm.value_max - hm.value_min);
-        let rgb = over_white(hm.colormap.color(Some(v)));
+        let v = bar.min + frac * (bar.max - bar.min);
+        let rgb = over_white(bar.colormap.color(Some(v)));
         for bx in 0..bar_w {
             cv.put(bar_x + bx, y0 + sy, rgb);
         }
@@ -555,24 +830,16 @@ fn draw_colorbar(cv: &mut Canvas, hm: &Heatmap, x1: i32, y0: i32, y1: i32) {
         cv.hline(bar_x + bar_w, bar_x + bar_w + 3, yy, FRAME);
         cv.text(bar_x + bar_w + 5, yy - 3, &label, BLACK, 1);
     };
-    let mid = (hm.value_min + hm.value_max) / 2.0;
-    label_at(cv, 1.0, hm.value_max);
+    let mid = (bar.min + bar.max) / 2.0;
+    label_at(cv, 1.0, bar.max);
     label_at(cv, 0.5, mid);
-    label_at(cv, 0.0, hm.value_min);
+    label_at(cv, 0.0, bar.min);
 
     // Colour-bar caption (the unit) just above the bar.
-    if !hm.value_label.is_empty() {
-        let cap = hm.value_label.to_ascii_uppercase();
+    if !bar.label.is_empty() {
+        let cap = bar.label.to_ascii_uppercase();
         cv.text(bar_x, y0 - 9, &cap, BLACK, 1);
     }
-}
-
-fn draw_heatmap_captions(cv: &mut Canvas, hm: &Heatmap, x0: i32, x1: i32, y1: i32, top: i32) {
-    let y_cap = hm.y_label.to_ascii_uppercase();
-    cv.text(4, top + 16, &y_cap, BLACK, 1);
-    let x_cap = hm.x_label.to_ascii_uppercase();
-    let w = text_width(&x_cap, 1);
-    cv.text((x0 + x1) / 2 - w / 2, y1 + 16, &x_cap, BLACK, 1);
 }
 
 fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
@@ -620,7 +887,7 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
         let w = text_width(msg, 2);
         cv.text((x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - 7, msg, FRAME, 2);
         // Still label the axes so the empty plot is self-describing.
-        draw_axis_captions(cv, panel, x0, x1, y1, top);
+        draw_captions(cv, &panel.x_label, &panel.y_label, x0, x1, y1, top);
         return;
     }
 
@@ -693,16 +960,24 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
     }
 
     draw_legend(cv, panel, x0, y0);
-    draw_axis_captions(cv, panel, x0, x1, y1, top);
+    draw_captions(cv, &panel.x_label, &panel.y_label, x0, x1, y1, top);
 }
 
 /// Y-axis caption (horizontal, top-left above the frame) and centred X-axis
 /// caption (below the frame).
-fn draw_axis_captions(cv: &mut Canvas, panel: &Panel, x0: i32, x1: i32, y1: i32, top: i32) {
-    let y_cap = panel.y_label.to_ascii_uppercase();
+fn draw_captions(
+    cv: &mut Canvas,
+    x_label: &str,
+    y_label: &str,
+    x0: i32,
+    x1: i32,
+    y1: i32,
+    top: i32,
+) {
+    let y_cap = y_label.to_ascii_uppercase();
     cv.text(4, top + 16, &y_cap, BLACK, 1);
 
-    let x_cap = panel.x_label.to_ascii_uppercase();
+    let x_cap = x_label.to_ascii_uppercase();
     let w = text_width(&x_cap, 1);
     cv.text((x0 + x1) / 2 - w / 2, y1 + 16, &x_cap, BLACK, 1);
 }
@@ -967,6 +1242,20 @@ mod tests {
         let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
         let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
         (w, h)
+    }
+
+    /// The `(x, y)` → RGB lookup of a decoded PNG.
+    fn decode_pixels(png: &[u8]) -> impl Fn(u32, u32) -> [u8; 3] {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut buf).unwrap();
+        let channels = frame.color_type.samples();
+        move |x, y| {
+            let i = (y * frame.width + x) as usize * channels;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        }
     }
 
     fn sample_panel() -> Panel {
@@ -1287,16 +1576,7 @@ mod tests {
         let (w, h) = (400u32, 400u32);
         let png = render_heatmap(&[top, bottom], w, h).unwrap();
 
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(&png[..]));
-        decoder.set_transformations(png::Transformations::EXPAND);
-        let mut reader = decoder.read_info().unwrap();
-        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-        let frame = reader.next_frame(&mut buf).unwrap();
-        let channels = frame.color_type.samples();
-        let pixel = |x: u32, y: u32| {
-            let i = (y * w + x) as usize * channels;
-            [buf[i], buf[i + 1], buf[i + 2]]
-        };
+        let pixel = decode_pixels(&png);
         let count = |rows: std::ops::Range<u32>, rgb: [u8; 3]| {
             rows.flat_map(|y| (0..w).map(move |x| (x, y)))
                 .filter(|&(x, y)| pixel(x, y) == rgb)
@@ -1306,6 +1586,178 @@ mod tests {
         assert_eq!(count(0..h / 2, BLUE), 0, "no blue in the top panel");
         assert!(count(h / 2..h, BLUE) > 1000, "the bottom panel is blue");
         assert_eq!(count(h / 2..h, RED), 0, "no red in the bottom panel");
+    }
+
+    /// Paints a value as its own red level, and nodata as `NODATA`.
+    struct ValueAsRed;
+    const NODATA: [u8; 3] = [0, 0, 9];
+    const WHITE: [u8; 3] = [0xff; 3];
+    impl ColorMap for ValueAsRed {
+        fn color(&self, value: Option<f64>) -> [u8; 4] {
+            value.map_or([0, 0, 9, 255], |v| [v as u8, 0, 0, 255])
+        }
+    }
+    const fn red(v: u8) -> [u8; 3] {
+        [v, 0, 0]
+    }
+
+    fn column(hour: f64, cells: &[(f64, Option<f64>)]) -> TimeHeightColumn {
+        let (levels, values) = cells.iter().copied().unzip();
+        TimeHeightColumn {
+            time: hour * 3600.0,
+            levels,
+            values,
+        }
+    }
+
+    fn time_height(y_invert: bool, columns: Vec<TimeHeightColumn>) -> TimeHeight {
+        TimeHeight {
+            title: "T".into(),
+            y_label: "Level".into(),
+            y_invert,
+            value_label: "K".into(),
+            columns,
+            colormap: Arc::new(ValueAsRed),
+            value_min: 0.0,
+            value_max: 255.0,
+        }
+    }
+
+    /// The pixel row of a level at `frac` of the way down a 400 × 300 image's
+    /// plot area (y 26..270), and the column at `frac` along it (x 58..336).
+    fn row(frac: f64) -> u32 {
+        (26.0 + 244.0 * frac) as u32
+    }
+    fn col(frac: f64) -> u32 {
+        (58.0 + 278.0 * frac) as u32
+    }
+
+    /// Three hourly profiles on axes of their own over 500..1000: two
+    /// levels, three levels, and none. Each cell reaches midway to its own
+    /// neighbours, whatever the other columns hold, and the last column is
+    /// blank. The same profiles flip with the axis.
+    #[test]
+    fn time_height_draws_each_profile_on_its_own_levels() {
+        let columns = vec![
+            // Edge at 750, half-way down.
+            column(0.0, &[(1000.0, Some(100.0)), (500.0, Some(50.0))]),
+            // Edges at 600 and 850, a fifth and seven tenths down.
+            column(
+                1.0,
+                &[(1000.0, Some(101.0)), (700.0, None), (500.0, Some(51.0))],
+            ),
+            column(2.0, &[]),
+        ];
+        let down = render_time_height(&[time_height(true, columns.clone())], 400, 300).unwrap();
+        assert_eq!(decode_dims(&down), (400, 300));
+        let up = render_time_height(&[time_height(false, columns)], 400, 300).unwrap();
+        let (down, up) = (decode_pixels(&down), decode_pixels(&up));
+        let first = col(1.0 / 6.0);
+        let second = col(0.5);
+        for (x, frac, want) in [
+            (first, 0.02, red(50)),
+            (first, 0.48, red(50)),
+            (first, 0.52, red(100)),
+            (first, 0.98, red(100)),
+            (second, 0.18, red(51)),
+            (second, 0.22, NODATA),
+            (second, 0.68, NODATA),
+            (second, 0.72, red(101)),
+            (col(5.0 / 6.0), 0.5, WHITE),
+        ] {
+            assert_eq!(down(x, row(frac)), want, "down, x {x}, {frac} from the top");
+            assert_eq!(up(x, row(1.0 - frac)), want, "up, x {x}, {frac} from below");
+        }
+    }
+
+    /// Outside its own outermost cells a shorter profile leaves the plot
+    /// blank, instead of stretching over the taller one's levels.
+    #[test]
+    fn time_height_leaves_levels_beyond_a_profile_blank() {
+        let png = render_time_height(
+            &[time_height(
+                false,
+                vec![
+                    column(0.0, &[(0.0, Some(10.0)), (10.0, Some(20.0))]),
+                    // Cells 3..5 and 5..7.
+                    column(1.0, &[(4.0, Some(30.0)), (6.0, Some(40.0))]),
+                ],
+            )],
+            400,
+            300,
+        )
+        .unwrap();
+        let pixel = decode_pixels(&png);
+        for (level, want) in [
+            (2.8, WHITE),
+            (3.2, red(30)),
+            (4.8, red(30)),
+            (5.2, red(40)),
+            (6.8, red(40)),
+            (7.2, WHITE),
+        ] {
+            assert_eq!(pixel(col(0.75), row(1.0 - level / 10.0)), want, "{level}");
+        }
+    }
+
+    /// Time runs linearly along x: a cell reaches midway to its neighbours in
+    /// time, so uneven steps give uneven widths. Times 0, 1 and 4 h span
+    /// -0.5..5.5 h, with edges at 0.5 and 2.5 h.
+    #[test]
+    fn time_height_columns_are_as_wide_as_their_time_steps() {
+        let level = |v| [(0.0, Some(v)), (1.0, Some(v))];
+        let png = render_time_height(
+            &[time_height(
+                false,
+                vec![
+                    column(0.0, &level(10.0)),
+                    column(1.0, &level(20.0)),
+                    column(4.0, &level(30.0)),
+                ],
+            )],
+            400,
+            300,
+        )
+        .unwrap();
+        let pixel = decode_pixels(&png);
+        for (hour, want) in [(0.4, 10), (0.6, 20), (2.4, 20), (2.6, 30), (5.4, 30)] {
+            assert_eq!(
+                pixel(col((hour + 0.5) / 6.0), row(0.5)),
+                red(want),
+                "{hour} h"
+            );
+        }
+    }
+
+    #[test]
+    fn time_height_without_a_drawable_axis_says_no_data() {
+        for columns in [
+            vec![],
+            vec![column(0.0, &[]), column(1.0, &[])],
+            vec![column(0.0, &[(500.0, Some(1.0))])],
+            vec![column(0.0, &[(f64::NAN, Some(1.0)), (500.0, Some(1.0))])],
+        ] {
+            let png = render_time_height(&[time_height(true, columns)], 160, 120).unwrap();
+            assert_eq!(decode_dims(&png), (160, 120));
+        }
+        assert!(render_time_height(&[], 400, 300).is_err());
+    }
+
+    #[test]
+    fn time_ticks_are_round_and_leave_room_for_labels() {
+        const H: f64 = 3600.0;
+        // 65 hourly steps over 678 px: 74 px a label is 7.1 h, so 12 h.
+        let ticks = round_time_ticks(-0.5 * H, 64.5 * H, 678, 74);
+        assert_eq!(
+            ticks,
+            (0..=5).map(|i| f64::from(i) * 12.0 * H).collect::<Vec<_>>()
+        );
+        // Five-minute scans over an hour.
+        let ticks = round_time_ticks(-150.0, H + 150.0, 678, 38);
+        assert_eq!(ticks.len(), 13);
+        // A century on the narrowest image: few ticks, none crowded.
+        assert!(round_time_ticks(0.0, 36_500.0 * 24.0 * H, 38, 74).len() <= 1);
+        assert!(round_time_ticks(5.0, 5.0, 678, 38).is_empty());
     }
 
     #[test]
