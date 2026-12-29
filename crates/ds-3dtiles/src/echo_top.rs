@@ -14,9 +14,11 @@
 //!   ground→top). The preferred 3-D look — grounded, no open edges, the blocky
 //!   bins read as a bar field of storm depth.
 //! - [`encode_echo_top_glb`] — the thin **draped surface**: a regular grid of
-//!   cell-centre columns triangulated into quads (a quad only where all four
-//!   corners have a top, so clear air is a hole), smooth normals. The flat 2-D
+//!   cell-centre columns triangulated into quads (one triangle where only three
+//!   corners have a top; clear air is a hole), smooth normals. The flat 2-D
 //!   height-field product — cheaper, but floats at echo-top height with no sides.
+//!
+//! Both draw the same lightly smoothed height field ([`echo_tops`], #384).
 //!
 //! Both reuse the isosurface's cell-index → ground/azimuth/height → ECEF →
 //! glTF-Y-up mapping ([`crate::isosurface::index_to_gltf_pos`]) and pair with
@@ -75,6 +77,28 @@ fn echo_top_index(grid: &VoxelGrid, threshold: f64, i_r: usize, i_a: usize) -> O
     Some(top as f64)
 }
 
+/// The echo-top height field both encoders draw: one fractional height index per
+/// column, `i_r · n_a + i_a`, `NaN` where the column has no echo top.
+///
+/// The raw field steps from cell to cell, which reads as coarse blocks and hard
+/// colour edges, so it is lightly smoothed over radius and azimuth (#384). Only
+/// columns with a top take part: a column without one stays without, and its
+/// neighbours average only each other, so clear air neither gains a top nor
+/// pulls a storm's edge down. A lone peak is lowered towards its neighbours; the
+/// result always stays within the heights around it.
+fn echo_tops(grid: &VoxelGrid, threshold: f64) -> Vec<f32> {
+    const SMOOTH_PASSES: usize = 2;
+    let [n_r, n_a, _] = grid.dims;
+    let mut tops = Vec::with_capacity(n_r * n_a);
+    for i_r in 0..n_r {
+        for i_a in 0..n_a {
+            let top = echo_top_index(grid, threshold, i_r, i_a);
+            tops.push(top.map_or(f32::NAN, |fh| fh as f32));
+        }
+    }
+    crate::smoothing::smooth_grid_nan_aware(tops, [n_r, n_a, 1], SMOOTH_PASSES)
+}
+
 /// Physical height (metres above the origin) of fractional height index `fh`,
 /// using the grid's cell-centre convention (matching the engine sampler).
 fn height_at(grid: &VoxelGrid, fh: f64) -> f64 {
@@ -84,7 +108,7 @@ fn height_at(grid: &VoxelGrid, fh: f64) -> f64 {
 
 /// Encode a [`VoxelGrid`] as an **echo-top-height draped surface**: a glTF 2.0
 /// `.glb` triangle mesh at the per-column echo-top height (highest cell with
-/// reflectivity ≥ `threshold`), with each vertex coloured by `height_colormap`
+/// reflectivity ≥ `threshold`, lightly smoothed by [`echo_tops`]), with each vertex coloured by `height_colormap`
 /// applied to its **height in metres** (e.g. a blue→red ramp over 0–15 km).
 ///
 /// Returns [`Tiles3dError::Empty`] when no column reaches the threshold (caller
@@ -104,6 +128,7 @@ pub fn encode_echo_top_glb(
         return Err(Tiles3dError::NonFinite("rtc_center"));
     }
     let [n_r, n_a, _n_h] = grid.dims;
+    let tops = echo_tops(grid, threshold);
     // Geocentric up at the antenna ≈ local up — used to orient the surface
     // normals upward (the draped sheet faces the sky).
     let up = {
@@ -124,9 +149,10 @@ pub fn encode_echo_top_glb(
     let mut max = [f32::NEG_INFINITY; 3];
     for i_r in 0..n_r {
         for i_a in 0..n_a {
-            let Some(fh) = echo_top_index(grid, threshold, i_r, i_a) else {
+            let fh = f64::from(tops[i_r * n_a + i_a]);
+            if !fh.is_finite() {
                 continue;
-            };
+            }
             let pos = index_to_gltf_pos(grid, rtc, i_r as f64, i_a as f64, fh);
             let color = height_colormap.color(Some(height_at(grid, fh)));
             vidx[i_r * n_a + i_a] = positions.len() as u32;
@@ -143,10 +169,12 @@ pub fn encode_echo_top_glb(
         return Err(Tiles3dError::Empty);
     }
 
-    // Pass 2: triangulate quads whose four corner columns all have a vertex,
-    // accumulating face normals into the corner vertices (smooth shading). The
-    // azimuth seam (i_a = n_a−1 → 0) is not wrapped in v1 (one-column gap at
-    // azimuth 0 — acceptable for a draped surface).
+    // Pass 2: triangulate the quads between neighbouring columns, accumulating
+    // face normals into the corner vertices (smooth shading). One missing corner
+    // leaves the triangle of the other three instead of a hole (#384); with two
+    // missing there is no surface. The azimuth seam (i_a = n_a−1 → 0) is not
+    // wrapped in v1 (one-column gap at azimuth 0 — acceptable for a draped
+    // surface).
     let mut indices: Vec<u32> = Vec::new();
     let mut tris = 0usize;
     for i_r in 0..n_r.saturating_sub(1) {
@@ -155,10 +183,22 @@ pub fn encode_echo_top_glb(
             let b = vidx[(i_r + 1) * n_a + i_a];
             let c = vidx[(i_r + 1) * n_a + (i_a + 1)];
             let d = vidx[i_r * n_a + (i_a + 1)];
-            if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
-                continue;
+            // The corners that have a top, still in order around the quad.
+            let mut corners = [u32::MAX; 4];
+            let mut n = 0;
+            for corner in [a, b, c, d] {
+                if corner != u32::MAX {
+                    corners[n] = corner;
+                    n += 1;
+                }
             }
-            for (i0, i1, i2) in [(a, b, c), (a, c, d)] {
+            let [i0, i1, i2, i3] = corners;
+            let triangles: &[(u32, u32, u32)] = match n {
+                4 => &[(i0, i1, i2), (i0, i2, i3)],
+                3 => &[(i0, i1, i2)],
+                _ => &[],
+            };
+            for &(i0, i1, i2) in triangles {
                 tris += 1;
                 if tris > MAX_TRIANGLES {
                     return Err(Tiles3dError::TooLarge("echo-top triangles"));
@@ -238,7 +278,8 @@ const COLUMN_FACES: [[usize; 4]; 6] = [
 /// `(radius, azimuth)` cell that has an echo, from the **ground** up to that
 /// cell's echo-top height (highest cell ≥ `threshold`), vertices coloured by
 /// height (`height_colormap`, metres) so each bar runs from the ground colour
-/// up to its top colour. Unlike [`encode_echo_top_glb`] (a thin draped sheet),
+/// up to its top colour. The heights are lightly smoothed ([`echo_tops`]), so a
+/// lone peak is drawn a little low. Unlike [`encode_echo_top_glb`] (a thin draped sheet),
 /// the columns have side walls and sit on the ground — no open edges, nothing
 /// floating. Flat-shaded (per-face normals) for crisp blocky bars.
 ///
@@ -256,6 +297,7 @@ pub fn encode_echo_top_columns_glb(
         return Err(Tiles3dError::NonFinite("rtc_center"));
     }
     let [n_r, n_a, _n_h] = grid.dims;
+    let tops = echo_tops(grid, threshold);
     // glTF-space up (geocentric up, Z-up→Y-up flipped) — the fallback normal for
     // a degenerate (zero-area) triangle, so no `[0,0,0]` normal reaches the
     // buffer (invalid per the glTF spec).
@@ -277,9 +319,10 @@ pub fn encode_echo_top_columns_glb(
 
     for i_r in 0..n_r {
         for i_a in 0..n_a {
-            let Some(fh_top) = echo_top_index(grid, threshold, i_r, i_a) else {
+            let fh_top = f64::from(tops[i_r * n_a + i_a]);
+            if !fh_top.is_finite() {
                 continue;
-            };
+            }
             // The 8 corners (position + the colour for their height). The cell
             // spans index ±0.5 around its centre; the ground is `fh = -0.5`
             // (height 0 above the antenna ≈ the surface).
@@ -649,5 +692,77 @@ mod tests {
             encode_echo_top_columns_glb(&grid, f64::NAN, &height_map()),
             Err(Tiles3dError::NonFinite("threshold"))
         ));
+    }
+
+    /// A grid whose column `(i_r, i_a)` is filled up to height cell
+    /// `top(i_r, i_a)`, or holds no echo for `None`.
+    fn grid_with_tops(dims: [usize; 3], top: impl Fn(usize, usize) -> Option<usize>) -> VoxelGrid {
+        let mut grid = ramp_top_grid(dims[0], dims[1], dims[2]);
+        grid.values.fill(-32.0);
+        for i_r in 0..dims[0] {
+            for i_a in 0..dims[1] {
+                for i_h in 0..top(i_r, i_a).map_or(0, |t| t + 1) {
+                    grid.values[VoxelGrid::index_of(dims, i_r, i_a, i_h)] = 40.0;
+                }
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn smoothing_narrows_steps_and_invents_no_tops() {
+        // A 2/8 checkerboard with one bare column and a bare outer ring.
+        let dims = [6, 12, 12];
+        let bare = |i_r: usize, i_a: usize| i_r == 5 || (i_r, i_a) == (2, 6);
+        let grid = grid_with_tops(dims, |i_r, i_a| match (i_r + i_a) % 2 {
+            _ if bare(i_r, i_a) => None,
+            0 => Some(8),
+            _ => Some(2),
+        });
+        let tops = echo_tops(&grid, 20.0);
+        let raw = |i_r, i_a| echo_top_index(&grid, 20.0, i_r, i_a);
+        let (low, high) = (raw(0, 1).unwrap() as f32, raw(0, 0).unwrap() as f32);
+        for i_r in 0..6 {
+            for i_a in 0..12 {
+                let top = tops[i_r * 12 + i_a];
+                assert_eq!(top.is_nan(), bare(i_r, i_a), "column ({i_r}, {i_a})");
+                if !top.is_nan() {
+                    // Clear air is not averaged in as a height of zero.
+                    assert!(top >= low && top <= high, "({i_r}, {i_a}): {top}");
+                }
+            }
+        }
+        let step = (tops[12 + 1] - tops[12 + 2]).abs();
+        assert!(step < 0.1 * (high - low), "step still {step} cells");
+    }
+
+    #[test]
+    fn a_flat_echo_top_keeps_its_height() {
+        let grid = grid_with_tops([5, 8, 10], |i_r, _| (i_r < 4).then_some(6));
+        let raw = echo_top_index(&grid, 20.0, 0, 0).unwrap() as f32;
+        for &top in &echo_tops(&grid, 20.0)[..4 * 8] {
+            assert!((top - raw).abs() < 1e-5, "{top} vs {raw}");
+        }
+    }
+
+    #[test]
+    fn draped_surface_keeps_the_triangle_of_three_corners() {
+        // 3 × 4 columns span 2 × 3 quads, 12 triangles when all have a top.
+        let triangles = |missing: &[(usize, usize)]| {
+            let grid = grid_with_tops([3, 4, 8], |i_r, i_a| {
+                (!missing.contains(&(i_r, i_a))).then_some(3)
+            });
+            let json = parse_glb(&encode_echo_top_glb(&grid, 20.0, &height_map()).unwrap());
+            json["accessors"][3]["count"].as_u64().unwrap() / 3
+        };
+        assert_eq!(triangles(&[]), 12);
+        // Every corner of a quad in turn: the quad keeps one triangle of two.
+        for corner in [(0, 0), (2, 0), (2, 3), (0, 3)] {
+            assert_eq!(triangles(&[corner]), 11, "missing {corner:?}");
+        }
+        // An inner column is a corner of four quads.
+        assert_eq!(triangles(&[(1, 1)]), 8);
+        // A quad missing two corners is gone, its neighbour keeps one triangle.
+        assert_eq!(triangles(&[(0, 0), (1, 0)]), 9);
     }
 }

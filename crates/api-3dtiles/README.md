@@ -38,7 +38,7 @@ so a viewer that animates dozens of volumes does not recompute them.
 |---|---|---|---|
 | `points` (default) | `tileset.json` | `.pnts`: one point per echo cell, RGB plus a per-point `value` | quantity ramp |
 | `isosurface` | `tileset.json?representation=isosurface` | `.glb` shell at a threshold (marching tetrahedra); up to 5 nested translucent shells | quantity ramp |
-| `echotop` | `tileset.json?representation=echotop` | `.glb` columns from the ground to the highest echo at or above the threshold | height, 0–15 km |
+| `echotop` | `tileset.json?representation=echotop` | `.glb` columns from the ground to the highest echo at or above the threshold, heights smoothed over neighbouring columns | height, 0–15 km |
 | `voxels` | `voxel/tileset.json` | `.glb` cylinder grid, `EXT_primitive_voxels` (draft extension), implicit tiling | values only; the client colours them |
 
 ## Routes

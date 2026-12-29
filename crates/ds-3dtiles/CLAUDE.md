@@ -75,13 +75,17 @@ claiming correctness.**
 Two encoders off the per-`(radius, azimuth)`-column echo top (highest cell ≥
 threshold, crossing-interpolated), each a height-coloured `.glb` (per-vertex
 `COLOR_0`, normalized u8 VEC4; reuses `index_to_gltf_pos` +
-`tileset_json_glb`):
+`tileset_json_glb`). Both draw `echo_tops`, the height field after two
+`NaN`-aware smoothing passes over radius and azimuth (#384): a column without a
+top stays without one, clear air never lowers a neighbour, and a lone peak is
+drawn lower than measured, so read exact echo tops from the grid, never from
+the mesh.
 
 - `encode_echo_top_columns_glb` — **extruded bins**: one solid box per column
   from the ground up to its echo top, walls + flat normals. The PREFERRED
   look (no open edges; reads as a 3-D bar field of storm depth). ~7 MB.
-- `encode_echo_top_glb` — thin draped surface (quad only where all four
-  corner columns have a top; clear air is a hole), smooth normals. ~0.3 MB;
+- `encode_echo_top_glb` — thin draped surface (a quad between four columns
+  with a top, one triangle where a corner is missing; clear air is a hole), smooth normals. ~0.3 MB;
   floats at echo-top height with no sides — columns look better.
 
 **Colormap gotcha:** colour by HEIGHT with stops AT height values
