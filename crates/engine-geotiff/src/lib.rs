@@ -771,7 +771,8 @@ impl GeoTiffEngine {
         let entry = catalog
             .select_timestamp(None)
             .and_then(|time| catalog.entries.get(&time))?;
-        let (frame, coarsest) = prewarm::frame_keep(entry.metadata()?, entry.source()?, cap)?;
+        let (frame, coarsest) =
+            prewarm::frame_keep(entry.metadata()?, entry.source()?, self.band_index, cap)?;
         let keep = frame.min(prewarm::KEEP_MAX_BYTES);
         (keep > 0).then(|| {
             CacheDemand::keep(keep, TILE_KEEP_RULE)
@@ -2421,6 +2422,7 @@ impl GeoTiffEngine {
                         &entry.path,
                         entry.metadata()?,
                         entry.source()?,
+                        self.band_index,
                         &self.tile_cache,
                         cap,
                     )

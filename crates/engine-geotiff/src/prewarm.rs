@@ -199,7 +199,7 @@ impl FramePlan {
 }
 
 /// One level of a frame the pre-warm reads: its IFD, its tile layout, and
-/// its non-empty tiles with their absolute byte ranges.
+/// the collection's band's non-empty tiles with their absolute byte ranges.
 struct Level<'a> {
     ifd: u16,
     info: &'a RemoteTileInfo,
@@ -213,6 +213,7 @@ struct Level<'a> {
 fn levels_within<'a>(
     metadata: &'a TiffMetadata,
     source: &'a DataSource,
+    band_index: usize,
     cap: usize,
 ) -> Option<(Vec<Level<'a>>, usize)> {
     let full = match source {
@@ -223,7 +224,7 @@ fn levels_within<'a>(
     };
     // Overviews are listed finest first; the full resolution (IFD 0) is the
     // finest of all.
-    let levels: Vec<(usize, Option<&RemoteTileInfo>, u32, u32)> = metadata
+    let levels: Vec<(usize, Option<&RemoteTileInfo>, u32, u32, bool)> = metadata
         .overviews
         .iter()
         .rev()
@@ -233,6 +234,7 @@ fn levels_within<'a>(
                 ov.tile_info.as_ref(),
                 ov.tiles_across,
                 ov.tiles_down,
+                ov.planar,
             )
         })
         .chain(std::iter::once((
@@ -240,24 +242,32 @@ fn levels_within<'a>(
             Some(full),
             metadata.tiles_across,
             metadata.tiles_down,
+            metadata.planar,
         )))
         .collect();
 
     let mut within = Vec::new();
     let mut total = 0usize;
-    for (level, &(ifd, info, across, down)) in levels.iter().enumerate() {
+    for (level, &(ifd, info, across, down, planar)) in levels.iter().enumerate() {
         // An overview without tile info (a header read too short to reach
         // its IFD) cannot be read remotely by requests either.
         let Some(info) = info else { continue };
         let ifd = u16::try_from(ifd).ok()?;
-        let chunks = (across as usize)
-            .saturating_mul(down as usize)
+        // Bands in planes of their own: only the collection's band's tiles.
+        let first = reader::plane_start(planar, across, down, band_index)?;
+        let samples = if planar {
+            1
+        } else {
+            metadata.samples_per_pixel
+        };
+        let end = first
+            .saturating_add((across as usize).saturating_mul(down as usize))
             .min(info.tile_offsets.len());
-        let mut tiles: Vec<(u32, Range<usize>)> = Vec::with_capacity(chunks);
+        let chunks = first..end;
+        let mut tiles: Vec<(u32, Range<usize>)> = Vec::with_capacity(chunks.len());
         let mut bytes = 0usize;
-        for chunk in 0..chunks {
-            let (_, _, offset, count) =
-                reader::remote_chunk_layout(info, metadata.samples_per_pixel, chunk).ok()?;
+        for chunk in chunks {
+            let (_, _, offset, count) = reader::remote_chunk_layout(info, samples, chunk).ok()?;
             if count == 0 {
                 continue; // an empty tile reads as nodata without I/O
             }
@@ -281,10 +291,11 @@ pub(crate) fn plan_frame(
     path: &Path,
     metadata: &TiffMetadata,
     source: &Arc<DataSource>,
+    band_index: usize,
     cache: &TileCache,
     cap: usize,
 ) -> Option<FramePlan> {
-    let (levels, capped_levels) = levels_within(metadata, source, cap)?;
+    let (levels, capped_levels) = levels_within(metadata, source, band_index, cap)?;
     let mut plan = FramePlan {
         path: path.to_path_buf(),
         source: Arc::clone(source),
@@ -321,9 +332,10 @@ pub(crate) const KEEP_MAX_BYTES: u64 = (DEFAULT_FRAME_CAP_MB * 1024 * 1024) as u
 pub(crate) fn frame_keep(
     metadata: &TiffMetadata,
     source: &DataSource,
+    band_index: usize,
     cap: usize,
 ) -> Option<(u64, u64)> {
-    let (levels, _) = levels_within(metadata, source, cap)?;
+    let (levels, _) = levels_within(metadata, source, band_index, cap)?;
     let weight = |level: &Level| -> u64 {
         level
             .tiles
