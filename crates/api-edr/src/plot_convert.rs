@@ -138,6 +138,20 @@ pub fn is_plottable(resp: &CoverageResponse) -> bool {
     plotted_coverages(resp).is_ok()
 }
 
+/// How many stacked panels `resp`'s plot has: a line chart's or time-height
+/// section's one per parameter of any coverage, a cross-section's one per
+/// parameter of the latest, the one [`section_response_to_heatmaps`] draws.
+pub fn panel_count(resp: &CoverageResponse) -> usize {
+    let coverages = match resp {
+        CoverageResponse::Single(q) => std::slice::from_ref(q),
+        CoverageResponse::Collection(v) => v.as_slice(),
+    };
+    match coverages.last() {
+        Some(q) if matches!(q.domain, DomainDescription::Section { .. }) => q.ranges.len(),
+        _ => parameter_order(coverages).len(),
+    }
+}
+
 /// The coverages of `resp` when they plot, else why not: at least one, one
 /// domain type, a parameter, and a domain a panel draws.
 fn plotted_coverages(resp: &CoverageResponse) -> Result<&[QueryResult], DataServerError> {
