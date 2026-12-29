@@ -1321,10 +1321,12 @@ mod tests {
 
     #[test]
     fn html_links_preserve_filters_sort_precision_and_format() {
+        use ds_core::feature::{Sortable, SortableType};
+        let score = Sortable::new("score", "Score", SortableType::Number);
         let filters = preserved_query(
             Some(&crate::params::parse_bbox("20,50,30,70").unwrap()),
             Some(&crate::params::parse_datetime("2026-01-01T00:00:00.500Z").unwrap()),
-            &crate::params::parse_sortby("-score", &["score"]).unwrap(),
+            &crate::params::parse_sortby("-score", &[score]).unwrap(),
             &[
                 ("name".into(), "a&b +é".into()),
                 ("name".into(), "x".into()),

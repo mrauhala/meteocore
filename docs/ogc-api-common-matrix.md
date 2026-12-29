@@ -205,14 +205,14 @@ collection.
 | Collection JSON and HTML encodings (§9) | Yes | Yes | Yes | Yes |
 | Complete current Part 2 abstract-test-suite result | Unverified | Unverified; native-bounds gap remains where the source states no code [6] | Unverified; same [6] | Unverified |
 | **Part 3 — Schemas** | | | | |
-| Logical schemas using the Part 3 JSON Schema vocabulary (§7) | No | No | No | No |
+| Logical schemas using the Part 3 JSON Schema vocabulary (§7) | No | No | No | Partial — sortables only, class declared [8] |
 | Schema annotations: roles, ordering, units, semantic definitions, special nulls (§7.2) | No | No | No | No |
 | Advanced property roles (§8) | No | No | No | No |
 | Reference descriptions (§9) | No | No | No | No |
 | Returnables schema: `/collections/{id}/schema` (§10) | No | No | No | No |
 | Receivables schema for writes (§10) | N/A — read-only | N/A — read-only | N/A — read-only | N/A — read-only |
 | Queryables schema resource (§11) | No | No | No | No [8] |
-| Sortables schema resource (§12) | No | No | No | No [8] |
+| Sortables schema resource (§12) | No | No | No | Yes — class declared [8] |
 | `profile` query parameter and profile negotiation (§13) | No | No | No | No |
 | Profiles for references (§14) | No | No | No | No |
 | Profiles for codelists (§15) | No | No | No | No |
@@ -306,8 +306,14 @@ collection.
    projected spatial grids, which use the extension member [6], and general
    additional axes have no standard grid. No API advertises the
    uniform-dimensions class.
-8. Features item property filters and `sortby` work on supporting engines. Neither
-   provides Part 3 `/queryables` or `/sortables` resources. OpenAPI schemas and
+8. Features item property filters and `sortby` work on supporting engines. The
+   properties `sortby` takes are the Part 3 Sortables resource,
+   `/collections/{id}/sortables`, on every Features collection
+   ([#683](https://github.com/mrauhala/meteocore/issues/683)); `/features`
+   declares Part 3 `schemas` and `sortables`. The shared root serves the
+   resource and the link for feature collections but declares neither class,
+   as Req 24 wants the link on all collections. The property filters have no
+   `/queryables` resource. OpenAPI schemas and
    EDR `parameter_names` likewise do not establish Part 3 support.
 9. Four- and six-number boxes are accepted; six-number input discards the vertical
    axis. Antimeridian crossing is supported. No vertical filtering is implemented.
@@ -334,7 +340,7 @@ collection.
     `-` descending; titles compare case-insensitively and ties are ordered by
     id. No collection description carries a member saying when its data last
     changed, so there is no `updated` key; any other property, or a property
-    given twice, is a 400, and there is no sortables resource, so the
+    given twice, is a 400, and the collection list has no sortables resource, so the
     Sortable class stays undeclared.
     Without `sortby`, JSON lists collections by id and the HTML catalog by
     title; without `limit`, an HTML page holds 24 collections (#1141). A

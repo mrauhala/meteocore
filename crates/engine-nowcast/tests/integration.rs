@@ -154,10 +154,17 @@ fn radar_source_exposes_beam_geometry() {
         .expect("engine builds")
         .with_radar_source(Arc::new(Sites(vec![site.clone()])));
     engine.poll_once();
-    assert!(engine.sortables().contains(&"beam_height_m"));
-    assert!(engine.sortables().contains(&"nearest_radar_distance_km"));
+    assert!(engine.sortables().iter().any(|s| s.name == "beam_height_m"));
+    assert!(engine
+        .sortables()
+        .iter()
+        .any(|s| s.name == "nearest_radar_distance_km"));
     let page = engine.get_features(&FeatureQuery::default()).unwrap();
     let f = &page.features[0];
+    for key in engine.sortables() {
+        let served = f.properties.get(key.name).unwrap();
+        assert!(key.value_type.admits(served), "{key:?}: {served:?}");
+    }
     assert_eq!(
         f.properties.get("nearest_radar_id"),
         Some(&PropertyValue::String("mock1".into()))
@@ -222,7 +229,7 @@ fn radar_source_exposes_beam_geometry() {
     };
     let engine = NowcastEngine::new("rs-none", "mock", source, &unwired).expect("engine builds");
     engine.poll_once();
-    assert!(!engine.sortables().contains(&"beam_height_m"));
+    assert!(!engine.sortables().iter().any(|s| s.name == "beam_height_m"));
     let page = engine.get_features(&FeatureQuery::default()).unwrap();
     let f = &page.features[0];
     assert!(!f.properties.contains_key("nearest_radar_id"));
@@ -447,8 +454,11 @@ fn lightning_attributes_reach_the_feature_and_match_the_sortables() {
     // remove. Part 1 shipped three properties without extending the list.
     for key in engine.sortables() {
         assert!(
-            f.properties.contains_key(*key),
-            "advertised sortable `{key}` is not a property of the feature"
+            f.properties
+                .get(key.name)
+                .is_some_and(|v| key.value_type.admits(v)),
+            "advertised sortable {key:?} is not a property of that type: {:?}",
+            f.properties.get(key.name)
         );
     }
 }
@@ -2290,7 +2300,7 @@ fn unwired_sources_are_not_advertised_as_sortable() {
         times: RwLock::new(vec![t0()]),
     });
     let plain = NowcastEngine::new("plain", "mock", source, &base_config()).unwrap();
-    let base: Vec<&str> = plain.sortables().to_vec();
+    let base: Vec<&str> = plain.sortables().iter().map(|s| s.name).collect();
 
     // Not wired ⇒ the conditional properties must NOT be advertised. A
     // property absent from every feature sorts to a no-op, so advertising it
@@ -2368,9 +2378,15 @@ fn wiring_a_source_adds_exactly_its_sortables() {
         .unwrap()
         .with_impact_source(Arc::new(Areas), "name", None);
     assert_eq!(with_impact.sortables().len(), n + 1);
-    assert!(with_impact.sortables().contains(&"impact_eta_minutes"));
+    assert!(with_impact
+        .sortables()
+        .iter()
+        .any(|s| s.name == "impact_eta_minutes"));
     assert!(
-        !with_impact.sortables().contains(&"flash_count"),
+        !with_impact
+            .sortables()
+            .iter()
+            .any(|s| s.name == "flash_count"),
         "an impact source must not advertise lightning properties"
     );
 }

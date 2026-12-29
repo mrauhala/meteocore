@@ -61,6 +61,18 @@ pub const CONFORMANCE: &[&str] = &[
     "http://www.opengis.net/spec/ogcapi-features-2/1.0/conf/crs",
 ];
 
+/// Classes only the per-API `/features` service declares (#683): the
+/// Sortables resource, and the schema rules its documents follow (Features
+/// Part 5, which is Common Part 3). `/req/sortables/link` asks for the link
+/// on **all** Collection resources; the shared root also lists collections
+/// without features, which have nothing to sort, so it serves the resource
+/// and the link but not the claim. Part 8 Sorting is not declared: see the
+/// README's conformance table.
+const PER_API_CONFORMANCE: &[&str] = &[
+    "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
+    "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
+];
+
 /// Resolve the absolute base URL for the current request, honouring reverse-proxy
 /// forwarding headers when `trust_proxy_headers` is enabled (#12).
 pub(crate) fn request_base_url(state: &FeaturesState, headers: &HeaderMap) -> String {
@@ -79,6 +91,24 @@ impl IntoResponse for GeoJsonResponse {
         );
         (headers, Json(self.0)).into_response()
     }
+}
+
+/// GET {mount}/collections/{id}/sortables — the properties `sortby` takes on
+/// the collection's `/items`, as a JSON Schema (Features Part 5 §12, #683).
+/// A collection that cannot be sorted has an empty one: the standard asks
+/// for the resource on every collection.
+pub async fn sortables(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Extension(mount): Extension<Mount>,
+    headers: HeaderMap,
+) -> Result<Response, HandlerError> {
+    let state = state.load_full();
+    let (engine, config) = lookup_items_collection(&state, &id)?;
+    let root = &mount.root(&request_base_url(&state, &headers));
+    let schema = sortables_schema(engine.as_ref(), config, root);
+    let media_type = [(header::CONTENT_TYPE, SCHEMA_MEDIA_TYPE)];
+    Ok((media_type, Json(schema)).into_response())
 }
 
 /// [`lookup_collection`] for the `/items` resources. At the shared OGC
@@ -371,7 +401,7 @@ pub async fn conformance(
     let state = state.load_full();
     let base = &request_base_url(&state, &headers);
     let root = &mount.root(base);
-    let classes = api_common::conformance_classes(CONFORMANCE);
+    let classes = api_common::conformance_classes(&[CONFORMANCE, PER_API_CONFORMANCE].concat());
     Ok(with_vary(match wanted {
         Wanted::Json => Json(json!({ "conformsTo": classes })).into_response(),
         Wanted::Html => {
@@ -423,7 +453,7 @@ fn component_ref(section: &str, name: ComponentName, component: &str) -> Value {
     json!({"$ref": format!("#/components/{section}/{}", name(component))})
 }
 
-/// The items and single-item operations of every feature collection, keyed
+/// The items, single-item and sortables operations of every feature collection, keyed
 /// below the mount `m`. Shared by the per-API definition and the shared root.
 pub(crate) fn items_openapi_paths(
     state: &FeaturesState,
@@ -495,6 +525,7 @@ pub(crate) fn items_openapi_paths(
                 }
             }),
         );
+        paths.insert(sortables_url(m, id), sortables_operation(config));
         paths.insert(
             format!("{}/items/{{featureId}}", collection_url(m, id)),
             json!({
@@ -532,6 +563,32 @@ pub(crate) fn items_openapi_paths(
         );
     }
     paths
+}
+
+/// The operation of one collection's Sortables resource.
+fn sortables_operation(config: &CollectionConfig) -> Value {
+    let id = &config.id;
+    json!({
+        "get": {
+            "summary": format!("Get the properties {} can be sorted by", config.title),
+            "operationId": format!("getSortables_{id}"),
+            "tags": [id],
+            "parameters": [{
+                "name": "f", "in": "query", "required": false,
+                "schema": {"type": "string", "enum": ["json"]},
+                "description": "Output format; JSON Schema is the only one."
+            }],
+            "responses": {
+                "200": {
+                    "description": "The properties `sortby` takes, as a JSON Schema; none when the collection cannot be sorted",
+                    "content": {SCHEMA_MEDIA_TYPE: {"schema": {"type": "object"}}}
+                },
+                "400": error_response("Bad request"),
+                "404": error_response("Collection not found"),
+                "500": error_response("Server error")
+            }
+        }
+    })
 }
 
 /// This crate's OpenAPI components, named by `name`.
@@ -654,7 +711,7 @@ pub(crate) fn openapi_components(name: ComponentName) -> Value {
                     "minItems": 1,
                     "items": {
                         "type": "string",
-                        "pattern": "[+|-]?[A-Za-z_].*"
+                        "pattern": "^[+-]?[^+\\-\\s,][^\\s,]*$"
                     }
                 },
                 "style": "form",
@@ -922,6 +979,11 @@ fn filterable_names(engine: &dyn FeatureEngine) -> Vec<String> {
         .collect()
 }
 
+fn sortable_names(engine: &dyn FeatureEngine) -> Vec<String> {
+    let sortables = engine.sortables().iter();
+    sortables.map(|s| s.name.to_owned()).collect()
+}
+
 fn owned(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
@@ -929,7 +991,7 @@ fn owned(names: &[&str]) -> Vec<String> {
 fn html_controls(engine: &dyn FeatureEngine) -> crate::html::FeatureControls {
     crate::html::FeatureControls {
         filterables: filterable_names(engine),
-        sortables: owned(engine.sortables()),
+        sortables: sortable_names(engine),
         summary: owned(engine.summary_properties()),
         // The control `/items` accepts `datetime` with (#1143), not whether
         // the collection advertises a span.
@@ -943,7 +1005,7 @@ pub(crate) fn items_overview(engine: &dyn FeatureEngine) -> api_common::workbenc
     api_common::workbench::ItemsOverview {
         description: engine.items_description().map(str::to_owned),
         filterables: filterable_names(engine),
-        sortables: owned(engine.sortables()),
+        sortables: sortable_names(engine),
     }
 }
 
@@ -1378,8 +1440,49 @@ pub(crate) enum Layout {
     Shared,
 }
 
-/// Features' description of a collection: its standard fields and `items`
-/// links, without `self`. Shared by the per-API service and the shared root.
+const SCHEMA_MEDIA_TYPE: &str = "application/schema+json";
+
+/// The URL of a collection's Sortables resource below `root`, or its OpenAPI
+/// path below a mount.
+fn sortables_url(root: &str, id: &str) -> String {
+    format!("{}/sortables", collection_url(root, id))
+}
+
+/// A collection's Sortables schema (Features Part 5 `/req/schemas/json-schema`,
+/// `/req/sortables/response`). `additionalProperties: false` states what
+/// `sortby` does with any other name: a 400.
+fn sortables_schema(engine: &dyn FeatureEngine, config: &CollectionConfig, root: &str) -> Value {
+    use ds_core::feature::SortableType;
+    let properties: Map<String, Value> = engine
+        .sortables()
+        .iter()
+        .map(|sortable| {
+            let (value_type, format) = match sortable.value_type {
+                SortableType::Number => ("number", None),
+                SortableType::Integer => ("integer", None),
+                SortableType::String => ("string", None),
+                SortableType::Boolean => ("boolean", None),
+                SortableType::DateTime => ("string", Some("date-time")),
+            };
+            let mut schema = json!({"title": sortable.title, "type": value_type});
+            if let Some(format) = format {
+                schema["format"] = json!(format);
+            }
+            (sortable.name.to_owned(), schema)
+        })
+        .collect();
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": sortables_url(root, &config.id),
+        "title": format!("{}: sortable properties", config.title),
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+    })
+}
+
+/// Features' description of a collection: its standard fields, `items` and
+/// `sortables` links, without `self`. Shared by the per-API service and the shared root.
 pub(crate) fn collection_parts(
     engine: &dyn FeatureEngine,
     config: &CollectionConfig,
@@ -1406,6 +1509,12 @@ pub(crate) fn collection_parts(
         }));
         fields.insert("dataType".into(), json!("vector"));
     }
+    links.push(json!({
+        "href": sortables_url(root, &config.id),
+        "rel": api_common::rel::SORTABLES,
+        "type": SCHEMA_MEDIA_TYPE,
+        "title": "Sortable properties"
+    }));
     // Part 2: exactly the CRSs `/items` accepts in `crs` and `bbox-crs`.
     fields.insert("crs".into(), json!(crate::crs::supported_uris()));
     fields.insert("storageCrs".into(), json!(FeatureCrs::Crs84.uri()));

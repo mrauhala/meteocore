@@ -252,7 +252,8 @@ impl MeteoCoreMcp {
                     });
                 }
                 if !engine.sortables().is_empty() {
-                    doc["sortable_properties"] = json!(engine.sortables());
+                    let names: Vec<&str> = engine.sortables().iter().map(|s| s.name).collect();
+                    doc["sortable_properties"] = json!(names);
                 }
             }
         }
@@ -315,7 +316,7 @@ impl MeteoCoreMcp {
             }
             None => vec![SortKey::descending("significance")],
             Some(key) => {
-                let sortables = engine.sortables();
+                let sortables: Vec<&str> = engine.sortables().iter().map(|s| s.name).collect();
                 if !sortables.contains(&key) {
                     return Err(ErrorData::invalid_params(
                         format!(
