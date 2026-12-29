@@ -1548,10 +1548,14 @@ async fn landing_pages_advertise_short_and_registered_relations() {
 
 /// Tiles Req 13: each registered `tilesets-*` relation must lead to tilesets
 /// of the kind it names. A collection serving map and vector tiles lists one
-/// tileset per tiling scheme and kind, each linking only tiles of its kind.
+/// tileset per tiling scheme and kind, each linking only tiles of its kind
+/// and, as `self`, a resource of its own with that tileset's metadata
+/// (Tiles Req 10 B, abstract test A.9; #793).
 #[tokio::test]
 async fn mixed_tile_collections_list_a_tileset_per_kind() {
     let (app, prefix) = app("tiles");
+    let api = get_json(&app, &format!("{prefix}/api")).await;
+    let mut resources = std::collections::HashSet::new();
     let doc = get_json(&app, &format!("{prefix}/collections/c-match")).await;
     for (relation, data_type, media_type) in [
         (api_common::rel::TILESETS_MAP, "map", "image/png"),
@@ -1578,8 +1582,21 @@ async fn mixed_tile_collections_list_a_tileset_per_kind() {
                 .collect();
             assert!(!items.is_empty());
             assert!(items.iter().all(|l| l["type"] == media_type), "{tileset}");
+            let own = link(tileset, "self");
+            assert!(resources.insert(own.to_owned()), "{own} names two tilesets");
+            assert_eq!(&get_json(&app, own).await, tileset, "{own}");
+            let (resource, scheme) = own.rsplit_once('/').unwrap();
+            assert!(resource.ends_with("/tiles"), "{own}");
+            let path = resource.strip_prefix(BASE).unwrap();
+            assert!(
+                api["paths"][format!("{path}/{{tileMatrixSetId}}")].is_object(),
+                "{path} is not in /api"
+            );
+            let (status, _, _) = get(&app, &format!("{resource}/no{scheme}"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
+    assert_eq!(resources.len(), 4);
 }
 
 /// Every advertised JSON link below `BASE` that is not a URI template.
