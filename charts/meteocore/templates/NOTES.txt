@@ -13,8 +13,13 @@ stations. Turn it off with sample.enabled=false once you add collections.
 {{- end }}
 {{- if or .Values.ingress.enabled .Values.httpRoute.enabled }}
 
+{{ if .Values.opsPort -}}
+Every path is routed, /admin/* included: the admin endpoints need ADMIN_TOKEN.
+/metrics is only on the {{ include "meteocore.fullname" . }}-ops Service. Behind a proxy set
+{{- else -}}
 Every path is routed, /metrics and /admin/* included: the admin endpoints
-need ADMIN_TOKEN, and /metrics can be blocked at the proxy. Behind a proxy set
+need ADMIN_TOKEN, and opsPort moves /metrics to a port of its own. Behind a proxy set
+{{- end }}
 [server] base_url or trust_proxy_headers in config.toml, or links point at
 the pod's own address.
 {{- end }}

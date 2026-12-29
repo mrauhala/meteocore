@@ -3905,6 +3905,31 @@ fn render_concurrency_reload_warning(configured: Option<usize>) -> Option<String
     })
 }
 
+/// `[server] ops_listen` as the config file had it at boot (#586), unless
+/// `--ops-listen` overrode it: a reload then changes nothing a restart would.
+static BOOT_OPS_LISTEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Record the config file's `[server] ops_listen` the listener was bound
+/// from, for [`ops_listen_reload_warning`].
+pub fn init_ops_listen(configured: Option<String>) {
+    let _ = BOOT_OPS_LISTEN.set(configured);
+}
+
+/// A reload re-reads `[server] ops_listen` but cannot move the listener: the
+/// restart warning to log when the reloaded value differs from the one at
+/// boot.
+fn ops_listen_reload_warning(live: Option<&str>, wanted: Option<&str>) -> Option<String> {
+    (live != wanted).then(|| {
+        let show = |a: Option<&str>| a.map_or_else(|| "unset".to_string(), |a| format!("'{a}'"));
+        format!(
+            "[server] ops_listen is now {}, but a reload cannot move the live listener ({}); \
+             restart to apply",
+            show(wanted),
+            show(live)
+        )
+    })
+}
+
 /// The engine state store (#1000), fixed at boot by [`init_state_store`]:
 /// the `[server] state_dir` it was built from and the store itself. Unset
 /// (tests, a config without it) means no engine persistence.
@@ -4753,12 +4778,13 @@ fn load_collections_scoped(
                         );
                         e
                     }
-                    None => match engine_querydata::QueryDataEngine::new(
+                    None => match engine_querydata::QueryDataEngine::with_level(
                         std::path::Path::new(data_path),
                         &collection.id,
                         wms_param,
                         poll_secs,
                         max_runs,
+                        qd_config.and_then(|c| c.level),
                     ) {
                         Ok(e) => Arc::new(e),
                         Err(e) => {
@@ -8407,6 +8433,11 @@ pub(crate) fn do_reload(state: &AdminState) -> Result<ReloadOutcome, ReloadError
     if let Some(warning) = render_concurrency_reload_warning(config.server.render_concurrency) {
         tracing::warn!("{warning}");
     }
+    if let Some(warning) = BOOT_OPS_LISTEN.get().and_then(|live| {
+        ops_listen_reload_warning(live.as_deref(), config.server.ops_listen.as_deref())
+    }) {
+        tracing::warn!("{warning}");
+    }
     if let Some(warning) = state_dir_reload_warning(
         state_dir(),
         config
@@ -8483,6 +8514,8 @@ pub struct AcceptedLoad {
     styles: ds_render::StyleContext,
     base_url: String,
     trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
+    /// `[server] log_client_network` (#995).
+    log_client_network: bool,
     /// `[discovery]`: outside the collections' configs, so a change to it
     /// alone redescribes every collection and rebuilds no engine (#1356).
     discovery: ds_core::discovery::Discovery,
@@ -8518,6 +8551,7 @@ impl AcceptedLoad {
             styles,
             base_url: config.server.base_url(),
             trust_proxy_headers: config.server.trust_proxy_headers,
+            log_client_network: config.server.log_client_network,
             discovery: config.discovery(learned),
             render_cache_sizes: crate::memory_caches::RenderCacheSizes::of(config, &cache_settings),
             cache_settings,
@@ -11656,6 +11690,22 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
 /// request log records, rather than a dropped connection neither sees and
 /// a proxy turns into a 502 (#1500 M5).
 pub fn with_request_layers(router: axum::Router) -> axum::Router {
+    with_logged_requests(router)
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// [`with_request_layers`] for the operations listener (`[server]
+/// ops_listen`, #586), without CORS: its address is meant to be private, and
+/// permissive CORS would let any page open in a browser that reaches it read
+/// `/metrics`.
+pub fn with_ops_request_layers(router: axum::Router) -> axum::Router {
+    with_logged_requests(router).layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// The layers both listeners share: a caught panic, metrics, the request
+/// log and the correlation id.
+fn with_logged_requests(router: axum::Router) -> axum::Router {
     router
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(
             panic_response,
@@ -11663,8 +11713,6 @@ pub fn with_request_layers(router: axum::Router) -> axum::Router {
         .layer(axum::middleware::from_fn(metrics_middleware))
         .layer(axum::middleware::from_fn(request_logging_middleware))
         .layer(axum::middleware::from_fn(correlation_id_middleware))
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .layer(tower_http::compression::CompressionLayer::new())
 }
 
 /// The answer to a request whose handler panicked: the generic 500 every
@@ -12012,6 +12060,59 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
     })
 }
 
+/// The network of a request's client, as [`request_logging_middleware`]
+/// logs it (#995): all that leaves [`client_network_middleware`].
+#[derive(Clone)]
+struct ClientNetwork(String);
+
+/// The network of the client of a request with `headers` that came from
+/// `peer`: the client the trusted proxy names, else the peer. Empty when
+/// that gives no IP address.
+fn request_client_network(
+    trust: ds_core::proxy::TrustedProxyHeaders,
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> String {
+    let named = ds_core::proxy::client_address(trust, |name| {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap_or(""))
+            .collect()
+    });
+    named
+        .unwrap_or(peer)
+        .map(ds_core::proxy::client_network)
+        .unwrap_or_default()
+}
+
+/// Hands the request log the client's network when `[server]
+/// log_client_network` is on (#995), as the last accepted load has it, so a
+/// reload that turns it off takes effect at once. Goes outside
+/// [`with_request_layers`]. The full address is dropped here.
+pub async fn client_network_middleware(
+    State(state): State<AdminState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let trust = state
+        .accepted_load
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|load| load.log_client_network)
+        .map(|load| load.trust_proxy_headers);
+    if let Some(trust) = trust {
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        let network = request_client_network(trust, req.headers(), peer);
+        req.extensions_mut().insert(ClientNetwork(network));
+    }
+    next.run(req).await
+}
+
 /// Middleware that emits one structured INFO log line per HTTP request.
 ///
 /// Fields: request_id, method, path, route (template), api, collection,
@@ -12020,7 +12121,8 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
 /// query string and fragment), status, duration_ms, result_size (bytes from
 /// Content-Length header if present), and on an error response `error`.
 /// `user_agent` and `referer` are cut to [`MAX_LOGGED_HEADER_LEN`] bytes and
-/// are empty when the header is absent. A request no route matched has
+/// are empty when the header is absent. `client_network` is there only with
+/// `[server] log_client_network` ([`client_network_middleware`]). A request no route matched has
 /// `query_type` `unmatched`, but `mcp` on the MCP endpoint's path.
 pub async fn request_logging_middleware(
     matched_path: Option<MatchedPath>,
@@ -12033,6 +12135,9 @@ pub async fn request_logging_middleware(
     let query = logged_query(req.uri().query());
     let user_agent = logged_header(req.headers(), header::USER_AGENT, |ua| ua);
     let referer = logged_header(req.headers(), header::REFERER, strip_referer_query);
+    // `None` leaves the field out of the line.
+    let client_network = req.extensions().get::<ClientNetwork>().cloned();
+    let client_network = client_network.as_ref().map(|network| network.0.as_str());
     let matched = matched_path.as_ref().map(|p| p.as_str().to_string());
     let request_id = req
         .extensions()
@@ -12087,6 +12192,7 @@ pub async fn request_logging_middleware(
                 query = query.as_str(),
                 user_agent = user_agent.as_str(),
                 referer = referer.as_str(),
+                client_network = client_network,
                 status = status,
                 duration_ms = duration_str,
                 result_size = result_size,
@@ -15366,6 +15472,27 @@ prewarm_sweeps = 0
         assert_eq!(line["collection"], "obs");
     }
 
+    /// #995: the peer unless the trusted proxy names a client; a header no
+    /// one trusts changes nothing, and no host part is kept.
+    #[test]
+    fn the_logged_client_is_the_trusted_proxys_or_the_peer() {
+        use ds_core::proxy::TrustedProxyHeaders::{Off, XForwarded};
+        let peer = Some("10.1.2.3".parse().unwrap());
+        let headers = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-forwarded-for", value.parse().unwrap());
+            }
+            headers
+        };
+        let network = super::request_client_network;
+        let named = headers(Some("198.51.100.9, 203.0.113.77"));
+        assert_eq!(network(Off, &named, peer), "10.1.2.0/24");
+        assert_eq!(network(XForwarded, &named, peer), "203.0.113.0/24");
+        assert_eq!(network(XForwarded, &headers(None), peer), "10.1.2.0/24");
+        assert_eq!(network(XForwarded, &headers(Some("unknown")), peer), "");
+    }
+
     /// The query string and fragment of the referring page can carry
     /// tokens: the log keeps the referer up to the first `?` or `#`.
     #[tokio::test]
@@ -17904,14 +18031,16 @@ colormap = "grayscale"
                  engine_type = \"{engine_type}\"\n[wms]\nstyle_bundle = \"shared\"\n"
             ))
             .unwrap();
+            let engine = Info(info);
             styles.extend(collection_layer_styles(
                 &ctx,
                 &mut cache,
                 &config,
-                &info.parameters,
+                &engine,
+                &engine.0.parameters,
                 &bundles,
             ));
-            engines.insert(id.to_string(), Arc::new(Info(info)));
+            engines.insert(id.to_string(), Arc::new(engine));
             collections.insert(id.to_string(), config);
         }
         let (mut maps, mut tiles) = (styles.clone(), styles.clone());
@@ -18586,6 +18715,17 @@ colormap = "no_such_map"
         }
         state.bufr_engines.read().unwrap()[0].shutdown();
         old_bufr.shutdown();
+    }
+
+    #[test]
+    fn ops_listen_reload_warning_asks_for_a_restart_only_on_change() {
+        let a = Some("127.0.0.1:9000");
+        assert_eq!(super::ops_listen_reload_warning(a, a), None);
+        assert_eq!(super::ops_listen_reload_warning(None, None), None);
+        for (live, wanted) in [(a, Some("127.0.0.1:9001")), (a, None), (None, a)] {
+            let warning = super::ops_listen_reload_warning(live, wanted).unwrap();
+            assert!(warning.contains("restart to apply"), "{warning}");
+        }
     }
 
     #[test]

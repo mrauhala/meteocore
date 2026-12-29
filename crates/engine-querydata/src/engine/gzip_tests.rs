@@ -1,10 +1,10 @@
-//! Gzip-compressed runs (#39): a `.sqd.gz` answers as its plain file does,
-//! is unpacked once per version, and is watched by its compressed file.
-
-use std::io::Write;
+//! Compressed runs (#39): a `.sqd.gz` or `.sqd.bz2` answers as its plain
+//! file does, is unpacked once per version, and is watched by its compressed
+//! file.
 
 use super::wind_tests::KENYA;
 use super::*;
+use crate::parse::tests::packed;
 
 const T2M: &str = "2 Metre Temperature (2t)";
 
@@ -18,9 +18,7 @@ fn fixture() -> Vec<u8> {
 }
 
 fn gzipped(bytes: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(bytes).unwrap();
-    encoder.finish().unwrap()
+    packed(bytes, Packing::Gzip)
 }
 
 /// Put `bytes` at `path` as a publisher does: written aside, then renamed.
@@ -62,16 +60,23 @@ fn answers(engine: &QueryDataEngine) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
 
 #[test]
 fn a_compressed_run_answers_as_its_plain_file() {
-    let (plain, packed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let bytes = fixture();
+    let plain = tempfile::tempdir().unwrap();
     std::fs::write(plain.path().join("run.sqd"), &bytes).unwrap();
-    std::fs::write(packed.path().join("run.SQD.GZ"), gzipped(&bytes)).unwrap();
-    let (plain, packed) = (engine(plain.path()), engine(packed.path()));
-    assert_eq!(answers(&packed), answers(&plain));
-    assert_eq!(packed.newest_time(), plain.newest_time());
+    let plain = engine(plain.path());
+    for (name, packing) in [
+        ("run.SQD.GZ", Packing::Gzip),
+        ("run.SQD.BZ2", Packing::Bzip2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), packed(&bytes, packing)).unwrap();
+        let engine = engine(dir.path());
+        assert_eq!(answers(&engine), answers(&plain), "{name}");
+        assert_eq!(engine.newest_time(), plain.newest_time(), "{name}");
+    }
 }
 
-/// The plain file wins while both are there; a hidden or partial name is no
+/// The plain file wins over a compressed one, gzip over bzip2; a hidden or partial name is no
 /// run.
 #[test]
 fn a_compressed_run_is_listed_unless_its_plain_file_is() {
@@ -84,6 +89,12 @@ fn a_compressed_run_is_listed_unless_its_plain_file_is() {
         "d.sqd.gz.part",
         "e.gz",
         "f.sqd.bz2",
+        "g.sqd.bz2",
+        "g.sqd.gz",
+        "h.sqd",
+        "h.sqd.bz2",
+        "h.sqd.gz",
+        "i.bz2",
     ] {
         std::fs::write(dir.path().join(name), b"").unwrap();
     }
@@ -91,7 +102,10 @@ fn a_compressed_run_is_listed_unless_its_plain_file_is() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, ["a.sqd.gz", "b.sqd"]);
+    assert_eq!(
+        names,
+        ["a.sqd.gz", "b.sqd", "f.sqd.bz2", "g.sqd.gz", "h.sqd"]
+    );
 }
 
 /// A poll keeps an unchanged compressed run without unpacking it again, and
@@ -117,6 +131,32 @@ fn a_poll_watches_the_compressed_file() {
     let second = engine.latest_data().unwrap();
     assert!(!Arc::ptr_eq(&first, &second));
     assert_eq!(second.origin_time, first.origin_time);
+}
+
+/// The same for bzip2, and a gzip copy published beside it takes over.
+#[test]
+fn a_poll_watches_a_bzip2_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run.sqd.bz2");
+    let bytes = fixture();
+    let bzip2 = |bytes: &[u8]| packed(bytes, Packing::Bzip2);
+    publish(&path, &bzip2(&bytes));
+    let engine = engine(dir.path());
+    let first = engine.latest_data().unwrap();
+    engine.poll_once();
+    assert!(Arc::ptr_eq(&first, &engine.latest_data().unwrap()));
+
+    publish(
+        &path,
+        &[bzip2(&bytes[..100]), bzip2(&bytes[100..])].concat(),
+    );
+    engine.poll_once();
+    assert!(!Arc::ptr_eq(&first, &engine.latest_data().unwrap()));
+
+    let gzip = dir.path().join("run.sqd.gz");
+    publish(&gzip, &gzipped(&bytes));
+    engine.poll_once();
+    assert_eq!(engine.runs.load().latest().unwrap().path, gzip);
 }
 
 /// A compressed file that does not load is not unpacked again every poll,

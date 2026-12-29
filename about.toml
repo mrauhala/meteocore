@@ -21,6 +21,7 @@ accepted = [
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
+    "bzip2-1.0.6",
 ]
 
 # The release targets (.github/workflows/build-binaries.yml). The Docker

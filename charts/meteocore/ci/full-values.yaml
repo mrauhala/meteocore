@@ -48,6 +48,7 @@ extraEnv:
 extraArgs:
   - --collections
   - observations,sample-observations
+opsPort: 9000
 stateDir:
   persistence:
     enabled: true

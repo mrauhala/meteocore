@@ -34,14 +34,23 @@ runtime).
   262 144 values), and a resident copy costs each retained run's file size
   in memory or disk. `MAP_PRIVATE` does not help: truncation unmaps private
   pages too.
-- **`.sqd.gz` (#39):** `QueryData::open` unpacks it into an unlinked
+- **`.sqd.gz`, `.sqd.bz2` (#39):** `QueryData::open` unpacks one (`Packing`) into an unlinked
   `tempfile::tempfile()` (`MAX_UNPACKED_BYTES`, the magic checked first) and
   maps that. `FileVersion` is the compressed file's, `check_length` reads
   the unpacked one. A compressed file whose content fails to load goes in
   `Refused` at its version: without it every poll would unpack it again. A
   failed read or a full temporary directory is not remembered
   (`QueryDataError::is_in_the_file`). Loading runs on the poll loop, never a
-  request. No bzip2: the maintained decoder's licence is not in `deny.toml`.
+  request. `list_sqd_files` keeps one form per run: plain,
+  then gzip, then bzip2. bzip2 stays on the crate's default pure-Rust
+  backend, whose licence `deny.toml` allows for it.
+- **One level per collection (#41):** `level` names it by the file's own
+  value (`f32` compare, first match), else the first. It is resolved per
+  file at load into `QueryData::level`, which `sample_grid_bilinear` reads
+  itself: no caller passes a level, so no query can read another. A file
+  without it is unloadable (`NoLevel`, naming its levels). There is no
+  `RasterInfo.vertical`. The wind and humidity facts state no level either,
+  since every parameter is on the served one.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.

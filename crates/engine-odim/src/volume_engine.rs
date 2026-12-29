@@ -9124,7 +9124,7 @@ mod tests {
             };
             let volume = tracing::subscriber::with_default(subscriber, || {
                 let cache = Mutex::default();
-                parse_and_cache("radar", "a.h5", &version, &Bytes::from(bytes), &cache)
+                parse_and_cache("radar", "a.h5", &version, 0, &Bytes::from(bytes), &cache)
             })
             .expect("the volume is kept");
             assert_eq!(volume.sweeps.len(), 2);
