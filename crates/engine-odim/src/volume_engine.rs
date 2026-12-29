@@ -666,7 +666,7 @@ pub(crate) fn pixel_cache_id<'a>(source: &Source, file_id: &'a str) -> std::borr
 /// dedicated EDR runtime worker paths pass `None` instead. Uses `try_current` (not
 /// `current`) so unit tests that invoke the trait methods outside any runtime
 /// — always with a `Local` source that ignores the handle — don't panic.
-pub(crate) fn blocking_pixel_handle() -> Option<tokio::runtime::Handle> {
+pub(crate) fn spawn_blocking_pixel_handle() -> Option<tokio::runtime::Handle> {
     tokio::runtime::Handle::try_current().ok()
 }
 
@@ -3338,6 +3338,12 @@ fn parse_and_cache(
                     "[{collection_id}] PVOL `{id}`: {probed} of {moments} moments range-readable"
                 );
             }
+            if let Some(unsupported) = unsupported_moments(&v) {
+                tracing::warn!(
+                    "[{collection_id}] PVOL `{id}`: {unsupported} have an unsupported pixel \
+                     type and are served as nodata"
+                );
+            }
             let v = Arc::new(v);
             cache
                 .lock()
@@ -3350,6 +3356,25 @@ fn parse_and_cache(
             None
         }
     }
+}
+
+/// The moments of `volume` whose pixel type no decode accepts
+/// ([`PolarMoment::cell_bytes`] 0), as `N of M moments (QUANTITIES)`, or
+/// `None` when all decode. The scan keeps such a volume, whose other moments
+/// are fine, so [`parse_and_cache`] says it once per parsed file (#295).
+fn unsupported_moments(volume: &PolarVolume) -> Option<String> {
+    let moments = || volume.sweeps.iter().flat_map(|s| &s.moments);
+    let unsupported = || moments().filter(|m| m.cell_bytes == 0);
+    let quantities: std::collections::BTreeSet<&str> =
+        unsupported().map(|m| m.quantity.as_str()).collect();
+    (!quantities.is_empty()).then(|| {
+        format!(
+            "{} of {} moments ({})",
+            unsupported().count(),
+            moments().count(),
+            quantities.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 /// Pre-decode the lowest `n_sweeps` elevation sweeps' moments of a
@@ -6740,7 +6765,7 @@ impl MapEngine for PolarVolumeSiteView {
         // Runs inside `spawn_blocking` (api-{wms,maps,tiles} dispatch
         // `get_raster_tile` there) — drive any S3 pixel fetch on the runtime
         // handle, since `block_in_place` panics on a `spawn_blocking` thread.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -7408,7 +7433,7 @@ impl VolumeEngine for PolarVolumeSiteView {
         let catalog = self.catalog.load();
         let (entry, quantity) = self.select_entry_and_quantity(&catalog, quantity, time)?;
 
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -7448,7 +7473,7 @@ impl VolumeEngine for PolarVolumeSiteView {
 
         // Every `read_voxel_grid` caller is on a `spawn_blocking` pool by
         // contract, so the remote pixel fetch bridges via the runtime handle.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let (grid, valid) = self.voxel_grid_cached(entry, &quantity, dims, handle.as_ref())?;
 
         // No sampled cell (every cell outside the beam fan / nodata) ⇒ 404,
@@ -7492,7 +7517,7 @@ impl VolumeEngine for PolarVolumeSiteView {
         // Same runtime contract as `read_voxel_grid` (spawn_blocking callers);
         // engine-internal callers on a request worker (the Features path,
         // #367 follow-up) call `cell_product` with `handle: None` directly.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         self.cell_product(query, handle.as_ref())
     }
 }
@@ -7804,7 +7829,7 @@ impl EdrEngine for PolarVolumeSiteView {
         // thread, or for a `datetime` list's instants on a query-runtime
         // worker inside `block_in_place` (#1522). Both may `handle.block_on`,
         // so drive any S3 pixel fetch on the runtime handle.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -8921,6 +8946,60 @@ mod tests {
         let bare = render(None);
         assert_eq!(bare, render(Some("DBZH")));
         assert_ne!(bare, render(Some("CCORH")));
+    }
+
+    /// #295: a moment stored in a type no decode accepts is reported when
+    /// its file is parsed, once, with the rest of the volume kept.
+    #[test]
+    fn the_scan_warns_once_of_an_unsupported_pixel_type() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log_of = |bytes: Vec<u8>| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            let version = ObjectVersion {
+                size: bytes.len() as u64,
+                last_modified: None,
+                e_tag: None,
+            };
+            let volume = tracing::subscriber::with_default(subscriber, || {
+                let cache = Mutex::default();
+                parse_and_cache("radar", "a.h5", &version, &Bytes::from(bytes), &cache)
+            })
+            .expect("the volume is kept");
+            assert_eq!(volume.sweeps.len(), 2);
+            let text = log.0.lock().unwrap().clone();
+            String::from_utf8(text).unwrap()
+        };
+        assert_eq!(log_of(crate::pvol::tests::COLD_BATCH.to_vec()), "");
+
+        // Every moment's u8 type made an 8-byte integer.
+        let mut bytes = crate::pvol::tests::COLD_BATCH.to_vec();
+        const U8: &[u8] = &[0x10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0];
+        const U64: &[u8] = &[0x10, 0, 0, 0, 8, 0, 0, 0, 0, 0, 64, 0];
+        assert_eq!(crate::reader::tests::replace_all(&mut bytes, U8, U64), 4);
+        let log = log_of(bytes);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains(
+                "[radar] PVOL `a.h5`: 4 of 4 moments (DBZH, VRAD) have an unsupported pixel type"
+            ),
+            "{log}"
+        );
     }
 
     #[test]

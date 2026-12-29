@@ -25,7 +25,7 @@
 use crate::pvol::PolarVolume;
 use crate::quantities;
 use crate::volume_engine::{
-    blocking_pixel_handle, pixel_cache_id, read_volume_files, voxel_grid_from_bytes, Catalog,
+    pixel_cache_id, read_volume_files, spawn_blocking_pixel_handle, voxel_grid_from_bytes, Catalog,
     PolarVolumeSiteView, Source, VolumeEntry, DEFAULT_VOXEL_DIMS,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -248,7 +248,7 @@ impl PolarVolumeSiteView {
     /// Segment + track storm cells for this site (the engine-side
     /// [`ds_core::volume::VolumeEngine::read_cells`], plus a `handle`
     /// parameter so both runtime contexts can call it — see
-    /// `volume_engine::blocking_pixel_handle` for the contract; the trait
+    /// `volume_engine::spawn_blocking_pixel_handle` for the contract; the trait
     /// override passes the `spawn_blocking` bridge, a request-worker caller
     /// passes `None`).
     ///
@@ -410,7 +410,7 @@ impl PolarVolumeSiteView {
         output_crs: &OutputCrs,
     ) -> Result<RasterTile, DataServerError> {
         let query = layer_query(&self.cells_quantity()?, time);
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let product = self.cell_product(&query, handle.as_ref())?;
 
         let mut values = vec![None; width as usize * height as usize];
@@ -465,7 +465,7 @@ impl PolarVolumeSiteView {
     ///
     /// Runs on the query runtime GetFeatureInfo reads on, where
     /// `block_in_place` is valid, so it passes no `spawn_blocking` handle
-    /// (`blocking_pixel_handle`'s contract).
+    /// (`spawn_blocking_pixel_handle`'s contract).
     pub(crate) fn pick_cells(
         &self,
         pick: &FeaturePick<'_>,
