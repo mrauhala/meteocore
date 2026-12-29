@@ -96,7 +96,7 @@ any `bbox` or `datetime`. The search rules are in
 | Part 4 Create, Replace, Update, Delete | no | read-only |
 | Part 5 Schemas (Common Part 3) `schemas`, `sortables` | yes | `/collections/{id}/sortables`, on every collection; see [Sortables](#sortables). The shared root serves the resource without declaring the classes: they ask for the link on all collections, and it also lists collections without features |
 | Part 5 `returnables-and-receivables`, `queryables` | no | no `/schema`, no `/queryables` |
-| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | no | `sortby` works on `/items` and its properties are published, but two rules are unmet: a value outside the draft's schema must be a 400, while spaces around a name (`score,%20-size`) are accepted here; and a property listed twice fits that schema but is a 400 here |
+| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | no | every requirement but one is met; see [Sorting and Part 8](#sorting-and-part-8) |
 
 `/conformance` also lists OGC API - Common Part 1 (`core`, `landing-page`,
 `oas30`) and Part 2 (`collections`, `json`, `html`). Common Part 4
@@ -113,7 +113,7 @@ any `bbox` or `datetime`. The search rules are in
 | `limit` | default 100; a value outside 1–1000 is clamped. A value that is not a non-negative integer is a 400, and so is a page too large for the server's response memory (`[memory.caches] features_response`, about two million vertices by default), whose message asks for a smaller `limit` |
 | `offset` | default 0; a value that is not a non-negative integer is a 400. On a collection paged by cursor, a value other than 0 is a 400 |
 | `cursor` | only on a collection paged by cursor (PostGIS `events`): where the page starts, the value of the previous page's `next` link, opaque. Elsewhere a 400. A cursor the engine did not write is a 400 |
-| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. A `+` decoded to a space counts as ascending. A property listed twice is a 400 |
+| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. Spaces around a name are ignored, so `sortby=name, -time` works and a `+` decoded to a space counts as ascending. A property listed again changes nothing: its first occurrence decides |
 | `crs` | response CRS, one of the collection's `crs` values; default CRS84. HTML takes CRS84 only |
 | `f` | `json` or `html` (also `application/json`, `text/html`), case-insensitive. Feature routes also take `application/geo+json` (send `+` as `%2B`). Overrides `Accept` |
 | `properties` | not supported: a 400 |
@@ -154,6 +154,28 @@ them in `FeatureEngine::sortables`. `additionalProperties` is `false`: any
 other name is a 400. A collection that cannot be sorted has the resource with
 no properties. The features carry a null, or leave the property out, where
 the value is unknown; those sort last.
+
+### Sorting and Part 8
+
+`sortby` accepts every value Part 8's schema allows, and more: spaces around a
+name are trimmed. So `sortby=name, -time` works, and so does `sortby=+name`
+sent without encoding the `+`, which arrives as a space. This is deliberate
+(#683). An empty item or an unknown name is a 400.
+
+That leniency is why the Part 8 classes are not declared. The state against
+the draft of 2026-12-28:
+
+| Requirement | Met | How |
+|---|---|---|
+| `/req/sorting/sortby-definition` A: the `sortby` parameter | yes | its schema, `style` and `explode` are in `/api` verbatim |
+| `/req/sorting/sortby-definition` B: ascending by default | yes | |
+| `/req/sorting/sortby-response` A: ordered by the keys and directions given | yes | before paging, and paging links repeat `sortby` |
+| `/req/sorting/sortby-response` B: a value outside the schema is a 400 | no | spaces around a name are accepted |
+| `/req/sorting/default-sort-order`, `/req/features-sorting/default-sort-order` | not applicable | no collection declares a default order |
+| `/rec/sorting/stable-order` | yes | ties break on feature id |
+| `/req/features-sorting/sortby-param`: `sortby` on `/items` | yes | |
+| `/req/features-sorting/response`: all features sorted | yes | |
+| Part 5 `sortables`, which `sorting` depends on | yes, at `/features` | the shared root also lists collections without features, which have no sortables link |
 
 ### CRS by reference
 

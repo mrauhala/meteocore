@@ -67,8 +67,8 @@ pub const CONFORMANCE: &[&str] = &[
 /// Part 5, which is Common Part 3). `/req/sortables/link` asks for the link
 /// on **all** Collection resources; the shared root also lists collections
 /// without features, which have nothing to sort, so it serves the resource
-/// and the link but not the claim. Part 8 Sorting is not declared: see the
-/// README's conformance table.
+/// and the link but not the claim. Part 8 Sorting is not declared: see
+/// "Sorting and Part 8" in the README.
 const PER_API_CONFORMANCE: &[&str] = &[
     "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
     "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
