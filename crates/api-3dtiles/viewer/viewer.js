@@ -723,10 +723,45 @@ function drainFrameLoads() {
   }
 }
 
+// CesiumJS requests tile content from its render loop, and a browser stops
+// animation frames for a window that is hidden, minimised or fully covered: the
+// content is then never asked for (#518). Watch for that while frames load.
+// `paused` is true while the page is hidden, or once PAUSED_CHECKS checks in a
+// row saw no animation frame. Checks are counted, not elapsed time, so a busy
+// main thread, which delays the checks too, does not read as paused. Each
+// function in `changed` is called when `paused` flips. Ends with `signal`.
+const DRAW_CHECK_MS = 500;
+const PAUSED_CHECKS = 4;
+const PAUSED_STATUS = "paused: the browser is not drawing this window; bring the viewer to the front to load";
+function watchDrawing(signal) {
+  const watch = { paused: document.hidden, changed: new Set(), stop: null };
+  let missed = 0, frame = 0;
+  const update = () => {
+    const paused = document.hidden || missed >= PAUSED_CHECKS;
+    if (paused === watch.paused) return;
+    watch.paused = paused;
+    for (const fn of [...watch.changed]) fn();
+  };
+  const drawn = () => { frame = requestAnimationFrame(drawn); missed = 0; update(); };
+  const timer = setInterval(() => { missed++; update(); }, DRAW_CHECK_MS);
+  watch.stop = () => {
+    clearInterval(timer);
+    cancelAnimationFrame(frame);
+    document.removeEventListener("visibilitychange", update);
+    signal.removeEventListener("abort", watch.stop);
+  };
+  document.addEventListener("visibilitychange", update);
+  signal.addEventListener("abort", watch.stop, { once: true });
+  frame = requestAnimationFrame(drawn);
+  return watch;
+}
+
 // These API tilesets have one root content tile. `tilesLoaded` / metadata
 // readiness can be true when offscreen with NO content, so wait for tileLoad.
 // Resolve only from the event; scene/cache mutations happen after traversal.
-function waitForFrameContent(ts, signal) {
+// The timeout runs only while the window is drawn, and starts over when drawing
+// resumes: content CesiumJS could not request yet has not failed.
+function waitForFrameContent(ts, signal, watch) {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(frameAbort()); return; }
     if (isFrameReady(ts)) { resolve(); return; }
@@ -734,6 +769,7 @@ function waitForFrameContent(ts, signal) {
     const cleanup = () => {
       removeLoaded(); removeFailed();
       signal.removeEventListener("abort", aborted);
+      watch.changed.delete(arm);
       clearTimeout(timer);
     };
     const loaded = (tile) => { if (tile === ts.root) { cleanup(); resolve(); } };
@@ -742,7 +778,12 @@ function waitForFrameContent(ts, signal) {
     const removeLoaded = ts.tileLoad.addEventListener(loaded);
     const removeFailed = ts.tileFailed.addEventListener(failed);
     signal.addEventListener("abort", aborted, { once: true });
-    timer = setTimeout(() => failed({ message: "Tile content load timed out" }), FRAME_LOAD_TIMEOUT_MS);
+    const arm = () => {
+      clearTimeout(timer);
+      if (!watch.paused) timer = setTimeout(() => failed({ message: "Tile content load timed out" }), FRAME_LOAD_TIMEOUT_MS);
+    };
+    watch.changed.add(arm);
+    arm();
   });
 }
 
@@ -803,11 +844,13 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
   const pending = [];
   if (!frames[frameIdx]) pending.push(frameIdx);
   for (let i = frames.length - 1; i >= 0; i--) if (i !== frameIdx && !frames[i]) pending.push(i);
+  const watch = pending.length ? watchDrawing(signal) : null;
   const progress = () => {
+    if (watch.paused) { setStatus(PAUSED_STATUS); return; }
     const done = frames.filter(isFrameReady).length;
     setStatus(`loading ${done}/${frameTimes.length} frames${capped} · ${statusLine()}`);
   };
-  if (pending.length) progress();
+  if (watch) { watch.changed.add(progress); progress(); }
 
   // Reframe the camera as soon as the active frame exists (cached, or first to
   // load) — don't hold the view hostage to the background fill.
@@ -844,7 +887,7 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
             // Track readiness through public content events, including eviction.
             tile.tileLoad.addEventListener(root => { if (root === tile.root) readyFrames.add(tile); });
             tile.tileUnload.addEventListener(root => { if (root === tile.root) readyFrames.delete(tile); });
-            const ready = waitForFrameContent(tile, signal);
+            const ready = waitForFrameContent(tile, signal, watch);
             viewer.scene.primitives.add(tile);
             // The initial camera must see the radar before Cesium will request
             // content. Reframe from metadata, without advertising it as playable.
@@ -876,6 +919,7 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
     }
   };
   await Promise.all(Array.from({ length: Math.min(PRELOAD_CONCURRENCY, pending.length) }, () => worker()));
+  watch?.stop();
   if (token !== loadToken) return;
 
   if (!frames.some(isFrameReady)) setStatus("no data for this selection", true);

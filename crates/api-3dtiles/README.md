@@ -126,7 +126,9 @@ pickers for collection, quantity, representation and resolution, a numeric
 filter (`min_value` or `threshold`) and a time slider. Isosurface, echo-top
 and voxels are offered for dBZ quantities only. It preloads the most recent
 48 volumes, six at a time, and refreshes `times` every minute and when the
-tab becomes visible.
+tab becomes visible. Volumes load only while the browser draws the window: in
+a hidden or fully covered one the status line says so, and loading resumes when
+it comes to the front.
 
 - The URL holds the view: `collection`, `quantity`, `representation`,
   `min_value`/`threshold`, `resolution`, `datetime`. `?base=` selects

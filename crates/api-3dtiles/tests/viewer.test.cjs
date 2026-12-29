@@ -66,7 +66,15 @@ async function until(predicate) {
 function harness(t, metadataTimeout = null, { search = '', cesium = true, cesiumTimeout = null } = {}) {
   const elements = new Map(), created = [], primitives = new Set(), timers = new Set(), intervals = [], urls = [];
   const head = new Element();
-  const document = { hidden: false, head, addEventListener() {}, createElement: () => new Element(),
+  // `draw()` runs the pending animation frames, `visibility(hidden)` hides or
+  // shows the page as a browser does.
+  let nextFrame = 0;
+  const animation = new Map(), visibility = new Set();
+  const draw = () => { const due = [...animation.values()]; animation.clear(); for (const fn of due) fn(); };
+  const setHidden = hidden => { document.hidden = hidden; for (const fn of [...visibility]) fn(); };
+  const document = { hidden: false, head,
+    addEventListener(name, fn) { if (name === 'visibilitychange') visibility.add(fn); },
+    removeEventListener(name, fn) { visibility.delete(fn); }, createElement: () => new Element(),
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); } };
   const layers = [];
   const viewer = { imageryLayers: { add(layer) { layers.push(layer); return layer; } }, scene: { globe: {}, requestRender() {}, primitives: {
@@ -79,7 +87,10 @@ function harness(t, metadataTimeout = null, { search = '', cesium = true, cesium
     console: { error() {}, warn() {} },
     setTimeout(fn, ms) { const id = setTimeout(fn, ms); timers.add(id); return id; },
     clearTimeout(id) { clearTimeout(id); timers.delete(id); },
-    setInterval(fn, ms) { intervals.push({fn, ms}); return intervals.length; }, clearInterval() {},
+    setInterval(fn, ms) { intervals.push({fn, ms}); return intervals.length; },
+    clearInterval(id) { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
+    requestAnimationFrame(fn) { animation.set(++nextFrame, fn); return nextFrame; },
+    cancelAnimationFrame(id) { animation.delete(id); },
     fetch: async () => ({ok: true, json: async () => ({})}),
     Cesium: { Resource, Viewer: function (id, options) { layers.push(options.baseLayer); return viewer; },
       ImageryLayer: class { constructor(provider) { this.provider = provider; } },
@@ -104,7 +115,7 @@ function harness(t, metadataTimeout = null, { search = '', cesium = true, cesium
   t.after(() => { run('frameController?.abort()'); for (const timer of timers) clearTimeout(timer); });
   // The CesiumJS tag the page inserts (`cesium: false` leaves it pending).
   const cesiumScript = () => head.options.find(e => typeof e.src === 'string' && e.src.endsWith('/Cesium.js'));
-  return { context, run, created, primitives, elements, intervals, urls, head, layers, Cesium, cesiumScript };
+  return { context, run, created, primitives, elements, intervals, urls, head, layers, Cesium, cesiumScript, draw, setHidden, animation };
 }
 async function finishFrames(h, promise) {
   let done = false;
@@ -208,6 +219,66 @@ test('stalled metadata times out, aborts its fetch, and leaves the queue usable'
   h.context.fetch = async () => ({ok:true, json:async()=>({})});
   await finishFrames(h, h.run('loadFrames()'));
   assert.equal(h.run('frames.filter(isFrameReady).length'), 6);
+});
+
+// #518: a browser runs no animation frame for a hidden window, and CesiumJS
+// asks for content from its render loop only.
+test('a hidden window says it is paused, and its time does not count against the frame timeout', async t => {
+  const h = harness(t, 40);
+  const status = h.elements.get('status');
+  h.run(`times = ['a', 'b'];`);
+  const loading = h.run('loadFrames()');
+  await until(() => h.primitives.size === 2);
+  assert.match(status.textContent, /^loading 0\/2 frames/);
+  h.setHidden(true);
+  assert.match(status.textContent, /^paused: .*bring the viewer to the front to load$/);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.ok(h.created.every(ts => !ts.dead), 'no frame failed while hidden');
+  // Back in front: loading again, with the whole timeout ahead.
+  h.context.fetch = async () => ({ ok: true, json: async () => ({ times: ['a', 'b'] }) });
+  h.setHidden(false);
+  assert.match(status.textContent, /^loading 0\/2 frames/);
+  h.created[0].complete();
+  await until(() => h.run('frames.filter(isFrameReady).length') === 1);
+  // The other frame never answers in a drawn window: that is a timeout.
+  await loading;
+  assert.ok(h.created[1].dead);
+  assert.equal(h.animation.size, 0, 'the watch ends with the load');
+  assert.ok(h.intervals.filter(i => i.ms === 500).every(i => i.cleared));
+});
+
+test('a visible window without animation frames counts as paused after four checks', async t => {
+  const h = harness(t);
+  const status = h.elements.get('status');
+  h.run(`times = ['a'];`);
+  const loading = h.run('loadFrames()');
+  await until(() => h.primitives.size === 1);
+  const check = h.intervals.find(i => i.ms === 500).fn;
+  for (let i = 0; i < 3; i++) check();
+  h.draw(); // a slow renderer still draws: start counting again
+  for (let i = 0; i < 3; i++) check();
+  assert.match(status.textContent, /^loading/);
+  check();
+  assert.match(status.textContent, /^paused/);
+  h.draw();
+  assert.match(status.textContent, /^loading/);
+  await finishFrames(h, loading);
+  assert.doesNotMatch(status.textContent, /paused|loading/);
+});
+
+test('a load started in a hidden window is paused from the start; a superseded one stops watching', async t => {
+  const h = harness(t);
+  h.run(`times = ['a'];`);
+  h.setHidden(true);
+  h.run('loadFrames()');
+  assert.match(h.elements.get('status').textContent, /^paused/);
+  h.run(`$qty.value = 'TH'`);
+  const latest = h.run('loadFrames()');
+  assert.equal(h.animation.size, 1);
+  assert.deepEqual(h.intervals.filter(i => i.ms === 500).map(i => !!i.cleared), [true, false]);
+  h.context.document.hidden = false;
+  await finishFrames(h, latest);
+  assert.equal(h.animation.size, 0);
 });
 
 test('late metadata from radar A cannot overwrite radar B', async t => {
