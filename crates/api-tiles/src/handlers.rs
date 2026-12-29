@@ -562,10 +562,11 @@ pub async fn landing_page(
     ];
     Ok(with_vary(match wanted {
         Wanted::Json => {
-            let json_links: Vec<_> = links
+            let mut json_links: Vec<_> = links
                 .iter()
                 .map(|(h, r, t, ti)| json!({ "href": h, "rel": r, "type": t, "title": ti }))
                 .collect();
+            json_links.push(api_common::html_landing_link(&format!("{root}/")));
             Json(json!({ "title": title, "description": description, "links": json_links }))
                 .into_response()
         }

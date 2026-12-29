@@ -257,9 +257,9 @@ collection.
    (#1132); JSON requests keep the JSON body.
 3. Maps and Tiles cache rendered data responses; their Common metadata handlers
    lack the EDR/Features metadata caching middleware. This row is about metadata.
-4. Shared collection metadata now adds HTML alternate links to JSON list/detail
-   responses. HTML pages link to JSON. List self/next/prev links explicitly retain
-   the negotiated format and all supported filters, even when the original client
+4. JSON landing pages, collection lists and collection documents carry an HTML
+   `alternate` link (#307). HTML pages link to JSON. List self/next/prev links
+   explicitly retain the negotiated format and all supported filters, even when the original client
    selected HTML using only an Accept header.
 5. Features and vector-only Tiles now supply feature temporal extents to both
    metadata and collection search. Tiles prefers available raster times and falls

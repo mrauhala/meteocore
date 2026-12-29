@@ -140,9 +140,10 @@ pub fn negotiate(f: Option<&str>, accept: Option<&str>) -> Result<Wanted, Negoti
 /// an exact `text/html` overrides the `text/*` wildcard (RFC 9110 §12.5.1), so
 /// `text/html;q=0, text/*` correctly yields JSON. `*/*` is ignored entirely, so
 /// API clients sending `Accept: */*` (e.g. curl) stay on the JSON default. A
-/// malformed q-value (e.g. `q=abc`) is treated as `0` — not acceptable — so a
-/// garbled header falls back to the safe JSON default rather than being read as
-/// maximally preferred.
+/// malformed q-value (`q=abc`), or one outside the 0 to 1 of RFC 9110 §12.4.2
+/// (`q=1.5`, `q=inf`), is treated as `0` — not acceptable — so a garbled header
+/// falls back to the safe JSON default rather than being read as maximally
+/// preferred.
 fn accept_allows_html(accept: &str) -> bool {
     let mut exact: Option<f32> = None; // q of an explicit `text/html` range
     let mut wildcard: Option<f32> = None; // q of a `text/*` range
@@ -157,7 +158,12 @@ fn accept_allows_html(accept: &str) -> bool {
         let mut q = 1.0_f32; // absent q defaults to 1.0
         for p in parts {
             if let Some(v) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                q = v.trim().parse::<f32>().unwrap_or(0.0);
+                q = v
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(0.0);
             }
         }
         if is_exact {
@@ -294,6 +300,15 @@ mod tests {
             negotiate(None, Some("text/html;q=abc")).unwrap(),
             Wanted::Json
         );
+        // Neither may one outside 0 to 1 (RFC 9110 §12.4.2, #307).
+        for q in ["1.5", "-1", "inf", "nan"] {
+            let accept = format!("text/html;q={q}");
+            assert_eq!(negotiate(None, Some(&accept)).unwrap(), Wanted::Json, "{q}");
+        }
+        for q in ["1", "1.000", "0.001"] {
+            let accept = format!("text/html;q={q}");
+            assert_eq!(negotiate(None, Some(&accept)).unwrap(), Wanted::Html, "{q}");
+        }
         // Malformed exact still loses to a healthy wildcard? No — most-specific
         // wins, so the garbled exact (q=0) overrides text/* and yields JSON.
         assert_eq!(

@@ -1516,6 +1516,22 @@ async fn landing_pages_advertise_short_and_registered_relations() {
         let doc = get_json(&app, &prefix).await;
         let (status, _, html) = get(&app, &format!("{prefix}?f=html"), None).await;
         assert_eq!(status, StatusCode::OK, "{surface}: {html}");
+        // The JSON names its HTML form, as the HTML names the JSON (#307).
+        let alternate: Vec<_> = doc["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["rel"] == "alternate")
+            .collect();
+        assert_eq!(alternate.len(), 1, "{surface}");
+        assert_eq!(alternate[0]["type"], "text/html", "{surface}");
+        let href = alternate[0]["href"].as_str().unwrap();
+        // `nest` here serves the root without its slash only; the server, both.
+        let (path, query) = href.split_once("/?").unwrap();
+        let (status, headers, page) = get(&app, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{surface}: {href}");
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(page, html, "{surface}: {href}");
         for (short, registered) in [
             ("conformance", api_common::rel::CONFORMANCE),
             ("data", api_common::rel::DATA),

@@ -657,6 +657,12 @@ pub fn parameter_names(
     Some(Value::Object(entries.into_iter().collect()))
 }
 
+/// The `alternate` link of a JSON landing page at `href` to its HTML form,
+/// as [`collection_metadata`] adds to a collection's JSON (#307).
+pub fn html_landing_link(href: &str) -> Value {
+    json!({"href": format!("{href}?f=html"), "rel": "alternate", "type": "text/html", "title": "This document as HTML"})
+}
+
 /// The EDR `unit` object of a parameter served in `unit`, or `None` when
 /// the engine knows no unit: one rule for EDR's `parameter_names` and
 /// CoverageJSON and the Maps/Tiles [`parameter_names`]. A unit QUDT has an
