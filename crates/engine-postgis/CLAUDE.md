@@ -51,6 +51,14 @@ Derivation rules (hard-won from production timeouts):
   currently-reporting stations. A climate-style collection sets
   `locations_window = "all"` and needs a role `statement_timeout` big
   enough (or a pre-materialized locations table).
+- Both windows end at the refresh's `now` (#1139), as the temporal extent
+  does: without that bound, a station known only by rows dated in the future
+  was listed, and every request for it inside the advertised extent was a
+  404. Two ids are two locations: the engine never links them, by position
+  or otherwise. That belongs in the ingest or a view. The derivation is
+  prepared anew each refresh, not cached: a generic plan takes the range
+  between two unknown time bounds for 0.5 % of the table and may pick a plan
+  for that.
 - In modes A/B, position = nearest-by-haversine and area = exact
   point-in-polygon (#671), both **in-memory** from the cached location set.
   The per-request observation fetch (`WHERE station_fk = $1`, or
