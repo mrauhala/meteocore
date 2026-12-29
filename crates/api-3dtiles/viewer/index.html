@@ -105,13 +105,14 @@
   #timebar input[type=range] { width: 320px; min-width: 40px; flex: 0 1 auto; accent-color: #4a90d9; }
   #timeLabel, #timeCount { opacity: .85; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #timeLabel { min-width: 104px; }
-  /* Phone: the time bar spans the width above CesiumJS's credit line (the
-     basemap attribution stays readable), the legend above it. */
-  @media (max-width: 480px) {
-    #timebar { left: 12px; right: 12px; transform: none; bottom: 36px; padding: 7px 10px; gap: 8px; }
+  /* Where the credit wraps to two lines or more: the time bar spans the width
+     above it (the basemap attribution stays readable), the legend above the
+     bar. */
+  @media (max-width: 640px) {
+    #timebar { left: 12px; right: 12px; transform: none; bottom: 56px; padding: 7px 10px; gap: 8px; }
     #timebar input[type=range] { width: auto; flex: 1 1 auto; }
     #timeCount { display: none; }
-    #legend { left: 12px; bottom: 88px; }
+    #legend { left: 12px; bottom: 108px; }
     #legend .lwrap { height: 104px; }
   }
 </style>

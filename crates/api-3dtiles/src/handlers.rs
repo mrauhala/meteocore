@@ -467,14 +467,15 @@ const VIEWER_JS: &str = include_str!("../viewer/viewer.js");
 /// defined) and its decoders compile WebAssembly. CesiumJS starts its workers
 /// from `blob:` URLs that import the CDN scripts; a module worker's imports
 /// are checked against `worker-src`, so the prefix is listed there too
-/// (without it no globe tile is meshed). The basemap tiles come from CARTO.
+/// (without it no globe tile is meshed). The basemap tiles come from Esri's
+/// ArcGIS Online.
 /// Styles allow `'unsafe-inline'` for the page's own `<style>` block. API
 /// requests stay on this origin (`?base=` is same-origin only).
 const VIEWER_CSP: &str = "default-src 'none'; \
     script-src 'self' 'unsafe-eval' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
     style-src 'self' 'unsafe-inline' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
-    img-src 'self' data: blob: https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://*.basemaps.cartocdn.com; \
-    connect-src 'self' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://*.basemaps.cartocdn.com; \
+    img-src 'self' data: blob: https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://services.arcgisonline.com; \
+    connect-src 'self' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://services.arcgisonline.com; \
     worker-src blob: https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
     object-src 'none'; \
     base-uri 'none'; \

@@ -475,6 +475,19 @@ async fn viewer_page_runs_under_a_csp_matching_its_cdn() {
     }
     assert_eq!(external, 2, "Cesium.js and widgets.css");
     assert!(csp_sources(csp, "worker-src").contains(&"blob:"));
+    // The basemap's tile host is allowed where CesiumJS fetches images.
+    let tiles = script
+        .split("url: `")
+        .nth(1)
+        .and_then(|rest| rest.split("/ArcGIS/").next())
+        .unwrap();
+    assert!(tiles.starts_with("https://"), "{tiles}");
+    for fetched in ["connect-src", "img-src"] {
+        assert!(
+            csp_sources(csp, fetched).contains(&tiles),
+            "{fetched}: {csp}"
+        );
+    }
     // No inline script: the only <script> without a src would be one the CSP blocks.
     assert_eq!(
         html.matches("<script").count(),

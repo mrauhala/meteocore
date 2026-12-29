@@ -68,7 +68,8 @@ function harness(t, metadataTimeout = null, { search = '', cesium = true, cesium
   const head = new Element();
   const document = { hidden: false, head, addEventListener() {}, createElement: () => new Element(),
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); } };
-  const viewer = { scene: { globe: {}, requestRender() {}, primitives: {
+  const layers = [];
+  const viewer = { imageryLayers: { add(layer) { layers.push(layer); return layer; } }, scene: { globe: {}, requestRender() {}, primitives: {
     add(ts) { primitives.add(ts); return ts; },
     remove(ts) { const found = primitives.delete(ts); if (found) ts.destroy(); return found; },
   } }, zoomTo: async () => true };
@@ -80,7 +81,10 @@ function harness(t, metadataTimeout = null, { search = '', cesium = true, cesium
     clearTimeout(id) { clearTimeout(id); timers.delete(id); },
     setInterval(fn, ms) { intervals.push({fn, ms}); return intervals.length; }, clearInterval() {},
     fetch: async () => ({ok: true, json: async () => ({})}),
-    Cesium: { Resource, Viewer: function () { return viewer; }, ImageryLayer: class {}, UrlTemplateImageryProvider: class {},
+    Cesium: { Resource, Viewer: function (id, options) { layers.push(options.baseLayer); return viewer; },
+      ImageryLayer: class { constructor(provider) { this.provider = provider; } },
+      UrlTemplateImageryProvider: class { constructor(options) { Object.assign(this, options); } },
+      Credit: class { constructor(html, showOnScreen) { Object.assign(this, { html, showOnScreen }); } },
       Color: { BLACK: {} }, Math: { toRadians: x => x }, HeadingPitchRange: class {}, Cesium3DTileStyle: class {},
       Cesium3DTileset: { fromUrl: async (resource, options) => {
         // Cesium clones Resource twice before fetchJson: fromUrl and loadJson.
@@ -100,7 +104,7 @@ function harness(t, metadataTimeout = null, { search = '', cesium = true, cesium
   t.after(() => { run('frameController?.abort()'); for (const timer of timers) clearTimeout(timer); });
   // The CesiumJS tag the page inserts (`cesium: false` leaves it pending).
   const cesiumScript = () => head.options.find(e => typeof e.src === 'string' && e.src.endsWith('/Cesium.js'));
-  return { context, run, created, primitives, elements, intervals, urls, head, Cesium, cesiumScript };
+  return { context, run, created, primitives, elements, intervals, urls, head, layers, Cesium, cesiumScript };
 }
 async function finishFrames(h, promise) {
   let done = false;
@@ -111,6 +115,18 @@ async function finishFrames(h, promise) {
   });
   await promise;
 }
+
+test('the basemap is the dark gray canvas under its place names, credited, to its last level', t => {
+  const providers = harness(t).layers.map(layer => layer.provider);
+  // The service's tile path is z/y/x.
+  assert.deepEqual(providers.map(p => p.url), ['Base', 'Reference'].map(name =>
+    `https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_${name}/MapServer/tile/{z}/{y}/{x}`));
+  for (const p of providers) {
+    assert.equal(p.maximumLevel, 16);
+    assert.equal(p.credit.showOnScreen, true);
+    assert.match(p.credit.html, /^Powered by Esri \| Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community$/);
+  }
+});
 
 test('content readiness bounds preloads and playback; metadata alone is not a frame', async t => {
   const h = harness(t);
