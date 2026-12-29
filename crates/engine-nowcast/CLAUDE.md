@@ -434,6 +434,12 @@ this one was two stationary ground echoes and an association failure.
   `deviant_mover: true` reached `significance_reasons` and inflated its rank.
   Unknown straightness does NOT qualify: this awards a bonus, and an
   unverifiable claim should not earn one.
+- **It is `null` over flow no block match supports** (`MotionField::matched_at`,
+  #651): a block with too little echo to match holds a vector grown from blocks
+  elsewhere. Never gate on `measured` instead: the outlier gate rejects a
+  counter-flow cell's own match, and the neighbours' flow filled in there is
+  exactly what the detector compares with, so that gate silences it
+  (`tracks_carry_id_age_velocity_and_flag_deviant_movers`).
 - Path length uses `PixelScale::distance`, the same anisotropy-aware helper
   the matcher uses for its gates. A second hand-rolled copy is how the
   Critical Rule 4 drift happened.
@@ -541,7 +547,7 @@ Reported by a model consuming the live `/mcp` surface on 2026-08-24 (#620-#623;
 see `docs/cell-intelligence-plan-amendment.md`).
 
 - **A flag that cannot be computed is `null`, not `false`.** `deviant_mover`
-  is null until the track has a velocity; `lightning_jump` is null until two
+  is null until the track has a velocity and where the flow is only filled; `lightning_jump` is null until two
   prior generations give the 2sigma test a baseline. `false` claims the test ran
   and cleared the cell.
 - **`significance_reasons` must not name a term that contributed nothing.**

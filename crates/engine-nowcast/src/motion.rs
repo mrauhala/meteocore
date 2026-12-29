@@ -59,7 +59,9 @@ impl Default for MotionOptions {
 /// A block-level motion field over a frame, bilinear-sampled per pixel.
 ///
 /// `u`/`v` are pixels per frame interval; `measured[i]` marks blocks whose
-/// vector came from an actual block match (as opposed to fill/smoothing).
+/// vector came from an actual block match (as opposed to fill/smoothing), and
+/// `matched[i]` also those whose match the outlier gate then replaced with the
+/// surrounding flow.
 #[derive(Debug, Clone)]
 pub struct MotionField {
     pub block: usize,
@@ -70,6 +72,7 @@ pub struct MotionField {
     pub u: Vec<f32>,
     pub v: Vec<f32>,
     pub measured: Vec<bool>,
+    pub matched: Vec<bool>,
 }
 
 impl MotionField {
@@ -126,6 +129,25 @@ impl MotionField {
             top * (1.0 - ty) + bot * ty
         };
         (lerp2(&self.u), lerp2(&self.v))
+    }
+
+    /// Whether the flow at pixel position (x, y), clamped at edges, rests on
+    /// a block match there: the block holding the position was matched
+    /// between frames. `false` where the block had too little echo to match,
+    /// so its vector was only grown from blocks elsewhere.
+    ///
+    /// A match the outlier gate rejected counts. That gate compares the block
+    /// with its nearest measured neighbours, so a cell moving against the
+    /// flow is exactly what it rejects, and the neighbours' flow that fills
+    /// the block is the ambient motion to judge the cell against (#651).
+    pub fn matched_at(&self, x: f32, y: f32) -> bool {
+        if self.bw == 0 || self.bh == 0 {
+            return false;
+        }
+        // A float-to-integer cast saturates: negative and NaN become 0.
+        let bx = ((x / self.block as f32) as usize).min(self.bw - 1);
+        let by = ((y / self.block as f32) as usize).min(self.bh - 1);
+        self.matched[by * self.bw + bx]
     }
 }
 
@@ -225,6 +247,7 @@ fn measure_pair(prev: &Grid, next: &Grid, opts: &MotionOptions) -> MotionField {
         u: vec![0.0; bw * bh],
         v: vec![0.0; bw * bh],
         measured: vec![false; bw * bh],
+        matched: vec![false; bw * bh],
     };
 
     for by in 0..bh {
@@ -319,6 +342,7 @@ fn measure_pair(prev: &Grid, next: &Grid, opts: &MotionOptions) -> MotionField {
 /// The shared post-measurement pipeline: robust outlier rejection, fill,
 /// smoothing of the filled blocks.
 fn postprocess(field: &mut MotionField, opts: &MotionOptions) {
+    field.matched.clone_from(&field.measured);
     reject_outliers(field, opts);
     fill_unmeasured(field);
     for _ in 0..opts.smooth_passes {
@@ -663,6 +687,30 @@ mod tests {
         // Unscorable neighbour or a non-convex surface: stay on the integer.
         assert_eq!(subpixel_offset(None, 1.0, Some(2.0)), 0.0);
         assert_eq!(subpixel_offset(Some(1.0), 1.0, Some(1.0)), 0.0);
+    }
+
+    #[test]
+    fn matched_at_tells_a_rejected_match_from_a_fill() {
+        // Ambient echo on the left moves (+4, 0); an isolated cell in block
+        // (5, 1) moves against it, and the outlier gate rejects its match.
+        let ambient = |x: f32, y: f32| if x < 96.0 { texture(x, y) } else { 0.0 };
+        let cell = |x: f32, y: f32| gaussian(x, y, 176.0, 48.0, 4.0, 50.0);
+        let prev = frame_of(256, 128, |x, y| ambient(x, y).max(cell(x, y)));
+        let next = frame_of(256, 128, |x, y| ambient(x - 4.0, y).max(cell(x + 4.0, y)));
+        let opts = MotionOptions {
+            search_radius: 8,
+            ..MotionOptions::default()
+        };
+        let field = estimate_motion(&prev, &next, &opts);
+        let at = |bx: usize, by: usize| by * field.bw + bx;
+        assert!(field.measured[at(1, 1)] && field.matched_at(48.0, 48.0));
+        assert!(!field.measured[at(5, 1)], "the cell's match is an outlier");
+        assert!(field.u[at(5, 1)] > 3.0, "filled with the ambient flow");
+        assert!(field.matched_at(172.0, 48.0));
+        // No echo at all in the far corner: only a fill.
+        assert!(!field.matched_at(250.0, 120.0));
+        // Off the grid clamps to the edge blocks.
+        assert!(field.matched_at(-5.0, -5.0) && !field.matched_at(1e6, 1e6));
     }
 
     #[test]
