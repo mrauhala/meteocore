@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequestParts, Query};
-use axum::http::{header, request::Parts, HeaderValue, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -23,7 +23,7 @@ use ds_core::collection_search::{
 };
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
-use ds_core::html::{self, LinkView, Wanted};
+use ds_core::html::{self, LinkView, NegotiationError, Wanted};
 use ds_core::map_engine::{CompositeDef, RasterInfo};
 use serde_json::{json, Value};
 
@@ -187,6 +187,26 @@ impl IntoResponse for JsonError {
     }
 }
 
+/// The representation `f` and the `Accept` header ask for
+/// ([`ds_core::html::negotiate`]), or why `f` names none: a 400, which each
+/// API answers in its own error type (#306). The response chosen carries
+/// [`with_vary`].
+pub fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<Wanted, NegotiationError> {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    html::negotiate(f, accept)
+}
+
+/// Tag a content-negotiated response with `Vary: Accept` so shared caches
+/// don't serve the JSON body to a client that asked for HTML (or vice versa).
+/// Appended, so a `Vary` set by another layer, such as compression's
+/// `Vary: Accept-Encoding`, is kept.
+pub fn with_vary(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept"));
+    response
+}
+
 pub fn conformance_classes(api_classes: &[&'static str]) -> Vec<&'static str> {
     CONFORMANCE_CLASSES
         .iter()
@@ -222,15 +242,11 @@ impl<S: Send + Sync> FromRequestParts<S> for CollectionRequest {
         let Query(pairs) = Query::<Vec<(String, String)>>::from_request_parts(parts, state)
             .await
             .map_err(|_| bad_request("Invalid collection query string"))?;
-        let accept = parts
-            .headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok());
         let f = pairs
             .iter()
             .find(|(k, _)| k == "f")
             .map(|(_, v)| v.as_str());
-        let wanted = html::negotiate(f, accept);
+        let wanted = negotiate(f, &parts.headers);
         let parsed = SearchQueryParams::from_pairs(pairs.clone()).and_then(|query| {
             let search = query.parse()?;
             Ok((query, search))
@@ -287,11 +303,15 @@ fn query_rejection(rejection: QueryRejection) -> Response {
 }
 
 fn bad_request(description: &str) -> Response {
+    bad_request_msg(description).into_response()
+}
+
+/// The JSON 400 of a plain message, such as a [`negotiate`] error (#306).
+pub fn bad_request_msg(description: &str) -> JsonError {
     JsonError(
         StatusCode::BAD_REQUEST,
         Json(json!({"code": "BadRequest", "description": description})),
     )
-    .into_response()
 }
 
 /// The OpenAPI response of a JSON 400 whose cause `description` names: the
@@ -435,7 +455,7 @@ pub fn collections_response(
             })
         })
         .collect();
-    let mut response = match request.wanted {
+    let response = match request.wanted {
         Wanted::Json => {
             let collections: Vec<_> = result.page.iter().map(|&i| &entries[i].metadata).collect();
             Json(json!({
@@ -465,10 +485,7 @@ pub fn collections_response(
             .into_response()
         }
     };
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    response
+    with_vary(response)
 }
 
 /// The 400 of an HTML catalog search whose parameters failed: the catalog
@@ -487,10 +504,7 @@ fn rejected_search(surface: workbench::Surface<'_>, rejected: RejectedSearch) ->
         .insert(ds_core::error::ErrorReason(format!(
             "BadRequest: {message}"
         )));
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    response
+    with_vary(response)
 }
 
 /// Assemble shared collection fields and representation/license links. Explicit

@@ -33,7 +33,8 @@ use serde_json::{json, map::Entry, Map, Value};
 
 use crate::workbench::{self, Surface};
 use crate::{
-    caching, openapi_tags, rel, tag_api_kind, CollectionEntry, CollectionRequest, JsonQuery, Mount,
+    caching, openapi_tags, rel, tag_api_kind, with_vary, CollectionEntry, CollectionRequest,
+    JsonQuery, Mount,
 };
 
 /// API kind of the shared root's own Common resources in logs and metrics.
@@ -252,16 +253,8 @@ fn error(status: StatusCode, code: &str, description: &str) -> Response {
 
 /// The requested representation, or the 400 to send for an unsupported one.
 fn negotiate(format: &FormatParams, headers: &HeaderMap) -> Result<Wanted, Box<Response>> {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(format.f.as_deref(), accept)
-        .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e.to_string())))
-}
-
-fn with_vary(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .append(header::VARY, axum::http::HeaderValue::from_static("accept"));
-    response
+    crate::negotiate(format.f.as_deref(), headers)
+        .map_err(|e| Box::new(crate::bad_request_msg(&e.to_string()).into_response()))
 }
 
 fn link(href: String, rel: &str, media_type: &str, title: &str) -> Value {

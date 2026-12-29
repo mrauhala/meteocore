@@ -12,7 +12,7 @@ use axum::Json;
 use serde_json::json;
 
 use api_common::workbench::Surface;
-use api_common::{collection_url, mounts, rel, JsonQuery, Mount};
+use api_common::{collection_url, mounts, rel, with_vary, JsonQuery, Mount};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::error::DataServerError;
@@ -190,22 +190,7 @@ fn cache_control_value(pinned: bool, content_version: u64) -> &'static str {
 
 /// Resolve the requested representation from `?f=` + the `Accept` header.
 fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<ds_core::html::Wanted, MapsError> {
-    let accept = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(f, accept).map_err(|e| MapsError::BadRequest(e.to_string()))
-}
-
-/// Tag a content-negotiated response with `Vary: Accept` so shared caches
-/// don't serve the JSON body to a client that asked for HTML (or vice versa).
-fn with_vary(mut resp: Response) -> Response {
-    // `append` (not `insert`) so a `Vary` set upstream (e.g. compression's
-    // `Vary: Accept-Encoding`) isn't clobbered.
-    resp.headers_mut().append(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("accept"),
-    );
-    resp
+    api_common::negotiate(f, headers).map_err(|e| MapsError::BadRequest(e.to_string()))
 }
 
 /// The link entries advertised for one style: the styled-map endpoint and the
@@ -520,7 +505,15 @@ const MAP_DATETIME: &str = "map-datetime";
 /// The responses of both map routes, with the headers of
 /// `/req/core/map-response`.
 fn map_responses(not_found: &str) -> serde_json::Value {
-    let binary = json!({"schema": {"type": "string", "format": "binary"}});
+    let content: serde_json::Map<_, _> = ds_render::ImageFormat::MIME_TYPES
+        .iter()
+        .map(|mime| {
+            (
+                mime.to_string(),
+                json!({"schema": {"type": "string", "format": "binary"}}),
+            )
+        })
+        .collect();
     json!({
         "200": {
             "description": "Map image",
@@ -538,11 +531,7 @@ fn map_responses(not_found: &str) -> serde_json::Value {
                     "schema": {"type": "string"}
                 }
             },
-            "content": {
-                "image/png": binary,
-                "image/jpeg": binary,
-                "image/webp": binary
-            }
+            "content": content
         },
         "400": {"description": "Bad request"},
         "404": {"description": not_found},
@@ -809,7 +798,7 @@ pub(crate) fn openapi_components() -> serde_json::Value {
                 "schema": {
                     "type": "string",
                     "default": "image/png",
-                    "enum": ["image/png", "image/jpeg", "image/webp"]
+                    "enum": ds_render::ImageFormat::MIME_TYPES
                 },
                 "description": "Output format. `image/png` auto-emits an 8-bit indexed-palette PNG (~3–4× smaller) for colormap-rendered layers; falls back to 32-bit RGBA above 256 distinct colours."
             },

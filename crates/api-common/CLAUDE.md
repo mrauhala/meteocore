@@ -19,6 +19,10 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
 - Adapters supply metadata and extents from their registry snapshot. Time bounds
   and advertised collection metadata must agree. Preserve EDR's distinct extent
   representation. Do not infer a sampling grid from feature interval endpoints.
+- `negotiate` (`f`, else `Accept`), `with_vary` and `bad_request_msg` at the
+  crate root are the one copy of the JSON-or-HTML negotiation glue (#306): an API
+  maps the `NegotiationError` to its own error type and adds no copy. EDR's
+  data formats have a negotiation of their own.
 - `caching::conditional_get` is the one conditional-GET middleware (EDR,
   Features, the shared root's metadata). Its ETag is weak, `caching::etag`
   (`W/` + FNV-1a): the server's `CompressionLayer` gzips outside the router,
