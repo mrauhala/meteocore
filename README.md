@@ -1520,6 +1520,7 @@ The engine can discover GeoTIFF files via a STAC API instead of directory listin
 7. Later polls only fetch newly published items (incremental)
 
 **Security:**
+- `stac_url` is operator configuration: it is trusted and fetched as written, an internal or loopback address included. The rules below cover what the STAC server answers, since its asset and `next` links are not the operator's.
 - `stac_asset_allowlist` is mandatory (SSRF protection). Every asset URL must match at least one prefix, and each prefix's path must end in `/`, so that `https://host/data` cannot also admit `https://host/data-staging/`; an entry without the `/` is a load error.
 - A plain `http://` `stac_url` or allowlist entry loads with a WARN naming it, unless the collection sets `allow_insecure_http = true`.
 - HTTP redirects disabled (prevents redirect-based SSRF).
