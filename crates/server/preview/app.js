@@ -628,8 +628,7 @@
     // ------------------------------------------------------------------
 
     function attachRasterLayer(collection, controlsHost, state) {
-        const styles = collection.styles || [];
-        let currentStyle = styles.length > 0 ? styles[0].id : 'default';
+        let currentStyle = styleFor(collection, state.parameter, null);
 
         const sourceId = 'src-' + collection.id;
         const layerId = 'layer-' + collection.id;
@@ -655,11 +654,16 @@
         //    above the style picker so the controls flow top-to-bottom in a
         //    "narrow my view" order: parameter → style → time.
         if (Array.isArray(collection.parameters) && collection.parameters.length > 1) {
-            controlsHost.appendChild(parameterPicker(collection, state, refreshSource));
+            controlsHost.appendChild(parameterPicker(collection, state, function () {
+                refreshSource();
+                if (fillStyles) fillStyles();
+            }));
         }
 
-        // -- Style picker (only if there's a real choice) --
-        if (styles.length > 1) {
+        // -- Style picker (only if there's a real choice). A parameter switch
+        //    refills it, and hides it while the parameter has one style. --
+        let fillStyles = null;
+        if ((collection.styles || []).length > 1) {
             const styleLabel = document.createElement('label');
             styleLabel.className = 'control-row';
             const styleText = document.createElement('span');
@@ -668,13 +672,19 @@
             styleLabel.appendChild(styleText);
 
             const select = document.createElement('select');
-            styles.forEach(function (s) {
-                const opt = document.createElement('option');
-                opt.value = s.id;
-                opt.textContent = s.title || s.id;
-                if (s.id === currentStyle) opt.selected = true;
-                select.appendChild(opt);
-            });
+            fillStyles = function () {
+                const styles = stylesFor(collection, state.parameter);
+                select.textContent = '';
+                styles.forEach(function (s) {
+                    const opt = document.createElement('option');
+                    opt.value = s.id;
+                    opt.textContent = s.title || s.id;
+                    if (s.id === currentStyle) opt.selected = true;
+                    select.appendChild(opt);
+                });
+                styleLabel.hidden = styles.length < 2;
+            };
+            fillStyles();
             select.addEventListener('change', function () {
                 currentStyle = select.value;
                 refreshSource();
@@ -684,6 +694,9 @@
         }
 
         function refreshSource() {
+            // The time slider refreshes too, before the picker, on a
+            // parameter switch.
+            currentStyle = styleFor(collection, state.parameter, currentStyle);
             const src = map.getSource(sourceId);
             if (src && typeof src.setTiles === 'function') {
                 src.setTiles([tileUrlFor(collection, currentStyle, currentTime(state), state.parameter)]);
@@ -696,6 +709,23 @@
             },
             refreshForTime: refreshSource
         };
+    }
+
+    // The styles `parameter` can be drawn with. A style with `parameters` is
+    // offered by those parameters' layers only; its tiles are a 404 on any
+    // other.
+    function stylesFor(collection, parameter) {
+        return (collection.styles || []).filter(function (s) {
+            return !Array.isArray(s.parameters) || s.parameters.includes(parameter);
+        });
+    }
+
+    // The style to draw `parameter` with: `current` while the parameter
+    // offers it, else its first style.
+    function styleFor(collection, parameter, current) {
+        const styles = stylesFor(collection, parameter);
+        if (styles.some(function (s) { return s.id === current; })) return current;
+        return styles.length > 0 ? styles[0].id : 'default';
     }
 
     // The parameter select. A switch re-binds the time slider to the new

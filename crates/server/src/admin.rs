@@ -17905,14 +17905,16 @@ colormap = "grayscale"
                  engine_type = \"{engine_type}\"\n[wms]\nstyle_bundle = \"shared\"\n"
             ))
             .unwrap();
+            let engine = Info(info);
             styles.extend(collection_layer_styles(
                 &ctx,
                 &mut cache,
                 &config,
-                &info.parameters,
+                &engine,
+                &engine.0.parameters,
                 &bundles,
             ));
-            engines.insert(id.to_string(), Arc::new(Info(info)));
+            engines.insert(id.to_string(), Arc::new(engine));
             collections.insert(id.to_string(), config);
         }
         let (mut maps, mut tiles) = (styles.clone(), styles.clone());
