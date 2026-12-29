@@ -323,7 +323,8 @@ around `ds-storage` calls (Critical Rules 6–7).
   `pixel_cache::entry_weight` from the sweep's shape and
   `PolarMoment::cell_bytes`, the decoded cell size read from the HDF5 type
   at parse, never a decode. A new `RawPixels` variant updates
-  `reader::cell_bytes` too.
+  `reader::cell_bytes` too. A moment of a type it refuses (0) is warned of
+  once per parsed file (`unsupported_moments`, #295).
 - **Pixel cache policy (#992).** `PIXEL_CACHE` is filled ahead of reads, so
   it is built with `ByteBoundedCache::new_with_hot_allocation(…, 0.5)`
   (`PIXEL_CACHE_HOT_ALLOCATION`), not quick_cache's default 0.97. Under the
@@ -600,7 +601,7 @@ around `ds-storage` calls (Critical Rules 6–7).
   (`VerticalKind::ElevationAngle`). The per-site view
   declares `TrajectoryShape::CrossSection` (#926): api-edr then accepts a
   2-D `LINESTRING` only, offers the PNG heatmap, and dispatches on the
-  blocking pool that `blocking_pixel_handle` expects. Not the gridded
+  blocking pool that `spawn_blocking_pixel_handle` expects. Not the gridded
   engines' along-path `Trajectory`.
 - **Coverage floor (#514):** every `Section` carries `coverage_floor` — per
   node, the height of the *effective* lowest surveyed beam (`window ∩` the
