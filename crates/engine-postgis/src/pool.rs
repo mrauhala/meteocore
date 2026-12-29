@@ -93,6 +93,47 @@ impl std::fmt::Display for PoolKey {
     }
 }
 
+/// Hex digits of a [`PoolKey::label`]: 48 bits, so two pools of one server
+/// do not share a label in practice.
+const LABEL_LEN: usize = 12;
+
+impl PoolKey {
+    /// The pool's default label on the public `/metrics` (#586): the first
+    /// [`LABEL_LEN`] hex digits of a SHA-256 of the key, naming no user,
+    /// host or database. The same in every process and release, so a series
+    /// survives a restart. An identifier, not a secret: whoever guesses the
+    /// whole key can confirm it.
+    pub fn label(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let port = self.port.to_string();
+        let mut hash = Sha256::new();
+        for part in [
+            self.host.as_str(),
+            port.as_str(),
+            self.db.as_str(),
+            self.user.as_str(),
+            self.sslmode.as_str(),
+            self.sslrootcert.as_deref().unwrap_or(""),
+        ] {
+            // No part of a DSN holds a NUL, so parts never run together.
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+        let mut label: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        label.truncate(LABEL_LEN);
+        label
+    }
+
+    /// The database the pool connects to, for the log: no user.
+    fn database(&self) -> String {
+        format!("{}:{}/{}", self.host, self.port, self.db)
+    }
+}
+
 /// Default pool size. Matches the render-semaphore formula
 /// (`max(4, cores*2)`) capped at 16 so the two scale together under load.
 pub fn default_pool_size() -> NonZeroU32 {
@@ -325,7 +366,8 @@ impl PoolRegistry {
             }
             if size.get() != entry.size_used {
                 tracing::info!(
-                    pool_key = %key,
+                    pool_key = %key.label(),
+                    database = %key.database(),
                     existing_size = entry.size_used,
                     requested_size = size.get(),
                     "pool already built; first-caller-wins on size. For max-wins, pre-compute max per DSN before get_or_create."
@@ -336,7 +378,8 @@ impl PoolRegistry {
 
         if let Some(exposed) = exposure(&tls).filter(|_| !is_local(&config)) {
             tracing::warn!(
-                pool_key = %key,
+                pool_key = %key.label(),
+                database = %key.database(),
                 sslmode = %key.sslmode,
                 "postgis: {exposed}; sslmode=verify-full protects both. Without it, reach the \
                  database over a private network, a VPN or an SSH tunnel"
@@ -352,6 +395,15 @@ impl PoolRegistry {
             Some(POOL_WAIT_TIMEOUT),
             create,
         )?);
+        // The one place that says which database a `/metrics` label is.
+        tracing::info!(
+            pool_key = %key.label(),
+            database = %key.database(),
+            sslmode = %key.sslmode,
+            max_size = size.get(),
+            "postgis: connection pool created; pool_key is its label on /metrics unless \
+             pool_label is set"
+        );
 
         self.pools.insert(
             key,
@@ -684,6 +736,74 @@ mod tests {
         } = normalize_dsn("postgres://alice:p2@h/d").unwrap();
         assert_eq!(k1, k2);
         assert_ne!(p1, p2);
+    }
+
+    /// The label is pinned: another one would start new series on `/metrics`
+    /// for every deployment.
+    #[test]
+    fn a_pool_label_is_stable_and_follows_the_whole_key() {
+        let label = |dsn: &str| normalize_dsn(dsn).unwrap().key.label();
+        let base = label("postgres://alice:s@db.example.com:5432/obs");
+        assert_eq!(base, "ffd51d52a2d3");
+        assert_eq!(base, label("postgres://alice:other@db.example.com/obs"));
+        for other in [
+            "postgres://bob:s@db.example.com/obs",
+            "postgres://alice:s@db2.example.com/obs",
+            "postgres://alice:s@db.example.com:5433/obs",
+            "postgres://alice:s@db.example.com/obs2",
+            "postgres://alice:s@db.example.com/obs?sslmode=disable",
+        ] {
+            assert_ne!(base, label(other), "{other}");
+        }
+    }
+
+    /// The log ties a label to its database once, when the pool is built,
+    /// and names neither the user nor the password.
+    #[test]
+    fn a_new_pool_logs_its_label_once() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A second, silent subscriber for good: with only one in the process,
+        // another test's thread reaching the callsite first turns it off.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::level_filters::LevelFilter::OFF)
+                .finish(),
+        );
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let dsn = "postgres://alice:s3cret@db.example.com/obs";
+        tracing::subscriber::with_default(subscriber, || {
+            let mut registry = PoolRegistry::new();
+            registry.get_or_create(dsn, nz(4)).unwrap();
+            registry.get_or_create(dsn, nz(4)).unwrap();
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let created: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("connection pool created"))
+            .collect();
+        assert_eq!(created.len(), 1, "{text}");
+        let label = normalize_dsn(dsn).unwrap().key.label();
+        assert!(created[0].contains(&label), "{text}");
+        assert!(created[0].contains("db.example.com:5432/obs"), "{text}");
+        assert!(
+            !text.contains("alice") && !text.contains("s3cret"),
+            "{text}"
+        );
     }
 
     #[test]

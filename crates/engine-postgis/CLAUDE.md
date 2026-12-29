@@ -337,7 +337,9 @@ in step when changing this lifecycle.
   a `failed` collection (couldn't construct) has no engine and keeps its boot
   status.
 - Metrics: `postgis_up{collection}`, `postgis_locations_truncated{collection}`,
-  `postgis_pool_*{pool_key}` gauges, `postgis_metadata_refresh_seconds`, and
+  `postgis_pool_*{pool_key}` gauges (`pool_label`, else `PoolKey::label`, a
+  pinned hash: `/metrics` can be public, so never the DSN's user, host or
+  database, #586; `get_or_create` logs hash and database once at INFO), `postgis_metadata_refresh_seconds`, and
   `postgis_{metadata_refreshes,metadata_refresh_failures,pings,
   ping_failures}_total` counters (process-global with
   rebaseline-on-reset delta tracking, since engines reset on reload — keeps

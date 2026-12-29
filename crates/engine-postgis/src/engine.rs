@@ -95,7 +95,7 @@ pub struct PostgisEngine {
     refresh_lock: tokio::sync::Mutex<()>,
     privileges: crate::privileges::PrivilegeAudit,
     indexes: crate::indexes::IndexAudit,
-    /// `<user>@<host>:<port>/<db>` (or `pool_label`) — the `/metrics` pool label.
+    /// The `/metrics` pool label: `pool_label`, else [`crate::pool::PoolKey::label`].
     pool_key_label: String,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481);
     /// a `shutdown()` that fires before the spawned loop began (rapid-reload
@@ -130,11 +130,11 @@ impl PostgisEngine {
         pool: Arc<DbPool>,
     ) -> Self {
         let collection_id = collection_id.into();
-        // Pool label for /metrics: explicit `pool_label`, else the derived
-        // `<user>@<host>:<port>/<db>` pool key (password never included).
+        // Pool label for the public /metrics: explicit `pool_label`, else a
+        // hash that names no user, host or database (#586).
         let pool_key_label = config.pool_label.clone().unwrap_or_else(|| {
             crate::pool::normalize_dsn(&config.dsn)
-                .map(|dsn| dsn.key.to_string())
+                .map(|dsn| dsn.key.label())
                 .unwrap_or_else(|_| "unknown".to_string())
         });
         // Seeded with what the config alone determines, so the parameter
@@ -209,7 +209,7 @@ impl PostgisEngine {
         self.health.snapshot()
     }
 
-    /// `<user>@<host>:<port>/<db>` (or `pool_label`) — the `/metrics` pool label.
+    /// The `/metrics` pool label: `pool_label`, else [`crate::pool::PoolKey::label`].
     pub fn pool_key_label(&self) -> &str {
         &self.pool_key_label
     }
@@ -1526,8 +1526,8 @@ fn run_queries_budgeted_sync(
     })
 }
 
-/// Process-global fan-out limiters, one per pool key (`<user>@<host>:
-/// <port>/<db>` or `pool_label`). The connection pool is shared across
+/// Process-global fan-out limiters, one per pool label
+/// ([`PostgisEngine::pool_key_label`]). The connection pool is shared across
 /// every collection on the same DSN, so the two-connection headroom must
 /// hold across ALL concurrent area requests — a per-request width alone
 /// lets two simultaneous fan-outs jointly drain the pool. Total in-flight
@@ -3957,6 +3957,20 @@ mod tests {
             render(Some("nope")),
             Err(DataServerError::InvalidParameter(_))
         ));
+    }
+
+    /// #586: `/metrics` can be public, so the default pool label names no
+    /// user, host or database; a configured one is served as written.
+    #[test]
+    fn the_default_pool_label_names_nothing_of_the_dsn() {
+        let mut cfg = crate::station_map::tests::station_config();
+        cfg.dsn = "postgres://alice:s3cret@db.example.com:5433/obs".into();
+        let label = engine_with(cfg.clone()).pool_key_label().to_string();
+        assert_eq!(label.len(), 12, "{label}");
+        assert!(label.bytes().all(|b| b.is_ascii_hexdigit()), "{label}");
+
+        cfg.pool_label = Some("observations".into());
+        assert_eq!(engine_with(cfg).pool_key_label(), "observations");
     }
 
     // ---- map-layer cache fills end with the render that started them ------
