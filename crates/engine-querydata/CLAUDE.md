@@ -34,6 +34,13 @@ runtime).
   262 144 values), and a resident copy costs each retained run's file size
   in memory or disk. `MAP_PRIVATE` does not help: truncation unmaps private
   pages too.
+- **One level per collection (#41):** `level` names it by the file's own
+  value (`f32` compare, first match), else the first. It is resolved per
+  file at load into `QueryData::level`, which `sample_grid_bilinear` reads
+  itself: no caller passes a level, so no query can read another. A file
+  without it is unloadable (`NoLevel`, naming its levels). There is no
+  `RasterInfo.vertical`. The wind and humidity facts state no level either,
+  since every parameter is on the served one.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.

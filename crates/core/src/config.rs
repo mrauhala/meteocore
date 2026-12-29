@@ -2048,6 +2048,12 @@ pub struct QueryDataConfig {
     /// Default: 4. Set to 1 to keep only the latest run (no model-run history).
     #[serde(default = "default_querydata_max_runs")]
     pub max_runs: usize,
+    /// The vertical level to serve, by the value the file gives it: `850`
+    /// for 850 hPa in a pressure-level file (#41). Every map and EDR query
+    /// reads this one level. Unset: the file's first level. A file without
+    /// the level does not load, its error naming the levels it has.
+    #[serde(default)]
+    pub level: Option<f64>,
 }
 
 impl QueryDataConfig {
@@ -2058,6 +2064,7 @@ impl QueryDataConfig {
             wms_parameter: None,
             poll_interval_secs: default_poll_interval(),
             max_runs: default_querydata_max_runs(),
+            level: None,
         }
     }
 }
@@ -6018,6 +6025,14 @@ impl ServerConfig {
                 }
             }
 
+            if let Some(level) = collection.querydata.as_ref().and_then(|q| q.level) {
+                if !level.is_finite() {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': [collections.querydata] 'level' must be a finite number"
+                    )));
+                }
+            }
+
             // Only the engines that report u/v components derive wind: the
             // key anywhere else would read as a setting that does nothing.
             if collection.derive_wind.is_some()
@@ -8234,6 +8249,20 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         }
         let err = license("type = \"text/html\"\n").unwrap_err();
         assert!(err.contains("'type' needs a 'url'"), "{err}");
+    }
+
+    /// #41: `level` takes a TOML integer or float; unset is the first level.
+    #[test]
+    fn querydata_level_parses_and_must_be_finite() {
+        let level =
+            |line: &str| -> Option<f64> { toml::from_str::<QueryDataConfig>(line).unwrap().level };
+        assert_eq!(level("level = 850"), Some(850.0));
+        assert_eq!(level("level = 0.5"), Some(0.5));
+        assert_eq!(level(""), None);
+        for (value, ok) in [("850", true), ("nan", false), ("inf", false)] {
+            let config = collection_with(&format!("[collections.querydata]\nlevel = {value}\n"));
+            assert_eq!(config.validate().is_ok(), ok, "{value}");
+        }
     }
 
     /// `derive_wind` (#897): on by default for the engines that report u/v

@@ -4730,12 +4730,13 @@ fn load_collections_scoped(
                         );
                         e
                     }
-                    None => match engine_querydata::QueryDataEngine::new(
+                    None => match engine_querydata::QueryDataEngine::with_level(
                         std::path::Path::new(data_path),
                         &collection.id,
                         wms_param,
                         poll_secs,
                         max_runs,
+                        qd_config.and_then(|c| c.level),
                     ) {
                         Ok(e) => Arc::new(e),
                         Err(e) => {

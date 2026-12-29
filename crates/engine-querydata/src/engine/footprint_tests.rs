@@ -282,7 +282,7 @@ fn an_in_footprint_tile_draws_as_before() {
         for oy in 0..size.1 {
             for ox in 0..size.0 {
                 let (col, row) = whole.sample(ox, oy);
-                let before = sample_grid_bilinear(&data, col, row, param, 0, time);
+                let before = sample_grid_bilinear(&data, col, row, param, time);
                 let i = (oy * size.0 + ox) as usize;
                 assert_eq!(tile.values.value_at(i), before, "{crs:?}: ({ox}, {oy})");
                 filled += usize::from(before.is_some());

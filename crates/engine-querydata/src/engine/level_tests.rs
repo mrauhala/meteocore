@@ -1,0 +1,151 @@
+//! The served level (#41): `level` selects one of a file's vertical levels,
+//! and maps, EDR and the derived parameters all read it. No fixture has two
+//! levels, so [`two_levels`] makes such a file of the Kenya one.
+
+use super::wind_tests::KENYA;
+use super::*;
+use ds_core::geo::{projected_output_crs, wgs84_envelope};
+
+const T2M: &str = "2 Metre Temperature (2t)";
+
+/// The Kenya fixture on two pressure levels: 850 holds its own values, 500
+/// those plus 100.
+fn two_levels() -> tempfile::TempDir {
+    const STEPS: usize = 4;
+    const FLOATS: usize = 3 * 16 * 21 * STEPS;
+    let (dir, file) = KENYA;
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata")
+        .join(dir)
+        .join(file);
+    let bytes = std::fs::read(source).unwrap();
+    let marker = b"6\n1\n16128\n";
+    let header_end = marker.len()
+        + bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+    let mut out = bytes[..header_end].to_vec();
+    let mut splice = |from: &[u8], to: &[u8]| {
+        let at = out.windows(from.len()).position(|w| w == from).unwrap();
+        out.splice(at..at + from.len(), to.iter().copied());
+    };
+    splice(marker, b"6\n1\n32256\n");
+    // One level (type, name, value), then the step.
+    splice(
+        b"\n1\n1\n1 0\n0\n0\n1 NFmiTimeDescriptor",
+        b"\n2\n100\n3 850\n850\n100\n3 500\n500\n0\n1 NFmiTimeDescriptor",
+    );
+    // param, location, level, time: each location's steps, once per level.
+    let data = &bytes[header_end..header_end + 4 * FLOATS];
+    for steps in data.chunks(4 * STEPS) {
+        out.extend_from_slice(steps);
+        for value in steps.chunks(4) {
+            let value = f32::from_le_bytes(value.try_into().unwrap());
+            let raised = if value == crate::parse::MISSING_VALUE {
+                value
+            } else {
+                value + 100.0
+            };
+            out.extend_from_slice(&raised.to_le_bytes());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("levels.sqd"), out).unwrap();
+    dir
+}
+
+fn engine(dir: &Path, level: Option<f64>) -> Result<QueryDataEngine, DataServerError> {
+    QueryDataEngine::with_level(dir, "qd", Some(T2M), 30, 4, level)
+}
+
+/// Every temperature a client can read: a map, a projected map, and the
+/// EDR position, area and trajectory queries.
+fn answers(engine: &QueryDataEngine) -> Vec<Vec<f64>> {
+    let map = |bbox: [f64; 4], crs: &OutputCrs| -> Vec<f64> {
+        engine
+            .get_raster_tile(bbox, 8, 8, None, crs, None, None, None)
+            .unwrap()
+            .values
+            .iter_values()
+            .flatten()
+            .collect()
+    };
+    // 600 km around the grid's middle, on the path of every projected output.
+    let laea = projected_output_crs("EPSG:3035").unwrap();
+    let (x, y) = laea.forward(37.5, 0.0);
+    let bbox = [x - 3e5, y - 3e5, x + 3e5, y + 3e5];
+    let envelope = wgs84_envelope(&laea, bbox).unwrap();
+    let projected = OutputCrs::Projected { crs: laea, bbox };
+    let names = [T2M.to_string()];
+    let edr = |response: CoverageResponse| -> Vec<f64> {
+        let coverages = match response {
+            CoverageResponse::Single(coverage) => vec![coverage],
+            CoverageResponse::Collection(coverages) => coverages,
+        };
+        coverages
+            .iter()
+            .flat_map(|c| c.ranges[T2M].values.iter().flatten().copied())
+            .collect()
+    };
+    vec![
+        map([35.0, -4.0, 40.0, 4.0], &OutputCrs::Wgs84),
+        map(envelope, &projected),
+        edr(engine
+            .query_position("POINT(36.8 -1.3)", None, Some(&names), None, None)
+            .unwrap()),
+        edr(engine
+            .query_area(
+                "POLYGON((36 -2,38 -2,38 0,36 0,36 -2))",
+                None,
+                Some(&names),
+                None,
+                None,
+            )
+            .unwrap()),
+        edr(engine
+            .query_trajectory("LINESTRING(36 -2,38 0)", None, Some(&names), None, None)
+            .unwrap()),
+    ]
+}
+
+#[test]
+fn a_collection_serves_its_configured_level_everywhere() {
+    let dir = two_levels();
+    let kenya = QueryDataEngine::new(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ecmwf-kenya"),
+        "kenya",
+        Some(T2M),
+        30,
+        4,
+    )
+    .unwrap();
+    let base = answers(&kenya);
+    assert!(base.iter().all(|values| !values.is_empty()));
+    // Unset, the first level, as before.
+    assert_eq!(answers(&engine(dir.path(), None).unwrap()), base);
+    assert_eq!(answers(&engine(dir.path(), Some(850.0)).unwrap()), base);
+    for (upper, base) in answers(&engine(dir.path(), Some(500.0)).unwrap())
+        .iter()
+        .zip(&base)
+    {
+        assert_eq!(upper.len(), base.len());
+        for (upper, base) in upper.iter().zip(base) {
+            assert!((upper - base - 100.0).abs() < 1e-3, "{upper} over {base}");
+        }
+    }
+}
+
+/// A level the files lack fails the collection, naming those they have.
+#[test]
+fn a_missing_level_names_the_available_ones() {
+    let dir = two_levels();
+    let Err(e) = engine(dir.path(), Some(700.0)) else {
+        panic!("no file has level 700");
+    };
+    let message = e.to_string();
+    assert!(
+        message.contains("no level 700; the file has levels 850, 500"),
+        "{message}"
+    );
+}

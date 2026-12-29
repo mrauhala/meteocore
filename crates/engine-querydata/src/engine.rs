@@ -21,7 +21,7 @@ use ds_core::temp_files;
 use ds_core::trajectory::{GridSpacing, TrajectoryAxes, TrajectoryPath, TrajectoryPlan};
 use ds_core::wind::{GridAxes, ParameterFacts, VectorFrame, WindFacts, WindRole, WindSource};
 
-use crate::parse::{ParamInfo, QueryData};
+use crate::parse::{ParamInfo, QueryData, QueryDataError};
 use crate::units;
 
 /// The precision of every EDR range (#1341): QueryData stores each value as
@@ -119,6 +119,8 @@ pub struct QueryDataEngine {
     poll_interval: Duration,
     /// How many recent runs to retain (>= 1).
     max_runs: usize,
+    /// The vertical level every run serves; `None` is each file's first (#41).
+    level: Option<f64>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
     /// When the engine loaded or a poll last found a loadable run set
@@ -128,10 +130,7 @@ pub struct QueryDataEngine {
 }
 
 impl QueryDataEngine {
-    /// Create a new QueryDataEngine that polls a directory for .sqd files.
-    ///
-    /// Loads the latest file immediately. Returns an error if no files are found
-    /// or the latest file cannot be parsed.
+    /// [`Self::with_level`] serving each file's first level.
     pub fn new(
         data_dir: &Path,
         collection_id: &str,
@@ -139,18 +138,44 @@ impl QueryDataEngine {
         poll_interval_secs: u64,
         max_runs: usize,
     ) -> Result<Self, DataServerError> {
+        Self::with_level(
+            data_dir,
+            collection_id,
+            wms_parameter,
+            poll_interval_secs,
+            max_runs,
+            None,
+        )
+    }
+
+    /// Create a new QueryDataEngine that polls a directory for .sqd files,
+    /// serving the vertical level whose value is `level`, or each file's
+    /// first level for `None` (#41).
+    ///
+    /// Loads the retained runs immediately. An error when none loads, saying
+    /// why the newest file did not.
+    pub fn with_level(
+        data_dir: &Path,
+        collection_id: &str,
+        wms_parameter: Option<&str>,
+        poll_interval_secs: u64,
+        max_runs: usize,
+        level: Option<f64>,
+    ) -> Result<Self, DataServerError> {
         let max_runs = max_runs.max(1);
         let files = list_sqd_files(data_dir);
-        let runset = build_runset(
+        let (runset, newest_error) = build_runset(
             &files,
             max_runs,
             &RunSet::default(),
             wms_parameter,
+            level,
             collection_id,
         );
         if runset.runs.is_empty() {
+            let reason = newest_error.map_or_else(String::new, |e| format!(": {e}"));
             return Err(DataServerError::Engine(format!(
-                "[{collection_id}] No loadable .sqd files found in {}",
+                "[{collection_id}] No loadable .sqd files found in {}{reason}",
                 data_dir.display()
             )));
         }
@@ -162,6 +187,7 @@ impl QueryDataEngine {
             collection_id: collection_id.to_string(),
             poll_interval: Duration::from_secs(poll_interval_secs.max(1)),
             max_runs,
+            level,
             shutdown: Shutdown::new(),
             polled_at: Mutex::new(Some(Utc::now())),
         })
@@ -189,11 +215,12 @@ impl QueryDataEngine {
         }
 
         let prev = self.runs.load();
-        let new_set = build_runset(
+        let (new_set, _) = build_runset(
             &files,
             self.max_runs,
             &prev,
             self.wms_parameter.as_deref(),
+            self.level,
             &self.collection_id,
         );
         if new_set.runs.is_empty() {
@@ -482,7 +509,7 @@ impl EdrEngine for QueryDataEngine {
                             .iter()
                             .map(|&p| {
                                 let (col_f, row_f) = pixels[p];
-                                sample_grid_bilinear(&data, col_f, row_f, parameter.index, 0, ti)
+                                sample_grid_bilinear(&data, col_f, row_f, parameter.index, ti)
                             })
                             .collect()
                     })
@@ -612,7 +639,7 @@ impl EdrEngine for QueryDataEngine {
             for (ti, _) in &time_indices {
                 values.extend(cell_px.iter().map(|px| {
                     px.and_then(|(col_f, row_f)| {
-                        sample_grid_bilinear(&data, col_f, row_f, parameter.index, 0, *ti)
+                        sample_grid_bilinear(&data, col_f, row_f, parameter.index, *ti)
                     })
                 }));
             }
@@ -678,7 +705,7 @@ impl EdrEngine for QueryDataEngine {
         for parameter in &selected {
             let values: Vec<Option<f64>> = time_indices
                 .iter()
-                .map(|(ti, _)| interpolate(&data, lon, lat, parameter.index, 0, *ti))
+                .map(|(ti, _)| interpolate(&data, lon, lat, parameter.index, *ti))
                 .collect();
 
             params_map.insert(parameter.key.to_string(), description(parameter.param));
@@ -777,7 +804,7 @@ impl MapEngine for QueryDataEngine {
                 for col in 0..width {
                     let fx = (col as f64 + 0.5) / width as f64;
                     let (lon, lat) = output_crs.project_node(bbox, fx, fy);
-                    values.push(interpolate(&data, lon, lat, param_idx, 0, time_idx));
+                    values.push(interpolate(&data, lon, lat, param_idx, time_idx));
                 }
             }
         } else {
@@ -802,7 +829,7 @@ impl MapEngine for QueryDataEngine {
                 ds_core::deadline::check()?;
                 for ox in 0..width {
                     values.push(map.position(ox, oy).and_then(|(col_f, row_f)| {
-                        sample_grid_bilinear(&data, col_f, row_f, param_idx, 0, time_idx)
+                        sample_grid_bilinear(&data, col_f, row_f, param_idx, time_idx)
                     }));
                 }
             }
@@ -1017,13 +1044,17 @@ fn raster_info_of(
 /// order could thus be windowed wrong; that's an accepted limitation of the
 /// naming-convention assumption (the BTreeMap still keys by origin time, and a
 /// same-origin collision is logged below).
+///
+/// Every run serves the level of value `level` ([`QueryData::at_level`]).
+/// Also returns why the newest unloadable file did not load.
 fn build_runset(
     files: &[PathBuf],
     max_runs: usize,
     prev: &RunSet,
     wms_parameter: Option<&str>,
+    level: Option<f64>,
     collection_id: &str,
-) -> RunSet {
+) -> (RunSet, Option<QueryDataError>) {
     // Keep only the most recent `max_runs` files (the listing is ascending).
     let window = &files[files.len().saturating_sub(max_runs)..];
 
@@ -1031,6 +1062,7 @@ fn build_runset(
         prev.runs.values().map(|e| (e.path.as_path(), e)).collect();
 
     let mut runs: BTreeMap<DateTime<Utc>, RunEntry> = BTreeMap::new();
+    let mut newest_error = None;
     for path in window {
         let reused = by_path
             .get(path.as_path())
@@ -1042,15 +1074,15 @@ fn build_runset(
                 times: existing.times.clone(),
             }
         } else {
-            match load_file(path, collection_id) {
+            match QueryData::open(path).and_then(|data| data.at_level(level)) {
                 Ok(data) => {
                     let data = Arc::new(data);
                     log_loaded(collection_id, path, &data);
                     RunEntry::new(data, path.clone())
                 }
                 Err(e) => {
-                    // `e` already carries the `[collection_id]` prefix.
-                    tracing::error!("{e}");
+                    tracing::error!("[{collection_id}] Failed to load {}: {e}", path.display());
+                    newest_error = Some(e);
                     continue;
                 }
             }
@@ -1066,7 +1098,7 @@ fn build_runset(
             );
         }
     }
-    RunSet::new(runs, wms_parameter)
+    (RunSet::new(runs, wms_parameter), newest_error)
 }
 
 /// Whether `path` still names the file `existing` was mapped from: the same
@@ -1143,24 +1175,16 @@ fn description(param: &ParamInfo) -> ParameterDescription {
     }
 }
 
-fn load_file(path: &Path, collection_id: &str) -> Result<QueryData, DataServerError> {
-    QueryData::open(path).map_err(|e| {
-        DataServerError::Engine(format!(
-            "[{collection_id}] Failed to load {}: {e}",
-            path.display()
-        ))
-    })
-}
-
 fn log_loaded(collection_id: &str, path: &Path, data: &QueryData) {
     tracing::info!(
-        "[{}] Loaded {}: {} params, {}x{} grid, {} levels, {} times",
+        "[{}] Loaded {}: {} params, {}x{} grid, {} levels, serving level {}, {} times",
         collection_id,
         path.file_name().unwrap_or_default().to_string_lossy(),
         data.params.len(),
         data.grid.nx,
         data.grid.ny,
         data.levels.len(),
+        data.levels.get(data.level).copied().unwrap_or_default(),
         data.times.len(),
     );
 }
@@ -1176,7 +1200,6 @@ fn interpolate(
     lon: f64,
     lat: f64,
     param_idx: usize,
-    level_idx: usize,
     time_idx: usize,
 ) -> Option<f64> {
     // An out-of-domain projected output pixel arrives as NaN; reject before the
@@ -1185,7 +1208,7 @@ fn interpolate(
         return None;
     }
     let (col_f, row_f) = data.grid.source().position(lon, lat);
-    sample_grid_bilinear(data, col_f, row_f, param_idx, level_idx, time_idx)
+    sample_grid_bilinear(data, col_f, row_f, param_idx, time_idx)
 }
 
 /// A parameter an EDR query addresses.
@@ -1284,7 +1307,8 @@ fn world_to_grid_px(gt: &ds_core::geo::GeoTransform, lon: f64, lat: f64) -> (f64
 /// Bilinearly sample the grid at fractional source pixel `(col_f, row_f)`,
 /// falling back to nearest when a bilinear neighbour is nodata: the shared
 /// sampler (`ds_core::resample::SourceGrid::sample_cells`) over the memory
-/// map instead of a decoded field.
+/// map instead of a decoded field. It reads the one level the collection
+/// serves ([`QueryData::level`], #41), so no query or map can read another.
 ///
 /// `None` (transparent) for non-finite inputs, such as an out-of-domain
 /// projected pixel, or points off the grid. A lat/lon grid's columns repeat
@@ -1296,14 +1320,13 @@ fn sample_grid_bilinear(
     col_f: f64,
     row_f: f64,
     param_idx: usize,
-    level_idx: usize,
     time_idx: usize,
 ) -> Option<f64> {
     let (nx, ny) = (data.grid.nx as usize, data.grid.ny as usize);
     data.grid.source().sample_cells(col_f, row_f, |col, row| {
         // The file's rows run from the south.
         let qd_row = ny - 1 - row;
-        data.value(param_idx, qd_row * nx + col, level_idx, time_idx)
+        data.value(param_idx, qd_row * nx + col, data.level, time_idx)
     })
 }
 
@@ -1508,7 +1531,7 @@ mod tests {
                     (row as f64 + 0.5) / height as f64,
                 );
                 let (lon, lat) = crs.project_node(bbox, fx, fy);
-                values.push(interpolate(&data, lon, lat, param, 0, time));
+                values.push(interpolate(&data, lon, lat, param, time));
             }
         }
         values
@@ -1586,7 +1609,7 @@ mod tests {
         // north of it. Read north-first, the two swap.
         let engine = meps_engine();
         let data = engine.latest_data().unwrap();
-        let at = |lon, lat| interpolate(&data, lon, lat, 0, 0, 0).unwrap();
+        let at = |lon, lat| interpolate(&data, lon, lat, 0, 0).unwrap();
         let (sea, inland) = (at(18.8, 61.3), at(18.3, 64.3));
         assert!(sea - inland > 2.0, "Bothnian Sea {sea} vs inland {inland}");
     }
@@ -2618,6 +2641,8 @@ mod empty_tests;
 mod footprint_tests;
 #[cfg(test)]
 mod global_tests;
+#[cfg(test)]
+mod level_tests;
 #[cfg(test)]
 mod moisture_tests;
 #[cfg(test)]
