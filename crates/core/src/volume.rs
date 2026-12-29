@@ -63,6 +63,12 @@ pub struct VolumeInfo {
     pub quantities: Vec<(String, String)>,
     /// Distinct volume valid-times, ascending.
     pub times: Vec<DateTime<Utc>>,
+    /// The volumes whose content was replaced under the same time since the
+    /// engine first read them (a file rewritten in place, #294): the time and
+    /// a value that changes with each replacement. Empty for a source whose
+    /// volumes are immutable. The 3D Tiles content cache keys on it, and
+    /// serves no such time as `immutable`.
+    pub revisions: Vec<(DateTime<Utc>, u64)>,
     /// Default quantity id (used when a request names none).
     pub default_quantity: String,
     /// Unit of the default quantity.
@@ -469,6 +475,7 @@ mod tests {
                 .collect();
             let info = Arc::new(VolumeInfo {
                 quantities: vec![("DBZH".into(), "Reflectivity".into())],
+                revisions: Vec::new(),
                 times: times.clone(),
                 default_quantity: "DBZH".into(),
                 default_unit: "dBZ".into(),

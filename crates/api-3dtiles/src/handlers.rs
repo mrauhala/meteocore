@@ -396,8 +396,12 @@ fn cache_control(pinned: bool) -> &'static str {
 /// Whether `time` names an **exactly advertised** volume time — the only case
 /// where a response is truly immutable (see [`cache_control`]). `VolumeInfo.
 /// times` is sorted ascending per the engine contract, so binary search.
+/// `false` for a volume replaced in place (`VolumeInfo::revisions`, #294): it
+/// may be replaced again, and its [`ContentKey`] needs its [`data_version`].
 fn exact_volume_time(info: &ds_core::volume::VolumeInfo, time: Option<DateTime<Utc>>) -> bool {
-    time.is_some_and(|t| info.times.binary_search(&t).is_ok())
+    time.is_some_and(|t| {
+        info.times.binary_search(&t).is_ok() && !info.revisions.iter().any(|(at, _)| *at == t)
+    })
 }
 
 /// Build a content response with conditional handling: a matching
@@ -447,21 +451,29 @@ fn binary_response(
 /// volume time axis. Ingesting or dropping a volume changes it, which
 /// invalidates every cached "latest" entry *and* any pinned-time entry whose
 /// nearest-volume selection could have changed — without re-implementing the
-/// engine's selection rule at the API layer.
+/// engine's selection rule at the API layer. `VolumeInfo::revisions` counts
+/// too: a volume replaced in place (#294) keeps its time.
 fn data_version(info: &ds_core::volume::VolumeInfo) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for t in &info.times {
-        for b in t.timestamp_millis().to_le_bytes() {
+    let mut fold = |value: u64| {
+        for b in value.to_le_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+    };
+    for t in &info.times {
+        fold(t.timestamp_millis() as u64);
+    }
+    for (t, revision) in &info.revisions {
+        fold(t.timestamp_millis() as u64);
+        fold(*revision);
     }
     h
 }
 
 /// [`ContentKey::version`] for a request: an **exact advertised volume time**
 /// pins an immutable volume (nearest-selection of a zero-distance match is
-/// that volume; the file never changes once scanned), so its key gets a
+/// that volume, and one replaced in place is not exact), so its key gets a
 /// constant version — new volume arrivals must NOT evict the whole preloaded
 /// animation window every poll cycle (PR #378 review r2). Everything else
 /// ("latest", between-volume datetimes) takes the full [`data_version`].

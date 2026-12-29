@@ -120,6 +120,7 @@ impl VolumeEngine for MockVolume {
             // Two volume timesteps — the time axis a client scrubs. Ascending +
             // deduped, matching the engine's `VolumeInfo.times` contract (the API
             // emits them directly, no re-sort).
+            revisions: Vec::new(),
             times: vec![
                 Utc.with_ymd_and_hms(2026, 5, 15, 0, 0, 0).unwrap(),
                 Utc.with_ymd_and_hms(2026, 5, 15, 0, 5, 0).unwrap(),
@@ -165,6 +166,7 @@ impl VolumeEngine for MockNoVoxel {
     fn volume_info(&self) -> Arc<VolumeInfo> {
         Arc::new(VolumeInfo {
             quantities: vec![("DBZH".into(), "Reflectivity".into())],
+            revisions: Vec::new(),
             times: vec![],
             default_quantity: "DBZH".into(),
             default_unit: "dBZ".into(),
@@ -197,6 +199,7 @@ impl VolumeEngine for MockZeroRadiusVoxel {
     fn volume_info(&self) -> Arc<VolumeInfo> {
         Arc::new(VolumeInfo {
             quantities: vec![("DBZH".into(), "Reflectivity".into())],
+            revisions: Vec::new(),
             times: vec![],
             default_quantity: "DBZH".into(),
             default_unit: "dBZ".into(),
@@ -1451,6 +1454,74 @@ impl VolumeEngine for GrowingVolume {
     }
 }
 
+/// #294: a volume replaced in place keeps its time, so its revision must keep
+/// the cached content of the old one from answering, and it is not `immutable`.
+#[tokio::test]
+async fn a_volume_replaced_in_place_is_read_again() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Replaced {
+        reads: AtomicU64,
+        revision: AtomicU64,
+    }
+    let t0 = Utc.with_ymd_and_hms(2026, 5, 15, 0, 0, 0).unwrap();
+    impl VolumeEngine for Replaced {
+        fn read_point_cloud(
+            &self,
+            quantity: Option<&str>,
+            time: Option<chrono::DateTime<chrono::Utc>>,
+            min_value: Option<f64>,
+            reference_time: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<VolumePointCloud, DataServerError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            MockVolume.read_point_cloud(quantity, time, min_value, reference_time)
+        }
+
+        fn volume_info(&self) -> Arc<VolumeInfo> {
+            let t0 = Utc.with_ymd_and_hms(2026, 5, 15, 0, 0, 0).unwrap();
+            let revision = self.revision.load(Ordering::Relaxed);
+            Arc::new(VolumeInfo {
+                times: vec![t0],
+                revisions: (revision != 0)
+                    .then_some((t0, revision))
+                    .into_iter()
+                    .collect(),
+                ..(*MockVolume.volume_info()).clone()
+            })
+        }
+    }
+    let engine = Arc::new(Replaced {
+        reads: AtomicU64::new(0),
+        revision: AtomicU64::new(0),
+    });
+    let app = router_with("radar-replaced", engine.clone());
+    let uri = format!(
+        "/collections/radar-replaced/content.pnts?quantity=DBZH&datetime={}",
+        t0.format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    for (revision, reads, immutable) in [
+        (0, 1, true),
+        (0, 1, true),
+        (7, 2, false),
+        (7, 2, false),
+        (8, 3, false),
+    ] {
+        engine.revision.store(revision, Ordering::Relaxed);
+        let (status, _, headers) = get_on(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            engine.reads.load(Ordering::Relaxed),
+            reads,
+            "revision {revision}"
+        );
+        let cache_control = headers["cache-control"].to_str().unwrap();
+        assert_eq!(
+            cache_control.contains("immutable"),
+            immutable,
+            "revision {revision}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn exact_time_entry_survives_new_volume_arrival() {
     // A new volume arriving must NOT evict pinned exact-time entries (they
@@ -1886,6 +1957,7 @@ impl VolumeEngine for MockMoments {
                 .into_iter()
                 .map(|p| (p.name, p.title))
                 .collect(),
+            revisions: Vec::new(),
             times: vec![],
             default_quantity: "DBZH".into(),
             default_unit: "dBZ".into(),
