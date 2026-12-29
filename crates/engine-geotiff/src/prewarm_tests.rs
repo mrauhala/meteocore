@@ -362,7 +362,12 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
             0,
         )
         .unwrap();
-        assert_eq!(&cold, warm, "IFD {} reads back exactly", ov.ifd_index);
+        assert_eq!(
+            reader::boxed(&cold),
+            reader::boxed(warm),
+            "IFD {} reads back exactly",
+            ov.ifd_index
+        );
     }
 
     // Lifting the cap fetches the full resolution only.

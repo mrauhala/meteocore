@@ -42,6 +42,9 @@ pub struct ScanMetrics {
     pub volumes: u64,
     /// Radar sites the catalog holds.
     pub sites: u64,
+    /// Radar sites the last good scan found and left out, past `[odim]
+    /// max_sites` (#1619).
+    pub sites_over_cap: u64,
 }
 
 /// The counters behind [`ScanMetrics`], shared by every scan of one engine.
@@ -90,8 +93,14 @@ impl ScanCounts {
         self.parse_failures.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The counts, with the catalog's `volumes` and `sites`.
-    pub(crate) fn snapshot(&self, volumes: usize, sites: usize) -> ScanMetrics {
+    /// The counts, with the catalog's `volumes` and `sites`, and the
+    /// sites its scan left out.
+    pub(crate) fn snapshot(
+        &self,
+        volumes: usize,
+        sites: usize,
+        sites_over_cap: usize,
+    ) -> ScanMetrics {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         ScanMetrics {
             scans_ok: load(&self.scans_ok),
@@ -103,6 +112,7 @@ impl ScanCounts {
             parse_failures: load(&self.parse_failures),
             volumes: volumes as u64,
             sites: sites as u64,
+            sites_over_cap: sites_over_cap as u64,
         }
     }
 }

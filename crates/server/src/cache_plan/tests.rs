@@ -310,6 +310,7 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
         "zarr_read",
         "netcdf_read",
         "pvol_read",
+        "satellite_read",
         "station_grid_compute",
     ];
     for id in expected {

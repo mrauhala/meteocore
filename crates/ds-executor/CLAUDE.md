@@ -16,6 +16,9 @@ image (WMS GetMap with several `LAYERS`, #1181): it charges
 planes a layer holds plus 4 B per output pixel for the image below, never a
 charge per layer, and its deadline is the render deadline once per layer
 (`layered_timeout`). The layers run in turn in one slot.
+`acquire_memory` charges a caller's estimate of work whose size follows the
+data, not the request (a vector tile's encode, #1611): one over the whole
+budget is charged as the whole budget, never refused as oversize.
 No CPU slot is held while waiting for memory. CPU permits belong to workers,
 never HTTP futures awaiting a running worker. The raster handlers move the
 `Arc<RenderPermit>` into the job, so it survives HTTP cancellation; the job
@@ -23,6 +26,13 @@ also encodes the empty and error images (#1093), so nothing is encoded after
 the worker returns. A timeout cannot release a running worker's permit. Abort handles may
 cancel pending blocking jobs but cannot preempt running CPU work. Keep tests for overload, canceled
 waiters, deadline expiry, and worker permit ownership.
+
+`flights::Flights` is the async single-flight for a cache filled on the
+request runtime (3D Tiles content, vector tiles; #1611), never another copy:
+waiters await a channel and park no thread, and the computation is a task of
+its own, so it must bound itself with admission and a deadline. Key it on
+everything that tells two results apart, an engine rebuilt by a reload
+included.
 
 Nor is a CPU slot held while a running job waits for work another job is
 doing: `wait_without_slot` (#1155, a `CELLS` tile waiting for another

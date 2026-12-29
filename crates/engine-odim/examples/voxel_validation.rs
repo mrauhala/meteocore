@@ -118,6 +118,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         resampling: Default::default(),
         prewarm_sweeps: 0,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
     };
     let engine = PolarVolumeEngine::new("voxel-validation", isolated.path().to_str(), &config)?;
     let sites = engine.sites();

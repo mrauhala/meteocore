@@ -21,12 +21,7 @@ use crate::encode::TmsKind;
 /// `data_version` is an opaque token (file mtime, refresh counter, …)
 /// supplied by the source engine: bumping it after a reload invalidates
 /// previously-issued ETags so clients re-fetch instead of stalling on
-/// `304 Not Modified`. `time` is the time selection the features were
-/// filtered by, exactly as the engine got it (`FeatureQuery::datetime`), so
-/// a tile for one time is never served for another and equal selections
-/// (`datetime=t` and `subset=datetime("t")`) share an entry; `None` is a
-/// request without one, which an engine may answer differently from an
-/// unbounded interval (#946).
+/// `304 Not Modified`. `selection` is which of the tile's features it holds.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct VectorTileKey {
     pub collection: String,
@@ -36,7 +31,44 @@ pub struct VectorTileKey {
     pub y: u64,
     pub properties_hash: u64,
     pub data_version: u64,
-    pub time: Option<DatetimeInterval>,
+    pub selection: TileSelection,
+}
+
+/// Which features of its box a tile holds.
+///
+/// A request with a time looks its tile up by [`Self::Time`], known before
+/// the features are. The tile itself is stored under [`Self::Features`],
+/// what that time selected, and the requested key only names it, so requests
+/// whose times select the same features share one tile (#1611).
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub enum TileSelection {
+    /// A request without a time, which an engine may answer differently
+    /// from an unbounded interval (#946).
+    Default,
+    /// The time the features were filtered by, exactly as the engine got it
+    /// (`FeatureQuery::datetime`): equal selections (`datetime=t` and
+    /// `subset=datetime("t")`) are equal keys.
+    Time(DatetimeInterval),
+    /// The features selected, by their [`crate::selection_hash`].
+    Features(u64),
+}
+
+impl VectorTileKey {
+    /// The same tile's key by the features it holds.
+    fn holding(&self, features: u64) -> Self {
+        Self {
+            selection: TileSelection::Features(features),
+            ..self.clone()
+        }
+    }
+}
+
+/// What the cache holds for a key.
+#[derive(Clone)]
+enum Entry {
+    Tile(CachedTile),
+    /// The tile is the one of the same key holding these features.
+    Holding(u64),
 }
 
 /// Cached tile payload plus its content-derived ETag.
@@ -78,15 +110,20 @@ impl CachedTile {
     }
 }
 
-/// Weight function: 64-byte fixed overhead per entry + key string length +
-/// payload size + 18 bytes for the quoted hex64 ETag string.
-fn weigh_tile(key: &VectorTileKey, val: &CachedTile) -> u64 {
-    64u64 + key.collection.len() as u64 + val.bytes.len() as u64 + val.etag.len() as u64
+/// Weight function: the entry's own size and its slot in the store, plus the
+/// collection id, the payload and the quoted hex64 ETag string on the heap.
+fn weigh(key: &VectorTileKey, entry: &Entry) -> u64 {
+    const SLOT: usize = size_of::<VectorTileKey>() + size_of::<Entry>() + 32;
+    let heap = match entry {
+        Entry::Tile(tile) => tile.bytes.len() + tile.etag.len(),
+        Entry::Holding(_) => 0,
+    };
+    (SLOT + key.collection.len() + heap) as u64
 }
 
 /// Thread-safe weighted LRU cache for MVT bytes.
 pub struct VectorTileCache {
-    cache: ByteBoundedCache<VectorTileKey, CachedTile>,
+    cache: ByteBoundedCache<VectorTileKey, Entry>,
 }
 
 impl VectorTileCache {
@@ -98,27 +135,71 @@ impl VectorTileCache {
         Self {
             // A ghost ring, as every cache the memory plan sizes keeps
             // (#1314).
-            cache: ByteBoundedCache::new(
-                capacity_mb.saturating_mul(ds_cache::MIB),
-                8192,
-                weigh_tile,
-            )
-            .with_ghosts(),
+            cache: ByteBoundedCache::new(capacity_mb.saturating_mul(ds_cache::MIB), 8192, weigh)
+                .with_ghosts(),
         }
     }
 
+    /// The tile of `key`, counted as a hit or a miss.
     pub fn get(&self, key: &VectorTileKey) -> Option<CachedTile> {
-        self.cache.get(key)
+        let tile = self.get_untracked(key);
+        match tile {
+            Some(_) => self.record_hit(),
+            None => self.record_miss(key),
+        }
+        tile
+    }
+
+    /// The tile of `key` without counting, for a caller that counts once it
+    /// knows whether it joined a fill ([`Self::record_hit`],
+    /// [`Self::record_miss`]).
+    pub fn get_untracked(&self, key: &VectorTileKey) -> Option<CachedTile> {
+        let held = match self.cache.get_untracked(key)? {
+            Entry::Tile(tile) => return Some(tile),
+            Entry::Holding(features) => key.holding(features),
+        };
+        match self.cache.get_untracked(&held)? {
+            Entry::Tile(tile) => Some(tile),
+            Entry::Holding(_) => None,
+        }
+    }
+
+    pub fn record_hit(&self) {
+        self.cache.record_hit();
+    }
+
+    /// Count a miss of `key`, and look for the tile among recent evictions:
+    /// under the key it was stored by, when `key` only names it.
+    pub fn record_miss(&self, key: &VectorTileKey) {
+        match self.cache.peek(key) {
+            Some(Entry::Holding(features)) => self.cache.record_miss_for(&key.holding(features)),
+            _ => self.cache.record_miss_for(key),
+        }
     }
 
     pub fn insert(&self, key: VectorTileKey, val: CachedTile) {
-        self.cache.insert(key, val);
+        self.cache.insert(key, Entry::Tile(val));
     }
 
-    /// Time the encode of a missed tile, from the miss to its insert: the
-    /// cache's miss cost (#1314). Dropped unfinished, it counts nothing.
-    pub fn fill_timer(&self) -> ds_cache::FillTimer {
-        self.cache.fill_timer()
+    /// The tile already held for the `features` that `key`'s time selected,
+    /// which `key` names from now on.
+    pub fn get_holding(&self, key: &VectorTileKey, features: u64) -> Option<CachedTile> {
+        let tile = self.get_untracked(&key.holding(features))?;
+        self.cache.insert(key.clone(), Entry::Holding(features));
+        Some(tile)
+    }
+
+    /// Hold `val` for the `features` that `key`'s time selected, and name it
+    /// from `key`.
+    pub fn insert_holding(&self, key: VectorTileKey, features: u64, val: CachedTile) {
+        self.cache.insert(key.holding(features), Entry::Tile(val));
+        self.cache.insert(key, Entry::Holding(features));
+    }
+
+    /// Count one encoded tile that took `elapsed`, its feature query and its
+    /// encode: the cache's miss cost (#1314).
+    pub fn record_fill(&self, elapsed: std::time::Duration) {
+        self.cache.record_fills(1, elapsed);
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -153,7 +234,7 @@ impl VectorTileCache {
         self.cache.metrics()
     }
 
-    /// Tiles currently held.
+    /// Entries currently held: tiles, and the times that name one.
     pub fn len(&self) -> usize {
         self.cache.len()
     }
@@ -207,13 +288,12 @@ mod tests {
             y,
             properties_hash: 0,
             data_version: 0,
-            time: None,
+            selection: TileSelection::Default,
         }
     }
 
     /// #1314: the vector-tile cache keeps a ghost ring, so a miss of a tile
-    /// it evicted counts as a ghost hit; and a fill timed from the miss to
-    /// its insert counts its time.
+    /// it evicted counts as a ghost hit; and a timed fill counts.
     #[test]
     fn a_miss_of_an_evicted_tile_is_a_ghost_hit_and_its_fill_is_timed() {
         let cache = VectorTileCache::new(1);
@@ -221,9 +301,8 @@ mod tests {
         // 24 tiles of 64 KiB through a 1 MiB cache evict some, well within
         // the ring's reach of twice the capacity.
         for x in 0..24 {
-            let fill = cache.fill_timer();
             cache.insert(key(10, x, 0), tile());
-            fill.finish();
+            cache.record_fill(std::time::Duration::from_millis(1));
         }
         let missed = (0..24)
             .filter(|x| cache.get(&key(10, *x, 0)).is_none())
@@ -253,7 +332,7 @@ mod tests {
     fn keys_differ_by_time_selection() {
         let at = |s: &str| Some(s.parse().unwrap());
         let time = |start, end| VectorTileKey {
-            time: Some(DatetimeInterval { start, end }),
+            selection: TileSelection::Time(DatetimeInterval { start, end }),
             ..key(2, 1, 1)
         };
         let cache = VectorTileCache::new(1);
@@ -269,6 +348,35 @@ mod tests {
         ] {
             assert!(cache.get(&other).is_none(), "{other:?}");
         }
+    }
+
+    /// #1611: times selecting the same features name one held tile, other
+    /// features are another tile, and a name whose tile is gone is a miss.
+    #[test]
+    fn times_selecting_the_same_features_share_one_tile() {
+        let time = |s: &str| VectorTileKey {
+            selection: TileSelection::Time(DatetimeInterval {
+                start: Some(s.parse().unwrap()),
+                end: None,
+            }),
+            ..key(2, 1, 1)
+        };
+        let cache = VectorTileCache::new(1);
+        let (noon, later) = (time("2026-10-01T12:00:00Z"), time("2026-10-01T12:00:01Z"));
+        assert!(cache.get_holding(&noon, 7).is_none());
+        let tile = CachedTile::new(Bytes::from(vec![1u8; 100_000]));
+        cache.insert_holding(noon.clone(), 7, tile.clone());
+        let one = cache.metrics().bytes;
+        assert!(cache.get(&later).is_none(), "not named yet");
+        assert_eq!(cache.get_holding(&later, 7).unwrap().bytes, tile.bytes);
+        assert!(cache.metrics().bytes < one + 1000, "one tile, two names");
+        for named in [&noon, &later] {
+            assert_eq!(cache.get(named).unwrap().bytes, tile.bytes);
+        }
+        assert!(cache.get_holding(&noon, 8).is_none());
+
+        cache.cache.remove(&noon.holding(7));
+        assert!(cache.get(&noon).is_none(), "a name without its tile");
     }
 
     #[test]

@@ -5,8 +5,9 @@ use ds_core::error::{DataServerError, ErrorClass};
 use serde_json::json;
 
 /// Error type for OGC API Tiles endpoints.
-/// Returns JSON error responses.
-#[derive(Debug)]
+/// Returns JSON error responses. `Clone`: the requests sharing one vector
+/// tile fill each answer its error.
+#[derive(Clone, Debug)]
 pub enum TilesError {
     /// Resource not found (collection, tileset, tile outside bounds).
     NotFound(String),

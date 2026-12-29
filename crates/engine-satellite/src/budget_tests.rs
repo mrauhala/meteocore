@@ -102,7 +102,7 @@ fn ingest_takes_the_background_budget_and_refetches_the_request_budget() {
 
     evict();
     let request = Arc::clone(&engine);
-    let fetched = run_stalled(&stalled, move || request.frame(0, time, &paths.paths).err());
+    let fetched = run_stalled(&stalled, move || request.frame(0, time, &paths).err());
     let error = fetched
         .expect("the request-time fetch times out")
         .to_string();
@@ -169,5 +169,66 @@ fn a_refused_listing_keeps_the_scans() {
         put(10).await;
         engine.poll_once();
         assert_eq!(held(&engine), [scan_time(0)]);
+    });
+}
+
+/// #1614: a request that downloads an evicted scan reserves twice its
+/// listed size, so with no budget it is a 503 before anything is fetched,
+/// and counted. The poll still ingests: a scan larger than its half of the
+/// budget is read alone. In a process of its own, whose budget
+/// `MC_SATELLITE_READ_MEMORY_MB` sizes.
+#[test]
+fn a_refetch_the_budget_has_no_room_for_is_refused_unfetched() {
+    const CHILD: &str = "MC_SATELLITE_READ_BUDGET_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "budget_tests::a_refetch_the_budget_has_no_room_for_is_refused_unfetched",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MC_SATELLITE_READ_MEMORY_MB", "0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use ds_core::error::DataServerError;
+    use ds_storage::object_store::{memory::InMemory, ObjectStoreExt};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&ObjectPath::from(scan(0)), fixture().into())
+            .await
+            .unwrap();
+        let mut engine = engine(&StalledBody::with_objects([(scan(0), fixture())]));
+        Arc::get_mut(&mut engine).unwrap().source = Source::Directory {
+            store: DataStore::new(store.clone()),
+            base: ObjectPath::from(""),
+        };
+        engine.poll_once();
+        assert_eq!(held(&engine), [scan_time(0)]);
+        let scan_held = engine.catalog.load().frames[0][&scan_time(0)].clone();
+        assert_eq!(scan_held.read_bytes, 2 * fixture().len() as u64);
+
+        FRAMES.remove(&engine.frame_key(0, scan_time(0)));
+        // The object is gone, so a fetch would be another error.
+        store.delete(&ObjectPath::from(scan(0))).await.unwrap();
+        let refused = engine.frame(0, scan_time(0), &scan_held).err();
+        assert!(
+            matches!(refused, Some(DataServerError::ResourceExhausted)),
+            "{refused:?}"
+        );
+        assert_eq!(crate::read_budget::metrics(), (0, 0, 1));
+
+        crate::read_budget::BUDGET.resize(scan_held.read_bytes);
+        let fetched = engine.frame(0, scan_time(0), &scan_held).err();
+        assert!(
+            !matches!(fetched, None | Some(DataServerError::ResourceExhausted)),
+            "it fits, and is fetched: {fetched:?}"
+        );
+        assert_eq!(crate::read_budget::metrics().0, 0, "given back");
     });
 }

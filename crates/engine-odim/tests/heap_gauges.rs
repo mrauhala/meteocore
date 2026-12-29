@@ -47,6 +47,8 @@ fn config(max_files: Option<usize>) -> OdimConfig {
         // Pre-warming fills the process-wide pixel cache, not the catalog.
         prewarm_sweeps: 0,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
     }
 }
 

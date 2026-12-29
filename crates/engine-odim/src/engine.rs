@@ -686,6 +686,14 @@ pub enum EngineError {
          the pre-warm"
     )]
     EmptyPrewarmQuantity,
+    #[error("ODIM `max_sites` must be at least 1, or the source registers no radar site")]
+    ZeroMaxSites,
+    #[error(
+        "ODIM `nod_key_pattern = \"{pattern}\"` must hold `{{nod}}` exactly once, \
+         in the last `/`-separated segments of a key, none of them empty, with `*` \
+         for any other text (e.g. \"{{nod}}/*\" for files in their radar's folder)"
+    )]
+    BadNodKeyPattern { pattern: String },
 }
 
 impl OdimEngine {
@@ -767,6 +775,16 @@ impl OdimEngine {
                 "[{collection_id}] `prewarm_quantities` is set but has no effect on an \
                  `odim` (COMP) collection — it only applies to the `odim-volume` \
                  (PVOL) engine's poll-time pixel pre-warm"
+            );
+        }
+
+        if config.max_sites != ds_core::config::DEFAULT_MAX_SITES
+            || config.nod_key_pattern.is_some()
+        {
+            tracing::warn!(
+                "[{collection_id}] `max_sites` and `nod_key_pattern` have no effect on an \
+                 `odim` (COMP) collection — they only apply to the `odim-volume` (PVOL) \
+                 engine's radar sites"
             );
         }
 
@@ -1876,6 +1894,8 @@ mod tests {
             resampling: Default::default(),
             prewarm_sweeps: 1,
             prewarm_quantities: None,
+            max_sites: ds_core::config::DEFAULT_MAX_SITES,
+            nod_key_pattern: None,
         }
     }
 

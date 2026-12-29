@@ -1,6 +1,7 @@
 //! Bounded render admission and blocking execution shared by HTTP APIs.
 pub mod budget;
 pub mod field_jobs;
+pub mod flights;
 use ds_core::error::DataServerError;
 use std::cell::RefCell;
 use std::future::Future;
@@ -250,7 +251,8 @@ impl RenderedImage {
 /// by where their pixels came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewTiles {
-    /// In the meta-tile cache.
+    /// In the meta-tile cache, or put there by another request while this
+    /// one waited (#512).
     pub cached: u32,
     /// Read from the engine and colourised.
     pub colorized: u32,
@@ -428,6 +430,21 @@ impl RenderJob {
             budget::layered_raster_bytes(width, height, planes),
         )
         .await
+    }
+
+    /// Reserve `bytes` of memory, the caller's estimate of what the work
+    /// holds, and a CPU slot, waiting as [`Self::acquire_raster`] does. An
+    /// estimate over the whole budget is charged as the whole budget, so the
+    /// work runs with no other render's memory reserved instead of never:
+    /// for work whose size follows the data, a vector tile's encode (#1611),
+    /// not the request.
+    pub async fn acquire_memory(
+        slots: Arc<Semaphore>,
+        bytes: u64,
+    ) -> Result<(Self, Arc<budget::RenderPermit>), ExecutionError> {
+        let memory = budget::RENDER_MEMORY.clone();
+        let charge = bytes.min(memory.capacity());
+        Self::acquire_bytes_on(slots, WAITING.clone(), *TIMEOUT, memory, Some(charge)).await
     }
 
     #[cfg(test)]

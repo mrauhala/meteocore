@@ -29,15 +29,24 @@ rendered on demand by the collection's engine, then cached.
   and model run it will render, so "latest" and a time not yet arrived are
   cached under the step actually rendered.
 - Map tiles share the rendered-image cache with WMS and Maps. Vector tiles have
-  their own cache, keyed on the engine's data version and the time filter.
+  their own cache, keyed on the engine's data version and the features the time
+  selected: a new time costs a feature query, and times that select the same
+  features share one tile.
   ETags hash the bytes, and `If-None-Match` gets a 304, compared weakly
   (`W/"x"` matches `"x"`). A map tile's ETag is strong (an image is never
   gzipped); a vector tile's is weak, `W/"…"`, one tag for the plain and the
   gzipped tile.
-- Rendering and MVT encoding run through `ds-executor`, on render slots and a
-  deadline shared with WMS and Maps; map tiles also reserve output memory.
-  The MVT encode checks the deadline every 32 features and stops with the
-  503 a render past it answers.
+- Rendering and MVT encoding run through `ds-executor`, on render slots, a
+  deadline and a memory budget shared with WMS and Maps. The MVT encode checks
+  the deadline every 32 features and stops with the 503 a render past it
+  answers.
+- A missed vector tile is filled in `vector_fill.rs`. Requests that miss it
+  together share one fill, a task that outlives them. It runs two jobs, each
+  with a render slot and the render deadline: the feature query (on the query
+  runtime when the engine reads a source per call), then the encode with its
+  estimated memory (`ds_mvt::encode_memory`) reserved. An estimate over the
+  whole budget reserves the whole budget. There is no cap on a tile's vertices
+  or bytes, only on its features.
 - `TilesState` (swapped on reload) holds the map and feature engine registries
   for both the per-API `router` and the shared root's `TilesBlock`.
 
@@ -216,8 +225,8 @@ colormap = "radar_dbz"        # the `default` style
 | `[server] base_url`, `trust_proxy_headers` | none, `false` | Absolute links in metadata |
 | `[server] render_concurrency` | 2 × CPUs, min 8 | Render slots shared with WMS and Maps |
 | `[server] rendered_cache_mb` | 256 | Rendered-image cache size, shared with WMS and Maps. Unset, the deprecated `[wms] rendered_cache_mb` sizes it: the largest value among the WMS, Maps and Tiles collections |
-| `MC_RENDER_TIMEOUT_MS` | 3000 | Queue and render deadline, MVT encoding included |
-| `[memory.caches] render_budget` (deprecated: `MC_RENDER_MEMORY_MB`) | 1024 | Output-memory budget for map renders |
+| `MC_RENDER_TIMEOUT_MS` | 3000 | Queue and render deadline; a vector tile's query and its encode each have it |
+| `[memory.caches] render_budget` (deprecated: `MC_RENDER_MEMORY_MB`) | 1024 | Memory budget for map renders and MVT encoding |
 
 Runnable examples: `collections.d/municipalities.toml` (GeoJSON, vector
 tiles) and `collections.d/zarr-era5-t2m-local.toml` (Zarr, map tiles).
@@ -230,7 +239,8 @@ tiles) and `collections.d/zarr-era5-t2m-local.toml` (Zarr, map tiles).
 - A run's own valid times are not in the Tiles description, as in Maps
   ([api-maps](../api-maps/README.md#limits)).
 - Vector tiles carry every property in one layer: no property selection or
-  styling. Their cache is 128 MB and not configurable.
+  styling. Their cache is 128 MiB, or what
+  `[memory.caches] vector_tile` sets.
 
 ## Testing
 

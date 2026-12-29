@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use ds_cache::CacheEntry;
 
 use ds_core::error::DataServerError;
 use ds_core::geo::{outside_projection_domain, projected_output_crs, wgs84_envelope};
@@ -394,12 +395,17 @@ pub struct MetaTileStats {
     pub tiles: u32,
     /// Of those, how many were cache misses (rendered via the engine closure).
     pub misses: u32,
+    /// Of those, how many another request was rendering when this one came
+    /// to them, and which it waited for rather than render again (#512). In
+    /// `misses` instead if that render failed and this one took it over.
+    pub shared: u32,
     /// Of the misses, how many had pixels to draw; the others are all nodata.
     pub colorized: u32,
     /// Wall time of the whole tile loop: engine `get_raster_tile` (file read +
     /// decode + reproject) plus colorize for the `misses`, plus cache lookups
-    /// for hits (normally negligible). For a cold render (all misses) this is
-    /// the miss-render time — the metric the cold-tail diagnosis cares about.
+    /// for hits (normally negligible) and the wait for the `shared` tiles. For
+    /// a cold render (all misses) this is the miss-render time — the metric
+    /// the cold-tail diagnosis cares about.
     pub tile_loop: Duration,
     /// Of `tile_loop`, the time inside the engine closure for the `misses`.
     pub engine: Duration,
@@ -813,6 +819,19 @@ struct TileTimes {
     colorize: Duration,
 }
 
+/// Why a covering tile was not rendered.
+enum TileError {
+    /// The view must be rendered directly ([`MetaTilePixels::Fallback`]).
+    Fallback,
+    Failed(DataServerError),
+}
+
+impl From<DataServerError> for TileError {
+    fn from(error: DataServerError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// The meta-tiling behind [`assemble_metatiled`],
 /// [`assemble_metatiled_composite`] and [`assemble_metatiled_contours`].
 /// `tile_pixels` renders one uncached tile to its `TILE_PX × TILE_PX` RGBA
@@ -929,10 +948,98 @@ where
         return Ok(MetaTilePixels::Fallback);
     }
 
+    let mut misses: u32 = 0;
+    let mut colorized: u32 = 0;
+    let mut times = TileTimes::default();
+    let tiles_count = (ncols * nrows) as u32;
+    let key_of = |col: i64, row: i64| TileKey {
+        layer: prefix.layer.clone(),
+        parameter: prefix.parameter.clone(),
+        style: prefix.style.clone(),
+        time: prefix.time,
+        z: prefix.z,
+        reference_time: prefix.reference_time,
+        content_version: prefix.content_version,
+        grid,
+        level,
+        copy,
+        col,
+        row,
+    };
+    // Render the uncached tile at `col`, `row`.
+    let mut render_tile = |col: i64, row: i64| -> Result<CachedTilePixels, TileError> {
+        misses += 1;
+        let tx0 = anchor_x + col as f64 * span;
+        let tx1 = tx0 + span;
+        let ty_top = origin_y - row as f64 * span;
+        let ty_bot = ty_top - span;
+        let pixels = match output_crs {
+            OutputCrs::Projected { crs, .. } => {
+                let bbox = [tx0, ty_bot, tx1, ty_top];
+                if outside_projection_domain(crs, bbox) {
+                    // Wholly past the projection's valid area, as a cover's
+                    // tiles past a pole, past the LAEA disk or past TM's
+                    // east and west edges are: no pixel has a place to
+                    // read, all nodata (#1113).
+                    None
+                } else {
+                    // Without an envelope the tile's edges miss the valid
+                    // area reaching into it. Preserve the direct path's
+                    // handling.
+                    let envelope = wgs84_envelope(crs, bbox).ok_or(TileError::Fallback)?;
+                    let tile_output = OutputCrs::Projected {
+                        crs: crs.clone(),
+                        bbox,
+                    };
+                    tile_pixels(envelope, TILE_PX, TILE_PX, &tile_output, &mut times)?
+                }
+            }
+            _ => tile_pixels(
+                [
+                    x_to_lon(tx0),
+                    y_to_lat(ty_bot),
+                    x_to_lon(tx1),
+                    y_to_lat(ty_top),
+                ],
+                TILE_PX,
+                TILE_PX,
+                &OutputCrs::WebMercator,
+                &mut times,
+            )?,
+        };
+        // All-nodata tiles are cached as a `None` marker: cheap to store
+        // (no 256 KB buffer) yet still a cache hit, so a sparse extent is
+        // not re-decoded every request nor crowds out real-data tiles.
+        let Some(rgba) = pixels else {
+            return Ok(CachedTilePixels { rgba: None });
+        };
+        // The assembly indexes a full tile; a short buffer would panic there
+        // instead of failing this render.
+        let expected = TILE_PX as usize * TILE_PX as usize * 4;
+        if rgba.len() != expected {
+            return Err(TileError::Failed(DataServerError::Render(format!(
+                "meta-tile render returned {} RGBA bytes, expected {expected}",
+                rgba.len()
+            ))));
+        }
+        colorized += 1;
+        Ok(CachedTilePixels {
+            rgba: Some(rgba.into()),
+        })
+    };
+
     // Render or fetch each covering tile's RGBA pixels. `None` = an all-nodata
     // tile (cached as a marker, drawn transparent at assembly time). The cover
     // is a dense rectangle, so the tiles live in a row-major `Vec` indexed by
     // grid position for the assembly below.
+    //
+    // Each tile renders once however many requests want it (#512). A tile
+    // another request is rendering is left for last, so requests for one new
+    // frame split its tiles instead of queueing behind the first: only then
+    // is it waited for, until the request deadline. A request holds one claim
+    // at a time and waits holding none, so two never wait on each other. A
+    // failed render inserts nothing and hands its claim to a waiter, which
+    // renders the tile itself.
     let mut tiles = Mosaic {
         col0,
         row0,
@@ -940,108 +1047,61 @@ where
         nrows,
         tiles: Vec::with_capacity(ncols * nrows),
     };
-    let mut any_data = false;
-    let mut misses: u32 = 0;
-    let mut colorized: u32 = 0;
-    let mut times = TileTimes::default();
-    let tiles_count = (ncols * nrows) as u32;
+    let mut in_flight = Vec::new();
+    let mut shared: u32 = 0;
     let t_loop = Instant::now();
-    for row in row0..=row1 {
-        for col in col0..=col1 {
-            ds_core::deadline::check()?;
-            let key = TileKey {
-                layer: prefix.layer.clone(),
-                parameter: prefix.parameter.clone(),
-                style: prefix.style.clone(),
-                time: prefix.time,
-                z: prefix.z,
-                reference_time: prefix.reference_time,
-                content_version: prefix.content_version,
-                grid,
-                level,
-                copy,
-                col,
-                row,
-            };
-            let rgba = if let Some(c) = cache.cache.get(&key) {
-                any_data |= c.rgba.is_some();
-                c.rgba
-            } else {
-                misses += 1;
-                // The miss's cost (#1314): an error or a fallback drops it.
-                let fill = cache.cache.fill_timer();
-                let tx0 = anchor_x + col as f64 * span;
-                let tx1 = tx0 + span;
-                let ty_top = origin_y - row as f64 * span;
-                let ty_bot = ty_top - span;
-                let pixels = match output_crs {
-                    OutputCrs::Projected { crs, .. } => {
-                        let bbox = [tx0, ty_bot, tx1, ty_top];
-                        if outside_projection_domain(crs, bbox) {
-                            // Wholly past the projection's valid area, as a
-                            // cover's tiles past a pole, past the LAEA disk
-                            // or past TM's east and west edges are: no pixel
-                            // has a place to read, all nodata (#1113).
-                            None
-                        } else {
-                            let Some(envelope) = wgs84_envelope(crs, bbox) else {
-                                // The tile's edges miss the valid area
-                                // reaching into it. Preserve the direct
-                                // path's handling.
-                                return Ok(MetaTilePixels::Fallback);
-                            };
-                            let tile_output = OutputCrs::Projected {
-                                crs: crs.clone(),
-                                bbox,
-                            };
-                            tile_pixels(envelope, TILE_PX, TILE_PX, &tile_output, &mut times)?
-                        }
+    let fetched = (|| {
+        for row in row0..=row1 {
+            for col in col0..=col1 {
+                ds_core::deadline::check()?;
+                let key = key_of(col, row);
+                let entry = cache
+                    .cache
+                    .get_value_or_guard_untracked(&key, Duration::ZERO);
+                let rgba = match entry {
+                    CacheEntry::Value(pixels) => {
+                        cache.cache.record_hit();
+                        pixels.rgba
                     }
-                    _ => tile_pixels(
-                        [
-                            x_to_lon(tx0),
-                            y_to_lat(ty_bot),
-                            x_to_lon(tx1),
-                            y_to_lat(ty_top),
-                        ],
-                        TILE_PX,
-                        TILE_PX,
-                        &OutputCrs::WebMercator,
-                        &mut times,
-                    )?,
-                };
-                // All-nodata tiles are cached as a `None` marker: cheap to store
-                // (no 256 KB buffer) yet still a cache hit, so a sparse extent is
-                // not re-decoded every request nor crowds out real-data tiles.
-                let entry: Option<Arc<[u8]>> = match pixels {
-                    None => None,
-                    Some(rgba) => {
-                        // The assembly indexes a full tile; a short buffer
-                        // would panic there instead of failing this render.
-                        let expected = TILE_PX as usize * TILE_PX as usize * 4;
-                        if rgba.len() != expected {
-                            return Err(DataServerError::Render(format!(
-                                "meta-tile render returned {} RGBA bytes, expected {expected}",
-                                rgba.len()
-                            )));
-                        }
-                        any_data = true;
-                        colorized += 1;
-                        Some(Arc::<[u8]>::from(rgba.into_boxed_slice()))
+                    CacheEntry::Vacant(claim) => {
+                        cache.cache.record_claimed_miss(&claim);
+                        // Dropping the claim on an error lets a waiter retry.
+                        let pixels = render_tile(col, row)?;
+                        // `Err` when a reload evicted the claim meanwhile:
+                        // this view draws the pixels all the same.
+                        let _ = claim.insert(pixels.clone());
+                        pixels.rgba
+                    }
+                    CacheEntry::Timeout => {
+                        in_flight.push((tiles.tiles.len(), col, row));
+                        None
                     }
                 };
-                cache.cache.insert(
-                    key,
-                    CachedTilePixels {
-                        rgba: entry.clone(),
-                    },
-                );
-                fill.finish();
-                entry
-            };
-            tiles.tiles.push(rgba);
+                tiles.tiles.push(rgba);
+            }
         }
+        for &(index, col, row) in &in_flight {
+            let mut taken_over = false;
+            let pixels = cache.cache.get_or_insert_with_until(
+                &key_of(col, row),
+                ds_core::deadline::current(),
+                || {
+                    taken_over = true;
+                    render_tile(col, row)
+                },
+                || TileError::Failed(DataServerError::DeadlineExceeded),
+            )?;
+            tiles.tiles[index] = pixels.rgba;
+            shared += u32::from(!taken_over);
+        }
+        Ok(())
+    })();
+    match fetched {
+        Ok(()) => {}
+        Err(TileError::Fallback) => return Ok(MetaTilePixels::Fallback),
+        Err(TileError::Failed(error)) => return Err(error),
     }
+    let any_data = tiles.tiles.iter().any(Option::is_some);
     let tile_loop = t_loop.elapsed();
 
     if !any_data {
@@ -1049,6 +1109,7 @@ where
             stats: MetaTileStats {
                 tiles: tiles_count,
                 misses,
+                shared,
                 colorized,
                 tile_loop,
                 engine: times.engine,
@@ -1089,6 +1150,7 @@ where
         stats: MetaTileStats {
             tiles: tiles_count,
             misses,
+            shared,
             colorized,
             tile_loop,
             engine: times.engine,
@@ -1660,6 +1722,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn shared_prefix() -> TileKeyPrefix {
+        TileKeyPrefix {
+            layer: "l".into(),
+            parameter: None,
+            style: "default".into(),
+            time: None,
+            z: None,
+            reference_time: None,
+            content_version: 0,
+        }
+    }
+
+    /// The view several requests share in the single-flight tests, drawn
+    /// through `tile`.
+    fn shared_view<F>(cache: &TilePixelCache, tile: F) -> Result<MetaTileStats, DataServerError>
+    where
+        F: Fn([f64; 4], u32, u32, &OutputCrs) -> Result<RasterTile, DataServerError>,
+    {
+        let out = assemble_metatiled(
+            [20.0, 58.0, 30.0, 64.0],
+            &OutputCrs::WebMercator,
+            512,
+            512,
+            &shared_prefix(),
+            &SolidRed,
+            cache,
+            tile,
+        )?;
+        let MetaTilePixels::Image { view, stats } = out else {
+            panic!("expected an image");
+        };
+        assert_eq!(&view.into_rgba()[..4], [255, 0, 0, 255]);
+        Ok(stats)
+    }
+
+    /// #512: requests for one uncached view render each of its tiles once
+    /// between them, where each used to render them all.
+    #[test]
+    fn concurrent_views_render_each_missing_tile_once() {
+        const REQUESTS: usize = 8;
+        let cache = TilePixelCache::new(64);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let start = std::sync::Barrier::new(REQUESTS);
+        let stats: Vec<MetaTileStats> = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..REQUESTS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_view(&cache, |bbox, w, h, output| {
+                            calls.lock().unwrap().push(bbox.map(f64::to_bits));
+                            std::thread::sleep(Duration::from_millis(20));
+                            solid_tile(bbox, w, h, output)
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            requests.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let calls = calls.into_inner().unwrap();
+        let distinct: std::collections::HashSet<_> = calls.iter().collect();
+        let tiles = stats[0].tiles;
+        assert!(tiles > 1);
+        assert_eq!(calls.len(), distinct.len(), "a tile rendered twice");
+        assert_eq!(calls.len(), tiles as usize);
+        assert_eq!(stats.iter().map(|s| s.misses).sum::<u32>(), tiles);
+        assert_eq!(cache.stats().1, u64::from(tiles));
+        // The rest is waited for or found cached.
+        assert!(stats.iter().all(|s| s.misses + s.shared <= s.tiles));
+    }
+
+    /// A tile another request is rendering is left for last (#512): the
+    /// other tiles render meanwhile. A wait for it ends at the request
+    /// deadline. The waiter then draws the tile rendered, or renders it when
+    /// the other request failed.
+    #[test]
+    fn a_tile_in_flight_is_waited_for_last_until_the_deadline() {
+        for owner_fails in [false, true] {
+            assert_waits_for_the_owner(owner_fails);
+        }
+    }
+
+    fn assert_waits_for_the_owner(owner_fails: bool) {
+        let tiles = shared_view(&TilePixelCache::new(64), solid_tile)
+            .unwrap()
+            .tiles;
+        let cache = TilePixelCache::new(64);
+        let calls = AtomicU64::new(0);
+        let count = |bbox, w, h, output: &OutputCrs| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            solid_tile(bbox, w, h, output)
+        };
+        let (claimed, is_claimed) = std::sync::mpsc::channel::<()>();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Holds the first tile until told to finish.
+            let owner = scope.spawn(|| {
+                let (claimed, finished) = (claimed, finished);
+                shared_view(&cache, |bbox, w, h, output| {
+                    claimed.send(()).unwrap();
+                    finished.recv().unwrap();
+                    if owner_fails {
+                        return Err(DataServerError::ResourceExhausted);
+                    }
+                    solid_tile(bbox, w, h, output)
+                })
+            });
+            // Dropped on a panic below, which ends the owner's wait too.
+            let finish = finish;
+            is_claimed.recv().unwrap();
+
+            let waiter = scope.spawn(|| shared_view(&cache, count));
+            let limit = Instant::now() + Duration::from_secs(60);
+            while cache.len() + 1 < tiles as usize {
+                assert!(Instant::now() < limit, "the other tiles never rendered");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // Every other tile is cached: only the wait is left.
+            let expired = {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let _deadline = ds_core::deadline::enter(Some(deadline));
+                shared_view(&cache, |_, _, _, _| panic!("nothing left to render"))
+            };
+            assert!(matches!(expired, Err(DataServerError::DeadlineExceeded)));
+            assert!(!waiter.is_finished());
+
+            finish.send(()).unwrap();
+            let owner = owner.join().unwrap();
+            let stats = waiter.join().unwrap().unwrap();
+            let own = if owner_fails {
+                assert!(matches!(owner, Err(DataServerError::ResourceExhausted)));
+                tiles
+            } else {
+                assert_eq!(owner.unwrap().misses, 1);
+                tiles - 1
+            };
+            assert_eq!((stats.misses, stats.shared), (own, tiles - own));
+            assert_eq!(calls.load(Ordering::Relaxed), u64::from(own));
+        });
     }
 
     /// #993: an engine error (a deadline, a transient read) fails the

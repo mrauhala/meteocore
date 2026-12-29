@@ -186,6 +186,12 @@ fn process_wide(absent: &[&str]) -> (Vec<CacheInput>, Vec<BudgetInput>) {
             1024,
         ),
         budget(
+            "satellite_read",
+            engine("satellite"),
+            SizeSource::Default,
+            1024,
+        ),
+        budget(
             "station_grid_compute",
             engine("station-grid"),
             SizeSource::Default,

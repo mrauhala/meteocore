@@ -1,4 +1,5 @@
-//! The advertised temporal extent ends at now (#1139).
+//! The advertised temporal extent, and the observation-derived station list,
+//! end at now (#1139).
 use super::privileges::Logs;
 use super::*;
 use ds_core::map_engine::MapEngine;
@@ -214,4 +215,86 @@ async fn temporal_extent_ends_at_now_despite_future_rows() {
     assert_eq!(engine.get_temporal_extent(), None, "only future rows");
     assert_eq!(logs.count(FUTURE_WARNING), 2, "{}", logs.text());
     exec(&client, schema, "DROP SCHEMA __S__ CASCADE").await;
+}
+
+/// Observation-derived locations count reports up to now, as the temporal
+/// extent does: a station known only by a row 13 days ahead is not listed,
+/// since every request for it within the extent was a 404. A station
+/// reporting under a second id at the same place stays a location of its own
+/// under that id, and only the registered id takes the registry's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_rows_make_no_station_a_reporter() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let schema = "mc1139_reporters";
+    let client = connect(&dsn).await;
+    {
+        let _setup = SETUP.lock().await;
+        exec(&client, schema, "CREATE EXTENSION IF NOT EXISTS postgis;").await;
+        exec(
+            &client,
+            schema,
+            "
+            DROP SCHEMA IF EXISTS __S__ CASCADE;
+            CREATE SCHEMA __S__;
+            CREATE TABLE __S__.stations (
+                id text PRIMARY KEY, name text NOT NULL, geom geometry(Point, 4326) NOT NULL
+            );
+            INSERT INTO __S__.stations
+            SELECT id, name, ST_SetSRID(ST_Point(1, 45), 4326)
+            FROM (VALUES ('0-20000-0-01001', 'Harbour'), ('ahead', 'Ahead')) AS r(id, name);
+            CREATE TABLE __S__.obs (
+                station_id text NOT NULL, obstime timestamptz NOT NULL,
+                naive_time timestamp NOT NULL, param text NOT NULL, value float8,
+                geom geometry(Point, 4326) NOT NULL
+            );
+            INSERT INTO __S__.obs
+            SELECT id, t, t AT TIME ZONE 'UTC', 't2m', 1, ST_SetSRID(ST_Point(1, 45), 4326)
+            FROM (VALUES ('0-20000-0-01001', now() - INTERVAL '1 hour'),
+                         ('0-20000-0-01001', now() + INTERVAL '13 days'),
+                         ('01001', now() - INTERVAL '1 hour'),
+                         ('ahead', now() + INTERVAL '13 days')) AS r(id, t);
+        ",
+        )
+        .await;
+    }
+    for (registry, name) in [
+        (None, "0-20000-0-01001"),
+        (Some(stations(schema)), "Harbour"),
+    ] {
+        for window in [None, Some("all")] {
+            for (column, zone) in [("obstime", None), ("naive_time", Some("UTC"))] {
+                let cfg = config(
+                    registry.clone(),
+                    PostgisObservationsConfig {
+                        table: Some(format!("{schema}.obs")),
+                        station_fk_col: Some("station_id".into()),
+                        time_col: Some(column.into()),
+                        time_col_tz: zone.map(str::to_string),
+                        param_col: Some("param".into()),
+                        value_col: Some("value".into()),
+                        geom_col: Some("geom".into()),
+                        locations_window: window.map(str::to_string),
+                        ..observations("long")
+                    },
+                );
+                let engine = engine(schema, &cfg).await;
+                let snapshot = engine.get_locations().unwrap();
+                let mut listed: Vec<(&str, &str)> = snapshot
+                    .as_slice()
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.label.as_str()))
+                    .collect();
+                listed.sort_unstable();
+                assert_eq!(
+                    listed,
+                    [("0-20000-0-01001", name), ("01001", "01001")],
+                    "registry {}, window {window:?}, {column}",
+                    registry.is_some()
+                );
+            }
+        }
+    }
+    exec(&client, schema, "DROP SCHEMA __S__ CASCADE;").await;
 }

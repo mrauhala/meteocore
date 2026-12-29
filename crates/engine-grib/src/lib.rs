@@ -191,9 +191,6 @@ impl ParamMetadataCache {
     }
 }
 
-/// Default model run hours for ECMWF IFS (4 runs per day).
-const DEFAULT_RUN_HOURS: &[u32] = &[0, 6, 12, 18];
-
 /// Number of days to scan back (today + yesterday handles overnight transitions).
 const SCAN_DAYS: u32 = 2;
 
@@ -338,6 +335,9 @@ struct GribSource {
     /// Whether the catalog's newest run is still publishing, by the
     /// engine's own clock (#1562): it is kept on top of `max_runs` then.
     publication: Mutex<publication::Publication>,
+    /// `config.expected_steps`, parsed once at load (#1569): a run with
+    /// every step of its run hour's has finished publishing.
+    schedule: publication::Schedule,
     /// The index files the last scan left unread because its source backed
     /// off (#1530): a run listing one is still publishing until it is read.
     deferred_indexes: Mutex<HashSet<String>>,
@@ -725,6 +725,14 @@ impl GribEngine {
             .as_deref()
             .map(TimeWindow::parse)
             .transpose()?;
+        let schedule = config
+            .expected_step_hours()
+            .map(publication::Schedule::new)
+            .map_err(|why| {
+                DataServerError::Config(format!(
+                    "Collection '{collection_id}': grib expected_steps {why}"
+                ))
+            })?;
         // Data source: local `data_path` (a directory, or a fixed-prefix remote
         // URL) vs a remote one, S3 `endpoint`+`bucket` or an Azure container
         // (#1560). Mutual exclusivity is enforced at
@@ -753,7 +761,7 @@ impl GribEngine {
             })?;
             // The run prefixes are expanded on every poll; reject a template
             // (or run hour) they cannot be expanded from now, not then.
-            validate_run_prefix_pattern(&prefix_pattern, run_hours(config))?;
+            validate_run_prefix_pattern(&prefix_pattern, config.effective_run_hours())?;
             let unbuilt = |e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store: {e}"
@@ -827,6 +835,7 @@ impl GribEngine {
                 settled_prefixes: Mutex::new(HashSet::new()),
                 last_full_scan: Mutex::new(None),
                 publication: Mutex::default(),
+                schedule,
                 deferred_indexes: Mutex::default(),
                 evicted_indexes: Mutex::default(),
                 index_format,
@@ -900,9 +909,11 @@ impl GribEngine {
         // hours, newest-first (skipping future runs). Local: a single literal
         // prefix (static data — no date/run templating).
         let prefixes = match &self.source.scan_mode {
-            ScanMode::Remote { prefix_pattern } => {
-                build_scan_prefixes(prefix_pattern, now, run_hours(&self.source.config))?
-            }
+            ScanMode::Remote { prefix_pattern } => build_scan_prefixes(
+                prefix_pattern,
+                now,
+                self.source.config.effective_run_hours(),
+            )?,
             ScanMode::FixedPrefix { prefix } => vec![RunPrefix {
                 reference_time: now,
                 prefix: prefix.clone(),
@@ -1255,6 +1266,7 @@ impl GribEngine {
                 let publishing = self.observe_publication(
                     now,
                     &catalog,
+                    &HashMap::new(),
                     newest_listed.as_ref(),
                     (index_suffix, data_suffix),
                 );
@@ -1541,6 +1553,7 @@ impl GribEngine {
             let publishing = self.observe_publication(
                 now,
                 &new_catalog,
+                &outside,
                 newest_listed.as_ref(),
                 (index_suffix, data_suffix),
             );
@@ -1639,16 +1652,24 @@ impl GribEngine {
         Ok(())
     }
 
-    /// Record a scan at `now` of `catalog` (#1562), whose newest run prefix
-    /// listed `listed`, and return whether the catalog's newest run is still
-    /// publishing: see [`publication::Publication::observe`]. An index file
+    /// Record a scan at `now` of `catalog` (#1562), from which `time_window`
+    /// just dropped the data files `outside`, each with its run and step, and
+    /// whose newest run prefix listed `listed`, and return whether the
+    /// catalog's newest run is still publishing: see
+    /// [`publication::Publication::observe`]. An index file
     /// is the newest run's when its data file, the path with `suffixes`'
     /// index suffix replaced by its data suffix, is one of that run's, or
     /// when it was read as that run's and nothing of it kept.
+    ///
+    /// A run with every step `expected_steps` names for its run hour read,
+    /// and no listed index left unread by a back-off, has finished at once
+    /// (#1569). One that ends its grace without them all logs a WARN naming
+    /// those missing: the schedule is out of date, or the run incomplete.
     fn observe_publication(
         &self,
         now: DateTime<Utc>,
         catalog: &Catalog,
+        outside: &HashMap<String, (DateTime<Utc>, Step)>,
         listed: Option<&HashMap<String, publication::Version>>,
         (index_suffix, data_suffix): (&str, &str),
     ) -> bool {
@@ -1676,20 +1697,73 @@ impl GribEngine {
             .deferred_indexes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.source
+        let read = |path: &str| known.contains_key(path) || passed_over.contains(path);
+        let mut publication = self
+            .source
             .publication
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .observe(
-                now,
-                newest.map(|run| run.reference_time),
-                listed,
-                publication::Reads {
-                    read: |path: &str| known.contains_key(path) || passed_over.contains(path),
-                    deferred: |path: &str| deferred.contains(path),
-                    in_newest,
-                },
-            )
+            .unwrap_or_else(|e| e.into_inner());
+        let unfinished = publication.unfinished_run();
+        let publishing = publication.observe(
+            now,
+            newest.map(|run| run.reference_time),
+            listed,
+            publication::Reads {
+                read,
+                deferred: |path: &str| deferred.contains(path),
+                in_newest,
+            },
+        );
+
+        let Some(newest) = newest else {
+            return publishing;
+        };
+        let run = newest.reference_time;
+        let grace_ended = !publishing && unfinished == Some(run);
+        if !publishing && !grace_ended {
+            return false;
+        }
+        let Some(expected) = self.source.schedule.of(run) else {
+            return publishing;
+        };
+        let mut steps: HashSet<Step> = passed_over.steps_of(run).collect();
+        let dropped = outside.values().filter(|(of, _)| *of == run);
+        steps.extend(dropped.map(|&(_, step)| step));
+        let missing: Vec<Step> = expected
+            .iter()
+            .filter(|step| !newest.steps.contains_key(step) && !steps.contains(step))
+            .copied()
+            .collect();
+        if grace_ended {
+            if !missing.is_empty() {
+                tracing::warn!(
+                    "Collection '{}': the {} run has had no new index file for {} minutes and \
+                     counts as finished without {} of its {} expected_steps: {}",
+                    self.collection_id,
+                    instances::format_instance_id(run),
+                    publication::PUBLISHING_GRACE.num_minutes(),
+                    missing.len(),
+                    expected.len(),
+                    publication::listed_steps(&missing)
+                );
+            }
+            return false;
+        }
+        let waiting = listed.is_some_and(|listed| {
+            let mut paths = listed.keys();
+            paths.any(|path| deferred.contains(path) && !read(path))
+        });
+        if !missing.is_empty() || waiting {
+            return true;
+        }
+        publication.finish();
+        tracing::info!(
+            "Collection '{}': the {} run has all {} of its expected_steps",
+            self.collection_id,
+            instances::format_instance_id(run),
+            expected.len()
+        );
+        false
     }
 
     /// For each advertised parameter whose key (that of the newest run that
@@ -3185,11 +3259,6 @@ fn suffixes(config: &GribConfig) -> (&str, &str) {
         config.index_suffix.as_deref().unwrap_or(".index"),
         config.data_suffix.as_deref().unwrap_or(".grib2"),
     )
-}
-
-/// The run hours substituted into a remote `prefix_pattern`'s `{run}`.
-fn run_hours(config: &GribConfig) -> &[u32] {
-    config.run_hours.as_deref().unwrap_or(DEFAULT_RUN_HOURS)
 }
 
 /// The run prefixes to scan at `now`: every run of the last [`SCAN_DAYS`]
