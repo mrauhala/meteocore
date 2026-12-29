@@ -33,6 +33,29 @@ reason `MapEngine::resolve_reference_time` exists (#521).
   `select_generation` + `select_time` (#507/#521 — one selection
   implementation, cannot drift).
 
+## A generation fails, it never stops the loop (#1616)
+
+- Degenerate source input is an `Err` from `generate`, checked before it is
+  used: an extent without area or across the antimeridian and an empty grid
+  (`GridGeom::working`), a buffer that is not width × height
+  (`fetch_frame`). `Grid::new` and `working_grid_size` still assert; never
+  hand them unchecked source values.
+- A panic is counted as a failure too (`CountPanic`), but caught only by
+  `ds_poll::supervise`, which degrades `/health` and restarts the loop. No
+  `catch_unwind` here.
+- `degraded_reason` degrades `/health` from three failures in a row until a
+  generation succeeds. Its text is public: never the error itself.
+- Under an explicit `step`, `motion_history` leaves out a source frame
+  closer than `step / 16` to the next one, which bounds a lead at
+  `MAX_STEPS_PER_LEAD` (64) integration steps per pixel; a source with no
+  frame far enough before its newest fails the generation.
+- `check_running()` stands before each expensive stage (each source read,
+  motion, segmentation, tracking, the lightning read, each lead) and before
+  publishing. A new stage gets one. An abandoned generation publishes
+  nothing and is no failure.
+- `MatchCost::cost` returns finite costs only and `hungarian` ends on any
+  input: a NaN once made it loop forever.
+
 ## Rendering & storage
 
 - Internal frames live on a **regular WGS84 grid** (source native cell
@@ -355,6 +378,16 @@ coasting, joins, or raw-byte forecast encoding. See
   essentially never occur. Test the RAMP, not just the ordering — a relative
   `assert!(a > b)` passes with no ramp at all, which is how the missing one
   reached review.
+- **`positive_cg`'s weight follows `cg_polarity_known` (#634).** One flash
+  that happened to be positive used to score as 300 of 300. The term is
+  absent at `POSITIVE_CG_EVIDENCE_FLOOR` (2) classified CG flashes or fewer,
+  and its weight grows linearly to the full 0.6 at
+  `POSITIVE_CG_EVIDENCE_FULL` (10), through `Term::with_evidence`. Scale the
+  weight, never the value: a scaled-down value is a low share and would
+  demote the cell. Absent is right here, not present at 0: one classified
+  flash then scores like none, whichever its polarity. The two counts come
+  from binomial sampling error, not from labelled storms. The served
+  `positive_cg_fraction` stays the raw share, 1.0 for 1 of 1.
 
 ## The clutter detector has two sides, and they are measured separately
 

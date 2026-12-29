@@ -25,7 +25,9 @@
 //! Reads are bounded here as well, before Icechunk sizes a buffer from
 //! them: a chunk payload range by [`MAX_CHUNK_RANGE_BYTES`], and every
 //! other object, Icechunk's metadata, by [`MAX_METADATA_BYTES`] as stored
-//! and [`MAX_METADATA_DECODED_BYTES`] as its zstd frame may decode.
+//! and [`MAX_METADATA_DECODED_BYTES`] as its zstd frame may decode. What
+//! Icechunk then caches of it, decoded, stays within
+//! [`MAX_HELD_METADATA_BYTES`].
 
 use std::{
     fmt,
@@ -45,6 +47,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ds_cache::{ByteBoundedCache, CacheMetrics};
 use futures::{stream::BoxStream, Stream, StreamExt as _};
+use icechunk::asset_manager::AssetManager;
 use icechunk::storage::{
     DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings, Storage,
     StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult, VersionInfo,
@@ -76,12 +79,20 @@ pub(crate) const MAX_METADATA_BYTES: u64 = 256 << 20;
 /// bytes. Real ones decode to about a megabyte.
 pub(crate) const MAX_METADATA_DECODED_BYTES: u64 = 1 << 30;
 
+/// The most decoded metadata one repository's Icechunk caches keep. They
+/// weigh a snapshot by its nodes and a manifest by its chunk references, not
+/// by bytes, so a manifest of large inline chunks would weigh nothing;
+/// [`held`] drops the oldest past this. No less than the largest single
+/// object read, which therefore always fits.
+pub(crate) const MAX_HELD_METADATA_BYTES: u64 = MAX_METADATA_DECODED_BYTES;
+
 tokio::task_local! {
     /// Set around each range a query fetches ahead of its decodes (#1353):
     /// the read stages it for its decode, not in the payload cache.
     pub(super) static PREFETCH: Arc<Ahead>;
 }
 
+mod held;
 mod staging;
 
 /// What staging charges a range of `length` bytes.
@@ -108,6 +119,8 @@ pub(crate) struct Meter {
     payload: ByteBoundedCache<PayloadKey, Bytes>,
     /// Ranges fetched ahead, until their decodes take them.
     staging: staging::Staging,
+    /// Decoded metadata Icechunk's own caches may hold.
+    held: held::Held,
     /// Ranges planned to be fetched ahead, by [`Prefetched`].
     prefetched: [AtomicU64; 6],
     /// Every request in order: `(path, range)`, for tests that assert which
@@ -207,12 +220,24 @@ impl Meter {
             payload: ByteBoundedCache::new(payload_bytes, ds_cache::MIB, weigh_payload)
                 .with_ghosts(),
             staging: Default::default(),
+            held: held::Held::new(MAX_HELD_METADATA_BYTES),
             prefetched: Default::default(),
             #[cfg(test)]
             log: Default::default(),
             #[cfg(test)]
             issued: Default::default(),
         }
+    }
+
+    /// Keep what `assets` caches of decoded metadata within
+    /// [`MAX_HELD_METADATA_BYTES`], from here on.
+    pub(crate) fn bound_held_metadata(&self, assets: &Arc<AssetManager>) {
+        self.held.bound(assets);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> &held::Held {
+        &self.held
     }
 
     /// The most bytes staged at once, and so the most one query fetches
@@ -412,7 +437,8 @@ impl MeteredStorage {
             }
             None => self.get_object_range_read(ctx, path, None).await?,
         };
-        let body = read_metadata(reader, path, MAX_METADATA_BYTES).await?;
+        let (body, decoded) = read_metadata(reader, path, MAX_METADATA_BYTES).await?;
+        self.meter.held.admit(path, decoded);
         Ok((Box::pin(Cursor::new(body)), version))
     }
 }
@@ -427,12 +453,13 @@ fn refused(message: String) -> StorageError {
 /// zstd frame decodes to more than [`MAX_METADATA_DECODED_BYTES`]: by the
 /// size the frame declares, or else by its block count, without decoding
 /// it. Icechunk's binary objects are its header and then one zstd frame;
-/// other objects (YAML config, JSON refs) are only held to `limit`.
+/// other objects (YAML config, JSON refs) are only held to `limit`. Returns
+/// the most it may decode to with it.
 async fn read_metadata(
     reader: Pin<Box<dyn AsyncBufRead + Send>>,
     path: &str,
     limit: u64,
-) -> StorageResult<Bytes> {
+) -> StorageResult<(Bytes, u64)> {
     let mut body = Vec::new();
     reader
         .take(limit.saturating_add(1))
@@ -447,17 +474,19 @@ async fn read_metadata(
     use icechunk::format::format_constants::{
         ICECHUNK_FILE_HEADER_LEN, ICECHUNK_FORMAT_MAGIC_BYTES,
     };
+    let mut decoded = body.len() as u64;
     if body.starts_with(ICECHUNK_FORMAT_MAGIC_BYTES) && body.len() > ICECHUNK_FILE_HEADER_LEN {
         // A frame zstd cannot bound is not one Icechunk wrote.
-        let decoded = zstd::bulk::Decompressor::upper_bound(&body[ICECHUNK_FILE_HEADER_LEN..]);
-        if decoded.is_none_or(|bytes| bytes as u64 > MAX_METADATA_DECODED_BYTES) {
+        decoded = zstd::bulk::Decompressor::upper_bound(&body[ICECHUNK_FILE_HEADER_LEN..])
+            .map_or(u64::MAX, |bytes| bytes as u64);
+        if decoded > MAX_METADATA_DECODED_BYTES {
             return Err(refused(format!(
                 "{path}: metadata object may decode to more than the \
                  {MAX_METADATA_DECODED_BYTES} bytes a metadata object may hold"
             )));
         }
     }
-    Ok(Bytes::from(body))
+    Ok((Bytes::from(body), decoded))
 }
 
 impl fmt::Display for MeteredStorage {
@@ -672,7 +701,8 @@ impl Storage for MeteredStorage {
                         inner: data,
                         meter: Arc::clone(&self.meter),
                     });
-                    let body = read_metadata(counted, path, MAX_METADATA_BYTES).await?;
+                    // Not in the caches `held` bounds: nothing to admit.
+                    let (body, _) = read_metadata(counted, path, MAX_METADATA_BYTES).await?;
                     GetModifiedResult::Modified {
                         data: Box::pin(Cursor::new(body)),
                         new_version,

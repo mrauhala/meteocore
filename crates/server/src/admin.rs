@@ -3896,7 +3896,7 @@ fn volume_collection_page(id: &str, shared_root: bool, edr: bool) -> Option<Stri
     } else {
         return None;
     };
-    Some(format!("{mount}/collections/{id}"))
+    Some(api_common::collection_url(mount, id))
 }
 
 /// Whether `engine_type` builds a derived collection, over another
@@ -9605,23 +9605,31 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
     }
 
     // Nowcast: the boot `Degraded ("waiting for first nowcast generation")`
-    // flips to `Ready` once a generation exists.
+    // flips to `Ready` once a generation exists. Generations that keep
+    // failing degrade it, whether or not earlier ones are served (#1616).
     {
         let engines = state
             .nowcast_engines
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let has_data: HashMap<&str, bool> = engines
+        let live: HashMap<&str, (bool, Option<String>)> = engines
             .iter()
-            .map(|e| (e.collection_id(), e.has_data()))
+            .map(|e| (e.collection_id(), (e.has_data(), e.degraded_reason())))
             .collect();
         for h in health
             .iter_mut()
             .filter(|h| h.engine_type == "nowcast" && h.status != CollectionStatus::Loading)
         {
-            if has_data.get(h.id.as_str()).copied().unwrap_or(false) {
-                h.status = CollectionStatus::Ready;
-                h.error = None;
+            match live.get(h.id.as_str()) {
+                Some((_, Some(reason))) => {
+                    h.status = CollectionStatus::Degraded;
+                    h.error = Some(reason.clone());
+                }
+                Some((true, None)) => {
+                    h.status = CollectionStatus::Ready;
+                    h.error = None;
+                }
+                _ => {}
             }
         }
     }
@@ -18720,3 +18728,8 @@ mod pvol_registration_tests;
 #[cfg(test)]
 #[path = "reload_lock_tests.rs"]
 mod reload_lock_tests;
+
+/// Failing nowcast generations in `/health` (#1616), in a file of its own.
+#[cfg(test)]
+#[path = "nowcast_health_tests.rs"]
+mod nowcast_health_tests;

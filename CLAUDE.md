@@ -1827,6 +1827,12 @@ Rules:
   keeps it off the base layer; `parameter` and `parameters` are mutually
   exclusive. Style names are unique per collection, so the list is how one
   shared bundle offers a style on every model's temperature layers.
+- A collection `id` should hold only `A-Z a-z 0-9 - . _ ~` (#1534): any other
+  character loads with a WARN, and `/`, a control character, `.` or `..` is a
+  load error. Never write an id into a URL or an OpenAPI path key as it is:
+  build both with `api_common::collection_url(root, id)`, which
+  percent-encodes it. `server/tests/collection_id_links.rs` crawls every link
+  over awkward ids.
 - Hot reload (`POST /admin/collections/reload`) picks up added/removed/changed
   files. The optional filesystem watcher and its trust model are documented in
   `crates/server/CLAUDE.md`.

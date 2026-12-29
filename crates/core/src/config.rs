@@ -472,6 +472,29 @@ impl ServerConfig {
         warnings
     }
 
+    /// One warning per collection id with characters a URL path or a WMS
+    /// layer name carries only percent-encoded, among those
+    /// [`Self::from_file`] returns (#1534). Such an id loads, since a
+    /// deployed config may hold it, and every link encodes it; a client
+    /// that builds its own URLs has to as well.
+    fn collection_id_warnings(&self) -> Vec<String> {
+        self.collections
+            .iter()
+            .map(|collection| &collection.id)
+            .filter(|id| {
+                !id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            })
+            .map(|id| {
+                format!(
+                    "Collection {id:?}: its 'id' has characters other than A-Z, a-z, 0-9, '-', \
+                     '.', '_' and '~'. The server's links percent-encode them, and a client \
+                     that builds a URL itself must too; prefer an id without them"
+                )
+            })
+            .collect()
+    }
+
     /// What collection descriptions read beyond their collections' configs
     /// (#1356): the configured `[discovery] catalogue`, else the default,
     /// and the records WIS2-fed collections learned, `learned`: the
@@ -5423,6 +5446,7 @@ impl ServerConfig {
         }
 
         config.validate()?;
+        warnings.extend(config.collection_id_warnings());
         Ok((config, warnings))
     }
 
@@ -5798,6 +5822,11 @@ impl ServerConfig {
                 return Err(crate::error::DataServerError::Config(
                     "Collection has an empty 'id' field".to_string(),
                 ));
+            }
+            if let Some(reason) = unusable_id(id) {
+                return Err(crate::error::DataServerError::Config(format!(
+                    "Collection {id:?}: this 'id' cannot be used: {reason}"
+                )));
             }
 
             // Keywords must be non-empty (empty entries produce blank
@@ -6518,6 +6547,25 @@ impl ServerConfig {
         }
 
         Ok(())
+    }
+}
+
+/// Why no API can serve a collection of this non-empty id, whatever its
+/// links encode (#1534); `None` for an id that works.
+fn unusable_id(id: &str) -> Option<&'static str> {
+    if id.contains('/') {
+        // `LAYERS=a/b` is parameter `b` of collection `a`, and so is the
+        // style layer `a/b`; many proxies split a path at `%2F` too.
+        Some("'/' separates a collection from its parameter in a layer name")
+    } else if id.chars().any(char::is_control) {
+        // XML 1.0 has no form for most of them: one such id would make the
+        // whole WMS capabilities document unreadable.
+        Some("it has a control character")
+    } else if id == "." || id == ".." {
+        // Clients resolve the dot segment away, `%2E` included.
+        Some("a URL path cannot name it")
+    } else {
+        None
     }
 }
 
@@ -8412,6 +8460,59 @@ collections_dir = "collections.d"
         let (config, _) = ServerConfig::from_file(path.to_str().unwrap()).unwrap();
         assert_eq!(config.collections.len(), 1);
         assert_eq!(config.collections[0].id, "radar");
+    }
+
+    /// #1534: an id no API can serve is a load error, any other unusual one
+    /// loads with a warning naming it, inline or in a collections file, and
+    /// an id of unreserved characters says nothing.
+    #[test]
+    fn unusual_collection_ids_warn_and_unusable_ones_are_rejected() {
+        let load = |id: &str, in_dir: bool| {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir(tmp.path().join("collections.d")).unwrap();
+            // Debug escapes are TOML's for these ids, but for `\u{..}`.
+            let quoted = match id {
+                "a\u{1}b" => r#""a\u0001b""#.to_string(),
+                id => format!("{id:?}"),
+            };
+            let collection = format!(
+                "id = {quoted}\ntitle = \"T\"\ndescription = \"D\"\ndata_path = \"x.csv\"\n"
+            );
+            let mut config = "[server]\nhost = \"127.0.0.1\"\nport = 8000\n\
+                              collections_dir = \"collections.d\"\n"
+                .to_string();
+            if in_dir {
+                write_config(&tmp.path().join("collections.d"), "c.toml", &collection);
+            } else {
+                config.push_str(&format!("[[collections]]\n{collection}"));
+            }
+            write_config(tmp.path(), "config.toml", &config);
+            ServerConfig::from_file(tmp.path().join("config.toml").to_str().unwrap()).map(
+                |(_, warnings)| {
+                    warnings
+                        .into_iter()
+                        .filter(|w| w.contains("percent-encode"))
+                        .collect::<Vec<_>>()
+                },
+            )
+        };
+        for in_dir in [false, true] {
+            for id in ["", "a/b", "a\u{1}b", "a\nb", ".", ".."] {
+                let error = load(id, in_dir).unwrap_err().to_string();
+                assert!(error.contains("'id'"), "{id:?}: {error}");
+            }
+            for id in [
+                "a b", "50%", "a+b", "sää", "a?b", "a#b", "a&b", "a:b", "{z}", " a",
+            ] {
+                let warnings = load(id, in_dir).unwrap();
+                assert_eq!(warnings.len(), 1, "{id:?}: {warnings:?}");
+                assert!(
+                    warnings[0].starts_with(&format!("Collection {id:?}:")),
+                    "{warnings:?}"
+                );
+            }
+            assert!(load("Radar-eu_1.0~x", in_dir).unwrap().is_empty());
+        }
     }
 
     #[test]

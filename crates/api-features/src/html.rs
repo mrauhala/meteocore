@@ -3,12 +3,6 @@
 use ds_core::html::{escape, Wanted};
 use serde_json::{json, Value};
 
-pub(crate) fn path_segment(value: &str) -> String {
-    form_urlencoded::byte_serialize(value.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
-}
-
 fn with_format(href: &str, format: &str) -> String {
     let separator = if href.contains('?') { '&' } else { '?' };
     format!("{href}{separator}f={format}")
@@ -579,7 +573,7 @@ fn features_page(
     invalid: Option<Invalid<'_>>,
 ) -> String {
     use api_common::workbench as ui;
-    let collection_url = format!("{root}/collections/{}", path_segment(collection_id));
+    let collection_url = api_common::collection_url(root, collection_id);
     let items_url = format!("{collection_url}/items");
     let is_list = doc["features"].is_array();
     let page_title = if is_list {

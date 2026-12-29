@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use chrono::{SubsecRound, Utc};
 use serde_json::{json, Map, Value};
 
-use api_common::{JsonError, JsonQuery, Mount};
+use api_common::{collection_url, JsonError, JsonQuery, Mount};
 
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
@@ -470,7 +470,7 @@ pub(crate) fn items_openapi_paths(
             }
         }
         paths.insert(
-            format!("{m}/collections/{id}/items"),
+            format!("{}/items", collection_url(m, id)),
             json!({
                 "get": {
                     "summary": format!("Get features from {}", config.title),
@@ -496,7 +496,7 @@ pub(crate) fn items_openapi_paths(
             }),
         );
         paths.insert(
-            format!("{m}/collections/{id}/items/{{featureId}}"),
+            format!("{}/items/{{featureId}}", collection_url(m, id)),
             json!({
                 "get": {
                     "summary": format!("Get a single feature from {}", config.title),
@@ -753,7 +753,7 @@ pub async fn api_definition(
         // GET /collections/{id} — Maps and Tiles already do; Features was the
         // odd one out (review on #298).
         paths.insert(
-            format!("{m}/collections/{id}"),
+            collection_url(m, id),
             json!({
                 "get": {
                     "summary": format!("Get {} collection metadata", config.title),
@@ -1264,7 +1264,7 @@ fn rejected_items(
         query.append_pair(key, value);
     }
     let query = query.finish();
-    let items = format!("{root}/collections/{}/items", crate::html::path_segment(id));
+    let items = format!("{}/items", collection_url(root, id));
     let href = if query.is_empty() {
         items
     } else {
@@ -1386,7 +1386,7 @@ pub(crate) fn collection_parts(
     root: &str,
     layout: Layout,
 ) -> (Map<String, Value>, Vec<Value>) {
-    let items = format!("{root}/collections/{}/items", config.id);
+    let items = format!("{}/items", collection_url(root, &config.id));
     let mut links = vec![json!({
         "href": items,
         "rel": "items",
@@ -1450,7 +1450,7 @@ fn build_collection_metadata(
 ) -> Value {
     let (fields, parts) = collection_parts(engine, config, root, Layout::PerApi);
     let mut links = vec![json!({
-        "href": format!("{root}/collections/{}", config.id),
+        "href": collection_url(root, &config.id),
         "rel": "self",
         "type": "application/json",
         "title": config.title
@@ -1468,9 +1468,8 @@ fn build_collection_metadata(
     if vector_tilesets {
         links.push(json!({
             "href": format!(
-                "{base_url}{}/collections/{}/tiles",
-                api_common::mounts::TILES,
-                config.id
+                "{}/tiles",
+                collection_url(&format!("{base_url}{}", api_common::mounts::TILES), &config.id)
             ),
             "rel": api_common::rel::TILESETS_VECTOR,
             "type": "application/json",

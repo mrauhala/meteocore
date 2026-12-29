@@ -132,7 +132,7 @@ colormap = "radar_dbz"
 |---|---|---|
 | `source` | required | Raster collection in the same config, not a nowcast, with `wms`, `maps` or `tiles` in its `apis` |
 | `horizon` | `"PT2H"` | How far ahead, ISO 8601 duration |
-| `step` | source cadence | Lead spacing. Over 96 leads is a load error; with the default, leads past 96 are dropped with a warning |
+| `step` | source cadence | Lead spacing. Over 96 leads is a load error; with the default, leads past 96 are dropped with a warning. A source frame closer than `step / 16` to the next one is left out of the motion estimate, with a warning; a source with no other frame produces no forecast |
 | `history_frames` | `3` | Source frames per generation for motion, 2–8 |
 | `poll_interval_secs` | `30` | Source check interval, at least 5 |
 | `max_generations` | `6` | Generations retained, at least 1 |
@@ -165,7 +165,9 @@ A named source that is missing or of the wrong kind fails the collection.
   `impact` 1.5, `flash_rate` 0.5, `positive_cg` 0.6, `vil` 0.7, `echo_top`
   0.5 and `beam_coverage` 0.4 over the terms a cell has data for; bonuses
   `intensifying` 0.5, `deviant_mover` 0.4 and `lightning_jump` 0.9; and
-  discounts `weakening` −0.15 and `clutter` −0.9 (the fraction removed). An
+  discounts `weakening` −0.15 and `clutter` −0.9 (the fraction removed).
+  `positive_cg` has its full weight from 10 CG flashes of known polarity
+  (`cg_polarity_known`), less below that, and none at 2 or fewer. An
   unknown name, or `severity`, `max_dbz` and `area` all 0, fails the load.
 
 ## Operations

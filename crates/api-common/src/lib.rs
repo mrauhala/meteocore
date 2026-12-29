@@ -67,6 +67,16 @@ pub mod mounts {
     pub const TILES_3D: &str = "/3dtiles";
 }
 
+/// `{root}/collections/{id}`, the id percent-encoded as one path segment
+/// ([`workbench::path_segment`]): the one home of a collection's URL and of
+/// every path below it (#1534). `root` is an API's absolute root, or its
+/// mount for an OpenAPI path key. Ids are free text, and one written into a
+/// link as it is (`radar eu`, `50%25`, `a?b`) is no URL, or names another
+/// resource. An id of unreserved characters is its own segment.
+pub fn collection_url(root: &str, id: &str) -> String {
+    format!("{root}/collections/{}", workbench::path_segment(id))
+}
+
 /// Registered OGC link relation types. Standards print some as `https://`
 /// aliases; the register's canonical `http://` form is what their test suites
 /// match. Features and EDR also require the short `conformance` and `data`

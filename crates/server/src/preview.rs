@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use api_common::JsonQuery;
+use api_common::{collection_url, JsonQuery};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
@@ -560,12 +560,12 @@ fn edr_position_url(
     base_url: &str,
     engine: &dyn ds_core::edr_engine::EdrEngine,
 ) -> Option<String> {
-    let edr = api_common::mounts::EDR;
+    let edr = format!("{base_url}{}", api_common::mounts::EDR);
     engine
         .supported_query_types()
         .iter()
         .any(|query| query == "position")
-        .then(|| format!("{base_url}{edr}/collections/{id}/position"))
+        .then(|| format!("{}/position", collection_url(&edr, id)))
 }
 
 /// The APIs that serve `id`, in a fixed order: membership of each API's
@@ -615,7 +615,10 @@ fn collection_page_url(id: &str, base_url: &str, apis: &[&str]) -> Option<String
     } else {
         return None;
     };
-    Some(format!("{base_url}{mount}/collections/{id}?f=html"))
+    Some(format!(
+        "{}?f=html",
+        collection_url(&format!("{base_url}{mount}"), id)
+    ))
 }
 
 /// Parameter list emitted as `parameters: [{name, title, unit}]` in the
@@ -971,7 +974,8 @@ fn vector_tile_descriptor(id: &str, base_url: &str) -> Value {
     json!({
         "tile_matrix_sets": ["WebMercatorQuad", "WorldCRS84Quad"],
         "url_template": format!(
-            "{base_url}/collections/{id}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+            "{}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}",
+            collection_url(base_url, id)
         ),
         "media_type": "application/vnd.mapbox-vector-tile"
     })
@@ -982,10 +986,11 @@ fn raster_tile_descriptor(
     base_url: &str,
     styles: Option<&std::collections::HashMap<String, ds_render::StyleInfo>>,
 ) -> Value {
+    let collection = collection_url(base_url, id);
     let mut desc = json!({
         "tile_matrix_sets": ["WebMercatorQuad", "WorldCRS84Quad"],
         "url_template": format!(
-            "{base_url}/collections/{id}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+            "{collection}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
         ),
         "media_type": "image/png"
     });
@@ -1013,7 +1018,7 @@ fn raster_tile_descriptor(
         {
             desc["default_style"] = json!(default_style);
             desc["styled_url_template"] = json!(format!(
-                "{base_url}/collections/{id}/styles/{{styleId}}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+                "{collection}/styles/{{styleId}}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
             ));
         }
     }
@@ -3277,6 +3282,44 @@ mod tests {
         two_lines.append("x-forwarded-prefix", HeaderValue::from_static("/open"));
         let html = body_text(index_handler(State(state.clone()), two_lines).await).await;
         assert!(shell_urls(&html).iter().all(|u| u.starts_with("/preview/")));
+    }
+
+    /// #1534: the manifest's URLs name a collection by its id percent-encoded
+    /// as one path segment, whose braces the viewer cannot take for a
+    /// template variable.
+    #[test]
+    fn manifest_urls_percent_encode_the_collection_id() {
+        let styles = ds_render::StyleContext::with_builtins()
+            .collection_styles(
+                &serde_json::from_value(json!({"id": "c", "title": "C", "description": ""}))
+                    .unwrap(),
+                None,
+            )
+            .unwrap();
+        let (id, base) = ("50% {z}", "http://localhost:8000");
+        let collection = "http://localhost:8000/collections/50%25%20%7Bz%7D";
+        let variables = "{tileMatrixSetId}/{tileMatrix}/{tileRow}/{tileCol}";
+        let raster = raster_tile_descriptor(id, base, Some(&styles));
+        assert_eq!(
+            raster["url_template"],
+            format!("{collection}/map/tiles/{variables}")
+        );
+        assert_eq!(
+            raster["styled_url_template"],
+            format!("{collection}/styles/{{styleId}}/map/tiles/{variables}")
+        );
+        assert_eq!(
+            vector_tile_descriptor(id, base)["url_template"],
+            format!("{collection}/tiles/{variables}")
+        );
+        assert_eq!(
+            collection_page_url(id, base, &["maps"]).unwrap(),
+            format!("{collection}?f=html")
+        );
+        assert_eq!(
+            collection_page_url(id, base, &["edr"]).unwrap(),
+            "http://localhost:8000/edr/collections/50%25%20%7Bz%7D?f=html"
+        );
     }
 
     /// `app.js` finds the manifest beside its own script URL, so behind a

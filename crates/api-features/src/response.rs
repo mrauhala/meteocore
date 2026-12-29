@@ -8,7 +8,8 @@ use ds_core::feature_engine::FeatureEngine;
 use serde_json::{json, Value};
 
 use crate::crs::ResponseCrs;
-use crate::html::path_segment;
+use api_common::collection_url;
+use api_common::workbench::path_segment;
 
 /// What a feature's encoding adds to its engine's properties (#1143): the
 /// engine's [`FeatureEngine::label`] as the `title` property, and its
@@ -38,10 +39,11 @@ impl Annotations<'_> {
             ),
             RelatedTarget::EdrLocation(id) if self.edr => (
                 format!(
-                    "{}{}/collections/{}/locations/{}",
-                    self.base,
-                    api_common::mounts::EDR,
-                    path_segment(collection_id),
+                    "{}/locations/{}",
+                    collection_url(
+                        &format!("{}{}", self.base, api_common::mounts::EDR),
+                        collection_id
+                    ),
                     path_segment(id)
                 ),
                 "application/prs.coverage+json",
@@ -152,12 +154,12 @@ pub fn feature_to_geojson(
 
     let mut links = vec![
         json!({
-            "href": with_crs(format!("{root}/collections/{}/items/{}", collection_id, path_segment(&feature.id)), crs),
+            "href": with_crs(format!("{}/items/{}", collection_url(root, collection_id), path_segment(&feature.id)), crs),
             "rel": "self",
             "type": "application/geo+json"
         }),
         json!({
-            "href": format!("{root}/collections/{}", collection_id),
+            "href": collection_url(root, collection_id),
             "rel": "collection",
             "type": "application/json"
         }),
@@ -298,13 +300,13 @@ pub fn feature_page_to_geojson<'a>(
     let this = with_crs(filters.this);
     let onward = filters.onward.map_or_else(|| this.clone(), with_crs);
 
+    let items = format!("{}/items", collection_url(root, collection_id));
     let at_cursor = |cursor: &str, filters: &str| {
         let cursor: String = form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
-        format!("{root}/collections/{collection_id}/items?cursor={cursor}&limit={limit}{filters}")
+        format!("{items}?cursor={cursor}&limit={limit}{filters}")
     };
-    let at_offset = |offset: usize, filters: &str| {
-        format!("{root}/collections/{collection_id}/items?offset={offset}&limit={limit}{filters}")
-    };
+    let at_offset =
+        |offset: usize, filters: &str| format!("{items}?offset={offset}&limit={limit}{filters}");
 
     let mut links = vec![json!({
         "href": cursor.map_or_else(|| at_offset(offset, &this), |c| at_cursor(c, &this)),

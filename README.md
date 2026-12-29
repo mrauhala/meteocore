@@ -1225,7 +1225,7 @@ changes a size silently. The
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `id` | yes | — | Unique collection identifier, used in URL paths |
+| `id` | yes | — | Unique collection identifier, used in URL paths and WMS layer names. Prefer `A–Z a–z 0–9 - . _ ~`: any other character loads with a WARN and is percent-encoded in every link. `/`, a control character, or an id of only `.` or `..` is a load error |
 | `title` | yes | — | Human-readable collection title |
 | `description` | yes | — | Collection description |
 | `data_path` | yes* | — | Path to data file (CSV, GeoJSON) or directory (GeoTIFF) |
@@ -2864,7 +2864,8 @@ For multi-parameter engines, GetCapabilities emits a parent layer with no `<Name
 | `HEIGHT` | yes | Image height in pixels (max 8000) |
 | `FORMAT` | no | `image/png` (the default when absent), `image/jpeg`, or `image/webp`; see [Choosing an image format](#choosing-an-image-format) |
 | `STYLES` | no | One style name per layer, by position (empty or missing = `default`; `STYLES=a,,b`) |
-| `TIME` | no | ISO 8601 timestamp; defaults to the latest available |
+| `TIME` | no | ISO 8601 timestamp, or a reduced one such as `2026-03-24T23Z` read as the start of its period; defaults to the latest available |
+| `DIM_REFERENCE_TIME` | no | Model run, on forecast layers: one of the layer's `reference_time` values, drawn exactly. Without it the server picks the newest run that has the layer at `TIME`. GetCapabilities lists for each layer the runs that have it, and its default is the run the default `TIME` is drawn from: an older one while the newest run is still arriving or ends earlier |
 | `TRANSPARENT` | no | `FALSE` (default, as WMS 1.3.0 specifies) returns an opaque image with nodata painted in `BGCOLOR`; `TRUE` keeps nodata transparent. Send `TRUE` for a layer overlaid on others; OpenLayers' WMS sources do unless told otherwise. With several layers it applies once, to the image they make together |
 | `BGCOLOR` | no | `0xRRGGBB` background for `TRANSPARENT=FALSE` and JPEG output; default `0xFFFFFF` (white) |
 | `QUALITY` | no | Vendor parameter: encoder quality, an integer from 1 to 100, for `image/webp` and `image/jpeg`. WebP 1–99 is lossy at that quality, 100 lossless; without it WebP uses the collection's `[wms] webp_quality`, else lossless. JPEG defaults to 85. With `image/png`, or out of range, it is `InvalidParameterValue` (400). GetMap only: GetLegendGraphic ignores it and stays lossless. |
@@ -3490,7 +3491,7 @@ The Memory & admission tab stacks RSS less the caches into the stores, the heap 
 |--------|---------|
 | `loading` | Configured, not built yet: the server serves from boot and each collection once it is built, a few at a time, a derived collection after its sources. Every API answers for it as for an unknown collection until then |
 | `ready` | Engine loaded and has data |
-| `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source. Also a collection whose background polling panicked: it serves the data it had, and is `ready` again once polling has run on for two poll intervals and ten minutes |
+| `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source. Also a collection whose background polling panicked: it serves the data it had, and is `ready` again once polling has run on for two poll intervals and ten minutes. And a nowcast whose last three generations or more failed, until one succeeds |
 | `failed` | Engine failed to load (error message included) |
 
 The overall `status` is `loading` while any collection is, else `healthy`, `degraded` or `unhealthy`. Returns HTTP 200 while collections load, so a container health check passes during a long boot, and 503 only once none is loading and every collection has failed; a server whose every collection failed then exits, unless each is a remote radar source it retries. `GET /health?loaded` is the readiness check: also 503 while collections load, until `[server] startup_readiness_grace_secs` (default 300) after the load started with some collection ready or degraded, and its `loaded` member says why it answers as it does (`settled`, `N still loading`, `N loading, none ready`, `grace elapsed, N still loading`). A load that never ends needs a restart: reloads keep answering 409 meanwhile, and `CollectionsLoading` fires. A reload requested while collections load answers 409; a `collections_dir` change the watcher sees then is applied once they have. Catalog and metadata documents (collection lists, landing pages, WMS GetCapabilities) carry `Cache-Control: no-cache` while collections load, so no cache keeps a partial list.

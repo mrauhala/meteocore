@@ -192,11 +192,13 @@ fn blosc_unaligned_ranges_stay_block_level_except_the_final_partial_element() {
     }
 }
 
-/// Counts full decodes by the partial decoder's fallback.
+/// Counts full decodes by the partial decoder's fallback, and leaves the
+/// last `short` bytes out of each.
 #[derive(Debug)]
 struct CountingDecodes {
     inner: Arc<dyn BytesToBytesCodecTraits>,
     decodes: std::sync::atomic::AtomicUsize,
+    short: usize,
 }
 
 impl ExtensionName for CountingDecodes {
@@ -259,7 +261,58 @@ impl BytesToBytesCodecTraits for CountingDecodes {
     ) -> Result<ArrayBytesRaw<'a>, CodecError> {
         self.decodes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.decode(bytes, representation, options)
+        let mut output = self
+            .inner
+            .decode(bytes, representation, options)?
+            .into_owned();
+        output.truncate(output.len() - self.short);
+        Ok(output.into())
+    }
+}
+
+#[test]
+fn a_blosc_decode_is_as_long_as_its_frame_states_under_every_representation() {
+    let options = crate::catalog::single_threaded_opts();
+    let raw = vec![7u8; 1026];
+    for (short, ok) in [(0, true), (1, false)] {
+        let codec = Arc::new(BoundedCodec {
+            inner: Arc::new(CountingDecodes {
+                inner: codec().inner,
+                decodes: Default::default(),
+                short,
+            }),
+            kind: Kind::Blosc,
+        });
+        let encoded = codec
+            .encode(Cow::Borrowed(&raw), &options)
+            .unwrap()
+            .into_owned();
+        for repr in [
+            BytesRepresentation::FixedSize(1026),
+            BytesRepresentation::BoundedSize(1026),
+            BytesRepresentation::BoundedSize(4096),
+        ] {
+            let full = codec.decode(Cow::Borrowed(&encoded), &repr, &options);
+            // Typesize 4: the last two bytes take the partial decoder's own
+            // full decode.
+            let partial = codec
+                .clone()
+                .partial_decoder(Arc::new(Cow::Owned(encoded.clone())), &repr, &options)
+                .unwrap()
+                .partial_decode(ByteRange::FromStart(0, Some(1026)), &options)
+                .map(|bytes| bytes.unwrap().into_owned());
+            if ok {
+                assert_eq!(full.unwrap(), raw);
+                assert_eq!(partial.unwrap(), raw);
+            } else {
+                for error in [full.unwrap_err(), partial.unwrap_err()] {
+                    assert!(
+                        error.to_string().contains("does not match its frame"),
+                        "{repr:?}: {error}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -270,6 +323,7 @@ fn blosc_partial_batches_share_one_full_decode_for_the_final_partial_element() {
     let codec = Arc::new(CountingDecodes {
         inner: codec().inner,
         decodes: Default::default(),
+        short: 0,
     });
     let whole = ByteRange::FromStart(0, None);
     let tail = ByteRange::Suffix(3);
@@ -546,6 +600,64 @@ fn blosc_block_sizes_must_be_whole_elements_before_any_native_call() {
             );
         }
         assert_eq!(metrics.2, 2, "both scratch admissions were refused");
+    }
+}
+
+/// c-blosc writes through its scratch allocation unchecked, so a header may
+/// not state a block larger than any encoder chooses, however long its frame.
+#[test]
+fn blosc_blocks_past_the_ceiling_are_refused_before_any_native_call() {
+    const LENGTH: u32 = 512 << 20;
+    let options = crate::catalog::single_threaded_opts();
+    let codec = Arc::new(codec());
+    let good = codec
+        .encode(Cow::Owned(vec![0; 1024]), &options)
+        .unwrap()
+        .into_owned();
+    let ceiling = u32::try_from(super::blosc::MAX_BLOCK).unwrap();
+    for (block, refused) in [
+        (ceiling, false),
+        (ceiling + 4, true),
+        (LENGTH / 2, true),
+        (LENGTH, true),
+    ] {
+        let mut frame = good.clone();
+        frame[4..8].copy_from_slice(&LENGTH.to_le_bytes());
+        frame[8..12].copy_from_slice(&block.to_le_bytes());
+        for repr in [
+            BytesRepresentation::FixedSize(LENGTH.into()),
+            BytesRepresentation::BoundedSize(LENGTH.into()),
+        ] {
+            // An empty read budget refuses the scratch of a frame that passes
+            // the header checks, so none here reaches c-blosc.
+            let budget = Arc::new(crate::read_budget::Budget::new(0));
+            let _scope = crate::encoded::enter(Some(budget.clone()));
+            let full = codec
+                .decode(Cow::Borrowed(&frame), &repr, &options)
+                .unwrap_err();
+            let partial = codec
+                .clone()
+                .partial_decoder(Arc::new(Cow::Owned(frame.clone())), &repr, &options)
+                .unwrap()
+                .partial_decode(ByteRange::FromStart(0, Some(4)), &options)
+                .unwrap_err();
+            for error in [full, partial] {
+                let error = crate::catalog::chunk_read_error(error.into());
+                if refused {
+                    assert!(
+                        matches!(&error, DataServerError::Engine(message)
+                            if message.contains("invalid Blosc block/type size")),
+                        "block {block}: {error:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error, DataServerError::ResourceExhausted),
+                        "block {block}: {error:?}"
+                    );
+                }
+            }
+            assert_eq!(budget.metrics(), (0, 0, if refused { 0 } else { 2 }));
+        }
     }
 }
 

@@ -96,13 +96,18 @@ a time axis of its own declares its own `time`. `LAYERS={collection}` of a
 multi-parameter collection is accepted too and draws its default parameter
 with that parameter's style. An unknown parameter is `LayerNotDefined`.
 
+A collection whose engine lists no parameters (GeoTIFF, an ODIM composite,
+CAP alerts, lightning strikes, a nowcast) also takes `{collection}/{name}`
+with any name, which GetCapabilities does not list: it is the collection's
+layer, with the same cached images, value and legend. Use the listed name.
+
 ### Dimensions
 
 | Dimension | Parameter | Advertised |
 |---|---|---|
 | `time` | `TIME` | ISO 8601 values, `nearestValue="1"`; default the latest, or one the engine sets (CAP: now, as of its latest rebuild) |
 | `elevation` | `ELEVATION` | The vertical levels in their unit, `nearestValue="1"`: a value between levels draws the nearest one ([GetMap](#getmap)); default the first |
-| `reference_time` | `DIM_REFERENCE_TIME` | A forecast layer's model runs; default the latest; exact match: a run named is drawn exactly ([Model runs](#model-runs)) |
+| `reference_time` | `DIM_REFERENCE_TIME` | The model runs that have the layer; default the run its default time is drawn from; exact match: a run named is drawn exactly ([Model runs](#model-runs)) |
 
 A `time` or `reference_time` axis of more than 500 values is written in
 Annex C form: each run of three or more evenly spaced values as one
@@ -128,25 +133,26 @@ one run and time draw one frame on each:
   a server answer a request it cannot comply with as specified. It is
   never the red error image: nothing failed. A client animating over the
   `time` values with the advertised default run on every frame gets the
-  exception for the frames the latest run does not have: omit
+  exception for the frames that run does not have: omit
   `DIM_REFERENCE_TIME` there, or name the run each frame comes from.
 - GetFeatureInfo reads, and reports, the frame GetMap draws. The legend
   does not depend on the time or run.
 
-The layer's advertised `time` default is the latest over every run, and
-its `reference_time` default the latest run: WMS 1.3.0 gives a dimension
-one default, not one per run. So the two defaults sent together are
-refused with `InvalidDimensionValue` in two cases, while omitting
-`DIM_REFERENCE_TIME` draws them:
+Each layer advertises the defaults a request without them draws: `time` is
+the latest valid time over every run that has the layer, and
+`reference_time` the run drawn there. So a layer's defaults, sent together,
+draw the image that omitting them draws. A child layer lists only the runs
+that have its parameter, and states its own `reference_time` where it
+differs from its parent's. Two consequences:
 
-- **A newest run shorter than an older one, or still arriving.** The
-  latest valid time is then an older run's: ECMWF's 06Z and 18Z runs end
-  before the 00Z and 12Z runs, a GRIB run mid-ingest has its first steps
-  only, MEPS leads land one by one.
-- **A child layer whose parameter the newest run lacks.** A GRIB run with
-  only its analysis has no maximum temperature or hour-window aggregate,
-  so with the latest run named every `TIME` of such a layer is refused
-  until that run's later steps land.
+- **The default run is not always the newest one.** ECMWF's 06Z and 18Z
+  runs end before the 00Z and 12Z runs, a GRIB run mid-ingest has its first
+  steps only, MEPS leads land one by one. The latest valid time is then an
+  older run's, and that run is the default. The newest run is the last
+  value listed.
+- **Layers of one collection can have different runs.** A GRIB run with
+  only its analysis has no maximum temperature or hour-window aggregate, so
+  such a layer does not list that run until its later steps land.
 
 ## Parameter names
 
@@ -170,9 +176,9 @@ takes its first value. Parameters the server does not use are ignored,
 | `FORMAT` | no | `image/png` (default), `image/jpeg`, `image/webp`; anything else `InvalidFormat` |
 | `TRANSPARENT` | no | `FALSE` (default): an opaque image, nodata in `BGCOLOR`. `TRUE`: nodata stays transparent in PNG and WebP. An overlay needs `TRUE` |
 | `BGCOLOR` | no | `0xRRGGBB`, default `0xFFFFFF`: the background for `TRANSPARENT=FALSE` and for JPEG |
-| `TIME` | no | One instant: RFC 3339, or `YYYY-MM-DDThh:mm[:ss]` as UTC. Each layer's engine resolves it to the timestep it draws (GeoTIFF: the latest not after it). Unparseable: `InvalidDimensionValue` |
+| `TIME` | no | One instant: RFC 3339; WMS 1.3.0 Annex D's reduced precision, read as the start of the period it names, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDThhZ` or `YYYY-MM-DDThh:mmZ`, with `±hh:mm` or `±hh` in place of `Z` (write `+` as `%2B`); or `YYYY-MM-DDThh:mm[:ss]` without a zone, as UTC. So `2026-03-24` is midnight UTC, not the day's latest frame. Each layer's engine resolves it to the timestep it draws (GeoTIFF: the latest not after it). Unparseable: `InvalidDimensionValue` |
 | `ELEVATION` | no | One finite number. The layer is drawn at the nearest level its engine can draw, rounded, not truncated (WMS 1.3.0 C.4.3): `ELEVATION=851` on 1000, 850, 500 and 300 hPa draws 850 hPa. Exactly midway between two levels, the one nearer the ground: 925 draws 1000 hPa, 1.0° between radar sweeps of 0.5° and 1.5° the 0.5° sweep. Of the levels the engine can draw at that time and run: the parameter's own levels in a GRIB run, the sweeps of a radar volume that carry the quantity, the levels every input of a derived parameter has. Every value drawing one level shares that level's cached image, ETag included. A list, another value, or a value the layer has no level to draw at (a radar volume none of whose sweeps carries the quantity, a derived parameter whose inputs share no level there) is `InvalidDimensionValue`, naming the parameter and time |
-| `DIM_REFERENCE_TIME` | no | A model run, RFC 3339 or an EDR instance id, drawn exactly ([Model runs](#model-runs)). A run the layer does not have, a `TIME` outside the run, or a run without a step for the layer is `InvalidDimensionValue` |
+| `DIM_REFERENCE_TIME` | no | A model run, in a form `TIME` takes or as an EDR instance id, drawn exactly ([Model runs](#model-runs)). A run the layer does not have, a `TIME` outside the run, or a run without a step for the layer is `InvalidDimensionValue` |
 | `QUALITY` | no | Vendor: 1 to 100 for `image/jpeg` (default 85) and `image/webp` (1–99 lossy, 100 lossless; default the collection's `[wms] webp_quality`, else lossless). With PNG, or out of range: `InvalidParameterValue` |
 
 PNG is written 8-bit indexed when the image has at most 256 colours, else

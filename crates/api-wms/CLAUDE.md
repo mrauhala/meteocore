@@ -57,6 +57,10 @@ injection risk.**
   that takes a layer name calls it; never re-parse the name, or a name
   GetMap refuses gets a legend or value (the style lookup falls back to
   the collection's styles for any `collection/…`).
+  An engine that lists no parameters takes any `/name`; `served_layer` drops
+  it, so an unlisted name mints no cache entries and no failing value query
+  (#1479). It keeps the name while the engine has no extent or parameter: a
+  catalog that is still empty may list parameters by the time it renders.
 - A `LAYERS` list is checked name by name before `LAYER_LIMIT` (5)
   refuses more: `resolve_map_layer` runs on every distinct `(layer, style)`
   pair (`GetMapParams::layers`), once, in list order, so an undefined one is
@@ -239,6 +243,10 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `DIM_REFERENCE_TIME`, the run's own latest step (#1451, below). CAP advertises
   future warnings while keeping its snapshot's `as_of` as the "active now"
   default.
+- **Reduced precision (#1483).** `params::parse_time`, which `TIME` and
+  `DIM_REFERENCE_TIME` share, reads Annex D.2.1's `ccyy` … `ccyy-mm-ddThh:mmZ`
+  as the start of the period named, then resolves it as any instant: never
+  another frame of the period. Nothing past the parser sees the written form.
 - **Per-parameter TIME (#819).** When `MapEngine::parameter_times(param)` is
   `Some`, `RasterInfo.times` is the union over parameters and each child
   layer (`coll/param`) re-declares `<Dimension name="time">` with its own
@@ -275,8 +283,17 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `crates/server/tests/wms_elevation.rs` (NetCDF, GRIB, PVOL).
 - **`reference_time` (forecast model run, #337/#345):** forecast layers
   (non-empty `RasterInfo.reference_times`) advertise a custom
-  `<Dimension name="reference_time">` alongside `time`, defaulting to the
-  latest run. GetMap accepts `DIM_REFERENCE_TIME=<run>` (RFC 3339, which is
+  `<Dimension name="reference_time">` alongside `time`. Its values and
+  default are per layer (#1528): `capabilities::LayerAxes` lists the runs
+  that have the layer (`MapEngine::run_times` not empty) and defaults to the
+  run a GetMap naming neither draws, `resolve_parameter_reference_time` at
+  the default time. A child layer re-declares the dimension where that
+  differs from its parent's. The default is not always the latest run: one
+  still arriving, or shorter than an older one, does not reach the default
+  time, and advertised as default it made the defaults, sent together,
+  `InvalidDimensionValue`. Pinned by `server/tests/grib_parameter_times.rs`
+  `each_layers_advertised_defaults_draw_together`, whose helper requests
+  every named layer with all its defaults. GetMap accepts `DIM_REFERENCE_TIME=<run>` (RFC 3339, which is
   also the EDR instance id, or the pre-#947 compact `%Y%m%dT%H%MZ` instance
   id), validated against the advertised runs —
   unknown run or non-forecast layer → `InvalidDimensionValue` (HTTP 400), no
@@ -298,8 +315,8 @@ error images never are. Measured on a day of a live deployment's GetMaps
   WMS 1.3.0 C.3.4 ("cannot comply with the dimensional parameters as
   specified"); C.4.3's nearest value is for a value imprecise on the axis,
   not a valid time another run has. Never the red error tile. The
-  advertised `time` default stays the latest over every run (one default
-  per `<Dimension>`). Pinned by `tests/integration.rs`
+  advertised `time` default is the latest over every run that has the
+  layer. Pinned by `tests/integration.rs`
   `a_named_run_draws_its_own_steps` (mock) and, on real data,
   `crates/server/tests/grib_reference_time.rs` and
   `wms_get_feature_info.rs` `a_netcdf_named_run_draws_and_reads_its_own_steps`.
