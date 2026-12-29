@@ -957,16 +957,8 @@ fn raster_info_of(
     let gt = data.grid.geo_transform();
     let bbox = data.grid.bbox();
 
-    let native_crs = match data.grid.area.crs {
-        // Internal grids are lon-first, so CRS:84 (not EPSG:4326, which is
-        // lat-first) — this is the value surfaced as OGC `storageCrs`.
-        // Generic labels match engine-geotiff/engine-odim so
-        // ds_core::geo::native_crs_uri treats every engine consistently.
-        ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
-        ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
-        ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
-        _ => "projected".to_string(),
-    };
+    // The value surfaced as OGC `storageCrs`, where it names a stable code.
+    let native_crs = data.grid.area.crs.label().to_string();
 
     // Each unit is its FMI parameter number's (`units`), never one
     // inferred from a name: the style defaults key on it (#1211).

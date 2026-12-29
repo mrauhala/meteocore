@@ -842,8 +842,8 @@ samples every band from it, all at one level. `z` selects the level through
 refuse it first).
 
 `RasterInfo` is built once per poll (`raster_info_shared` is O(1), Critical
-Rule 10): `native_crs` `CRS:84` only for latitude/longitude axes, else
-`projected` (`geos` for geostationary, `curvilinear` for 2-D
+Rule 10): `native_crs` is the grid CRS's `Crs::label` (#262): `CRS:84` only
+for latitude/longitude axes, `LCC` for MEPS (`curvilinear` for 2-D
 latitude/longitude, #1174), so the Common `storageCrs` and
 degree grid are omitted for MEPS; `spatial_extent` from
 `CurvilinearGrid::extent` on a curvilinear grid, else from

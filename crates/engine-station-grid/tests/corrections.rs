@@ -329,7 +329,7 @@ impl MapEngine for Raster {
             _ => (String::new(), String::new()),
         };
         RasterInfo {
-            native_crs: "EPSG:4326".into(),
+            native_crs: "CRS:84".into(),
             spatial_extent: None,
             times: if ready { vec![t0()] } else { Vec::new() },
             parameter,
