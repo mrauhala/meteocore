@@ -203,10 +203,37 @@ fn bench_view_png_cold(c: &mut Criterion) {
     group.finish();
 }
 
+/// Four requests at once for one view none of whose tiles is cached, as
+/// clients opening a new frame send: until the last has its PNG. They render
+/// each tile once between them (#512).
+fn bench_concurrent_cold(c: &mut Criterion) {
+    const REQUESTS: usize = 4;
+    let layer = field();
+    let size @ (width, height) = (768u32, 1500u32);
+    let mut group = c.benchmark_group("metatile_view_png_cold_concurrent");
+    group.throughput(Throughput::Elements(u64::from(width * height)));
+    group.bench_function(format!("field/{width}x{height}/{REQUESTS}"), |b| {
+        b.iter_batched(
+            || TilePixelCache::new(256),
+            |cache| {
+                std::thread::scope(|scope| {
+                    for _ in 0..REQUESTS {
+                        scope.spawn(|| black_box(render_png(&layer, size, None, &cache)));
+                    }
+                });
+                cache
+            },
+            criterion::BatchSize::PerIteration,
+        )
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_view_png,
     bench_full_buffer,
-    bench_view_png_cold
+    bench_view_png_cold,
+    bench_concurrent_cold
 );
 criterion_main!(benches);

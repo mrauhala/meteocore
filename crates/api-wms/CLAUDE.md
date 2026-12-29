@@ -122,6 +122,14 @@ path can leave the WMS symptom unchanged (#448 vs #452).
   the direct path. `[server] metatile_cache_mb = 0` bypasses all meta-tiling.
 - Assembly resampling is nearest-neighbour — bilinear blending destroyed the
   discrete radar palette and killed PNG8 (~9× bigger output, #451).
+- Each uncached meta-tile renders once however many requests want it (#512,
+  `render_metatiled_with`): a tile another request is rendering is left for
+  last, so concurrent requests for a new frame split its tiles, and only
+  then waited for, until the request deadline. A request holds one claim at
+  a time and none while it waits; keep it so, or two requests can wait on
+  each other. The wait parks its thread: call it on a `RenderJob` blocking
+  worker only. A view that waited is `cold`, not `assembled`
+  (`MetaTileStats::shared`).
 - Meta-tiling is engine-agnostic and WMS-only; keep it enabled (it is the pan
   substrate — 86% marginal tile hit rate in production).
 - The direct path calls `ds_core::map_engine::get_raster_tile_in_domain` /
