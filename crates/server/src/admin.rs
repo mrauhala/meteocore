@@ -15973,7 +15973,7 @@ prewarm_sweeps = 0
         // the lock, and the next scrape gets its body.
         *state.metrics_body.lock().await = None;
         {
-            let mut scrape = Box::pin(get(&state));
+            let mut scrape = std::pin::pin!(get(&state));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(std::future::Future::poll(scrape.as_mut(), &mut cx).is_pending());
         }
