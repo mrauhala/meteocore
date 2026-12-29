@@ -3194,6 +3194,15 @@ max = 50.0
 parameters = ["t", "2t", "TMP", "temperature_2m"]   # names that don't exist are ignored
 ```
 
+A collection that draws one parameter does not offer a style whose
+`parameter` is another one, so a bundle shared by radar and wind
+collections can carry both kinds. The names must match: a style with
+`parameter = "DBZH"` is not offered on a collection whose parameter is
+`reflectivity`; the load logs which styles were left out.
+
+A named style with no `colormap`, `color_stops` or `contour` loads, but
+logs a warning: it draws the generic `viridis` palette.
+
 Style names are unique per collection, so the list is also how one style
 reaches several layers. It works in `[[style_bundles.extras]]` too: one
 shared bundle can list every model's temperature names, and each

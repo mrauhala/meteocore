@@ -1591,7 +1591,9 @@ impl ServerConfig {
     /// the whole config, so a stray key in a deployed config must not stop
     /// the server at its next restart. A `contour` table (#1378) outside a
     /// style entry or extra, where it draws nothing, says where it belongs.
-    /// The `contour` table itself rejects unknown keys.
+    /// The `contour` table itself rejects unknown keys. A named style that
+    /// gives nothing to draw with, no `colormap`, `color_stops` or
+    /// `contour`, is warned about too: it draws the generic viridis (#97).
     pub fn style_key_warnings(&self) -> Vec<String> {
         type Unknown = BTreeMap<String, serde::de::IgnoredAny>;
         // `owner: unknown key(s) 'a', 'b' ignored`, and where a `contour`
@@ -1613,6 +1615,20 @@ impl ServerConfig {
                 keys.join(", ")
             ))
         }
+        // `owner` is a named style without anything to draw with (#97).
+        fn unpainted(
+            owner: &str,
+            colormap: &Option<String>,
+            stops: &[ColorStop],
+            contour: &Option<ContourConfig>,
+        ) -> Option<String> {
+            (colormap.is_none() && stops.is_empty() && contour.is_none()).then(|| {
+                format!(
+                    "{owner}: no colormap, color_stops or contour, so it draws the generic \
+                     viridis palette; set one of them"
+                )
+            })
+        }
         let mut warnings = Vec::new();
         for bundle in &self.style_bundles {
             let id = &bundle.id;
@@ -1623,11 +1639,14 @@ impl ServerConfig {
             ));
             for extra in &bundle.extras {
                 let name = extra.effective_name().unwrap_or("<unnamed>");
-                warnings.extend(warning(
-                    format!("Style bundle '{id}' extra '{name}'"),
-                    &extra.unknown_keys,
-                    true,
+                let owner = format!("Style bundle '{id}' extra '{name}'");
+                warnings.extend(unpainted(
+                    &owner,
+                    &extra.colormap,
+                    &extra.color_stops,
+                    &extra.contour,
                 ));
+                warnings.extend(warning(owner, &extra.unknown_keys, true));
             }
             for parameter in &bundle.parameters {
                 warnings.extend(warning(
@@ -1649,11 +1668,14 @@ impl ServerConfig {
             ));
             for style in &wms.styles {
                 let name = style.effective_name().unwrap_or("<unnamed>");
-                warnings.extend(warning(
-                    format!("Collection '{id}' [[wms.styles]] '{name}'"),
-                    &style.unknown_keys,
-                    true,
+                let owner = format!("Collection '{id}' [[wms.styles]] '{name}'");
+                warnings.extend(unpainted(
+                    &owner,
+                    &style.colormap,
+                    &style.color_stops,
+                    &style.contour,
                 ));
+                warnings.extend(warning(owner, &style.unknown_keys, true));
             }
             for parameter in &wms.parameters {
                 warnings.extend(warning(
@@ -9396,6 +9418,9 @@ min = 950
             config.style_key_warnings(),
             vec![
                 format!("Style bundle 'b' default: unknown key(s) 'contour' ignored{misplaced}"),
+                "Style bundle 'b' extra 'isobars': no colormap, color_stops or contour, so it \
+                 draws the generic viridis palette; set one of them"
+                    .to_string(),
                 "Style bundle 'b' extra 'isobars': unknown key(s) 'contours' ignored".to_string(),
                 format!(
                     "Style bundle 'b' parameters entry 'msl': unknown key(s) 'contour' \
@@ -9409,6 +9434,53 @@ min = 950
                     "Collection 'c' [[wms.parameters]] 'msl': unknown key(s) 'contour' \
                      ignored{misplaced}"
                 ),
+            ]
+        );
+    }
+
+    /// #97: a named style with nothing to draw with loads, with a WARN, in a
+    /// bundle and in `[[wms.styles]]`; any one of the three silences it.
+    #[test]
+    fn a_named_style_without_a_palette_is_warned_about() {
+        let config: ServerConfig = toml::from_str(
+            r##"
+[server]
+host = "127.0.0.1"
+port = 8000
+
+[[style_bundles]]
+id = "b"
+default = {}
+[[style_bundles.extras]]
+name = "bare"
+min = 0.0
+[[style_bundles.extras]]
+name = "stops"
+color_stops = [{ value = 0.0, color = "#000000" }]
+[[style_bundles.extras]]
+name = "lines"
+contour = { interval = 4.0 }
+[[style_bundles.extras]]
+colormap = "grayscale"
+
+[[collections]]
+id = "c"
+title = "t"
+description = "d"
+data_path = "x.csv"
+[[collections.wms.styles]]
+name = "empty"
+"##,
+        )
+        .unwrap();
+        config.validate().expect("a bare style still loads");
+        let text = "no colormap, color_stops or contour, so it draws the generic viridis \
+                    palette; set one of them";
+        assert_eq!(
+            config.style_key_warnings(),
+            [
+                format!("Style bundle 'b' extra 'bare': {text}"),
+                format!("Collection 'c' [[wms.styles]] 'empty': {text}"),
             ]
         );
     }

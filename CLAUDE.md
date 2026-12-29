@@ -1834,6 +1834,8 @@ Rules:
   keeps it off the base layer; `parameter` and `parameters` are mutually
   exclusive. Style names are unique per collection, so the list is how one
   shared bundle offers a style on every model's temperature layers.
+  A collection drawing one parameter takes a style tagged with another
+  `parameter` off its layer (`admin::drop_foreign_root_styles`, #97).
 - A collection `id` should hold only `A-Z a-z 0-9 - . _ ~` (#1534): any other
   character loads with a WARN, and `/`, a control character, `.` or `..` is a
   load error. Never write an id into a URL or an OpenAPI path key as it is:
