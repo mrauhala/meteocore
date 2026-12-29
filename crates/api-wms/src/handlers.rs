@@ -194,7 +194,7 @@ pub struct WmsState {
     pub render_semaphore: Arc<tokio::sync::Semaphore>,
     pub rendered_cache: Arc<RenderedCache>,
     /// Decoded-RGBA meta-tile cache for the Web Mercator GetMap path (#202).
-    pub tile_cache: Arc<ds_render::TilePixelCache>,
+    pub tile_cache: Arc<ds_render::MetaTileCache>,
     /// Static fallback base URL for absolute links. Used as-is unless
     /// `trust_proxy_headers` resolves a per-request value.
     pub base_url: String,
@@ -1567,7 +1567,7 @@ struct LayerRender {
 fn render_layers(
     frame: &Frame,
     layers: &[LayerRender],
-    tile_cache: &ds_render::TilePixelCache,
+    tile_cache: &ds_render::MetaTileCache,
     format: ImageFormat,
     background: Option<[u8; 3]>,
 ) -> Rendered {
@@ -1632,7 +1632,7 @@ fn render_layers(
 fn render_layer(
     frame: &Frame,
     layer: &LayerRender,
-    tile_cache: &ds_render::TilePixelCache,
+    tile_cache: &ds_render::MetaTileCache,
 ) -> LayerPixels {
     let Frame {
         bbox,

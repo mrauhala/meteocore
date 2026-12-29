@@ -35,6 +35,36 @@ html, body {
     inset: 0;
 }
 
+/* Why the map is empty when no listed collection has a map layer (#577):
+   centred beside the sidebar, and above the phone sheet. Clicks go through
+   to the map. */
+#map-empty {
+    position: absolute;
+    top: 50%;
+    left: calc(50% + 188px);
+    transform: translate(-50%, -50%);
+    box-sizing: border-box;
+    width: max-content;
+    max-width: min(420px, calc(100vw - 424px));
+    margin: 0;
+    padding: 14px 18px;
+    font-size: 13px;
+    line-height: 1.5;
+    text-align: center;
+    color: var(--text-dim);
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: var(--radius);
+    pointer-events: none;
+    z-index: 5;
+}
+
+/* A switched-on position query draws its extent and answers clicks. */
+#map-empty[hidden],
+.edr-query ~ #map-empty {
+    display: none;
+}
+
 /* ------------------------------------------------------------------ */
 /* Sidebar                                                            */
 /* ------------------------------------------------------------------ */
@@ -630,6 +660,12 @@ li.collection:last-child { margin-bottom: 4px; }
 
     #sheet-toggle {
         display: inline-block;
+    }
+
+    #map-empty {
+        top: calc((100% - var(--sheet-offset, 0px)) / 2);
+        left: 50%;
+        max-width: calc(100vw - 32px);
     }
 
     #sidebar.folded header {

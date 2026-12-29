@@ -420,7 +420,9 @@ pending a privacy decision (#995).
 - A TOML error is shown by `redact::toml_error`: file, line, column, table
   and key, never the line. toml's own `Display` quotes it.
 - An error that may name URLs, as object_store's does, is shown through
-  `redact::text`. `ds_storage` does so where it turns one into a
+  `redact::text`; reqwest's and object_store's through `redact::error_chain`,
+  which adds the causes their `Display` leaves out (DNS, connection, TLS,
+  #16) and redacts them all. `ds_storage` does so where it turns one into a
   `StorageError`, and ds-wis2 names a notification's link by `redact::url`.
 
 ## Render admission and deadlines

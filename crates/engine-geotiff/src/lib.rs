@@ -244,7 +244,7 @@ pub struct GeoTiffEngine {
     /// Compressed tiles of remote sources. A local source reads none, so
     /// its cache holds nothing (capacity 0). Requests take it through
     /// [`Self::request_tile_cache`], which notes the read.
-    tile_cache: Arc<cache::TileCache>,
+    tile_cache: Arc<cache::SourceTileCache>,
     /// When a request last read tiles, which decides how much a poll
     /// pre-warms (#1318). Starts at construction, as if read then.
     last_read: prewarm::LastRead,
@@ -883,14 +883,14 @@ impl GeoTiffEngine {
     /// The tile cache for a request's reads, map renders and EDR queries,
     /// noting the read (#1318): a relaxed store, so take it once per
     /// request. The poll's pre-warm uses the field and is no read.
-    fn request_tile_cache(&self) -> &cache::TileCache {
+    fn request_tile_cache(&self) -> &cache::SourceTileCache {
         self.last_read.note();
         &self.tile_cache
     }
 
     /// [`Self::request_tile_cache`], shared with the frame reads of an EDR
     /// query, each a task of its own (#1495).
-    fn shared_request_tile_cache(&self) -> Arc<cache::TileCache> {
+    fn shared_request_tile_cache(&self) -> Arc<cache::SourceTileCache> {
         self.last_read.note();
         Arc::clone(&self.tile_cache)
     }
@@ -926,7 +926,7 @@ impl GeoTiffEngine {
 
     /// Whether [`Self::apply_cache_sizes`] can give the tile cache
     /// `config`'s size in place (#1311): it keeps behaving as one built at
-    /// that size ([`cache::TileCache::resizes_in_place_to`]). Otherwise the
+    /// that size ([`cache::SourceTileCache::resizes_in_place_to`]). Otherwise the
     /// engine is built anew, its cache empty at the new size.
     pub fn resizes_caches_in_place(&self, config: &GeoTiffConfig) -> bool {
         self.tile_cache
@@ -1149,7 +1149,7 @@ impl GeoTiffEngine {
                 .effective_tile_cache_mb()
                 .saturating_mul(ds_cache::MIB),
         };
-        let tile_cache = Arc::new(cache::TileCache::new(cache_bytes));
+        let tile_cache = Arc::new(cache::SourceTileCache::new(cache_bytes));
 
         let band_index = (config.band.max(1) - 1) as usize; // 1-based config → 0-based index
 
@@ -1325,7 +1325,7 @@ impl GeoTiffEngine {
             store: store.for_collection(collection_id),
             prefix: ds_storage::object_store::path::Path::from(prefix),
         };
-        engine.tile_cache = Arc::new(cache::TileCache::new(
+        engine.tile_cache = Arc::new(cache::SourceTileCache::new(
             config
                 .effective_tile_cache_mb()
                 .saturating_mul(ds_cache::MIB),

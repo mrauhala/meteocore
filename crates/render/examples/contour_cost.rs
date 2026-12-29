@@ -12,8 +12,8 @@ use ds_core::error::DataServerError;
 use ds_core::map_engine::{OutputCrs, RasterTile, RasterValues};
 use ds_core::web_mercator::EARTH_RADIUS;
 use ds_render::{
-    assemble_metatiled, assemble_metatiled_contours, ContourPlan, ContourStyle, MetaTilePixels,
-    MetaTileStats, StyleContext, StyleSpec, TileKeyPrefix, TilePixelCache,
+    assemble_metatiled, assemble_metatiled_contours, ContourPlan, ContourStyle, MetaTileCache,
+    MetaTilePixels, MetaTileStats, StyleContext, StyleSpec, TileKeyPrefix,
 };
 
 /// Mean sea-level pressure in hPa over Europe's latitudes, ~25 isobars
@@ -105,7 +105,7 @@ fn main() -> Result<(), DataServerError> {
         Ok::<(), DataServerError>(())
     };
     report("fill only", &|| {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         assemble_metatiled(
             bbox_deg,
             &crs,
@@ -119,7 +119,7 @@ fn main() -> Result<(), DataServerError> {
         .map(stats)
     })?;
     report("contour lines", &|| {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         assemble_metatiled_contours(
             bbox_deg,
             &crs,
@@ -135,7 +135,7 @@ fn main() -> Result<(), DataServerError> {
         .map(stats)
     })?;
     report("contours over fill", &|| {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         assemble_metatiled_contours(
             bbox_deg,
             &crs,
@@ -151,7 +151,7 @@ fn main() -> Result<(), DataServerError> {
         .map(stats)
     })?;
     report("contours, smoothed x2", &|| {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         assemble_metatiled_contours(
             bbox_deg,
             &crs,
@@ -168,8 +168,8 @@ fn main() -> Result<(), DataServerError> {
         .map(stats)
     })?;
     // A warm view: every meta-tile cached, the assembly alone.
-    let warm = TilePixelCache::new(64);
-    let contours = |cache: &TilePixelCache| {
+    let warm = MetaTileCache::new(64);
+    let contours = |cache: &MetaTileCache| {
         assemble_metatiled_contours(
             bbox_deg,
             &crs,

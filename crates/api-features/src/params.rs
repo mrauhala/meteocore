@@ -188,69 +188,74 @@ impl ItemQueryParams {
     }
 }
 
-/// Parse an OGC API – Features Part 8 `sortby` value.
+/// The query of an `/items` request as name and value pairs, decoded as a web
+/// form's, except that a `+` in the value of `sortby` stays a `+`.
+///
+/// Form decoding turns both `+` and `%20` into a space, but in `sortby` the
+/// first is the ascending sign and the second a 400 (Part 8, #683), so the
+/// two must be told apart before decoding: the `+` is escaped first.
+pub fn items_query_pairs(raw: Option<&str>) -> Vec<(String, String)> {
+    let decode = |segment: &str| {
+        form_urlencoded::parse(segment.as_bytes())
+            .next()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+    };
+    raw.unwrap_or_default()
+        .split('&')
+        .filter_map(|segment| match decode(segment)? {
+            // The decoded name has no space, so a `+` is in the value.
+            (name, _) if name == "sortby" => decode(&segment.replace('+', "%2B")),
+            pair => Some(pair),
+        })
+        .collect()
+}
+
+/// Parse an OGC API – Features Part 8 `sortby` value, decoded by
+/// [`items_query_pairs`].
 ///
 /// Comma-separated `[+|-]?<property>`; `+` (or no prefix) is ascending, `-` is
-/// descending. Validated against the collection's advertised `sortables`, so an
-/// unknown or unsupported property is a 400 rather than a silently ignored
-/// parameter — which is the behaviour this replaces.
-///
-/// **A literal `+` in a query string decodes to a space**, so `sortby=+id`
-/// arrives here as `" id"`. A leading space is therefore treated as the
-/// ascending marker it actually is; clients that percent-encode it as `%2B`
-/// (as the spec's own example does) land on the same result.
-///
-/// Spaces around a name are outside Part 8's schema, whose
-/// `/req/sorting/sortby-response` B wants a 400 for them. They are accepted
-/// on purpose (#683): rejecting them would break requests that work today.
+/// descending. A value outside the standard's schema, whose items match
+/// `^[+-]?[^+\-\s,][^\s,]*$`, is a 400 (`/req/sorting/sortby-response` B):
+/// whitespace anywhere, an empty item, or a second sign. So is a property the
+/// collection's `sortables` do not list, rather than a parameter silently
+/// ignored. A `+` after a name's first character fits the pattern and is
+/// part of the name.
 pub fn parse_sortby(s: &str, sortables: &[Sortable]) -> Result<Vec<SortKey>, DataServerError> {
+    const FORM: &str = "expected [+|-]<property>, comma-separated, without spaces";
     let invalid = |msg: String| DataServerError::InvalidParameter(msg);
-    let valid_list = || {
-        let names: Vec<&str> = sortables.iter().map(|s| s.name).collect();
-        names.join(", ")
-    };
 
     let mut keys: Vec<SortKey> = Vec::new();
-    for raw in s.split(',') {
-        // Trim BEFORE reading the direction marker. A decoded `+` arrives as
-        // a leading space, but so does cosmetic whitespace after a comma
-        // (`sortby=score, -size`, or `%20` from a client that encodes it) —
-        // reading the marker first would see the space, take the ascending
-        // branch, and then reject the legitimate `-size` as a malformed
-        // property name. Trimming first makes both cases fall out: with the
-        // space gone, a bare property is ascending by default anyway.
-        let trimmed = raw.trim();
-        let (direction, rest) = match trimmed.strip_prefix('-') {
+    for item in s.split(',') {
+        if item.contains(char::is_whitespace) {
+            return Err(invalid(format!(
+                "sortby: '{item}' contains a space ({FORM})"
+            )));
+        }
+        let (direction, property) = match item.strip_prefix('-') {
             Some(rest) => (SortDirection::Descending, rest),
             None => (
                 SortDirection::Ascending,
-                trimmed.strip_prefix('+').unwrap_or(trimmed),
+                item.strip_prefix('+').unwrap_or(item),
             ),
         };
-        let property = rest.trim();
         if property.is_empty() {
             return Err(invalid(format!(
-                "sortby: empty sort term in '{s}' (expected [+|-]<property>, comma-separated)"
+                "sortby: empty sort term in '{s}' ({FORM})"
             )));
         }
-        // Every sortable's name starts so; Part 8's own pattern
-        // `^[+-]?[^+\-\s,][^\s,]*$` is wider.
-        if !property
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        {
+        if property.starts_with(['+', '-']) {
             return Err(invalid(format!(
-                "sortby: property '{property}' must start with a letter or underscore"
+                "sortby: '{item}' has more than one sign; a '+' is a sign, not a space ({FORM})"
             )));
         }
         if !sortables.iter().any(|s| s.name == property) {
             return Err(invalid(if sortables.is_empty() {
                 "sortby: this collection does not support sorting".to_string()
             } else {
+                let valid: Vec<&str> = sortables.iter().map(|s| s.name).collect();
                 format!(
                     "sortby: unknown sort property '{property}' (valid: {})",
-                    valid_list()
+                    valid.join(", ")
                 )
             }));
         }
@@ -263,11 +268,6 @@ pub fn parse_sortby(s: &str, sortables: &[Sortable]) -> Result<Vec<SortKey>, Dat
             property: property.to_string(),
             direction,
         });
-    }
-    if keys.is_empty() {
-        return Err(invalid(
-            "sortby: at least one sort property is required".into(),
-        ));
     }
     Ok(keys)
 }

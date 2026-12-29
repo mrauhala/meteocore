@@ -72,7 +72,7 @@
   #fallback li .fname { display: block; font-weight: 600; }
   #fallback li a { margin-right: 14px; font-size: 13px; }
   #fallback a { color: #8cc4ff; }
-  /* Colour-scale legend for the point cloud (value → colour). */
+  /* What the colours encode: a scale (value → colour), or the shells. */
   #legend {
     position: absolute; left: 14px; bottom: 34px; z-index: 10;
     padding: 8px 10px; border-radius: 8px;
@@ -87,6 +87,11 @@
   #legend .lticks { position: relative; width: 36px; margin-left: 5px; }
   #legend .tick { position: absolute; left: 0; transform: translateY(50%); white-space: nowrap; opacity: .85; }
   #legend .tick::before { content: "– "; opacity: .5; }
+  /* `[hidden]` alone loses to the display rules here on specificity. */
+  #legend .lwrap[hidden], #legend .lshells[hidden] { display: none; }
+  /* Isosurface: one swatch per shell instead of the scale. */
+  #legend .lshell { display: flex; align-items: center; gap: 6px; margin-top: 4px; white-space: nowrap; }
+  #legend .lswatch { flex: none; width: 13px; height: 13px; border: 1px solid rgba(255,255,255,.18); border-radius: 2px; }
   /* Time scrubber (shown only when the collection has >1 volume). */
   #timebar {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 22px; z-index: 10;
@@ -144,6 +149,7 @@
 <div id="legend" hidden>
   <div class="ltitle"></div>
   <div class="lwrap"><div class="lbar"></div><div class="lticks"></div></div>
+  <div class="lshells" hidden></div>
 </div>
 <div id="timebar" hidden>
   <button id="play" type="button" title="Play / pause">▶</button>

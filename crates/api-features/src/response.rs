@@ -186,9 +186,8 @@ pub fn feature_to_geojson(
 /// Rebuild the filter/sort part of the query string for pagination links.
 ///
 /// Built from the PARSED values rather than echoed from the raw input, which
-/// makes the links canonical and sidesteps re-encoding: a client that sent
-/// `sortby=+score` gave us `" score"` after form decoding, and echoing that
-/// back would emit a literal space into a URL.
+/// makes the links canonical: a client that sent `sortby=+score` gets
+/// `sortby=score`, which every query decoder reads alike.
 ///
 /// Returns either an empty string or a fragment starting with `&`.
 pub fn preserved_query(
@@ -227,8 +226,8 @@ pub fn preserved_query(
         let terms: Vec<String> = sortby
             .iter()
             .map(|k| match k.direction {
-                // Ascending is emitted bare, never as `+`: an unencoded `+`
-                // decodes back to a space on the next request.
+                // Ascending is emitted bare, never as `+`, which a form
+                // decoder on the way would turn into a space.
                 SortDirection::Ascending => k.property.clone(),
                 SortDirection::Descending => format!("-{}", k.property),
             })

@@ -71,6 +71,11 @@ deterministic.
   Hidden loads use `preloadWhenHidden: true` until `tileLoad`, then disable it.
   Only content-ready frames enter the cache/playback set; failures and canceled
   loads are destroyed. Track load/unload through public Cesium events.
+- CesiumJS requests content from its render loop, which a browser stops for a
+  hidden, minimised or covered window (#518). `watchDrawing` detects that while
+  frames load: the status line says "paused", and `waitForFrameContent`'s
+  timeout stops and starts over when drawing resumes. A new wait on something
+  only the render loop delivers must take the watch too.
 - Refresh the manifest every minute and on returning to a visible tab. Preserve
   controls, camera, cached frames, and historical seeks; follow new volumes when
   viewing latest. Guard metadata fetches against out-of-order collection changes.
@@ -126,6 +131,10 @@ Opened from disk, the viewer targets the public instance.
   leaves the per-quantity legends out. The top-level `legend` is the
   default quantity's. A quantity a poll adds after load draws with the
   fallback `TilesState3d.colormap` until a reload, like its WMS layer.
+- **Colour axis per representation** (#385): the collection document's
+  `color_axes` (`COLOR_AXES`, handlers.rs) says what the colours encode, one
+  entry per advertised representation; a new representation adds one.
+  `REP_META.legend` in the viewer draws the matching legend.
 - The viewer relabels the numeric field `min <unit>` per quantity, leaves it
   empty for non-reflectivity (a quantity change in the same unit keeps the
   value typed), and offers isosurface/echo-top/voxels for dBZ quantities only

@@ -123,7 +123,9 @@ pub fn with_format(href: &str, format: &str) -> String {
     out.append_pair("f", format);
     format!(
         "{path}?{}{}",
-        out.finish(),
+        // The serializer's `+` is always a space; items `sortby` reads a
+        // `+` as its ascending sign (#683).
+        out.finish().replace('+', "%20"),
         if fragment.is_empty() {
             String::new()
         } else {
@@ -3568,7 +3570,7 @@ mod tests {
         assert!(html.contains("<p>Check <code>datetime</code> and search again.</p>"));
         // The JSON switch is the same search, as JSON.
         assert!(html.contains(
-            "https://example.test/proxy/maps/collections?q=radar&amp;datetime=yesterday+%3Cb%3E&amp;limit=5&amp;f=json"
+            "https://example.test/proxy/maps/collections?q=radar&amp;datetime=yesterday%20%3Cb%3E&amp;limit=5&amp;f=json"
         ));
         // A parameter without a field of its own is named above them.
         let html = rejected_collections_html(

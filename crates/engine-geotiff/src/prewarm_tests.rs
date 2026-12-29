@@ -5,7 +5,7 @@ use super::*;
 use ds_core::map_engine::{MapEngine, OutputCrs};
 use ds_storage::object_store::path::Path as ObjectPath;
 
-use crate::cache::TileCache;
+use crate::cache::SourceTileCache;
 use crate::reader::{DataSource, RemoteTileInfo, TiffMetadata};
 
 const FRAMES: [&str; 2] = ["radar_20260324T2315Z.tif", "radar_20260324T2320Z.tif"];
@@ -85,7 +85,7 @@ fn remote_engine(local: &TempDir, remote: &TempDir) -> GeoTiffEngine {
         store,
         prefix: ObjectPath::from("d"),
     };
-    engine.tile_cache = Arc::new(TileCache::new(
+    engine.tile_cache = Arc::new(SourceTileCache::new(
         config().effective_tile_cache_mb() * 1024 * 1024,
     ));
     engine
@@ -294,7 +294,7 @@ fn remote_frame() -> (
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
     let (store, source, metadata, path) = remote_frame();
-    let cache = TileCache::new(64 * 1024 * 1024);
+    let cache = SourceTileCache::new(64 * 1024 * 1024);
     let overview_bytes: usize = metadata
         .overviews
         .iter()
@@ -357,7 +357,7 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
             0,
             ov.width,
             ov.height,
-            Some(&TileCache::new(0)),
+            Some(&SourceTileCache::new(0)),
             &path,
             0,
         )
@@ -410,7 +410,7 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_defers_reads_and_a_zero_cap_plans_nothing() {
     let (store, source, metadata, path) = remote_frame();
-    let cache = TileCache::new(64 * 1024 * 1024);
+    let cache = SourceTileCache::new(64 * 1024 * 1024);
     let fetched = store.bytes_read();
     let plan = prewarm::plan_frame(&path, &metadata, &source, 0, &cache, usize::MAX).unwrap();
     let outcome = prewarm::warm(&[plan], &cache, Duration::from_secs(60), || true).await;
@@ -428,7 +428,7 @@ fn full_plan(
     source: &Arc<DataSource>,
     metadata: &TiffMetadata,
     path: &Path,
-    cache: &TileCache,
+    cache: &SourceTileCache,
 ) -> (prewarm::FramePlan, usize) {
     let plan = prewarm::plan_frame(path, metadata, source, 0, cache, usize::MAX).unwrap();
     let reads = plan.read_count();
@@ -441,7 +441,7 @@ fn full_plan(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_busy_decode_budget_delays_reads_instead_of_skipping_them() {
     let (_store, source, metadata, path) = remote_frame();
-    let cache = TileCache::new(64 * 1024 * 1024);
+    let cache = SourceTileCache::new(64 * 1024 * 1024);
     let (plan, planned) = full_plan(&source, &metadata, &path, &cache);
     assert!(planned > 0);
     let decode = Arc::new(decode_budget::Budget::new(64 * 1024 * 1024));
@@ -475,7 +475,7 @@ async fn a_busy_decode_budget_delays_reads_instead_of_skipping_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saturated_or_tiny_decode_budget_gives_up_without_stalling_the_poll() {
     let (store, source, metadata, path) = remote_frame();
-    let cache = TileCache::new(64 * 1024 * 1024);
+    let cache = SourceTileCache::new(64 * 1024 * 1024);
     let fetched = store.bytes_read();
 
     let (plan, planned) = full_plan(&source, &metadata, &path, &cache);
@@ -578,7 +578,7 @@ async fn benchmark_first_view_over_latency() {
             store: store.clone(),
             prefix: ObjectPath::from(""),
         };
-        engine.tile_cache = Arc::new(TileCache::new(
+        engine.tile_cache = Arc::new(SourceTileCache::new(
             config().effective_tile_cache_mb() * 1024 * 1024,
         ));
         engine.catalog.store(Arc::new(catalog));
@@ -1111,7 +1111,7 @@ async fn a_cache_tier_2_shrank_still_prewarms_the_frame_its_keep_protects() {
     // by a tenth at most: a cache built that small stands in for the steps.)
     let shrunk = 6 * keep;
     let configured = engine.tile_cache.configured();
-    engine.tile_cache = Arc::new(TileCache::new(shrunk));
+    engine.tile_cache = Arc::new(SourceTileCache::new(shrunk));
     engine.tile_cache.set_configured(configured);
     assert!((shrunk / 8) < keep - 64 * 1024, "the cap binds: {keep}");
     // The next frame: the same tiles under a later time.

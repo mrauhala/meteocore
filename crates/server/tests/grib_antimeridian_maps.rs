@@ -21,7 +21,7 @@ use ds_core::config::CollectionConfig;
 use ds_core::geo::projected_output_crs;
 use ds_core::map_engine::{MapEngine, OutputCrs};
 use ds_core::web_mercator::{lat_to_y, lon_to_x};
-use ds_render::{ColorStop, LutColorMap, RenderedCache, StyleInfo, TilePixelCache};
+use ds_render::{ColorStop, LutColorMap, MetaTileCache, RenderedCache, StyleInfo};
 use engine_grib::GribEngine;
 
 const ID: &str = "seam";
@@ -136,7 +136,7 @@ struct Apis {
     wms: axum::Router,
     maps: axum::Router,
     tiles: axum::Router,
-    meta_tiles: Arc<TilePixelCache>,
+    meta_tiles: Arc<MetaTileCache>,
     _dir: tempfile::TempDir,
 }
 
@@ -163,7 +163,7 @@ fn apis() -> Apis {
     let collections = HashMap::from([(ID.to_string(), config)]);
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let rendered = Arc::new(RenderedCache::new(0));
-    let meta_tiles = Arc::new(TilePixelCache::new(64));
+    let meta_tiles = Arc::new(MetaTileCache::new(64));
     Apis {
         wms: api_wms::router(Arc::new(ArcSwap::from_pointee(api_wms::WmsState {
             engines: engines.clone(),

@@ -221,7 +221,7 @@ fn app(id: &str) -> Router {
         styles: styles(),
         render_semaphore: slots(),
         rendered_cache: Arc::new(ds_render::RenderedCache::new(4)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(4)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(4)),
         base_url: BASE.into(),
         trust_proxy_headers: Default::default(),
     }));
