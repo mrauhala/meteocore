@@ -315,7 +315,9 @@ cargo test -p engine-odim
 - Unit tests use synthetic volumes, `testdata/pvol-cold-batch.h5` (a small
   two-sweep volume from `testdata/make_pvol_cold_batch.py`),
   `testdata/pvol-rstart.h5` (a V2.3 volume with a nonzero `rstart`, from
-  `testdata/make_pvol_rstart.py`) and
+  `testdata/make_pvol_rstart.py`),
+  `testdata/odim-f32-composite.h5` (a composite stored as float32, from
+  `testdata/make_odim_f32_composite.py`) and
   `testdata/odim-dmi-fixture.h5` (a DMI composite, whose chunked dataset
   the byte-range tests read). The byte-range tests also decode every
   moment of the uncommitted FMI, SMHI and DMI volumes from its ranges when
