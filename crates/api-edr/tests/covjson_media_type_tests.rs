@@ -166,6 +166,7 @@ fn router() -> axum::Router {
             engine_type: "csv".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

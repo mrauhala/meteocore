@@ -148,7 +148,7 @@ impl Fetcher {
             .dns_resolver(Arc::new(resolver))
             .user_agent(concat!("MeteoCore/", env!("CARGO_PKG_VERSION"), " (wis2)"))
             .build()
-            .map_err(|e| Wis2Error::Config(format!("http client: {e}")))?;
+            .map_err(|e| Wis2Error::Config(format!("http client: {}", redact::error_chain(&e))))?;
         Ok(Fetcher {
             client,
             policy,
@@ -277,7 +277,10 @@ impl Fetcher {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
-                Wis2Error::Download(format!("'{shown}': body: {}", e.without_url()))
+                Wis2Error::Download(format!(
+                    "'{shown}': body: {}",
+                    redact::error_chain(&e.without_url())
+                ))
             })?;
             if (buf.len() + chunk.len()) as u64 > self.max_bytes {
                 return Err(Wis2Error::TooLarge(format!(
@@ -327,7 +330,7 @@ fn send_error(shown: &str, error: reqwest::Error) -> Wis2Error {
             None => source = cause.source(),
         }
     }
-    Wis2Error::Download(format!("'{shown}': {error}"))
+    Wis2Error::Download(format!("'{shown}': {}", redact::error_chain(&error)))
 }
 
 #[cfg(test)]
@@ -380,6 +383,24 @@ mod tests {
                 "{answer:?}: {error}"
             );
         }
+    }
+
+    /// A connection that fails says why, which reqwest's own message leaves
+    /// to its sources (#16).
+    #[tokio::test]
+    async fn a_refused_connection_is_named_as_the_cause() {
+        let mut fetcher = fetcher();
+        fetcher.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // A port nothing listens on: bound, then released.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let url = Url::parse(&format!("http://{address}/x.bufr?sig=s3cret")).unwrap();
+        let error = fetcher.get_bounded(&url).await.unwrap_err().to_string();
+        assert!(
+            error.contains("os error") && !error.contains("s3cret"),
+            "{error}"
+        );
     }
 
     /// A listener on loopback answering every connection with `answer`, and

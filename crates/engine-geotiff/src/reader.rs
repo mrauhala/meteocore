@@ -1039,7 +1039,10 @@ impl TiffMetadata {
             .send()
             .await
             .map_err(|e| {
-                DataServerError::Engine(format!("HTTP header read failed: {}", e.without_url()))
+                DataServerError::Engine(format!(
+                    "HTTP header read failed: {}",
+                    ds_core::redact::error_chain(&e.without_url())
+                ))
             })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(HttpHeaderRead::Refused(refusal));
@@ -1623,7 +1626,7 @@ fn decode_raw_band(
 /// engine (#468), in the layout `tile_info` came from (#1055). `None`
 /// without a tile cache: nothing names the namespace.
 fn remote_scope(
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     tile_info: &RemoteTileInfo,
     band_index: usize,
@@ -1649,7 +1652,7 @@ fn read_remote_chunk(
     tile_info: &RemoteTileInfo,
     metadata: &TiffMetadata,
     chunk_index: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
     ifd_index: u16,
@@ -1698,7 +1701,7 @@ fn read_encoded_chunk(
     tile_info: &RemoteTileInfo,
     metadata: &TiffMetadata,
     chunk_index: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     decoded: Option<&crate::decoded_cache::FileScope>,
     file_path: &Path,
     band_index: usize,
@@ -1756,7 +1759,7 @@ fn read_encoded_chunk(
         Some(cached) => cached,
         None => {
             // The miss's cost (#1314): a failed fetch drops it.
-            let fill = cache.map(crate::cache::TileCache::fill_timer);
+            let fill = cache.map(crate::cache::SourceTileCache::fill_timer);
             let fetched = fetch_range(offset..end)?;
             // A short body is bytes that did not arrive: a fetch failure.
             if fetched.len() != byte_count {
@@ -1851,7 +1854,10 @@ fn read_http_range_answer(
             .send()
             .await
             .map_err(|e| {
-                DataServerError::Engine(format!("HTTP range read failed: {}", e.without_url()))
+                DataServerError::Engine(format!(
+                    "HTTP range read failed: {}",
+                    ds_core::redact::error_chain(&e.without_url())
+                ))
             })?;
         if let Some(refusal) = http_range_refusal(&resp, &range) {
             return Ok(RangeAnswer::Refused(refusal));
@@ -1921,7 +1927,12 @@ pub(crate) fn http_status_error(read: &str, status: reqwest::StatusCode) -> Data
 async fn read_range_body(resp: reqwest::Response, limit: usize) -> Result<Bytes, DataServerError> {
     read_body_within(resp, limit)
         .await
-        .map_err(|e| DataServerError::Engine(format!("Failed to read body: {e}")))?
+        .map_err(|e| {
+            DataServerError::Engine(format!(
+                "Failed to read body: {}",
+                ds_core::redact::error_chain(&e)
+            ))
+        })?
         .ok_or_else(|| DataServerError::Engine("HTTP range body exceeds requested size".into()))
 }
 
@@ -1991,7 +2002,7 @@ fn read_http_chunk(
     tile_info: &RemoteTileInfo,
     metadata: &TiffMetadata,
     chunk_index: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
     ifd_index: u16,
@@ -2028,7 +2039,7 @@ pub fn read_pixel(
     metadata: &TiffMetadata,
     col: u32,
     row: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
 ) -> Result<Option<f64>, DataServerError> {
@@ -2298,7 +2309,7 @@ pub(crate) fn read_bbox_overview(
     row_start: u32,
     col_end: u32,
     row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
 ) -> Result<Vec<f64>, DataServerError> {
@@ -2681,7 +2692,7 @@ pub(crate) fn read_bbox_map(
     row_start: u32,
     col_end: u32,
     row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
 ) -> Result<Vec<f64>, DataServerError> {
@@ -2713,7 +2724,7 @@ pub(crate) fn read_bbox(
     row_start: u32,
     col_end: u32,
     row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
 ) -> Result<Vec<Option<f64>>, DataServerError> {
@@ -2746,7 +2757,7 @@ fn read_bbox_inner<T: Pixel>(
     row_start: u32,
     col_end: u32,
     row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
     nx: usize,
@@ -2976,7 +2987,7 @@ fn read_bbox_tiles(
     coords: &[(u32, u32)],
     tile_info: &RemoteTileInfo,
     metadata: &TiffMetadata,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     decoded: Option<&crate::decoded_cache::FileScope>,
     file_path: &Path,
     band_index: usize,
@@ -3065,7 +3076,7 @@ fn read_bbox_tiles(
                             );
                             (tile, None, Some(inserted))
                         } else {
-                            let fill = cache.map(crate::cache::TileCache::fill_timer);
+                            let fill = cache.map(crate::cache::SourceTileCache::fill_timer);
                             (fetch(range.clone())?, fill, None)
                         };
                         if bytes.len() != range.len() {
@@ -3169,7 +3180,7 @@ fn read_bbox_parallel<T: Pixel>(
     tile_col_end: u32,
     tile_row_start: u32,
     tile_row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
     nx: usize,
@@ -3266,7 +3277,7 @@ fn read_bbox_parallel_http<T: Pixel>(
     tile_col_end: u32,
     tile_row_start: u32,
     tile_row_end: u32,
-    cache: Option<&crate::cache::TileCache>,
+    cache: Option<&crate::cache::SourceTileCache>,
     file_path: &Path,
     band_index: usize,
     nx: usize,
@@ -4202,7 +4213,7 @@ mod tests {
         let coords = [(0, 0), (0, 1), (0, 2), (0, 3)];
         let failing = 136..200; // tile 2
         for batch_limit in [1, 4] {
-            let cache = crate::cache::TileCache::new(4096);
+            let cache = crate::cache::SourceTileCache::new(4096);
             let file = Path::new("failing-fixture");
             let attempts = std::sync::atomic::AtomicUsize::new(0);
             let fetch = |range: std::ops::Range<usize>| {
@@ -4636,7 +4647,7 @@ mod tests {
 
         let remote_source = DataSource::remote(store.clone(), obj_path, tile_info);
 
-        let cache = crate::cache::TileCache::new(64 * 1024 * 1024);
+        let cache = crate::cache::SourceTileCache::new(64 * 1024 * 1024);
         let pseudo_path = PathBuf::from(filename);
 
         // First read: cache miss
@@ -4869,7 +4880,7 @@ mod tests {
     #[test]
     fn a_coalesced_read_counts_the_tiles_it_inserted_at_its_reads_time() {
         let (meta, info, bytes) = batch_fixture();
-        let cache = crate::cache::TileCache::new(4096);
+        let cache = crate::cache::SourceTileCache::new(4096);
         let file = Path::new("batch-fixture");
         let coords = [(0, 0), (0, 1), (0, 2), (0, 3)];
         let read = std::time::Duration::from_millis(300);
@@ -4940,7 +4951,7 @@ mod tests {
     #[test]
     fn batched_misses_preserve_pixels_cache_boundaries_and_ifd_identity() {
         let (meta, info, bytes) = batch_fixture();
-        let cache = crate::cache::TileCache::new(4096);
+        let cache = crate::cache::SourceTileCache::new(4096);
         let file = Path::new("batch-fixture");
         let coords = [(0, 0), (0, 1), (0, 2), (0, 3)];
         let calls = std::sync::Mutex::new(Vec::new());
@@ -5056,7 +5067,7 @@ mod tests {
     #[test]
     fn a_deadline_cut_read_keeps_fetched_tiles_for_the_retry() {
         let (meta, info, bytes) = batch_fixture();
-        let cache = crate::cache::TileCache::new(4096);
+        let cache = crate::cache::SourceTileCache::new(4096);
         let file = Path::new("deadline-fixture");
         let coords = [(0, 0), (0, 1), (0, 2), (0, 3)];
         let slow = 204..268; // tile 3
@@ -5326,7 +5337,7 @@ mod tests {
 
         let remote_source = DataSource::remote(store.clone(), obj_path, tile_info);
 
-        let cache = crate::cache::TileCache::new(64 * 1024 * 1024);
+        let cache = crate::cache::SourceTileCache::new(64 * 1024 * 1024);
         let pseudo_path = PathBuf::from(filename);
 
         let parallel_result = read_bbox(
@@ -6136,7 +6147,7 @@ mod tests {
             (meta.tile_width * 2).min(meta.width),
             (meta.tile_height * 2).min(meta.height),
         );
-        let read = |cache: &crate::cache::TileCache| {
+        let read = |cache: &crate::cache::SourceTileCache| {
             read_bbox_map(
                 &source,
                 &meta,
@@ -6150,7 +6161,7 @@ mod tests {
             )
             .unwrap()
         };
-        let engine = crate::cache::TileCache::new(0);
+        let engine = crate::cache::SourceTileCache::new(0);
         let before = store.bytes_read();
         let first = read(&engine);
         let fetched = store.bytes_read();
@@ -6168,7 +6179,7 @@ mod tests {
             "cached read must be value-identical"
         );
 
-        let other_engine = crate::cache::TileCache::new(0);
+        let other_engine = crate::cache::SourceTileCache::new(0);
         assert_eq!(boxed(&read(&other_engine)), boxed(&first));
         assert!(
             store.bytes_read() > fetched,
@@ -6196,7 +6207,7 @@ mod tests {
             return;
         }
         let (store, source, meta, pseudo_path) = remote_fixture();
-        let cache = crate::cache::TileCache::new(0);
+        let cache = crate::cache::SourceTileCache::new(0);
         let mut reads = Vec::new();
         for _ in 0..2 {
             let value = read_pixel(&source, &meta, 0, 0, Some(&cache), &pseudo_path, 0).unwrap();

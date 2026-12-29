@@ -189,7 +189,7 @@ fn wms_state(registries: Registries) -> api_wms::AppState {
         styles,
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(4)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(4)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(4)),
         base_url: BASE.into(),
         trust_proxy_headers: Default::default(),
     }))

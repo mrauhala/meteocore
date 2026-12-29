@@ -75,7 +75,9 @@ collection's layer carries the five CRSs, its own
 `EX_GeographicBoundingBox` and `CRS:84` `BoundingBox` when its extent is
 known, which replace the root's (a collection without data yet inherits
 them), its dimensions, a `<KeywordList>` from `keywords` and an
-`<Attribution>` from `[collections.license]`. Each named layer lists its
+`<Attribution>` from `[collections.attribution]` and `[collections.license]`:
+its title is `provider — license`, or the one that is set, and its link the
+provider's page, else the licence's. Each named layer lists its
 styles, each with a PNG `LegendURL` of 180 × 300 pixels, its layer and
 style names percent-encoded in the link. Absolute links
 use the `BASE_URL` environment variable, else `[server] base_url`, else

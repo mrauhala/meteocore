@@ -90,6 +90,7 @@ fn build_empty_router() -> axum::Router {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -163,7 +164,7 @@ fn build_empty_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -322,6 +323,7 @@ fn build_failing_router() -> axum::Router {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -375,7 +377,7 @@ fn build_failing_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -586,6 +588,7 @@ fn build_populated_state_with_wms(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms,
@@ -639,7 +642,7 @@ fn build_populated_state_with_wms(
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }))
@@ -951,7 +954,7 @@ fn build_counting_router(
     metatile_mb: u64,
 ) -> (
     axum::Router,
-    Arc<ds_render::TilePixelCache>,
+    Arc<ds_render::MetaTileCache>,
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let (router, tile_cache, calls, _) = build_counting_router_versioned(metatile_mb);
@@ -964,7 +967,7 @@ fn build_counting_router_versioned(
     metatile_mb: u64,
 ) -> (
     axum::Router,
-    Arc<ds_render::TilePixelCache>,
+    Arc<ds_render::MetaTileCache>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<std::sync::atomic::AtomicU64>,
 ) {
@@ -990,6 +993,7 @@ fn build_counting_router_versioned(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -1036,7 +1040,7 @@ fn build_counting_router_versioned(
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(metatile_mb));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(metatile_mb));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -1273,6 +1277,7 @@ fn build_snapping_router_with(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -1319,7 +1324,7 @@ fn build_snapping_router_with(
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -1922,6 +1927,7 @@ fn site_collection_config(id: &str) -> CollectionConfig {
         engine_type: "odim-volume".to_string(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,
@@ -2218,6 +2224,68 @@ fn capabilities_list_layers_in_collection_id_order() {
     assert_eq!(names, expected, "layers must follow the collection ids");
 }
 
+/// #325: the data provider leads the `<Attribution>`, whose title names the
+/// license after it; its page is the `<OnlineResource>`, else the license's.
+/// A license alone reads as it did before.
+#[test]
+fn attribution_credits_the_provider_and_names_the_license() {
+    let provider = |url: Option<&str>| ds_core::config::AttributionConfig {
+        title: "Met & Co".into(),
+        url: url.map(|u| u.into()),
+    };
+    let license = ds_core::config::LicenseConfig {
+        title: "CC-BY-4.0".into(),
+        url: None,
+        media_type: None,
+    };
+    let resource =
+        |href: &str| format!("<OnlineResource xlink:type=\"simple\" xlink:href=\"{href}\"/>");
+    let spdx = resource("https://spdx.org/licenses/CC-BY-4.0.html");
+    let page = resource("https://met.example/");
+    for (attribution, license, expected) in [
+        (
+            None,
+            Some(&license),
+            format!("<Title>CC-BY-4.0</Title>{spdx}"),
+        ),
+        (
+            Some(provider(Some("https://met.example/"))),
+            Some(&license),
+            format!("<Title>Met &amp; Co — CC-BY-4.0</Title>{page}"),
+        ),
+        (
+            Some(provider(None)),
+            Some(&license),
+            format!("<Title>Met &amp; Co — CC-BY-4.0</Title>{spdx}"),
+        ),
+        (
+            Some(provider(None)),
+            None,
+            "<Title>Met &amp; Co</Title>".to_string(),
+        ),
+    ] {
+        let mut config = site_collection_config("radar-fivih");
+        config.attribution = attribution;
+        config.license = license.cloned();
+        let engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::from([(
+            "radar-fivih".to_string(),
+            Arc::new(SiteMockMapEngine) as Arc<dyn MapEngine>,
+        )]);
+        let xml = api_wms::capabilities::get_capabilities_xml(
+            &engines,
+            &HashMap::from([("radar-fivih".to_string(), config)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            "",
+        );
+        let xml = String::from_utf8(xml).expect("capabilities XML is UTF-8");
+        assert!(
+            xml.contains(&format!("<Attribution>{expected}</Attribution>")),
+            "expected {expected} in:\n{xml}"
+        );
+    }
+}
+
 /// Per-collection keywords surface as a `<KeywordList>` and the license as an
 /// `<Attribution>` in the capabilities XML (on the parent layer of a
 /// multi-param collection). Element order follows the WMS 1.3.0 schema.
@@ -2312,6 +2380,7 @@ fn capabilities_single_param_layer_emits_keywords_and_attribution() {
                 url: Some("https://example/lic".into()),
                 media_type: None,
             }),
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2680,6 +2749,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2733,7 +2803,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -2769,6 +2839,7 @@ fn capabilities_emit_reference_time_dimension_for_forecast() {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2850,6 +2921,7 @@ fn capabilities_omit_reference_time_dimension_for_non_forecast() {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -3225,6 +3297,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -3270,7 +3343,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -3424,6 +3497,7 @@ fn build_advancing_router() -> AdvancingFixture {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -3477,7 +3551,7 @@ fn build_advancing_router() -> AdvancingFixture {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4226,7 +4300,7 @@ fn build_param_layer_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4480,7 +4554,7 @@ async fn every_advertised_legend_url_answers_with_its_legend() {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: BASE.to_string(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4623,7 +4697,7 @@ mod default_parameter_styles {
     struct Fixture {
         app: axum::Router,
         calls: Arc<AtomicUsize>,
-        tile_cache: Arc<ds_render::TilePixelCache>,
+        tile_cache: Arc<ds_render::MetaTileCache>,
     }
 
     fn fixture() -> Fixture {
@@ -4639,7 +4713,7 @@ mod default_parameter_styles {
         let mut config = site_collection_config("nwp");
         config.title = "Forecast".to_string();
         config.engine_type = "grib".to_string();
-        let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+        let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
         let state = Arc::new(ArcSwap::from_pointee(WmsState {
             engines: HashMap::from([("nwp".to_string(), engine)]),
             collections: HashMap::from([("nwp".to_string(), config)]),
@@ -5406,6 +5480,7 @@ mod per_parameter_times {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -5453,7 +5528,7 @@ mod per_parameter_times {
             point_engines: HashMap::new(),
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             rendered_cache: Arc::new(RenderedCache::new(16)),
-            tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
+            tile_cache: Arc::new(ds_render::MetaTileCache::new(64)),
             base_url: String::new(),
             trust_proxy_headers: Default::default(),
         }));
@@ -6343,7 +6418,7 @@ mod composites {
         }
     }
 
-    fn router(engine: Arc<Engine>) -> (axum::Router, Arc<ds_render::TilePixelCache>) {
+    fn router(engine: Arc<Engine>) -> (axum::Router, Arc<ds_render::MetaTileCache>) {
         let engine: Arc<dyn MapEngine> = engine;
         let config = CollectionConfig {
             id: "sat".to_string(),
@@ -6354,6 +6429,7 @@ mod composites {
             engine_type: "satellite".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -6393,7 +6469,7 @@ mod composites {
         };
         let mut viridis = style.clone();
         viridis.name = "viridis".into();
-        let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+        let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
         let state = Arc::new(ArcSwap::from_pointee(WmsState {
             engines: HashMap::from([("sat".to_string(), engine)]),
             collections: HashMap::from([("sat".to_string(), config)]),
@@ -7170,6 +7246,7 @@ fn archive_capabilities() -> String {
             engine_type: "zarr".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

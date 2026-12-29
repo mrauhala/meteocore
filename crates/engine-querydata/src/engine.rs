@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +22,7 @@ use ds_core::temp_files;
 use ds_core::trajectory::{GridSpacing, TrajectoryAxes, TrajectoryPath, TrajectoryPlan};
 use ds_core::wind::{GridAxes, ParameterFacts, VectorFrame, WindFacts, WindRole, WindSource};
 
-use crate::parse::{ParamInfo, QueryData, QueryDataError};
+use crate::parse::{is_compressed, FileVersion, ParamInfo, QueryData, QueryDataError};
 use crate::units;
 
 /// The precision of every EDR range (#1341): QueryData stores each value as
@@ -44,6 +45,12 @@ impl RunEntry {
         Self { data, path, times }
     }
 }
+
+/// The compressed files whose content did not load, at the version tried. A
+/// plain file that does not parse costs a poll its header; a compressed one
+/// costs unpacking it, up to gigabytes every poll, so it is tried again only
+/// once it changes (#39).
+type Refused = HashMap<PathBuf, FileVersion>;
 
 /// The retained model runs, keyed by origin (analysis / forecast reference)
 /// time, ascending — so `values().next_back()` is the latest run. Swapped
@@ -121,6 +128,9 @@ pub struct QueryDataEngine {
     max_runs: usize,
     /// The vertical level every run serves; `None` is each file's first (#41).
     level: Option<f64>,
+    /// Compressed files that did not load, and must change to be tried
+    /// again ([`Refused`]). Only the load and the poll loop lock it.
+    refused: Mutex<Refused>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
     /// When the engine loaded or a poll last found a loadable run set
@@ -164,10 +174,12 @@ impl QueryDataEngine {
     ) -> Result<Self, DataServerError> {
         let max_runs = max_runs.max(1);
         let files = list_sqd_files(data_dir);
+        let mut refused = Refused::new();
         let (runset, newest_error) = build_runset(
             &files,
             max_runs,
             &RunSet::default(),
+            &mut refused,
             wms_parameter,
             level,
             collection_id,
@@ -188,6 +200,7 @@ impl QueryDataEngine {
             poll_interval: Duration::from_secs(poll_interval_secs.max(1)),
             max_runs,
             level,
+            refused: Mutex::new(refused),
             shutdown: Shutdown::new(),
             polled_at: Mutex::new(Some(Utc::now())),
         })
@@ -219,6 +232,7 @@ impl QueryDataEngine {
             &files,
             self.max_runs,
             &prev,
+            &mut self.refused.lock().unwrap_or_else(|e| e.into_inner()),
             self.wms_parameter.as_deref(),
             self.level,
             &self.collection_id,
@@ -903,7 +917,9 @@ impl MapEngine for QueryDataEngine {
 // Free functions (operate on QueryData snapshots, not &self)
 // ============================================================================
 
-/// List `.sqd` files in a directory, sorted ascending by filename (lexicographic
+/// List `.sqd` and gzip-compressed `.sqd.gz` files in a directory, a
+/// compressed one only while its plain file is not beside it (`gzip` keeps
+/// both until it is done), sorted ascending by filename (lexicographic
 /// ≈ chronological for the usual `…YYYYMMDDHHMM.sqd` naming, so the last entry is
 /// the latest run). Returns empty on a directory read error.
 ///
@@ -923,14 +939,31 @@ fn list_sqd_files(dir: &Path) -> Vec<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            p.extension()
+            let plain = plain_path(p);
+            plain
+                .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sqd"))
                 && p.file_name()
                     .is_some_and(|name| !temp_files::is_temporary(&name.to_string_lossy()))
         })
         .collect();
     entries.sort();
+    let plain: HashSet<PathBuf> = entries
+        .iter()
+        .filter(|p| !is_compressed(p))
+        .cloned()
+        .collect();
+    entries.retain(|p| !is_compressed(p) || !plain.contains(plain_path(p).as_ref()));
     entries
+}
+
+/// `path` without the `.gz` of a compressed run.
+fn plain_path(path: &Path) -> Cow<'_, Path> {
+    if is_compressed(path) {
+        Cow::Owned(path.with_extension(""))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// The map parameter index `wms_parameter` names in `data`, else the first.
@@ -984,16 +1017,8 @@ fn raster_info_of(
     let gt = data.grid.geo_transform();
     let bbox = data.grid.bbox();
 
-    let native_crs = match data.grid.area.crs {
-        // Internal grids are lon-first, so CRS:84 (not EPSG:4326, which is
-        // lat-first) — this is the value surfaced as OGC `storageCrs`.
-        // Generic labels match engine-geotiff/engine-odim so
-        // ds_core::geo::native_crs_uri treats every engine consistently.
-        ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
-        ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
-        ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
-        _ => "projected".to_string(),
-    };
+    // The value surfaced as OGC `storageCrs`, where it names a stable code.
+    let native_crs = data.grid.area.crs.label().to_string();
 
     // Each unit is its FMI parameter number's (`units`), never one
     // inferred from a name: the style defaults key on it (#1211).
@@ -1047,10 +1072,14 @@ fn raster_info_of(
 ///
 /// Every run serves the level of value `level` ([`QueryData::at_level`]).
 /// Also returns why the newest unloadable file did not load.
+///
+/// A compressed file whose content does not load is kept in `refused` and
+/// skipped until it changes.
 fn build_runset(
     files: &[PathBuf],
     max_runs: usize,
     prev: &RunSet,
+    refused: &mut Refused,
     wms_parameter: Option<&str>,
     level: Option<f64>,
     collection_id: &str,
@@ -1063,6 +1092,7 @@ fn build_runset(
 
     let mut runs: BTreeMap<DateTime<Utc>, RunEntry> = BTreeMap::new();
     let mut newest_error = None;
+    refused.retain(|path, _| window.contains(path));
     for path in window {
         let reused = by_path
             .get(path.as_path())
@@ -1074,6 +1104,12 @@ fn build_runset(
                 times: existing.times.clone(),
             }
         } else {
+            // Read before the file, so a file changed meanwhile is tried again.
+            let version = std::fs::metadata(path).ok().as_ref().map(FileVersion::of);
+            if version.is_some() && refused.get(path) == version.as_ref() {
+                continue;
+            }
+            refused.remove(path);
             match QueryData::open(path).and_then(|data| data.at_level(level)) {
                 Ok(data) => {
                     let data = Arc::new(data);
@@ -1082,6 +1118,11 @@ fn build_runset(
                 }
                 Err(e) => {
                     tracing::error!("[{collection_id}] Failed to load {}: {e}", path.display());
+                    if let Some(version) =
+                        version.filter(|_| is_compressed(path) && e.is_in_the_file())
+                    {
+                        refused.insert(path.clone(), version);
+                    }
                     newest_error = Some(e);
                     continue;
                 }
@@ -2641,6 +2682,8 @@ mod empty_tests;
 mod footprint_tests;
 #[cfg(test)]
 mod global_tests;
+#[cfg(test)]
+mod gzip_tests;
 #[cfg(test)]
 mod level_tests;
 #[cfg(test)]

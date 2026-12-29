@@ -74,6 +74,7 @@ fn app() -> axum::Router {
         engine_type: "grib".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

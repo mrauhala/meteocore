@@ -149,3 +149,27 @@ fn a_missing_level_names_the_available_ones() {
         "{message}"
     );
 }
+
+/// #39: a compressed file serves the level too, and one without it is
+/// refused with the same reason.
+#[test]
+fn a_compressed_file_serves_its_configured_level() {
+    use std::io::Write;
+
+    let plain = two_levels();
+    let bytes = std::fs::read(plain.path().join("levels.sqd")).unwrap();
+    let packed = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(packed.path().join("levels.sqd.gz")).unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    encoder.write_all(&bytes).unwrap();
+    encoder.finish().unwrap();
+
+    let served = |dir: &Path, level| answers(&engine(dir, level).unwrap());
+    let upper = served(packed.path(), Some(500.0));
+    assert_eq!(upper, served(plain.path(), Some(500.0)));
+    assert_ne!(upper, served(packed.path(), None));
+    let Err(e) = engine(packed.path(), Some(700.0)) else {
+        panic!("no file has level 700");
+    };
+    assert!(e.to_string().contains("no level 700"), "{e}");
+}

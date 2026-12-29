@@ -151,6 +151,7 @@ fn collection(dir: &Path, api: &str) -> CollectionConfig {
         engine_type: "grib".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,
@@ -541,7 +542,7 @@ fn wms(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
         styles: styles(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     })))

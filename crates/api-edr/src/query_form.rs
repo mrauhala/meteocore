@@ -22,7 +22,7 @@
 
 use std::fmt::Write as _;
 
-use api_common::errors;
+use api_common::{errors, with_vary};
 use axum::extract::{FromRequestParts, MatchedPath, Query, RawPathParams, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -32,7 +32,7 @@ use ds_core::html::{display_coordinate, escape, Wanted};
 use ds_core::instances::RunInfo;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
-use crate::handlers::{data_query_variables, execute_query, request_base_url, with_vary, AppState};
+use crate::handlers::{data_query_variables, execute_query, request_base_url, AppState};
 use crate::params::{self, query_formats, EdrFormat, WITHIN_UNITS};
 
 /// The data queries a coordinate parameter places, each with that

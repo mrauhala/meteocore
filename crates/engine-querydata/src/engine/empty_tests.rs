@@ -16,6 +16,7 @@ fn engine_over(set: RunSet) -> QueryDataEngine {
         poll_interval: Duration::from_secs(30),
         max_runs: 1,
         level: None,
+        refused: Mutex::default(),
         shutdown: Shutdown::new(),
         polled_at: Mutex::new(None),
     }

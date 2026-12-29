@@ -132,11 +132,12 @@ pub(crate) fn lacks_sas_token(err: &(dyn std::error::Error + 'static)) -> bool {
         .any(|err| err.is::<crate::azure::SasError>())
 }
 
-/// An object_store error's message, with the URLs in it redacted: it names
+/// An object_store error's message with its causes, which object_store's
+/// transport error leaves out (#16), and the URLs in it redacted: it names
 /// the URL of a failed request, credentials, signature and all, and repeats
 /// the body of the answer. Azure's leave the URL out.
 pub(crate) fn message(err: &object_store::Error) -> String {
-    ds_core::redact::text(&err.to_string())
+    ds_core::redact::error_chain(err)
 }
 
 /// The one way from object_store's errors to this crate's, so no message an
@@ -297,6 +298,20 @@ mod tests {
         let read = store.get_range(&Path::from("object"), 2..5).unwrap();
         assert_eq!(read, &b"234"[..]);
         assert!(server.object.lock().unwrap().fail_next.is_empty());
+    }
+
+    /// A connection that fails says why, which the transport's own message
+    /// leaves to its sources (#16).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_connection_is_named_as_the_cause() {
+        // A port nothing listens on: bound, then released.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let store = crate::s3_store_from_parts(&url, "bucket", QUICK_S3_RETRY).unwrap();
+        let error = store.get(&Path::from("object")).unwrap_err().to_string();
+        assert!(error.contains("os error"), "{error}");
+        assert_eq!(error.matches("os error").count(), 1, "{error}");
     }
 
     /// object_store names the URL of a failed request, and an answer's body

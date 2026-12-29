@@ -495,7 +495,7 @@ pub enum SweepAxis {
 /// Map an engine's internal native-CRS label (as stored in
 /// `RasterInfo.native_crs`) to a canonical OGC CRS URI, or `None` when the
 /// label has no stable URI — engines tag projected grids they can't pin to a
-/// specific EPSG code with generic names ("TM", "LAEA", "projected",
+/// specific EPSG code with the generic names of [`Crs::label`] ("TM", "LAEA",
 /// "rotated_ll"). Used for the OGC API `storageCrs` field, where a wrong URI is
 /// worse than an absent one, so this deliberately never falls back to CRS84.
 ///
@@ -504,7 +504,8 @@ pub enum SweepAxis {
 /// axes and transpose the image.
 ///
 /// This is keyed on the engine's `native_crs` *label*: a CRS only gets a
-/// `storageCrs` if some engine's `crs_label` emits the matching string. The
+/// `storageCrs` if [`Crs::label`], or an engine's EPSG upgrade of it, emits
+/// the matching string. The
 /// `"EPSG:4326"` arm is forward-looking — no current engine emits it (WGS84
 /// grids are tagged `"CRS:84"`). `"EPSG:3857"` is the label of a
 /// [`Crs::WebMercator`] source grid (engine-satellite's GMGSI mosaic).
@@ -1241,6 +1242,26 @@ fn geostationary_extent(
 }
 
 impl Crs {
+    /// The one label vocabulary of `RasterInfo.native_crs` (#262), so that
+    /// [`native_crs_uri`] reads every engine's alike: the lon-first `CRS:84`
+    /// for degrees, `EPSG:3857`, and for any other projection a generic name
+    /// with no URI, since its parameters may be any zone on any figure. An
+    /// engine that knows its source's EPSG code says so on top (engine-geotiff:
+    /// `EPSG:3067`, `EPSG:3035`); none matches the variants itself.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Crs::Wgs84 => "CRS:84",
+            Crs::TransverseMercator { .. } => "TM",
+            Crs::LambertAzimuthalEqualArea { .. } => "LAEA",
+            Crs::LambertConformalConic { .. } => "LCC",
+            Crs::Stereographic { .. } => "stere",
+            // Not lat/lon to a client: it has no EPSG code.
+            Crs::RotatedLatLon { .. } => "rotated_ll",
+            Crs::Geostationary { .. } => "geos",
+            Crs::WebMercator => "EPSG:3857",
+        }
+    }
+
     /// Forward-transform WGS84 (lon_deg, lat_deg) to projected (easting, northing).
     /// For Wgs84, returns (lon, lat) unchanged.
     /// For RotatedLatLon, returns rotated (lon, lat) in degrees.
@@ -3364,9 +3385,94 @@ mod tests {
             native_crs_uri("EPSG:3035"),
             Some("http://www.opengis.net/def/crs/EPSG/0/3035")
         );
-        // Generic engine labels for projections without a stable code: omitted.
-        for label in ["TM", "LAEA", "LCC", "stere", "rotated_ll", "projected", ""] {
+        // Labels that are no CRS's: omitted.
+        for label in ["curvilinear", "projected", ""] {
             assert_eq!(native_crs_uri(label), None, "label {label:?} must not map");
+        }
+    }
+
+    /// #262: every CRS has its own label, and only the two whose parameters
+    /// are fixed have a URI. A new variant fails to compile in `label`.
+    #[test]
+    fn crs_labels_name_every_variant_and_claim_no_unknown_code() {
+        let figure = Ellipsoid::WGS84;
+        let (lat0, lon0, false_e, false_n) = (0.9, 0.2, 0.0, 0.0);
+        let labels = [
+            (Crs::Wgs84, "CRS:84", Some("OGC/1.3/CRS84")),
+            (Crs::WebMercator, "EPSG:3857", Some("EPSG/0/3857")),
+            (
+                Crs::TransverseMercator {
+                    lat0,
+                    lon0,
+                    k0: 1.0,
+                    false_e,
+                    false_n,
+                    figure,
+                },
+                "TM",
+                None,
+            ),
+            (
+                Crs::LambertAzimuthalEqualArea {
+                    lat0,
+                    lon0,
+                    false_e,
+                    false_n,
+                    figure,
+                },
+                "LAEA",
+                None,
+            ),
+            (
+                Crs::LambertConformalConic {
+                    lat1: lat0,
+                    lat2: lat0,
+                    lat0,
+                    lon0,
+                    false_e,
+                    false_n,
+                    radius: None,
+                },
+                "LCC",
+                None,
+            ),
+            (
+                Crs::Stereographic {
+                    lat0,
+                    lon0,
+                    k0: 1.0,
+                    false_e,
+                    false_n,
+                    figure,
+                },
+                "stere",
+                None,
+            ),
+            (
+                Crs::RotatedLatLon {
+                    south_pole_lat: -0.5,
+                    south_pole_lon: 0.0,
+                },
+                "rotated_ll",
+                None,
+            ),
+            (
+                Crs::Geostationary {
+                    lon0,
+                    height: 35_786_023.0,
+                    semi_major: 6_378_137.0,
+                    semi_minor: 6_356_752.3,
+                    sweep: SweepAxis::X,
+                },
+                "geos",
+                None,
+            ),
+        ];
+        for (crs, label, uri) in labels {
+            assert_eq!(crs.label(), label);
+            let uri = uri.map(|uri| format!("http://www.opengis.net/def/crs/{uri}"));
+            assert_eq!(native_crs_uri(label), uri.as_deref(), "{label}");
+            assert_eq!(is_crs84_grid(label), matches!(crs, Crs::Wgs84), "{label}");
         }
     }
 

@@ -174,7 +174,8 @@ around `ds-storage` calls (Critical Rules 6–7).
 - **Labels come from the quantity dictionary** (`src/quantities.rs`): the
   bare quantity stays the parameter *id*; the human label and unit come from
   the dictionary (e.g. `DBZH` → "DBZH — Reflectivity (horizontal)", unit
-  dBZ); unknown codes fall back to the bare string. WMS layer `<Title>`s are
+  dBZ; `1` for a dimensionless quantity, #273, never empty, never scaled to
+  %); unknown codes fall back to the bare string. WMS layer `<Title>`s are
   prefixed with the site place name via `RasterInfo.layer_subtitle` (ODIM
   `/what` PLC).
 - **COMP projdef earth figure (#1243).** `proj::figure` follows PROJ
@@ -323,7 +324,8 @@ around `ds-storage` calls (Critical Rules 6–7).
   `pixel_cache::entry_weight` from the sweep's shape and
   `PolarMoment::cell_bytes`, the decoded cell size read from the HDF5 type
   at parse, never a decode. A new `RawPixels` variant updates
-  `reader::cell_bytes` too.
+  `reader::cell_bytes` too. A moment of a type it refuses (0) is warned of
+  once per parsed file (`unsupported_moments`, #295).
 - **Pixel cache policy (#992).** `PIXEL_CACHE` is filled ahead of reads, so
   it is built with `ByteBoundedCache::new_with_hot_allocation(…, 0.5)`
   (`PIXEL_CACHE_HOT_ALLOCATION`), not quick_cache's default 0.97. Under the
@@ -600,7 +602,7 @@ around `ds-storage` calls (Critical Rules 6–7).
   (`VerticalKind::ElevationAngle`). The per-site view
   declares `TrajectoryShape::CrossSection` (#926): api-edr then accepts a
   2-D `LINESTRING` only, offers the PNG heatmap, and dispatches on the
-  blocking pool that `blocking_pixel_handle` expects. Not the gridded
+  blocking pool that `spawn_blocking_pixel_handle` expects. Not the gridded
   engines' along-path `Trajectory`.
 - **Coverage floor (#514):** every `Section` carries `coverage_floor` — per
   node, the height of the *effective* lowest surveyed beam (`window ∩` the
@@ -722,7 +724,8 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   painted orphan lines). Trails paint at the reserved `CELLS_TRACK_SENTINEL`
   value, which `ds_render::OverlayColorMap` (wrapping whatever colormap
   CELLS resolves to) renders as the neutral `CELLS_TRACK_COLOR` (dark grey)
-  so trails stay visually distinct from dBZ-coloured outlines.
+  so trails stay visually distinct from dBZ-coloured outlines. The view
+  states both in `MapEngine::layer_overlay` (#410), which the server reads.
 - Styling: outlines inherit the collection colormap (dBZ) or an explicit
   `[[wms.parameters]] name = "CELLS"`. `time` selects the scan (TIME
   animation works); `z` is ignored. 3D Tiles `representation=cells` +
@@ -806,13 +809,30 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   version it was read as (`LeftOut::is_still` over `PolarVolume::version`:
   size, modification time, ETag; local files from the `stat` that tells them
   from a directory) is read again, so a source reusing fixed names does not
-  freeze. It is the version as read, so a file rewritten while kept is read
-  once it is trimmed; while kept it stays frozen in the parse cache, as ever.
+  freeze. A kept file is held to the same test (#294, next bullet).
   A file no longer listed is forgotten, so memory follows the listing, unless
   a prefix failed to list (`Listing::unlisted`): an entry is only consulted
   through a listed file, so a stale one is harmless, and a clean listing
   forgets it. The catalog's own volumes below the failed prefix stay served,
   with their parse-cache entries, so none is read again (#1613).
+- **A file rewritten in place is read again by the next scan (#294).**
+  - `build_catalog` takes a cached parse only while its `PolarVolume::version`
+    matches the listing. A rewrite that cannot be read or parsed yet (listed
+    half written) leaves the volume held in the catalog, and each scan tries
+    again.
+  - `pixel_cache_id(source, file_id, version)` names the version, so the
+    pixel, voxel-grid and cell-set caches, the known-bad and refused marks
+    and the shared downloads of the old file never answer for the new one;
+    the old entries age out. Always pass the volume's own `version`, never a
+    listing's: `ObjectVersion::matches` ignores a field one side lacks, an id
+    does not. It holds nothing of this process, so an unchanged file keeps
+    its id over a reload, and `prewarm_floor` weighs entries with it.
+  - `PolarVolume::revision` is 0 for a file as first read, else a hash of the
+    version that replaced it (kept in `LeftOut` for a volume that returns).
+    `content_version_for` returns it for the frame drawn, for `CELLS` folded
+    over `cells::layer_window`; `VolumeInfo::revisions` carries it to 3D
+    Tiles. So a source that never rewrites a file keeps `immutable` answers,
+    and only rewritten frames get a new key and a short `Cache-Control`.
 - **A remembered file's failed remote read ends the passes (Critical Rule
   9).** No further left-out volume is read in that scan, and the rest stay
   remembered, the one that failed too. Walking the memory a few files per pass
@@ -840,7 +860,10 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   radar fixtures are large and intentionally NOT committed — tests skip with
   an eprintln when a fixture is absent. The committed polar volume is
   `testdata/pvol-cold-batch.h5` (contiguous, so it has no byte-range plan),
-  pinned end to end by `reads_the_committed_pvol_fixture`.
+  pinned end to end by `reads_the_committed_pvol_fixture`. The committed
+  float32 composite is `testdata/odim-f32-composite.h5` (#393,
+  `make_odim_f32_composite.py`; no producer we read ships float32), pinned by
+  `a_float32_composite_decodes_as_stored`.
 
 ## Startup errors (#190)
 

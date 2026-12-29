@@ -244,7 +244,7 @@ pub struct GeoTiffEngine {
     /// Compressed tiles of remote sources. A local source reads none, so
     /// its cache holds nothing (capacity 0). Requests take it through
     /// [`Self::request_tile_cache`], which notes the read.
-    tile_cache: Arc<cache::TileCache>,
+    tile_cache: Arc<cache::SourceTileCache>,
     /// When a request last read tiles, which decides how much a poll
     /// pre-warms (#1318). Starts at construction, as if read then.
     last_read: prewarm::LastRead,
@@ -841,7 +841,7 @@ impl GeoTiffEngine {
                 // (all entries in a collection share the same grid), in its
                 // own CRS with the EPSG code its GeoKeys state (#1237).
                 Some(m) => (
-                    crs_label(&m.geo_transform.crs),
+                    crs_label(&m.geo_transform.crs).to_string(),
                     Some([m.width, m.height]),
                     NativeGrid::from_geo_transform(&m.geo_transform, m.epsg),
                 ),
@@ -883,14 +883,14 @@ impl GeoTiffEngine {
     /// The tile cache for a request's reads, map renders and EDR queries,
     /// noting the read (#1318): a relaxed store, so take it once per
     /// request. The poll's pre-warm uses the field and is no read.
-    fn request_tile_cache(&self) -> &cache::TileCache {
+    fn request_tile_cache(&self) -> &cache::SourceTileCache {
         self.last_read.note();
         &self.tile_cache
     }
 
     /// [`Self::request_tile_cache`], shared with the frame reads of an EDR
     /// query, each a task of its own (#1495).
-    fn shared_request_tile_cache(&self) -> Arc<cache::TileCache> {
+    fn shared_request_tile_cache(&self) -> Arc<cache::SourceTileCache> {
         self.last_read.note();
         Arc::clone(&self.tile_cache)
     }
@@ -926,7 +926,7 @@ impl GeoTiffEngine {
 
     /// Whether [`Self::apply_cache_sizes`] can give the tile cache
     /// `config`'s size in place (#1311): it keeps behaving as one built at
-    /// that size ([`cache::TileCache::resizes_in_place_to`]). Otherwise the
+    /// that size ([`cache::SourceTileCache::resizes_in_place_to`]). Otherwise the
     /// engine is built anew, its cache empty at the new size.
     pub fn resizes_caches_in_place(&self, config: &GeoTiffConfig) -> bool {
         self.tile_cache
@@ -1149,7 +1149,7 @@ impl GeoTiffEngine {
                 .effective_tile_cache_mb()
                 .saturating_mul(ds_cache::MIB),
         };
-        let tile_cache = Arc::new(cache::TileCache::new(cache_bytes));
+        let tile_cache = Arc::new(cache::SourceTileCache::new(cache_bytes));
 
         let band_index = (config.band.max(1) - 1) as usize; // 1-based config → 0-based index
 
@@ -1325,7 +1325,7 @@ impl GeoTiffEngine {
             store: store.for_collection(collection_id),
             prefix: ds_storage::object_store::path::Path::from(prefix),
         };
-        engine.tile_cache = Arc::new(cache::TileCache::new(
+        engine.tile_cache = Arc::new(cache::SourceTileCache::new(
             config
                 .effective_tile_cache_mb()
                 .saturating_mul(ds_cache::MIB),
@@ -3016,16 +3016,14 @@ fn filter_by_datetime(
 /// match a grid with a stable code (TM35FIN → EPSG:3067, ETRS89-LAEA Europe →
 /// EPSG:3035) on its earth figure, GRS 1980, or WGS 84 within the 0.1 mm
 /// between them (#1192); any other zone, or the same parameters on a sphere
-/// or another ellipsoid, gets a generic label so the API layer omits
-/// `storageCrs` rather than asserting a wrong code. WGS84 maps to `"CRS:84"`
-/// (lon-first), not `"EPSG:4326"` (lat-first), to match the engine's internal
-/// axis order. Rotated lat/lon has no standard EPSG code.
-fn crs_label(crs: &ds_core::geo::Crs) -> String {
+/// or another ellipsoid, and every other CRS, gets the shared generic
+/// [`Crs::label`](ds_core::geo::Crs::label) (#262), so the API layer omits
+/// `storageCrs` rather than asserting a wrong code.
+fn crs_label(crs: &ds_core::geo::Crs) -> &'static str {
     // Parameter tolerances: angles compared in radians, offsets in metres.
     const ANG: f64 = 1e-9;
     const OFF: f64 = 1e-3;
     match crs {
-        ds_core::geo::Crs::Wgs84 => "CRS:84".to_string(),
         ds_core::geo::Crs::TransverseMercator {
             lat0,
             lon0,
@@ -3041,9 +3039,7 @@ fn crs_label(crs: &ds_core::geo::Crs) -> String {
                 && (false_e - 500_000.0).abs() < OFF
                 && false_n.abs() < OFF;
             if is_tm35fin {
-                "EPSG:3067".to_string()
-            } else {
-                "TM".to_string()
+                return "EPSG:3067";
             }
         }
         ds_core::geo::Crs::LambertAzimuthalEqualArea {
@@ -3059,21 +3055,12 @@ fn crs_label(crs: &ds_core::geo::Crs) -> String {
                 && (false_e - 4_321_000.0).abs() < OFF
                 && (false_n - 3_210_000.0).abs() < OFF;
             if is_etrs89_laea {
-                "EPSG:3035".to_string()
-            } else {
-                "LAEA".to_string()
+                return "EPSG:3035";
             }
         }
-        // No stable EPSG code for arbitrary LCC/Stereographic params; use the
-        // same descriptive labels as engine-odim so native_crs_uri (the single
-        // storageCrs source of truth) treats both engines identically.
-        ds_core::geo::Crs::LambertConformalConic { .. } => "LCC".to_string(),
-        ds_core::geo::Crs::Stereographic { .. } => "stere".to_string(),
-        // Rotated lat/lon is NOT EPSG:4326 — it has no standard EPSG code.
-        ds_core::geo::Crs::RotatedLatLon { .. } => "rotated_ll".to_string(),
-        ds_core::geo::Crs::Geostationary { .. } => "geos".to_string(),
-        ds_core::geo::Crs::WebMercator => "EPSG:3857".to_string(),
+        _ => {}
     }
+    crs.label()
 }
 
 /// A map request's output CRS for a log line: its code, and for a projected
@@ -4221,7 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn crs_label_lcc_and_stereographic_match_odim_vocabulary() {
+    fn crs_label_lcc_and_stereographic_are_generic() {
         let lcc = ds_core::geo::Crs::LambertConformalConic {
             lat1: 0.0,
             lat2: 0.0,

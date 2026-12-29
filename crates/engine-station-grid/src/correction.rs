@@ -39,7 +39,7 @@ use tracing::{debug, info, warn};
 
 use crate::geometry::GridGeom;
 use crate::inventory::{self, Exclusions, Inventory, Key};
-use crate::rasters::{dem_grid, Dem, DemGrid, Kind, RasterSource};
+use crate::rasters::{dem_grid, Dem, DemGrid, Kind, NotReady, RasterSource};
 use crate::source::Slice;
 
 /// The standard atmosphere's temperature lapse rate, K/km: the default for
@@ -130,7 +130,7 @@ pub(crate) struct Corrections {
     stations: Option<Arc<dyn FeatureEngine>>,
     inventory: ArcSwap<Inventory>,
     /// Why the rasters are not sampled yet.
-    waiting: Mutex<Option<String>>,
+    waiting: Mutex<Option<NotReady>>,
     /// Stations already logged: (no height, disagreeing heights).
     logged: Mutex<(Logged, Logged)>,
 }
@@ -327,7 +327,8 @@ impl Corrections {
             return None;
         }
         let waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        Some(waiting.clone().unwrap_or_else(|| {
+        let shown = waiting.as_ref().map(|reason| reason.shown.clone());
+        Some(shown.unwrap_or_else(|| {
             let ids: Vec<String> = self
                 .elevation
                 .iter()
@@ -360,19 +361,19 @@ impl Corrections {
                 return self.wait(e);
             }
             // A later read failing keeps the inventory last read.
-            warn!("[{}] {e}", self.collection_id);
+            warn!("[{}] {}", self.collection_id, e.logged);
         }
         *self.waiting.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Record why the engine has no analysis time yet, logging each new
     /// reason once.
-    fn wait(&self, reason: String) {
+    fn wait(&self, reason: NotReady) {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        if waiting.as_deref() != Some(reason.as_str()) {
+        if waiting.as_ref() != Some(&reason) {
             warn!(
-                "[{}] no analysis until the corrections are ready: {reason}",
-                self.collection_id
+                "[{}] no analysis until the corrections are ready: {}",
+                self.collection_id, reason.logged
             );
         }
         *waiting = Some(reason);
@@ -386,7 +387,7 @@ impl Corrections {
 
     /// Sample each raster not sampled yet, keeping each once it is: a
     /// terrain read is never repeated while the mask is still missing.
-    fn sample(&self) -> Result<(), String> {
+    fn sample(&self) -> Result<(), NotReady> {
         let mut missing = Vec::new();
         if let Some((source, grid)) = &self.elevation {
             if self.dem.get().is_none() {
@@ -428,7 +429,7 @@ impl Corrections {
         if missing.is_empty() {
             Ok(())
         } else {
-            Err(missing.join("; "))
+            Err(NotReady::all(&missing))
         }
     }
 
@@ -437,7 +438,7 @@ impl Corrections {
     }
 
     /// Re-read the station inventory when the source's data version moved.
-    fn refresh_inventory(&self) -> Result<(), String> {
+    fn refresh_inventory(&self) -> Result<(), NotReady> {
         let Some(engine) = self.stations.as_ref().filter(|_| self.needs_inventory()) else {
             return Ok(());
         };
@@ -446,7 +447,7 @@ impl Corrections {
             return Ok(());
         }
         let stations = inventory::read(engine.as_ref(), &self.exclusions)
-            .map_err(|e| format!("reading the source's station inventory failed: {e}"))?;
+            .map_err(|e| NotReady::read("reading the source's station inventory failed", e))?;
         if let Some(dem) = self.dem() {
             let mut logged = self.logged.lock().unwrap_or_else(|e| e.into_inner());
             for (&(x, y), known) in &stations {

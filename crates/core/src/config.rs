@@ -573,6 +573,13 @@ pub struct CollectionConfig {
     /// cards. Absent by default.
     #[serde(default)]
     pub license: Option<LicenseConfig>,
+    /// The data provider to credit (`[attribution]`, #325), who need not be
+    /// the operator of this server; the licence states the terms, this the
+    /// source. Surfaced as `attribution` in the JSON APIs, before the licence
+    /// in the WMS `<Attribution>`, and beside it on the HTML pages. Absent by
+    /// default.
+    #[serde(default)]
+    pub attribution: Option<AttributionConfig>,
     /// WIS2 topic and WCMP2 record (`[discovery]`, #1356), served as the
     /// collection's `themes` and a `describedby` link. Absent by default.
     #[serde(default)]
@@ -1127,6 +1134,38 @@ impl LicenseConfig {
     }
 }
 
+/// The provider of a collection's data (#325): a name to credit, and
+/// optionally the provider's page.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AttributionConfig {
+    /// The provider's name, trimmed at load.
+    #[serde(deserialize_with = "de_trimmed_string")]
+    pub title: String,
+    /// The provider's page, an http(s) URL, trimmed at load.
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub url: Option<SourceUrl>,
+}
+
+impl AttributionConfig {
+    /// `(attribution, attributionMediaType)` as OGC API - Common Part 2
+    /// defines the pair, the one encoding of every JSON API: the name linked
+    /// to the provider's page as `text/html`, which map clients show as it
+    /// is, or the bare name as `text/plain`.
+    pub fn markup(&self) -> (String, &'static str) {
+        match &self.url {
+            Some(url) => (
+                format!(
+                    "<a href=\"{}\">{}</a>",
+                    crate::html::escape(url),
+                    crate::html::escape(&self.title)
+                ),
+                "text/html",
+            ),
+            None => (self.title.clone(), "text/plain"),
+        }
+    }
+}
+
 /// `type/subtype` of RFC 6838 restricted-name characters, optionally followed
 /// by `;` parameters: enough to reject a typo or a bare word.
 fn is_media_type(value: &str) -> bool {
@@ -1591,7 +1630,9 @@ impl ServerConfig {
     /// the whole config, so a stray key in a deployed config must not stop
     /// the server at its next restart. A `contour` table (#1378) outside a
     /// style entry or extra, where it draws nothing, says where it belongs.
-    /// The `contour` table itself rejects unknown keys.
+    /// The `contour` table itself rejects unknown keys. A named style that
+    /// gives nothing to draw with, no `colormap`, `color_stops` or
+    /// `contour`, is warned about too: it draws the generic viridis (#97).
     pub fn style_key_warnings(&self) -> Vec<String> {
         type Unknown = BTreeMap<String, serde::de::IgnoredAny>;
         // `owner: unknown key(s) 'a', 'b' ignored`, and where a `contour`
@@ -1613,6 +1654,20 @@ impl ServerConfig {
                 keys.join(", ")
             ))
         }
+        // `owner` is a named style without anything to draw with (#97).
+        fn unpainted(
+            owner: &str,
+            colormap: &Option<String>,
+            stops: &[ColorStop],
+            contour: &Option<ContourConfig>,
+        ) -> Option<String> {
+            (colormap.is_none() && stops.is_empty() && contour.is_none()).then(|| {
+                format!(
+                    "{owner}: no colormap, color_stops or contour, so it draws the generic \
+                     viridis palette; set one of them"
+                )
+            })
+        }
         let mut warnings = Vec::new();
         for bundle in &self.style_bundles {
             let id = &bundle.id;
@@ -1623,11 +1678,14 @@ impl ServerConfig {
             ));
             for extra in &bundle.extras {
                 let name = extra.effective_name().unwrap_or("<unnamed>");
-                warnings.extend(warning(
-                    format!("Style bundle '{id}' extra '{name}'"),
-                    &extra.unknown_keys,
-                    true,
+                let owner = format!("Style bundle '{id}' extra '{name}'");
+                warnings.extend(unpainted(
+                    &owner,
+                    &extra.colormap,
+                    &extra.color_stops,
+                    &extra.contour,
                 ));
+                warnings.extend(warning(owner, &extra.unknown_keys, true));
             }
             for parameter in &bundle.parameters {
                 warnings.extend(warning(
@@ -1649,11 +1707,14 @@ impl ServerConfig {
             ));
             for style in &wms.styles {
                 let name = style.effective_name().unwrap_or("<unnamed>");
-                warnings.extend(warning(
-                    format!("Collection '{id}' [[wms.styles]] '{name}'"),
-                    &style.unknown_keys,
-                    true,
+                let owner = format!("Collection '{id}' [[wms.styles]] '{name}'");
+                warnings.extend(unpainted(
+                    &owner,
+                    &style.colormap,
+                    &style.color_stops,
+                    &style.contour,
                 ));
+                warnings.extend(warning(owner, &style.unknown_keys, true));
             }
             for parameter in &wms.parameters {
                 warnings.extend(warning(
@@ -6033,6 +6094,22 @@ impl ServerConfig {
                 }
             }
 
+            if let Some(attribution) = &collection.attribution {
+                if attribution.title.is_empty() {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': [collections.attribution] 'title' must not be empty"
+                    )));
+                }
+                if let Some(url) = &attribution.url {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [collections.attribution] 'url' must be an \
+                             http(s) URL"
+                        )));
+                    }
+                }
+            }
+
             // Only the engines that report u/v components derive wind: the
             // key anywhere else would read as a setting that does nothing.
             if collection.derive_wind.is_some()
@@ -8265,6 +8342,51 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         }
     }
 
+    /// #325: `[attribution]` is trimmed and checked like the licence, and is
+    /// served as Common Part 2's `attribution` with its media type.
+    #[test]
+    fn attribution_parses_validates_and_encodes() {
+        let attribution = |fields: &str| {
+            let config = collection_with(&format!("[collections.attribution]\n{fields}"));
+            config
+                .validate()
+                .map(|()| config.collections[0].attribution.clone().unwrap())
+                .map_err(|e| e.to_string())
+        };
+        let linked = attribution(
+            "title = \"  Example <Met> Institute \"\nurl = \" https://met.example/?a=1&b=2 \"\n",
+        )
+        .unwrap();
+        assert_eq!(linked.title, "Example <Met> Institute");
+        assert_eq!(
+            linked.markup(),
+            (
+                "<a href=\"https://met.example/?a=1&amp;b=2\">Example &lt;Met&gt; Institute</a>"
+                    .to_string(),
+                "text/html"
+            )
+        );
+        let plain = attribution("title = \"Example Institute\"\n").unwrap();
+        assert_eq!(
+            plain.markup(),
+            ("Example Institute".to_string(), "text/plain")
+        );
+        for (bad, what) in [
+            ("title = \"  \"\n", "'title' must not be empty"),
+            (
+                "title = \"X\"\nurl = \"ftp://x/y\"\n",
+                "'url' must be an http(s) URL",
+            ),
+        ] {
+            let err = attribution(bad).unwrap_err();
+            assert!(
+                err.contains("[collections.attribution]") && err.contains(what),
+                "{err}"
+            );
+        }
+        assert!(toml::from_str::<AttributionConfig>("url = \"https://x\"").is_err());
+    }
+
     /// `derive_wind` (#897): on by default for the engines that report u/v
     /// components, off with `false`; rejected where it would do nothing,
     /// and a non-boolean is a parse error.
@@ -9425,6 +9547,9 @@ min = 950
             config.style_key_warnings(),
             vec![
                 format!("Style bundle 'b' default: unknown key(s) 'contour' ignored{misplaced}"),
+                "Style bundle 'b' extra 'isobars': no colormap, color_stops or contour, so it \
+                 draws the generic viridis palette; set one of them"
+                    .to_string(),
                 "Style bundle 'b' extra 'isobars': unknown key(s) 'contours' ignored".to_string(),
                 format!(
                     "Style bundle 'b' parameters entry 'msl': unknown key(s) 'contour' \
@@ -9438,6 +9563,53 @@ min = 950
                     "Collection 'c' [[wms.parameters]] 'msl': unknown key(s) 'contour' \
                      ignored{misplaced}"
                 ),
+            ]
+        );
+    }
+
+    /// #97: a named style with nothing to draw with loads, with a WARN, in a
+    /// bundle and in `[[wms.styles]]`; any one of the three silences it.
+    #[test]
+    fn a_named_style_without_a_palette_is_warned_about() {
+        let config: ServerConfig = toml::from_str(
+            r##"
+[server]
+host = "127.0.0.1"
+port = 8000
+
+[[style_bundles]]
+id = "b"
+default = {}
+[[style_bundles.extras]]
+name = "bare"
+min = 0.0
+[[style_bundles.extras]]
+name = "stops"
+color_stops = [{ value = 0.0, color = "#000000" }]
+[[style_bundles.extras]]
+name = "lines"
+contour = { interval = 4.0 }
+[[style_bundles.extras]]
+colormap = "grayscale"
+
+[[collections]]
+id = "c"
+title = "t"
+description = "d"
+data_path = "x.csv"
+[[collections.wms.styles]]
+name = "empty"
+"##,
+        )
+        .unwrap();
+        config.validate().expect("a bare style still loads");
+        let text = "no colormap, color_stops or contour, so it draws the generic viridis \
+                    palette; set one of them";
+        assert_eq!(
+            config.style_key_warnings(),
+            [
+                format!("Style bundle 'b' extra 'bare': {text}"),
+                format!("Collection 'c' [[wms.styles]] 'empty': {text}"),
             ]
         );
     }

@@ -6,7 +6,7 @@
 //! tiles — without a decode memo each 512×512 source tile is
 //! LZW/DEFLATE-decoded ~6× per frame. For a local file the compressed
 //! bytes are already cheap reads from the page cache; for a remote COG the
-//! compressed-byte [`crate::cache::TileCache`] saves the fetch but not the
+//! compressed-byte [`crate::cache::SourceTileCache`] saves the fetch but not the
 //! decode. Either way the redundant cost is decompress + predictor, so this
 //! cache memoizes the *decoded* chunk — the native [`DecodingResult`] buffer
 //! (262 KB for a 512×512 Byte tile), with nodata mapping / scale-offset
@@ -20,7 +20,7 @@
 //! `COMPOSITE_CACHE` (#212). A local chunk keeps all bands interleaved.
 //!
 //! Remote keys are `(path, namespace, generation, band, ifd, chunk)`, the
-//! namespace being that engine's [`crate::cache::TileCache::namespace`] and
+//! namespace being that engine's [`crate::cache::SourceTileCache::namespace`] and
 //! the generation the header read's
 //! [`RemoteTileInfo::generation`](crate::reader::RemoteTileInfo::generation),
 //! as in the compressed cache: an object republished under its path is read
@@ -185,7 +185,7 @@ fn byte_len(chunk: &DecodingResult) -> u64 {
 }
 
 /// Byte-weights each cached chunk by its decoded buffer (plus key string and
-/// `Arc`/control overhead). Mirrors the compressed `TileCache` weighter.
+/// `Arc`/control overhead). Mirrors the compressed `SourceTileCache` weighter.
 fn weigh_chunk(key: &ChunkKey, val: &Arc<DecodingResult>) -> u64 {
     byte_len(val) + key.file.len() as u64 + 64
 }
@@ -345,7 +345,7 @@ mod tests {
     }
 
     /// IFD index must separate full-res from overview chunks with the same
-    /// chunk index (same collision the compressed TileCache guards against).
+    /// chunk index (same collision the compressed SourceTileCache guards against).
     #[test]
     fn ifd_index_separates_levels() {
         let scope = FileScope::new(
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn remote_scope_keys_path_namespace_generation_and_band() {
         let file = "decoded_cache_test/remote.tif";
-        // `TileCache` namespaces count up from 1; stay clear of them.
+        // `SourceTileCache` namespaces count up from 1; stay clear of them.
         let ns = u64::MAX - 1;
         let scopes = [
             FileScope::remote(file, ns, 1, 0),

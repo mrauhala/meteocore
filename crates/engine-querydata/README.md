@@ -15,7 +15,16 @@ Each file is one model run, and the newest run is the default.
 
 - **Discovery.** A poll loop lists the collection's local directory every
   `poll_interval_secs` for `.sqd` files (any case), skipping hidden
-  temporary names (`.name.sqd`).
+  temporary names (`.name.sqd`), and for gzip-compressed `.sqd.gz` files. A
+  compressed file is ignored while its plain file is beside it.
+- **Compressed runs.** A `.sqd.gz` file is unpacked when it is loaded, by
+  the poll, into an unnamed file in the system's temporary directory
+  (`TMPDIR`, else `/tmp`), which is then read like a plain one. So that
+  directory needs room for `max_runs` unpacked runs, one more while a new
+  run replaces an old one; the space is freed when a run is dropped or the
+  server stops. Where it is a memory file system, the runs take memory. A
+  file may unpack to at most 4 GiB. A compressed file is unpacked again only
+  when it changes, also after one that failed to load. bzip2 is not read.
 - **Runs.** The last `max_runs` files in file-name order are retained. Each
   is keyed by the origin (analysis) time in its header. That time is the
   run's reference time: its EDR instance id and WMS `DIM_REFERENCE_TIME`.
@@ -172,7 +181,8 @@ max_runs = 4                         # default 4; 1 keeps only the latest run
 
 ## Limits
 
-- Local directories only; no object store or HTTP source.
+- Local directories only; no object store or HTTP source. `.sqd.bz2` files
+  are not read.
 - Binary, little-endian gridded files of format version 6 or later.
   Station (point) QueryData, text-mode data, big-endian files and other
   area types fail to load.
@@ -211,6 +221,7 @@ The tests are unit tests inside the crate:
 - `src/parse.rs`: header parsing, ISO-8859-1 header strings, grid points
   checked against PROJ, parameter lookup.
 - `src/units.rs`: the parameter-number unit table.
+- `src/engine/gzip_tests.rs`: compressed runs, their polling and refusal.
 - `src/engine/level_tests.rs`: `level` on a two-level file crafted from the
   Kenya fixture, over maps and every EDR query.
 - `src/engine.rs`: EDR position, area and trajectory, map tiles, runs and

@@ -300,7 +300,12 @@ impl StacClient {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("MeteoCore/0.1")
             .build()
-            .map_err(|e| DataServerError::Engine(format!("Failed to build HTTP client: {}", e)))?;
+            .map_err(|e| {
+                DataServerError::Engine(format!(
+                    "Failed to build HTTP client: {}",
+                    redact::error_chain(&e)
+                ))
+            })?;
 
         // Validate allowlist entries are valid http/https URLs
         let mut parsed_allowlist = Vec::with_capacity(asset_allowlist.len());
@@ -409,7 +414,7 @@ impl StacClient {
                 tracing::warn!(
                     "STAC collection request to {} failed: {}",
                     shown,
-                    e.without_url()
+                    redact::error_chain(&e.without_url())
                 );
                 DataServerError::Engine("STAC collection request failed".into())
             })?;
@@ -646,7 +651,7 @@ impl StacClient {
                             tracing::warn!(
                                 "STAC request to {} failed: {} (attempt {}/{})",
                                 shown,
-                                e.without_url(),
+                                redact::error_chain(&e.without_url()),
                                 attempt + 1,
                                 max_attempts
                             );
@@ -913,7 +918,7 @@ impl StacClient {
             tracing::warn!(
                 "HEAD failed for '{}': {}",
                 redact::url(url),
-                e.without_url()
+                redact::error_chain(&e.without_url())
             );
             DataServerError::Engine("Failed to fetch remote file metadata".into())
         })?;
@@ -959,9 +964,9 @@ impl StacClient {
         let limit = self.body_limits.asset_bytes;
         let resp = self.http.get(url).send().await.map_err(|e| {
             tracing::warn!(
-                "Download failed for '{}': {:?}",
+                "Download failed for '{}': {}",
                 redact::url(url),
-                e.without_url()
+                redact::error_chain(&e.without_url())
             );
             DataServerError::Engine("Failed to download remote file".into())
         })?;
@@ -993,7 +998,7 @@ impl StacClient {
                 tracing::warn!(
                     "Failed to read download body from '{}': {}",
                     redact::url(url),
-                    e
+                    redact::error_chain(&e)
                 );
                 Err(DataServerError::Engine(
                     "Failed to download remote file".into(),
@@ -1010,7 +1015,7 @@ impl StacClient {
 async fn read_json(resp: reqwest::Response, limit: usize) -> Result<serde_json::Value, String> {
     let body = reader::read_body_within(resp, limit)
         .await
-        .map_err(|e| format!("body: {e}"))?
+        .map_err(|e| format!("body: {}", redact::error_chain(&e)))?
         .ok_or_else(|| format!("holds more than {limit} bytes"))?;
     serde_json::from_slice(&body).map_err(|e| format!("not valid JSON: {e}"))
 }

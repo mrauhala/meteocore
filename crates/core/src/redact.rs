@@ -3,7 +3,7 @@
 //! its userinfo and a signature or token in its query string.
 //!
 //! [`url`] shows one location, [`text`] a message that may quote some,
-//! [`toml_error`] a TOML error. A configured location is a [`SourceUrl`],
+//! [`error_chain`] an error with its causes, [`toml_error`] a TOML error. A configured location is a [`SourceUrl`],
 //! whose `Debug` is redacted, so a struct holding one can derive its own.
 
 /// `location` without userinfo, query or fragment: a URL's scheme, host,
@@ -63,6 +63,28 @@ pub fn text(message: &str) -> String {
     }
     shown.push_str(rest);
     shown
+}
+
+/// `error` with every cause down its `source()` chain, joined by `: `, and
+/// their URLs shown as [`text`] shows them. For an error whose `Display`
+/// leaves its cause out: reqwest's says `error sending request`, and only its
+/// sources say whether DNS, the connection or TLS failed (#16). A cause the
+/// text already holds is not repeated.
+///
+/// For logs and an error's internal detail, never for a client's answer. An
+/// error that has a secret elsewhere than in a URL shows it.
+pub fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut shown = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        let cause_text = cause.to_string();
+        if !shown.contains(&cause_text) {
+            shown.push_str(": ");
+            shown.push_str(&cause_text);
+        }
+        next = cause.source();
+    }
+    text(&shown)
 }
 
 /// A configured location: a URL, or a path where a setting takes either. It
@@ -243,7 +265,7 @@ fn toml_message(message: &str, value: &str, secret: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{text, toml_error, url, SourceUrl};
+    use super::{error_chain, text, toml_error, url, SourceUrl};
 
     #[test]
     fn a_url_keeps_scheme_host_port_and_path_only() {
@@ -316,6 +338,53 @@ mod tests {
             ("ä://é?s3cret", "ä://é"),
         ] {
             assert_eq!(text(message), expected, "{message}");
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Layer(&'static str, #[source] Option<Box<Layer>>);
+
+    fn layers(texts: &[&'static str]) -> Layer {
+        let (first, rest) = texts.split_first().unwrap();
+        Layer(first, (!rest.is_empty()).then(|| Box::new(layers(rest))))
+    }
+
+    #[test]
+    fn an_error_chain_names_every_cause_once_and_no_secret() {
+        for (texts, expected) in [
+            (&["alone"][..], "alone"),
+            (
+                &[
+                    "error sending request",
+                    "client error (Connect)",
+                    "dns error",
+                ],
+                "error sending request: client error (Connect): dns error",
+            ),
+            // A wrapper that shows its cause itself, and one with no text.
+            (
+                &["HTTP error: reset", "reset", "", "os error 54"],
+                "HTTP error: reset: os error 54",
+            ),
+            // The secret is in a cause, or in both.
+            (
+                &[
+                    "failed",
+                    "GET https://u:s3cret@h.example/a?sig=s3cret",
+                    "refused",
+                ],
+                "failed: GET https://h.example/a: refused",
+            ),
+            (
+                &[
+                    "GET https://h.example/a?sig=s3cret failed",
+                    "https://h.example/a?sig=s3cret",
+                ],
+                "GET https://h.example/a failed",
+            ),
+        ] {
+            assert_eq!(error_chain(&layers(texts)), expected, "{texts:?}");
         }
     }
 

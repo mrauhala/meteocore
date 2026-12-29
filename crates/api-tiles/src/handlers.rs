@@ -12,7 +12,7 @@ use serde_json::json;
 use api_common::map_frame;
 use api_common::subset::{self, RequestedTime};
 use api_common::workbench::Surface;
-use api_common::{collection_url, rel, JsonQuery, Mount};
+use api_common::{collection_url, rel, with_vary, JsonQuery, Mount};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::error::DataServerError;
@@ -228,22 +228,7 @@ fn crs_to_uri(crs: &str) -> &'static str {
 
 /// Resolve the requested representation from `?f=` + the `Accept` header.
 fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<ds_core::html::Wanted, TilesError> {
-    let accept = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(f, accept).map_err(|e| TilesError::BadRequest(e.to_string()))
-}
-
-/// Tag a content-negotiated response with `Vary: Accept` so shared caches
-/// don't serve the JSON body to a client that asked for HTML (or vice versa).
-fn with_vary(mut resp: Response) -> Response {
-    // `append` (not `insert`) so a `Vary` set upstream (e.g. compression's
-    // `Vary: Accept-Encoding`) isn't clobbered.
-    resp.headers_mut().append(
-        axum::http::header::VARY,
-        axum::http::HeaderValue::from_static("accept"),
-    );
-    resp
+    api_common::negotiate(f, headers).map_err(|e| TilesError::BadRequest(e.to_string()))
 }
 
 /// How tiles are laid out below a collection.
@@ -577,10 +562,11 @@ pub async fn landing_page(
     ];
     Ok(with_vary(match wanted {
         Wanted::Json => {
-            let json_links: Vec<_> = links
+            let mut json_links: Vec<_> = links
                 .iter()
                 .map(|(h, r, t, ti)| json!({ "href": h, "rel": r, "type": t, "title": ti }))
                 .collect();
+            json_links.push(api_common::html_landing_link(&format!("{root}/")));
             Json(json!({ "title": title, "description": description, "links": json_links }))
                 .into_response()
         }
@@ -703,18 +689,9 @@ pub(crate) fn collection_openapi_paths(
 
         let mut content = serde_json::Map::new();
         if has_raster {
-            content.insert(
-                "image/png".into(),
-                json!({"schema": {"type": "string", "format": "binary"}}),
-            );
-            content.insert(
-                "image/jpeg".into(),
-                json!({"schema": {"type": "string", "format": "binary"}}),
-            );
-            content.insert(
-                "image/webp".into(),
-                json!({"schema": {"type": "string", "format": "binary"}}),
-            );
+            content.extend(crate::shared::binary_content(
+                ds_render::ImageFormat::MIME_TYPES,
+            ));
         }
         if has_vector {
             content.insert(
@@ -850,18 +827,14 @@ pub(crate) fn collection_openapi_paths(
                             "name": "f",
                             "in": "query",
                             "required": false,
-                            "schema": {"type": "string", "default": "image/png", "enum": ["image/png", "image/jpeg", "image/webp"]},
+                            "schema": {"type": "string", "default": "image/png", "enum": ds_render::ImageFormat::MIME_TYPES},
                             "description": "Raster output format. Vector tiles are not styled; `mvt` returns 400."
                         }
                     ],
                     "responses": {
                         "200": {
                             "description": "Styled map tile",
-                            "content": {
-                                "image/png": {"schema": {"type": "string", "format": "binary"}},
-                                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
-                                "image/webp": {"schema": {"type": "string", "format": "binary"}}
-                            }
+                            "content": crate::shared::binary_content(ds_render::ImageFormat::MIME_TYPES)
                         },
                         "204": {"description": "Empty map tile: the requested time selects no time step"},
                         "400": {"description": "Bad request"},
@@ -1053,13 +1026,7 @@ pub(crate) fn openapi_components() -> serde_json::Value {
                 "schema": {
                     "type": "string",
                     "default": "image/png",
-                    "enum": [
-                        "image/png",
-                        "image/jpeg",
-                        "image/webp",
-                        "mvt",
-                        "application/vnd.mapbox-vector-tile"
-                    ]
+                    "enum": ([ds_render::ImageFormat::MIME_TYPES, params::MVT_FORMAT_TOKENS].concat())
                 },
                 "description": "Output format. `image/png` auto-emits an 8-bit indexed-palette PNG (~3–4× smaller) for colormap-rendered layers; falls back to 32-bit RGBA above 256 distinct colours. `mvt` selects Mapbox Vector Tile (only on collections with a FeatureEngine)."
             },
@@ -1381,7 +1348,7 @@ pub async fn collection(
                 api: "tiles",
             },
             &metadata,
-            sources.config.license.as_ref(),
+            api_common::workbench::Credits::of(sources.config),
         ))
         .into_response(),
     }))

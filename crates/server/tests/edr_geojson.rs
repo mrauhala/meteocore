@@ -42,6 +42,7 @@ fn collection(id: &str, engine_type: &str) -> CollectionConfig {
         engine_type: engine_type.into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

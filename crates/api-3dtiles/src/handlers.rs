@@ -183,16 +183,59 @@ pub static CONTENT_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(
 /// collapse over a height range; build it explicitly. Fixed ramp, so build it
 /// once rather than per echo-top GLB request (mirrors the `colormap` pattern).
 static ECHO_TOP_COLORMAP: LazyLock<LutColorMap> = LazyLock::new(|| {
-    let stops = [
-        (0.0_f64, [40u8, 70, 200, 255]),
-        (3_000.0, [0, 200, 220, 255]),
-        (6_000.0, [40, 200, 80, 255]),
-        (9_000.0, [240, 230, 60, 255]),
-        (12_000.0, [240, 140, 40, 255]),
-        (15_000.0, [220, 40, 40, 255]),
-    ]
-    .map(|(value, color)| ColorStop { value, color });
-    LutColorMap::from_stops(&stops, 0.0, 15_000.0)
+    let stops = ECHO_TOP_STOPS.map(|(value, color)| ColorStop { value, color });
+    LutColorMap::from_stops(&stops, 0.0, ECHO_TOP_MAX_M)
+});
+/// Top of the echo-top ramp, metres above the antenna.
+const ECHO_TOP_MAX_M: f64 = 15_000.0;
+/// `(metres above the antenna, colour)`.
+const ECHO_TOP_STOPS: [(f64, [u8; 4]); 6] = [
+    (0.0, [40, 70, 200, 255]),
+    (3_000.0, [0, 200, 220, 255]),
+    (6_000.0, [40, 200, 80, 255]),
+    (9_000.0, [240, 230, 60, 255]),
+    (12_000.0, [240, 140, 40, 255]),
+    (ECHO_TOP_MAX_M, [220, 40, 40, 255]),
+];
+
+/// What the colours of each representation encode (#385), for the collection
+/// document's `color_axes`: the quantity (its own `legend` explains them), or
+/// for echo tops the height, with the legend of [`ECHO_TOP_COLORMAP`] in the
+/// shape of the quantities' ones. Its stops are the ramp's own, in km.
+static COLOR_AXES: LazyLock<serde_json::Map<String, serde_json::Value>> = LazyLock::new(|| {
+    let stops: Vec<_> = ECHO_TOP_STOPS
+        .iter()
+        .map(|(m, c)| json!({ "value": m / 1000.0, "color": quantity::hex_rgb(*c) }))
+        .collect();
+    let axes = json!({
+        "points": {
+            "axis": "quantity",
+            "description": "Each point has the colour of its value on the quantity's legend.",
+        },
+        "isosurface": {
+            "axis": "quantity",
+            "description": "Each shell has the colour of its threshold on the quantity's legend.",
+        },
+        "echotop": {
+            "axis": "height",
+            "description": "Columns are coloured by height above the antenna, not by the quantity.",
+            "legend": {
+                "title": "Echo-top height",
+                "unit": "km",
+                "min": 0.0,
+                "max": ECHO_TOP_MAX_M / 1000.0,
+                "stops": stops,
+            },
+        },
+        "voxels": {
+            "axis": "quantity",
+            "description": "Voxels carry values without colours; the client colours them on the quantity's legend.",
+        },
+    });
+    match axes {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
 });
 
 /// Shared state for the 3D Tiles API. Wrapped in `ArcSwap` for lock-free reads
@@ -396,8 +439,12 @@ fn cache_control(pinned: bool) -> &'static str {
 /// Whether `time` names an **exactly advertised** volume time — the only case
 /// where a response is truly immutable (see [`cache_control`]). `VolumeInfo.
 /// times` is sorted ascending per the engine contract, so binary search.
+/// `false` for a volume replaced in place (`VolumeInfo::revisions`, #294): it
+/// may be replaced again, and its [`ContentKey`] needs its [`data_version`].
 fn exact_volume_time(info: &ds_core::volume::VolumeInfo, time: Option<DateTime<Utc>>) -> bool {
-    time.is_some_and(|t| info.times.binary_search(&t).is_ok())
+    time.is_some_and(|t| {
+        info.times.binary_search(&t).is_ok() && !info.revisions.iter().any(|(at, _)| *at == t)
+    })
 }
 
 /// Build a content response with conditional handling: a matching
@@ -447,21 +494,29 @@ fn binary_response(
 /// volume time axis. Ingesting or dropping a volume changes it, which
 /// invalidates every cached "latest" entry *and* any pinned-time entry whose
 /// nearest-volume selection could have changed — without re-implementing the
-/// engine's selection rule at the API layer.
+/// engine's selection rule at the API layer. `VolumeInfo::revisions` counts
+/// too: a volume replaced in place (#294) keeps its time.
 fn data_version(info: &ds_core::volume::VolumeInfo) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for t in &info.times {
-        for b in t.timestamp_millis().to_le_bytes() {
+    let mut fold = |value: u64| {
+        for b in value.to_le_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+    };
+    for t in &info.times {
+        fold(t.timestamp_millis() as u64);
+    }
+    for (t, revision) in &info.revisions {
+        fold(t.timestamp_millis() as u64);
+        fold(*revision);
     }
     h
 }
 
 /// [`ContentKey::version`] for a request: an **exact advertised volume time**
 /// pins an immutable volume (nearest-selection of a zero-distance match is
-/// that volume; the file never changes once scanned), so its key gets a
+/// that volume, and one replaced in place is not exact), so its key gets a
 /// constant version — new volume arrivals must NOT evict the whole preloaded
 /// animation window every poll cycle (PR #378 review r2). Everything else
 /// ("latest", between-volume datetimes) takes the full [`data_version`].
@@ -1331,8 +1386,8 @@ pub async fn collection(
     )))
 }
 
-/// One collection's document. `detail` adds each quantity's `legend`: the
-/// collection list leaves them out (each is ~24 stops, ten-odd quantities a
+/// One collection's document. `detail` adds each quantity's `legend` and the
+/// `color_axes`: the collection list leaves them out (a legend is ~24 stops, ten-odd quantities a
 /// radar site), since a client draws a legend for one collection at a time.
 fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> serde_json::Value {
     let cfg = state.collections.get(id);
@@ -1431,7 +1486,7 @@ fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> s
     if let Some(page) = state.collection_pages.get(id) {
         links.push(json!({ "href": format!("{base}{page}?f=html"), "rel": "related", "type": "text/html", "title": "Collection page" }));
     }
-    json!({
+    let mut doc = json!({
         "id": id,
         "title": title,
         "description": description,
@@ -1442,7 +1497,15 @@ fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> s
         // per-quantity ones.
         "legend": default_legend,
         "links": links,
-    })
+    });
+    if detail {
+        doc["color_axes"] = representations
+            .iter()
+            .filter_map(|r| Some((r.to_string(), COLOR_AXES.get(*r)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    doc
 }
 
 #[cfg(test)]

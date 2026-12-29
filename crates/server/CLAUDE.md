@@ -391,7 +391,8 @@ One INFO `request` line per HTTP request (`admin::request_logging_middleware`;
 fields listed in its doc comment and the README's Structured Logging section).
 `user_agent` and `referer` (#995) are client-controlled: each is decoded
 lossily, cut to `MAX_LOGGED_HEADER_LEN` (256) bytes on a char boundary, and
-logged as `""` when absent, like `query`. The referer drops everything from
+logged as `""` when absent, like `query`, which is cut to
+`MAX_LOGGED_QUERY_LEN` (1024) bytes and then marked with `…` (#586). The referer drops everything from
 the first `?` or `#`, since the query and fragment can carry tokens. Both stay
 log-body fields: `docker/alloy/config.alloy` must never promote them to Loki
 labels (unbounded cardinality). The client IP is deliberately not logged
@@ -420,7 +421,9 @@ pending a privacy decision (#995).
 - A TOML error is shown by `redact::toml_error`: file, line, column, table
   and key, never the line. toml's own `Display` quotes it.
 - An error that may name URLs, as object_store's does, is shown through
-  `redact::text`. `ds_storage` does so where it turns one into a
+  `redact::text`; reqwest's and object_store's through `redact::error_chain`,
+  which adds the causes their `Display` leaves out (DNS, connection, TLS,
+  #16) and redacts them all. `ds_storage` does so where it turns one into a
   `StorageError`, and ds-wis2 names a notification's link by `redact::url`.
 
 ## Render admission and deadlines
@@ -851,6 +854,10 @@ its own header, idle and response timeouts.
 
 ## Health: status, data age and poll age (#1007)
 
+- `/health` is public (#586): a `failed` entry's `error` is
+  `admin::load_error_class` of the load error, which itself is in the log and
+  the authenticated reload's answer. Any other status's reason is shown as
+  it is, so an engine never puts an error's text in one.
 - `/health` lists every configured collection from the first request:
   `loading` until the startup load builds it (#317), then `ready`,
   `degraded` or `failed`, and the overall `status` is `loading` while any
