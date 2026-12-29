@@ -26,7 +26,7 @@ Output (default `target/3dtiles-fivih/`):
 |------|------|
 | `content.pnts` | the point cloud (3D Tiles 1.0 Point Cloud format) |
 | `tileset.json` | the tileset (single tile, `region` bounding volume) |
-| `index.html`   | a self-contained CesiumJS viewer (CARTO Dark Matter basemap) |
+| `index.html`   | a self-contained CesiumJS viewer (Esri dark gray canvas basemap) |
 
 ### Viewing
 
@@ -84,7 +84,7 @@ Hard-won while building the PoC — these inform how `ds-3dtiles` should encode:
 - **`region` bounding volume** is geodetic (EPSG:4979) and ignores the tile
   transform, sidestepping local-frame confusion.
 - The Cesium Ion default imagery needs a token → black globe; the viewer uses
-  CARTO Dark Matter via `UrlTemplateImageryProvider` (token-free).
+  Esri's dark gray canvas via `UrlTemplateImageryProvider` (token-free).
 
 ## Fixture
 

@@ -90,6 +90,11 @@ Opened from disk, the viewer targets the public instance.
   `CESIUM_STYLE`), the SRI hashes beside them
   (`scripts/check-cesium-sri.sh` reads them there) and the CSP prefix
   (`viewer_page_runs_under_a_csp_matching_its_cdn` pins the last).
+- **Basemap:** Esri's dark gray canvas, its place names a second imagery
+  layer, both to level 16 (`basemapLayer`; tile path z/y/x, no key). The host
+  is in `VIEWER_CSP`'s `img-src` and `connect-src`, pinned by the same test.
+  Esri requires "Powered by Esri" and the service's `copyrightText` on the map
+  itself, so the credit is an on-screen one and the time bar stays above it.
 - **Guarded startup** (#1137): the page has no CDN tag. `viewer.js` inserts
   CesiumJS and `widgets.css` (with SRI), so a host that silently drops
   packets cannot hold the page blank, and gives it `CESIUM_TIMEOUT_MS`

@@ -196,7 +196,7 @@ fn main() {
     );
 }
 
-/// Token-free CesiumJS viewer (CARTO Dark Matter), auto-framing the tileset.
+/// Token-free CesiumJS viewer (Esri dark gray canvas), auto-framing the tileset.
 fn write_viewer(out_dir: &Path, hud: &str) {
     fn html_escape(s: &str) -> String {
         s.replace('&', "&amp;")
@@ -213,15 +213,17 @@ fn write_viewer(out_dir: &Path, hud: &str) {
 <style>html,body,#c{{width:100%;height:100%;margin:0;overflow:hidden}}
 #hud{{position:absolute;top:8px;left:8px;z-index:9;font:13px sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 9px;border-radius:5px}}</style></head>
 <body><div id="c"></div><div id="hud">{hud}</div><script>
+const basemapLayer = service => new Cesium.ImageryLayer(
+  new Cesium.UrlTemplateImageryProvider({{
+    url: `https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/${{service}}/MapServer/tile/{{z}}/{{y}}/{{x}}`,
+    maximumLevel: 16,
+    credit: new Cesium.Credit("Powered by Esri | Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community", true),
+  }}));
 const viewer = new Cesium.Viewer("c", {{
-  baseLayer: new Cesium.ImageryLayer(
-    new Cesium.UrlTemplateImageryProvider({{
-      url: "https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png",
-      subdomains: "abcd", maximumLevel: 19,
-      credit: "© OpenStreetMap contributors © CARTO",
-    }})),
+  baseLayer: basemapLayer("World_Dark_Gray_Base"),
   baseLayerPicker: false, timeline: false, animation: false, geocoder: false,
 }});
+viewer.imageryLayers.add(basemapLayer("World_Dark_Gray_Reference"));
 viewer.scene.backgroundColor = Cesium.Color.BLACK;
 viewer.scene.globe.depthTestAgainstTerrain = false;
 viewer.imageryLayers.get(0).brightness = 1.6;

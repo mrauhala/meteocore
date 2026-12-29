@@ -124,8 +124,8 @@ tab becomes visible.
   `min_value`/`threshold`, `resolution`, `datetime`. `?base=` selects
   another API path on the same origin; other origins are ignored.
 - The page loads CesiumJS 1.142 from cesium.com (with SRI hashes) and a
-  CARTO basemap; its Content-Security-Policy allows only this origin and
-  those sources. If CesiumJS has not loaded after 12 s, or WebGL is off, it
+  dark gray Esri basemap from services.arcgisonline.com, which needs no key;
+  its Content-Security-Policy allows only this origin and those sources. If CesiumJS has not loaded after 12 s, or WebGL is off, it
   lists each collection with links to its 3D Tiles document and collection
   page.
 
