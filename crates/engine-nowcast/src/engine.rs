@@ -1642,6 +1642,7 @@ impl NowcastEngine {
             u: vec![0.0],
             v: vec![0.0],
             measured: vec![false],
+            matched: vec![false],
         };
         let times: Vec<_> = info
             .times
@@ -1687,7 +1688,7 @@ impl NowcastEngine {
             // track motion, but cannot establish sustained deviation from an
             // ambient flow it never measured.
             for track in &mut tracks {
-                track.deviant_streak = 0;
+                track.deviant_streak = None;
             }
             coasts = next_coasts;
             coast_at = at;
@@ -2181,8 +2182,9 @@ fn score_cells(
                 bearing_deg: bearing_raw.map(|b| round_to(b, 0) % 360.0),
                 // Only knowable once the track has a velocity. A newborn
                 // cannot be shown to move with the flow or against it, and
-                // `false` would assert non-deviance from unknown motion.
-                deviant_mover: t.velocity_kms.map(|_| t.deviant()),
+                // `false` would assert non-deviance from unknown motion. Nor
+                // where no block match supports the flow around it (#651).
+                deviant_mover: t.deviant(),
                 // Only meaningful once there is a track: a newborn has not
                 // had the chance to go anywhere, which is not the same as
                 // having failed to.
@@ -3329,6 +3331,7 @@ mod tests {
             u: Vec::new(),
             v: Vec::new(),
             measured: Vec::new(),
+            matched: Vec::new(),
         };
         let off = no_motion_grid(motion_grid::NoMotionGrid::OffGrid, anchor, &field, 300.0);
         assert!(matches!(off, DataServerError::LocationNotFound(_)), "{off}");

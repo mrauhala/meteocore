@@ -77,7 +77,9 @@ else none. A by-id request serves the latest generation. The
   `nearest_radar_name`, `nearest_radar_distance_km`, `in_radar_coverage`,
   `beam_height_m`, `beam_elevation_deg`). When a join is skipped for a
   generation, its group is present with `null` values (`lightning_coverage`
-  keeps its value). An unmeasured value is `null`, never `0`.
+  keeps its value). An unmeasured value is `null`, never `0`. `deviant_mover`
+  is `null` for a new cell, and where the motion field around the cell is
+  only filled in from echo elsewhere.
 - Every property except `significance_contributions` is filterable.
   `sortby` takes `significance`, `significance_rank`, `max_dbz`, `area_km2`,
   `track_age`, `speed_ms`, `bearing_deg`, `intensity_trend_dbz_min`,
