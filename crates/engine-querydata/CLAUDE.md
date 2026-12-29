@@ -44,6 +44,13 @@ runtime).
   request. `list_sqd_files` keeps one form per run: plain,
   then gzip, then bzip2. bzip2 stays on the crate's default pure-Rust
   backend, whose licence `deny.toml` allows for it.
+- **One level per collection (#41):** `level` names it by the file's own
+  value (`f32` compare, first match), else the first. It is resolved per
+  file at load into `QueryData::level`, which `sample_grid_bilinear` reads
+  itself: no caller passes a level, so no query can read another. A file
+  without it is unloadable (`NoLevel`, naming its levels). There is no
+  `RasterInfo.vertical`. The wind and humidity facts state no level either,
+  since every parameter is on the served one.
 - **Grids:** WGS84, Rotated Lat-Lon, Stereographic, Lambert Conformal Conic
   (MEPS: tangent cone, `lat1 == lat2`). `GridInfo::new` derives the
   GeoTransform once; per-pixel code reads it, never re-projects corners.

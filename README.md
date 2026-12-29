@@ -2007,6 +2007,7 @@ FMI QueryData (.sqd) binary format for NWP gridded data. Implements `EdrEngine` 
 | `wms_parameter` | no | first param | Parameter to render for WMS. Matched by full name, short name in parens, or numeric ID. |
 | `poll_interval_secs` | no | `30` | Directory poll interval in seconds (clamped to >= 1) |
 | `max_runs` | no | `4` | Number of most-recent `.sqd` files to retain as model runs. Each file is keyed by its origin (analysis) time and exposed as an EDR instance and a `RasterInfo.reference_times` entry. Set `1` for latest-only (no history). |
+| `level` | no | first level | The one vertical level the collection serves, by the value the file gives it, such as `850` in a pressure-level file. Maps and EDR read only this level; configure a collection per level to serve several. A file without the level does not load, and its error names the levels it has. |
 
 #### QueryData Config Example
 
@@ -2722,8 +2723,10 @@ Each per-site PVOL collection exposes four product representations selectable at
 |--------------------|---------|----------|
 | `points` (default) | `.pnts` point cloud — one point per radar echo cell, placed at its true ECEF position via the 4/3-Earth beam model | `content.pnts` |
 | `isosurface` | glTF `.glb` isosurface mesh (marching tetrahedra) — a constant-value shell such as the 20 dBZ surface, with nested translucent shells supported via `?threshold=20,35,50` | `content.glb` |
-| `echotop` | glTF `.glb` echo-top column mesh — extruded bins from ground up to the highest echo ≥ threshold, height-coloured | `content.glb` |
+| `echotop` | glTF `.glb` echo-top column mesh — extruded bins from ground up to the highest echo ≥ threshold, notches between higher columns filled, height-coloured | `content.glb` |
 | `voxels` | glTF `.glb` cylindrical voxel grid (`EXT_primitive_voxels` draft extension, CesiumJS ≥ 1.142 only) | `voxel/tileset.json` + content |
+
+The two mesh representations require the glTF extension `KHR_mesh_quantization` (16-bit positions, 8-bit normals), which CesiumJS supports.
 
 ### Time-Dynamic Playback
 
@@ -3873,7 +3876,7 @@ baseline before adding CodeQL to required merge checks. The existing RustSec
 - STAC metadata discovery retries transport failures and server errors up to three times with backoff; it does not use conditional HTTP caching (ETag/Last-Modified).
 - Tiles: WebMercatorQuad and WorldCRS84Quad only; fixed 256x256 raster tiles; MVT is supported via `?f=mvt` for `FeatureEngine`-backed collections
 - GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 accumulation/average fields over windows of whole hours or days use keys qualified by the duration in hours (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`, `APCP_acc_384h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
-- QueryData: `.sqd` files, plain or compressed as `.sqd.gz` or `.sqd.bz2`; EDR supports position, area and radius, but only level index 0 is exposed (no selectable vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
+- QueryData: `.sqd` files, plain or compressed as `.sqd.gz` or `.sqd.bz2`; EDR supports position, area, radius and trajectory; a collection serves one vertical level, the first or the one `level` names (no vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
 - Zarr: geographic (WGS84 lat/lon) grids only; EDR supports position, area and radius. Forecast stores expose runs as EDR instances and WMS `DIM_REFERENCE_TIME`, defaulting to the latest run. Native 0–360° longitude axes are not normalized; STAC per-item-CRS and kerchunk modes are not implemented.
 - Zarr/Icechunk: requires the `icechunk` build feature, anonymous (public) S3 only; branch snapshots refresh on poll, explicit snapshot IDs remain pinned
 - 3D Tiles: only `odim-volume` collections support `VolumeEngine`; voxel representation (`EXT_primitive_voxels`) requires CesiumJS ≥ 1.142 and is a CesiumGS draft extension (not in the Khronos registry); voxel octree/time-dynamic voxels are follow-ups; the 3D Tiles API has no `reference_time` parameter yet (model-run pinning; `datetime` selects valid time only)
