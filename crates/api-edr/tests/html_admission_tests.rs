@@ -13,9 +13,10 @@
 //! - [`MAX_AREA_POINT_COVERAGES`] `Point` coverages write about five grid
 //!   answers at [`MAX_AREA_VALUES`] as CoverageJSON.
 //!
-//! The binary counts its heap through its own allocator, so its tests take
-//! one lock and run one at a time. Run them alone, in a debug build or
-//! with the server's `preserve_order`:
+//! The binary counts its heap through its own allocator, every thread's
+//! allocations, so a test that reads the count runs in a child process with
+//! no other test in it ([`in_child`]). Run them in a debug build or with the
+//! server's `preserve_order`:
 //!
 //! ```sh
 //! cargo test -p api-edr --test html_admission_tests
@@ -101,7 +102,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// One test at a time: every thread's allocations count.
+/// One test at a time among those that read the response budget in this
+/// process, which all its tests share. It does not guard the heap count,
+/// which any test's allocations move, holding this or not: a test reads that
+/// only [`in_child`].
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -371,23 +375,30 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// Run `test` in a child process of this binary with `env` set: the
-/// response budget is process-wide and read once.
+/// Run `test` in a child process of this binary with `env` set, alone in it:
+/// the heap count takes every thread's allocations, and the response budget
+/// is process-wide and read once.
 fn in_child(test: &str, env: &[(&str, &str)], body: impl FnOnce()) {
     const CHILD: &str = "MC_TEST_HTML_ADMISSION_CHILD";
     if std::env::var(CHILD).is_ok() {
         return body();
     }
-    // The parent allocates too while it waits: one test at a time here as
-    // well, or it counts in another test's measurement.
+    // One child at a time: some build documents of a hundred megabytes.
     let _serial = serial();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
         .envs(env.iter().copied())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "{test} child failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    println!("{stdout}");
+    // A name that matches no test passes with none run.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test} child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -402,50 +413,55 @@ fn in_child(test: &str, env: &[(&str, &str)], body: impl FnOnce()) {
 /// its peak, so a page the budget can hold is not refused for the bound.
 #[test]
 fn the_parsed_document_bound_holds_for_every_answer_shape() {
-    let _serial = serial();
-    let shapes: [(&str, CoverageResponse); 5] = [
-        ("grid of zeros", grid(300, 300, |_| Some(0.0))),
-        (
-            "grid with gaps",
-            grid(300, 300, |k| (k % 3 != 0).then_some(273.15)),
-        ),
-        ("full grid", full_grid()),
-        ("points", points(5_000)),
-        ("station series", station_series(500, 48)),
-    ];
-    for (name, answer) in shapes {
-        let json = body(&answer);
-        drop(answer);
-        let bound = parsed_document_bound(&json);
-        let before = reset_peak();
-        let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        let held = (live() - before) as usize;
-        let peak = (peak() - before) as usize;
-        drop(document);
-        println!(
-            "{name}: body {} B; document {held} B, bound {} B; parse peak {peak} B, bound {} B",
-            json.len(),
-            bound.retained,
-            bound.peak()
-        );
-        assert!(
-            held <= bound.retained,
-            "{name}: the document holds {held} B, past its bound {} B",
-            bound.retained
-        );
-        assert!(
-            peak <= bound.peak(),
-            "{name}: a parse peaked at {peak} B, past its bound {} B",
-            bound.peak()
-        );
-        if name == "full grid" {
-            assert!(
-                bound.peak() * 4 <= peak * 5,
-                "{name}: the bound {} B is far past the peak {peak} B",
-                bound.peak()
-            );
-        }
-    }
+    in_child(
+        "the_parsed_document_bound_holds_for_every_answer_shape",
+        &[],
+        || {
+            let shapes: [(&str, CoverageResponse); 5] = [
+                ("grid of zeros", grid(300, 300, |_| Some(0.0))),
+                (
+                    "grid with gaps",
+                    grid(300, 300, |k| (k % 3 != 0).then_some(273.15)),
+                ),
+                ("full grid", full_grid()),
+                ("points", points(5_000)),
+                ("station series", station_series(500, 48)),
+            ];
+            for (name, answer) in shapes {
+                let json = body(&answer);
+                drop(answer);
+                let bound = parsed_document_bound(&json);
+                let before = reset_peak();
+                let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
+                let held = (live() - before) as usize;
+                let peak = (peak() - before) as usize;
+                drop(document);
+                println!(
+                    "{name}: body {} B; document {held} B, bound {} B; parse peak {peak} B, bound {} B",
+                    json.len(),
+                    bound.retained,
+                    bound.peak()
+                );
+                assert!(
+                    held <= bound.retained,
+                    "{name}: the document holds {held} B, past its bound {} B",
+                    bound.retained
+                );
+                assert!(
+                    peak <= bound.peak(),
+                    "{name}: a parse peaked at {peak} B, past its bound {} B",
+                    bound.peak()
+                );
+                if name == "full grid" {
+                    assert!(
+                        bound.peak() * 4 <= peak * 5,
+                        "{name}: the bound {} B is far past the peak {peak} B",
+                        bound.peak()
+                    );
+                }
+            }
+        },
+    );
 }
 
 /// With a response budget that cannot hold a page even idle, the HTML page
@@ -459,7 +475,6 @@ fn an_html_page_over_the_whole_budget_is_a_400_before_its_document_is_built() {
         "an_html_page_over_the_whole_budget_is_a_400_before_its_document_is_built",
         &[("MC_EDR_RESPONSE_MEMORY_MB", "4")],
         || {
-            let _serial = serial();
             fn many() -> CoverageResponse {
                 points(3_000)
             }
@@ -526,7 +541,6 @@ fn a_page_whose_render_cannot_fit_is_refused_before_its_document_is_built() {
         "a_page_whose_render_cannot_fit_is_refused_before_its_document_is_built",
         &[("MC_EDR_RESPONSE_MEMORY_MB", &budget)],
         || {
-            let _serial = serial();
             let before = live();
             let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
             let document_bytes = (live() - before) as usize;
@@ -562,7 +576,6 @@ fn an_html_page_that_fits_an_idle_budget_is_a_503_while_it_is_busy() {
         "an_html_page_that_fits_an_idle_budget_is_a_503_while_it_is_busy",
         &[("MC_EDR_RESPONSE_MEMORY_MB", "48")],
         || {
-            let _serial = serial();
             fn page() -> CoverageResponse {
                 points(2_000)
             }
@@ -691,7 +704,6 @@ fn a_page_beside_a_held_page_is_refused_before_it_builds() {
         "a_page_beside_a_held_page_is_refused_before_it_builds",
         &[("MC_EDR_RESPONSE_MEMORY_MB", &budget)],
         || {
-            let _serial = serial();
             let (engine, document_bytes) = engine_and_document(three_thousand_points);
             let html = format!("{AREA}&f=html");
             let rt = runtime();
@@ -749,7 +761,6 @@ fn two_pages_at_once_that_fit_only_one_at_a_time_never_both_build() {
         "two_pages_at_once_that_fit_only_one_at_a_time_never_both_build",
         &[("MC_EDR_RESPONSE_MEMORY_MB", &budget)],
         || {
-            let _serial = serial();
             let (_, document_bytes) = engine_and_document(three_thousand_points);
             let html = format!("{AREA}&f=html");
             let app = app_with(Fixed {
@@ -807,7 +818,6 @@ fn a_full_grid_html_page_is_served_on_a_small_host_budget() {
         "a_full_grid_html_page_is_served_on_a_small_host_budget",
         &[("MC_EDR_RESPONSE_MEMORY_MB", "204")],
         || {
-            let _serial = serial();
             let rt = runtime();
             let (status, _, page) = rt.block_on(get(app(full_grid), &format!("{AREA}&f=html")));
             assert_eq!(status, StatusCode::OK);
