@@ -183,6 +183,11 @@ pub struct TemplateSpec {
     pub time_window: Option<TimeWindow>,
     /// At most this many of the newest slots (engine-odim's `max_files`).
     pub max_slots: Option<usize>,
+    /// Look for the files of only this many of the newest slots whose
+    /// sentinel has been seen, for a caller that keeps no more, and of one
+    /// more while the newest of them is unpublished. `None` looks for those
+    /// of every slot in the window.
+    pub max_seen_slots: Option<usize>,
     /// HEAD requests one poll may make, at least 1.
     pub max_heads_per_poll: usize,
     pub settling: Settling,
@@ -228,6 +233,7 @@ impl TemplateSpec {
             leads: Vec::new(),
             time_window: None,
             max_slots: None,
+            max_seen_slots: None,
             max_heads_per_poll: DEFAULT_MAX_HEADS_PER_POLL,
             settling: Settling::Stable {
                 min_age: DEFAULT_MIN_AGE,
@@ -739,7 +745,19 @@ impl TemplateProber {
                 }
             }
         }
+        // The slots left to look for, by `max_seen_slots`.
+        let mut wanted = self.spec.max_seen_slots.map(|max| {
+            let mut newest_first = self.slots.values().rev();
+            let newest = newest_first.find(|slot| slot.published || slot.is_seen(sentinel));
+            max.saturating_add(usize::from(newest.is_some_and(|slot| !slot.published)))
+        });
         for (&time, slot) in self.slots.iter().rev() {
+            if wanted == Some(0) {
+                break;
+            }
+            if slot.published || slot.is_seen(sentinel) {
+                wanted = wanted.map(|wanted| wanted - 1);
+            }
             if slot.published {
                 continue;
             }
@@ -1701,6 +1719,50 @@ mod tests {
         let mut again = TemplateProber::new(prober.spec().clone()).unwrap();
         assert_eq!(again.restore(kept.collect(), now), files);
         assert!(prober.recheck(&published[4]));
+    }
+
+    /// A caller keeping one run has the files of one looked for, and of the
+    /// one before while the newest is still being published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_past_the_newest_kept_are_not_looked_for() {
+        let spec = TemplateSpec {
+            max_seen_slots: Some(1),
+            time_window: Some(TimeWindow::parse("-PT10H").unwrap()),
+            ..parameter_directories(vec![parameter("T_2M", 0..3)])
+        };
+        let key = |hour: u32, lead: u32| {
+            format!(
+                "weather/nwp/v1/m/icon-eu/p/T_2M/r/2026-10-17T{hour:02}:00/s/\
+                 PT{lead:03}H00M.grib2"
+            )
+        };
+        let (meta, store, mut prober) = setup(spec);
+        let now = at("2026-10-17T09:30:00Z");
+        let old = Some(at("2026-10-17T07:00:00Z"));
+        // 06 is being uploaded, 03 and 00 are out.
+        for (hour, leads) in [(6, 0..2), (3, 0..3), (0, 0..3)] {
+            for lead in leads {
+                meta.set(&key(hour, lead), 100, old);
+            }
+        }
+        // The sentinels of 09, 06, 03 and 00.
+        assert_eq!(prober.poll(&store, now).unwrap().heads, 4);
+        meta.take_headed();
+        assert_eq!(
+            prober.poll(&store, now).unwrap().published,
+            [at("2026-10-17T03:00:00Z")]
+        );
+        let headed = meta.take_headed();
+        assert!(headed.contains(&key(6, 2)) && headed.contains(&key(3, 2)));
+        assert!(!headed.contains(&key(0, 1)), "{headed:?}");
+
+        // With 06 whole, no older run is asked for.
+        meta.set(&key(6, 2), 100, old);
+        let report = prober.poll(&store, now).unwrap();
+        assert_eq!(report.published, [at(RUN_06)]);
+        meta.take_headed();
+        prober.poll(&store, now).unwrap();
+        assert_eq!(meta.take_headed(), [key(9, 0)]);
     }
 
     /// Parameters the keys cannot tell apart, or cannot name, are config
