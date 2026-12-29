@@ -49,10 +49,12 @@ enum RenderPath {
 impl RenderPath {
     /// The render-latency outcome (#466): a meta-tiled view whose covering
     /// tiles were all cached only assembled and encoded; every other path
-    /// read the engine.
+    /// read the engine, or waited for a request that did (#512).
     fn outcome(&self) -> RenderOutcome {
         match self {
-            RenderPath::Meta(stats) | RenderPath::MetaEmpty(stats) if stats.misses == 0 => {
+            RenderPath::Meta(stats) | RenderPath::MetaEmpty(stats)
+                if stats.misses == 0 && stats.shared == 0 =>
+            {
                 RenderOutcome::Assembled
             }
             _ => RenderOutcome::Cold,
@@ -1854,6 +1856,7 @@ fn log_slow_render(
             render_ms,
             tiles = s.tiles,
             misses = s.misses,
+            shared = s.shared,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
             colorize_ms,
             assemble_ms = (s.assemble + render.assemble).as_millis() as u64,
@@ -1872,6 +1875,7 @@ fn log_slow_render(
             render_ms,
             tiles = s.tiles,
             misses = s.misses,
+            shared = s.shared,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
             width,
             height,

@@ -213,7 +213,8 @@ impl RenderedImage {
 /// by where their pixels came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewTiles {
-    /// In the meta-tile cache.
+    /// In the meta-tile cache, or put there by another request while this
+    /// one waited (#512).
     pub cached: u32,
     /// Read from the engine and colourised.
     pub colorized: u32,
