@@ -900,3 +900,128 @@ async fn derived_and_pressure_level_defaults_draw_together() {
     assert_eq!(runs("WIND"), dimension(0, &[0]));
     assert!(layers[&format!("{ID}/WIND")].contains_key("elevation"));
 }
+
+/// A pressure collection of one run and step with `levels`: each record's
+/// parameter, level and which ARPEGE message it holds.
+fn pressure_view(dir: &Path, levels: &[(&str, &str, usize)]) -> Arc<DerivedWind> {
+    let source = arpege();
+    let records: Vec<_> = levels
+        .iter()
+        .map(|&(name, level, index)| (name, level, "anl", arpege_message(&source, index)))
+        .collect();
+    write_file(dir, "2026051100-f000", "2026051100", &records);
+    let mut config = grib_config(dir);
+    config.level_types = serde_json::from_str(r#"["pressure"]"#).unwrap();
+    let owner = GribEngine::new(ID, &config).unwrap();
+    let view = owner
+        .level_collections()
+        .into_iter()
+        .find(|view| view.collection_id().ends_with("-pressure"))
+        .expect("a pressure collection");
+    wrapped(Arc::new(view))
+}
+
+/// u and v with different lowest levels: the derived wind speed without
+/// `ELEVATION`, and at the default its layer advertises, draws the level
+/// both have, never the error tile, and one cached image serves them on
+/// WMS and Maps. EDR without `z` answers every level, missing where a
+/// component is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_derived_speed_draws_the_level_its_components_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pressure_view(
+        dir.path(),
+        &[
+            ("UGRD", "1000 mb", 2),
+            ("UGRD", "850 mb", 2),
+            ("VGRD", "850 mb", 3),
+            ("VGRD", "500 mb", 3),
+        ],
+    );
+    let app = wms(engine.clone(), dir.path());
+    let layers = assert_defaults_draw_together(&app).await;
+    assert_eq!(
+        layers[&format!("{ID}/WIND")]["elevation"],
+        Dimension {
+            default: "1000".into(),
+            values: "1000,850,500".into()
+        }
+    );
+    let map = |elevation: &str| {
+        format!(
+            "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={ID}/WIND&STYLES=\
+             &FORMAT=image/png&CRS=CRS:84&BBOX={BBOX}&WIDTH=64&HEIGHT=64{elevation}"
+        )
+    };
+    let shared = get(&app, &map("&ELEVATION=850")).await;
+    let omitted = get(&app, &map("")).await;
+    assert_eq!(shared.x_cache, "HIT");
+    assert_eq!(shared.body, omitted.body);
+
+    let map = maps(engine.clone(), dir.path());
+    let uri = format!("/collections/{ID}/map?parameter-name=WIND&bbox={BBOX}&width=64&height=64");
+    let omitted = get(&map, &uri).await;
+    assert_eq!(omitted.status, StatusCode::OK);
+    let shared = get(&map, &format!("{uri}&elevation=850")).await;
+    assert_eq!(
+        (shared.status, shared.x_cache.as_str()),
+        (StatusCode::OK, "HIT")
+    );
+    assert_eq!(shared.body, omitted.body);
+
+    let edr = edr(engine, dir.path());
+    let position = "position?coords=POINT(10%2050)";
+    let area = "area?coords=POLYGON((10%2050,11%2050,11%2051,10%2051,10%2050))";
+    for query in [position, area] {
+        let reply = get(
+            &edr,
+            &format!("/collections/{ID}/{query}&parameter-name=WIND"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{query}");
+        let body = json(&reply);
+        // A position is a collection of one profile.
+        let coverage = body.pointer("/coverages/0").unwrap_or(&body);
+        assert_eq!(
+            coverage["domain"]["axes"]["z"]["values"],
+            serde_json::json!([1000.0, 850.0, 500.0])
+        );
+        let values = coverage["ranges"]["WIND"]["values"].as_array().unwrap();
+        let cells = values.len() / 3;
+        assert!(cells > 0, "{query}");
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(value.is_number(), i / cells == 1, "{query}: {values:?}");
+        }
+    }
+}
+
+/// u and v without a level in common have no wind speed: the layer draws no
+/// data without `ELEVATION`, never the error tile, and an `ELEVATION` is
+/// `InvalidDimensionValue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_derived_speed_without_a_shared_level_draws_no_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pressure_view(dir.path(), &[("UGRD", "1000 mb", 2), ("VGRD", "850 mb", 3)]);
+    let app = wms(engine, dir.path());
+    let uri = format!(
+        "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={ID}/WIND&STYLES=\
+         &FORMAT=image/png&TRANSPARENT=TRUE&CRS=CRS:84&BBOX={BBOX}&WIDTH=64&HEIGHT=64"
+    );
+    let empty = get(&app, &uri).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_ne!(empty.x_cache, "ERROR");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&empty.body[..]))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((frame.width, frame.height), (64, 64));
+    assert!(
+        pixels.iter().all(|&byte| byte == 0),
+        "{:?}",
+        frame.color_type
+    );
+    let refused = get(&app, &format!("{uri}&ELEVATION=1000")).await;
+    let body = String::from_utf8_lossy(&refused.body).into_owned();
+    assert!(body.contains("InvalidDimensionValue"), "{body}");
+}

@@ -281,7 +281,7 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `RasterInfo.vertical.levels` here: what is drawable is the engine's
   (GRIB: the parameter's own levels in the selected run; ODIM PVOL: the
   sweeps carrying the quantity; a derived parameter: its first input's
-  level, which every input must have). The tie rule (midway: the level nearer the ground) is
+  level, or the nearest one every input has). The tie rule (midway: the level nearer the ground) is
   `ds_core::vertical::nearest`'s, which the engines share. An `ELEVATION`
   the engine resolves to `None` (no level to draw) is
   `InvalidDimensionValue` in GetMap and GetFeatureInfo, before any read,
