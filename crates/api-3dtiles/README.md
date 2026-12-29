@@ -48,7 +48,7 @@ Mounted at `/3dtiles`. `{c}` is `/3dtiles/collections/{id}`.
 | Route | Parameters | Returns |
 |---|---|---|
 | `GET /3dtiles/` | `f` (`json` only) | Landing document |
-| `GET /3dtiles/collections` | `f` (`json` only) | All 3D Tiles collections, without per-quantity legends |
+| `GET /3dtiles/collections` | `f` (`json` only) | All 3D Tiles collections, without per-quantity legends and `color_axes` |
 | `GET {c}` | `f` (ignored) | Collection document |
 | `GET {c}/tileset.json` | `representation`, `quantity`, `datetime`, `min_value`, `threshold`, `resolution` | Tileset (`application/json`) |
 | `GET {c}/content.pnts` | `quantity`, `datetime`, `min_value` [1] | Point cloud (`application/octet-stream`) |
@@ -83,7 +83,9 @@ Parameters:
 
 The collection document has `id`, `title`, `description`, `quantities` (each
 with `id`, `label`, `unit`, a suggested `min_value` of 5 for dBZ and `null`
-otherwise, and a `legend` of 24 sampled `#rrggbb` stops), `times` (retained
+otherwise, and a `legend` of 24 sampled `#rrggbb` stops), `color_axes` (per
+representation: `axis`, `quantity` or `height`, a `description`, and for
+`echotop` the height `legend` in km), `times` (retained
 volume times, ascending, each usable as `datetime`), `representations` (the
 ones this collection serves), the default quantity's `legend`, and links:
 one `rel=3dtiles` link per representation, the viewer (`alternate`), and the
@@ -128,6 +130,10 @@ and voxels are offered for dBZ quantities only. It preloads the most recent
 48 volumes, six at a time, and refreshes `times` every minute and when the
 tab becomes visible.
 
+- The legend shows what the colours of the view encode: the quantity's scale
+  for points and voxels, the height scale for echo tops, and one swatch per
+  shell for an isosurface. A swatch is read off the 24 legend stops, so on a
+  palette with hard steps it can differ slightly from the shell.
 - The URL holds the view: `collection`, `quantity`, `representation`,
   `min_value`/`threshold`, `resolution`, `datetime`. `?base=` selects
   another API path on the same origin; other origins are ignored.

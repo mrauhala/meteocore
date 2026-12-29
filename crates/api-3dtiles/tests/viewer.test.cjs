@@ -523,6 +523,55 @@ test('a quantity relabels the filter in its own unit and rebuilds the legend', a
   assert.ok(rep.options.every(o => !o.disabled));
 });
 
+// #385: each view's legend shows what its colours encode.
+test('echo tops get the height legend, isosurfaces a swatch per shell', async t => {
+  const h = harness(t, null, { search: '?collection=A&representation=isosurface&threshold=35' });
+  const height = { title: 'Echo-top height', unit: 'km', min: 0, max: 15, stops: stops(0, 15) };
+  const doc = { times: volumeTimes, quantities: [reflectivity], representations: ['points', 'isosurface', 'echotop', 'voxels'],
+    color_axes: { echotop: { axis: 'height', legend: height } } };
+  serve(h, { '/3dtiles/collections': { collections: [{ id: 'A' }] }, '/3dtiles/collections/A': doc });
+  h.run('loadFrames = async () => {}');
+  await h.run('loadCollections()');
+  const legend = h.elements.get('legend'), rep = h.elements.get('rep'), num = h.elements.get('num');
+  const title = legend.querySelector('.ltitle'), scale = legend.querySelector('.lwrap'), shells = legend.querySelector('.lshells');
+  const swatches = () => shells.children.map(row => [row.children[0].style.background, row.children[1].textContent]);
+  // The linked threshold, not the default list. 35 dBZ is halfway up 0–70.
+  assert.equal(legend.hidden, false);
+  assert.equal(title.textContent, 'Reflectivity (dBZ)');
+  assert.equal(scale.hidden, true);
+  assert.equal(shells.hidden, false);
+  assert.deepEqual(swatches(), [['rgb(128,128,128)', 'shell at 35 dBZ']]);
+  // Another list: sorted as drawn, strongest on top, repeats once, and the ends
+  // of the ramp past its range.
+  const commit = value => { num.value = value; num.listeners.get('change')(); };
+  commit('70, 0,80,0');
+  assert.deepEqual(swatches(), [['rgb(255,255,255)', 'shell at 80 dBZ'], ['rgb(255,255,255)', 'shell at 70 dBZ'], ['rgb(0,0,0)', 'shell at 0 dBZ']]);
+  // Empty: the server draws its default shell.
+  commit('');
+  assert.deepEqual(swatches().map(s => s[1]), ['shell at 20 dBZ']);
+  // A list the server refuses has no shells to explain.
+  for (const bad of ['20,x', '20,', '1,2,3,4,5,6']) { commit(bad); assert.equal(legend.hidden, true, bad); }
+
+  rep.value = 'echotop';
+  rep.listeners.get('change')();
+  assert.equal(legend.hidden, false);
+  assert.equal(title.textContent, 'Echo-top height (km)');
+  assert.equal(scale.hidden, false);
+  assert.equal(shells.hidden, true);
+  assert.deepEqual(legendTicks(h), ['0', '2.5', '5', '7.5', '10', '12.5', '15']);
+  rep.value = 'points';
+  rep.listeners.get('change')();
+  assert.equal(title.textContent, 'Reflectivity (dBZ)');
+  assert.equal(scale.hidden, false);
+
+  // A server that predates `color_axes`: no legend rather than a wrong one.
+  delete doc.color_axes;
+  await h.run('loadCollectionMeta(true)');
+  rep.value = 'echotop';
+  rep.listeners.get('change')();
+  assert.equal(legend.hidden, true);
+});
+
 // Quantity, view and filter first, the collection last: a narrow bar's
 // ellipsis cuts the collection, which its select names.
 test('the status line names the quantity, view and collection by title', async t => {

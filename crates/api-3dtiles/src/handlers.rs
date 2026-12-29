@@ -183,16 +183,59 @@ pub static CONTENT_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(
 /// collapse over a height range; build it explicitly. Fixed ramp, so build it
 /// once rather than per echo-top GLB request (mirrors the `colormap` pattern).
 static ECHO_TOP_COLORMAP: LazyLock<LutColorMap> = LazyLock::new(|| {
-    let stops = [
-        (0.0_f64, [40u8, 70, 200, 255]),
-        (3_000.0, [0, 200, 220, 255]),
-        (6_000.0, [40, 200, 80, 255]),
-        (9_000.0, [240, 230, 60, 255]),
-        (12_000.0, [240, 140, 40, 255]),
-        (15_000.0, [220, 40, 40, 255]),
-    ]
-    .map(|(value, color)| ColorStop { value, color });
-    LutColorMap::from_stops(&stops, 0.0, 15_000.0)
+    let stops = ECHO_TOP_STOPS.map(|(value, color)| ColorStop { value, color });
+    LutColorMap::from_stops(&stops, 0.0, ECHO_TOP_MAX_M)
+});
+/// Top of the echo-top ramp, metres above the antenna.
+const ECHO_TOP_MAX_M: f64 = 15_000.0;
+/// `(metres above the antenna, colour)`.
+const ECHO_TOP_STOPS: [(f64, [u8; 4]); 6] = [
+    (0.0, [40, 70, 200, 255]),
+    (3_000.0, [0, 200, 220, 255]),
+    (6_000.0, [40, 200, 80, 255]),
+    (9_000.0, [240, 230, 60, 255]),
+    (12_000.0, [240, 140, 40, 255]),
+    (ECHO_TOP_MAX_M, [220, 40, 40, 255]),
+];
+
+/// What the colours of each representation encode (#385), for the collection
+/// document's `color_axes`: the quantity (its own `legend` explains them), or
+/// for echo tops the height, with the legend of [`ECHO_TOP_COLORMAP`] in the
+/// shape of the quantities' ones. Its stops are the ramp's own, in km.
+static COLOR_AXES: LazyLock<serde_json::Map<String, serde_json::Value>> = LazyLock::new(|| {
+    let stops: Vec<_> = ECHO_TOP_STOPS
+        .iter()
+        .map(|(m, c)| json!({ "value": m / 1000.0, "color": quantity::hex_rgb(*c) }))
+        .collect();
+    let axes = json!({
+        "points": {
+            "axis": "quantity",
+            "description": "Each point has the colour of its value on the quantity's legend.",
+        },
+        "isosurface": {
+            "axis": "quantity",
+            "description": "Each shell has the colour of its threshold on the quantity's legend.",
+        },
+        "echotop": {
+            "axis": "height",
+            "description": "Columns are coloured by height above the antenna, not by the quantity.",
+            "legend": {
+                "title": "Echo-top height",
+                "unit": "km",
+                "min": 0.0,
+                "max": ECHO_TOP_MAX_M / 1000.0,
+                "stops": stops,
+            },
+        },
+        "voxels": {
+            "axis": "quantity",
+            "description": "Voxels carry values without colours; the client colours them on the quantity's legend.",
+        },
+    });
+    match axes {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
 });
 
 /// Shared state for the 3D Tiles API. Wrapped in `ArcSwap` for lock-free reads
@@ -1331,8 +1374,8 @@ pub async fn collection(
     )))
 }
 
-/// One collection's document. `detail` adds each quantity's `legend`: the
-/// collection list leaves them out (each is ~24 stops, ten-odd quantities a
+/// One collection's document. `detail` adds each quantity's `legend` and the
+/// `color_axes`: the collection list leaves them out (a legend is ~24 stops, ten-odd quantities a
 /// radar site), since a client draws a legend for one collection at a time.
 fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> serde_json::Value {
     let cfg = state.collections.get(id);
@@ -1431,7 +1474,7 @@ fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> s
     if let Some(page) = state.collection_pages.get(id) {
         links.push(json!({ "href": format!("{base}{page}?f=html"), "rel": "related", "type": "text/html", "title": "Collection page" }));
     }
-    json!({
+    let mut doc = json!({
         "id": id,
         "title": title,
         "description": description,
@@ -1442,7 +1485,15 @@ fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> s
         // per-quantity ones.
         "legend": default_legend,
         "links": links,
-    })
+    });
+    if detail {
+        doc["color_axes"] = representations
+            .iter()
+            .filter_map(|r| Some((r.to_string(), COLOR_AXES.get(*r)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    doc
 }
 
 #[cfg(test)]
