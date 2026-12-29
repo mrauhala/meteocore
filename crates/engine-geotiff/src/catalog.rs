@@ -287,6 +287,24 @@ impl Catalog {
         self.spatial_extent = compute_spatial_union(self.entries.values());
     }
 
+    /// Drop the loaded entries whose file lacks the band at the 0-based
+    /// `band_index` (#34). Returns how many, and the newest one's path and
+    /// band count.
+    pub(crate) fn drop_without_band(&mut self, band_index: usize) -> Option<(usize, String, u32)> {
+        let before = self.entries.len();
+        let mut newest = None;
+        self.entries.retain(|_, entry| match entry.metadata() {
+            Some(metadata) if !metadata.has_band(band_index) => {
+                newest = Some((shown_path(&entry.path), metadata.samples_per_pixel));
+                false
+            }
+            _ => true,
+        });
+        let (path, bands) = newest?;
+        self.recompute_extents();
+        Some((before - self.entries.len(), path, bands))
+    }
+
     /// The entries no read has found gone (#1074, #1119), oldest first.
     pub fn live(&self) -> impl DoubleEndedIterator<Item = (&DateTime<Utc>, &FileEntry)> {
         self.entries.iter().filter(|(_, entry)| !entry.is_gone())

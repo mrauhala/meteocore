@@ -538,6 +538,24 @@ async fn poll_preloads_new_stac_items_before_any_request() {
     assert_eq!(asset_requests(&mock), polled);
 }
 
+/// #34: a STAC item is listed before its header is read, so an asset without
+/// the configured band stays in the catalog and is nodata: a query over it
+/// answers null and fetches no tile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stac_asset_without_the_band_reads_as_nodata() {
+    let mock = mock_stac_with(2, MockOptions::default()).await;
+    let mut engine = stac_engine(mock.items_url.clone(), mock.allowlist.clone());
+    engine.band_index = 1;
+    engine.poll_cycle().await;
+    engine.poll_cycle().await;
+    assert_eq!(loaded_times(&engine), mock.times);
+    let polled = asset_requests(&mock);
+
+    let point = engine.query_point(62.4, 26.0, None, None).unwrap();
+    assert_eq!(point.ranges["reflectivity"].values, [None, None]);
+    assert_eq!(asset_requests(&mock), polled);
+}
+
 /// #322: a first poll whose header reads all fail leaves only stubs, and the
 /// next poll discovers nothing new. That poll still loads one item's header,
 /// the newest, so the snapshot gets the asset's CRS and grid without a
@@ -1979,6 +1997,7 @@ async fn a_stac_item_republished_under_its_timestep_loads_afresh() {
         PollScan {
             catalog: scanned,
             faulted: false,
+            without_band: None,
         },
     );
     assert!(
