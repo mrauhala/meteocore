@@ -1855,9 +1855,9 @@ Rules:
   files. The optional filesystem watcher and its trust model are documented in
   `crates/server/CLAUDE.md`.
 
-### Collection keywords & license
+### Collection keywords, license & attribution
 
-Two optional per-collection discovery fields (any engine), surfaced across
+Three optional per-collection discovery fields (any engine), surfaced across
 every API from the shared `CollectionConfig`:
 
 - **`keywords`** — flat array of non-empty strings. Emitted as OGC Common
@@ -1873,9 +1873,19 @@ every API from the shared `CollectionConfig`:
   `text/html` or the optional `type` of a configured `url` (EDR 1.2 requires
   a `type` on every link, #964).
 
-Both validated at config load: empty keyword entries, empty license title, a
-non-http(s) license URL, or a license `type` that is not a media type or has
-no `url` are rejected.
+- **`[collections.attribution]`** (#325) — the data provider to credit:
+  `title` required + optional `url`. JSON carries OGC Common Part 2's
+  `attribution` string with `attributionMediaType` (`text/html`, an `<a>` to
+  the `url`, or `text/plain` without one), encoded only by
+  `AttributionConfig::markup`. WMS puts it before the license in the one
+  `<Attribution>` (`provider — license`, `OnlineResource` the provider's
+  page, else the license's), since WMS has no license element. HTML: `Data:
+  …` beside the license, through `workbench::Credits`. The license stays the
+  terms, never the provider's name.
+
+All validated at config load: empty keyword entries, an empty license or
+attribution title, a non-http(s) URL in either, or a license `type` that is
+not a media type or has no `url` are rejected.
 
 ### Collection themes & discovery records (#1356)
 

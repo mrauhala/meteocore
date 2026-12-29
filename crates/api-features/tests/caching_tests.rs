@@ -147,6 +147,7 @@ fn build_router() -> axum::Router {
             engine_type: "geojson".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

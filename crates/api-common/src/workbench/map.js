@@ -103,19 +103,18 @@
     if (data.mapRequest) {
       // Top right: the full window and the basemap beside the zoom; bottom
       // right: the scale over a compact attribution that also names the
-      // collection's licence.
+      // collection's data provider (#325) and licence.
       const tools = document.getElementById('map-tools');
       if (tools) map.addControl({ onAdd: () => { tools.classList.add('maplibregl-ctrl', 'maplibregl-ctrl-group'); return tools; }, onRemove: () => tools.remove() }, 'top-right');
       map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
       const escapeHtml = text => String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-      const license = data.mapRequest.license;
-      let licenseHtml = [];
-      if (license?.title) {
+      const creditHtml = credit => {
         let href;
-        try { href = license.href && ['http:','https:'].includes(new URL(license.href, location.href).protocol) ? license.href : undefined; } catch (_) {}
-        licenseHtml = [`Data: ${href ? `<a href="${escapeHtml(href)}">${escapeHtml(license.title)}</a>` : escapeHtml(license.title)}`];
-      }
-      map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: licenseHtml }), 'bottom-right');
+        try { href = credit.href && ['http:','https:'].includes(new URL(credit.href, location.href).protocol) ? credit.href : undefined; } catch (_) {}
+        return href ? `<a href="${escapeHtml(href)}">${escapeHtml(credit.title)}</a>` : escapeHtml(credit.title);
+      };
+      const credits = [data.mapRequest.attribution, data.mapRequest.license].filter(credit => credit?.title).map(creditHtml);
+      map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: credits.length ? [`Data: ${credits.join(', ')}`] : [] }), 'bottom-right');
       map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
     } else {
       map.addControl(new maplibregl.NavigationControl({ showCompass: false }));

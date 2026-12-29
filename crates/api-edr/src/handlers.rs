@@ -2428,7 +2428,7 @@ pub async fn collection(
                     api: "edr",
                 },
                 &metadata,
-                config.license.as_ref(),
+                api_common::workbench::Credits::of(config),
             ))
             .into_response()
         }
@@ -2727,7 +2727,7 @@ pub async fn instance(
                     api: "edr",
                 },
                 &metadata,
-                config.license.as_ref(),
+                api_common::workbench::Credits::of(config),
             ))
             .into_response()
         }

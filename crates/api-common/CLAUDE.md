@@ -58,7 +58,7 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   (`tag_api_kind`). The per-API Maps/Tiles/Features services stay routed but
   are not advertised: not in the landing links (`related_services()` in
   `server/src/main.rs`) nor the workbench switcher (`SUPERSEDED`).
-- Shared metadata owns keywords, license and representation links. API-specific
+- Shared metadata owns keywords, attribution, license and representation links. API-specific
   fields may override id/title for instances; do not override shared links.
 - Conformance declarations are deliberate. Part 4 searchable-collections is absent
   until all mandatory requirements of the recorded draft are implemented/tested.

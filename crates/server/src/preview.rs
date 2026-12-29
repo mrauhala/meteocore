@@ -1355,6 +1355,7 @@ mod tests {
             engine_type: "mock".into(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

@@ -573,6 +573,13 @@ pub struct CollectionConfig {
     /// cards. Absent by default.
     #[serde(default)]
     pub license: Option<LicenseConfig>,
+    /// The data provider to credit (`[attribution]`, #325), who need not be
+    /// the operator of this server; the licence states the terms, this the
+    /// source. Surfaced as `attribution` in the JSON APIs, before the licence
+    /// in the WMS `<Attribution>`, and beside it on the HTML pages. Absent by
+    /// default.
+    #[serde(default)]
+    pub attribution: Option<AttributionConfig>,
     /// WIS2 topic and WCMP2 record (`[discovery]`, #1356), served as the
     /// collection's `themes` and a `describedby` link. Absent by default.
     #[serde(default)]
@@ -1124,6 +1131,38 @@ impl LicenseConfig {
     /// with no explicit `url` (rendered as plain text rather than a link).
     pub fn card_label(&self) -> (String, Option<String>) {
         (self.title.clone(), self.resolved_url())
+    }
+}
+
+/// The provider of a collection's data (#325): a name to credit, and
+/// optionally the provider's page.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct AttributionConfig {
+    /// The provider's name, trimmed at load.
+    #[serde(deserialize_with = "de_trimmed_string")]
+    pub title: String,
+    /// The provider's page, an http(s) URL, trimmed at load.
+    #[serde(default, deserialize_with = "de_trimmed_opt_url")]
+    pub url: Option<SourceUrl>,
+}
+
+impl AttributionConfig {
+    /// `(attribution, attributionMediaType)` as OGC API - Common Part 2
+    /// defines the pair, the one encoding of every JSON API: the name linked
+    /// to the provider's page as `text/html`, which map clients show as it
+    /// is, or the bare name as `text/plain`.
+    pub fn markup(&self) -> (String, &'static str) {
+        match &self.url {
+            Some(url) => (
+                format!(
+                    "<a href=\"{}\">{}</a>",
+                    crate::html::escape(url),
+                    crate::html::escape(&self.title)
+                ),
+                "text/html",
+            ),
+            None => (self.title.clone(), "text/plain"),
+        }
     }
 }
 
@@ -6040,6 +6079,22 @@ impl ServerConfig {
                 }
             }
 
+            if let Some(attribution) = &collection.attribution {
+                if attribution.title.is_empty() {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': [collections.attribution] 'title' must not be empty"
+                    )));
+                }
+                if let Some(url) = &attribution.url {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(crate::error::DataServerError::Config(format!(
+                            "Collection '{id}': [collections.attribution] 'url' must be an \
+                             http(s) URL"
+                        )));
+                    }
+                }
+            }
+
             // Only the engines that report u/v components derive wind: the
             // key anywhere else would read as a setting that does nothing.
             if collection.derive_wind.is_some()
@@ -8256,6 +8311,51 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         }
         let err = license("type = \"text/html\"\n").unwrap_err();
         assert!(err.contains("'type' needs a 'url'"), "{err}");
+    }
+
+    /// #325: `[attribution]` is trimmed and checked like the licence, and is
+    /// served as Common Part 2's `attribution` with its media type.
+    #[test]
+    fn attribution_parses_validates_and_encodes() {
+        let attribution = |fields: &str| {
+            let config = collection_with(&format!("[collections.attribution]\n{fields}"));
+            config
+                .validate()
+                .map(|()| config.collections[0].attribution.clone().unwrap())
+                .map_err(|e| e.to_string())
+        };
+        let linked = attribution(
+            "title = \"  Example <Met> Institute \"\nurl = \" https://met.example/?a=1&b=2 \"\n",
+        )
+        .unwrap();
+        assert_eq!(linked.title, "Example <Met> Institute");
+        assert_eq!(
+            linked.markup(),
+            (
+                "<a href=\"https://met.example/?a=1&amp;b=2\">Example &lt;Met&gt; Institute</a>"
+                    .to_string(),
+                "text/html"
+            )
+        );
+        let plain = attribution("title = \"Example Institute\"\n").unwrap();
+        assert_eq!(
+            plain.markup(),
+            ("Example Institute".to_string(), "text/plain")
+        );
+        for (bad, what) in [
+            ("title = \"  \"\n", "'title' must not be empty"),
+            (
+                "title = \"X\"\nurl = \"ftp://x/y\"\n",
+                "'url' must be an http(s) URL",
+            ),
+        ] {
+            let err = attribution(bad).unwrap_err();
+            assert!(
+                err.contains("[collections.attribution]") && err.contains(what),
+                "{err}"
+            );
+        }
+        assert!(toml::from_str::<AttributionConfig>("url = \"https://x\"").is_err());
     }
 
     /// `derive_wind` (#897): on by default for the engines that report u/v

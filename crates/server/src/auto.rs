@@ -391,6 +391,7 @@ fn mk_collection(
         id,
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         data_path: data_path.map(SourceUrl::from),
         apis,
         engine_type: engine_type.to_string(),

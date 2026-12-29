@@ -261,7 +261,8 @@ fn catalog() -> Catalog {
         let mut config: CollectionConfig = serde_json::from_value(json!({
             "id": id, "title": if id == "f-wind" { "Wind" } else { "Radar & hail" },
             "description": format!("Discovery fixture {id}"), "keywords": ["weather"],
-            "license": {"title": "CC-BY-4.0"}, "apis": ["edr", "maps", "tiles", "features"]
+            "license": {"title": "CC-BY-4.0"},
+            "attribution": {"title": "Met & Co", "url": "https://met.example/"}, "apis": ["edr", "maps", "tiles", "features"]
         }))
         .unwrap();
         // One collection classified for discovery (#1356).
@@ -1349,6 +1350,12 @@ async fn metadata_and_search_use_the_same_temporal_extent() {
             .unwrap();
         assert_eq!(old, &detail);
         assert_eq!(detail["keywords"], json!(["weather"]));
+        // The data provider (#325), Common Part 2's member on every surface.
+        assert_eq!(
+            detail["attribution"], "<a href=\"https://met.example/\">Met &amp; Co</a>",
+            "{surface}"
+        );
+        assert_eq!(detail["attributionMediaType"], "text/html", "{surface}");
         assert_eq!(
             link(&detail, "license"),
             "https://spdx.org/licenses/CC-BY-4.0.html"
