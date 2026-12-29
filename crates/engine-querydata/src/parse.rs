@@ -25,10 +25,10 @@ const ENDIAN_LE: &[u8] = b"INFO";
 pub enum QueryDataError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// The gzip stream of a `.sqd.gz` cannot be read (#39).
+    /// The compressed stream of a run cannot be read (#39).
     #[error("Cannot unpack: {0}")]
     Unpack(std::io::Error),
-    /// The temporary file a `.sqd.gz` is unpacked into cannot be written.
+    /// The temporary file a compressed run is unpacked into cannot be written.
     #[error("Cannot write the unpacked file to the temporary directory: {0}")]
     UnpackTo(std::io::Error),
     #[error("Unpacked, the file is larger than {most} bytes")]
@@ -81,22 +81,43 @@ impl QueryDataError {
     }
 }
 
-/// The most bytes a `.sqd.gz` may unpack to: a bound on what one file can
+/// The most bytes a compressed run may unpack to: a bound on what one file can
 /// take of the temporary directory, four times a 1 GB model run.
 const MAX_UNPACKED_BYTES: u64 = 4 << 30;
 
-/// Whether `path` is a gzip-compressed run (`.gz`, any case).
-pub(crate) fn is_compressed(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+/// How a run's file is compressed. In order of preference when both are
+/// there: gzip unpacks several times faster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Packing {
+    Gzip,
+    Bzip2,
 }
 
-/// Unpack a gzip-compressed querydata file into a temporary file that has
+impl Packing {
+    /// The compression `path` names (`.gz` or `.bz2`, any case), if any.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let ext = path.extension()?;
+        if ext.eq_ignore_ascii_case("gz") {
+            Some(Self::Gzip)
+        } else if ext.eq_ignore_ascii_case("bz2") {
+            Some(Self::Bzip2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Unpack a compressed querydata file into a temporary file that has
 /// no name, so its space is freed when the run is dropped, however the
 /// process ends. Refused at once when the first bytes are not querydata's,
 /// and past `most` bytes, before more is written.
-fn unpack(packed: File, most: u64) -> Result<File, QueryDataError> {
-    let mut input = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(packed));
+fn unpack(packed: File, packing: Packing, most: u64) -> Result<File, QueryDataError> {
+    let packed = std::io::BufReader::new(packed);
+    // Both read every member or stream of the file, one after another.
+    let mut input: Box<dyn Read> = match packing {
+        Packing::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(packed)),
+        Packing::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(packed)),
+    };
     let mut out = tempfile::tempfile().map_err(QueryDataError::UnpackTo)?;
     let mut magic = Vec::with_capacity(MAGIC.len());
     input
@@ -400,17 +421,16 @@ pub struct QueryData {
 }
 
 impl QueryData {
-    /// Open and parse a querydata file from disk. A `.gz` one is unpacked
+    /// Open and parse a querydata file from disk. A compressed one is unpacked
     /// first (#39), into a file only this process can reach, so nothing
     /// shortens it under its mapping; its version stays the compressed
     /// file's, which is what a publisher changes.
     pub fn open(path: &Path) -> Result<Self, QueryDataError> {
         let file = File::open(path)?;
         let version = FileVersion::of(&file.metadata()?);
-        let file = if is_compressed(path) {
-            unpack(file, MAX_UNPACKED_BYTES)?
-        } else {
-            file
+        let file = match Packing::of(path) {
+            Some(packing) => unpack(file, packing, MAX_UNPACKED_BYTES)?,
+            None => file,
         };
         // SAFETY: the mapping is read-only and this process never writes
         // the file. Another process may: a file it shortens in place makes
@@ -1479,7 +1499,7 @@ fn parse_time(line: &str) -> Result<DateTime<Utc>, QueryDataError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -1547,36 +1567,57 @@ mod tests {
         }
     }
 
-    /// `bytes` as one gzip member.
-    fn gzipped(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
+    /// `bytes` as one gzip member or bzip2 stream.
+    pub(crate) fn packed(bytes: &[u8], packing: Packing) -> Vec<u8> {
+        match packing {
+            Packing::Gzip => {
+                let level = flate2::Compression::fast();
+                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+                encoder.write_all(bytes).unwrap();
+                encoder.finish().unwrap()
+            }
+            Packing::Bzip2 => {
+                let level = bzip2::Compression::fast();
+                let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), level);
+                encoder.write_all(bytes).unwrap();
+                encoder.finish().unwrap()
+            }
+        }
     }
 
-    /// #39: unpacking gives the file's bytes, from several gzip members too
-    /// (`cat a.gz b.gz`, pigz), and refuses what is not querydata, a
+    /// #39: unpacking gives the file's bytes, from several members too
+    /// (`cat a.gz b.gz`, pigz, pbzip2), and refuses what is not querydata, a
     /// truncated or damaged stream, and more than the cap.
     #[test]
-    fn a_gzip_file_unpacks_within_its_cap() {
+    fn a_compressed_file_unpacks_within_its_cap() {
+        for packing in [Packing::Gzip, Packing::Bzip2] {
+            unpacks_within_its_cap(packing);
+        }
+        // A read or write that fails for another reason may work next time.
+        let transient = || std::io::Error::from(ErrorKind::TimedOut);
+        assert!(!QueryDataError::Unpack(transient()).is_in_the_file());
+        assert!(!QueryDataError::UnpackTo(transient()).is_in_the_file());
+    }
+
+    fn unpacks_within_its_cap(packing: Packing) {
         let bytes = std::fs::read(test_file()).unwrap();
-        let unpacked = |packed: &[u8], most: u64| -> Result<Vec<u8>, QueryDataError> {
+        let unpacked = |stream: &[u8], most: u64| -> Result<Vec<u8>, QueryDataError> {
             let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(packed).unwrap();
-            let out = unpack(File::open(file.path()).unwrap(), most)?;
+            file.write_all(stream).unwrap();
+            let out = unpack(File::open(file.path()).unwrap(), packing, most)?;
             // SAFETY: the file has no name and nothing writes it again.
             Ok(unsafe { Mmap::map(&out) }.unwrap().to_vec())
         };
         let len = bytes.len() as u64;
-        let whole = gzipped(&bytes);
+        let whole = packed(&bytes, packing);
         assert!(unpacked(&whole, len).unwrap() == bytes);
         let (head, tail) = bytes.split_at(1000);
-        let members = [gzipped(head), gzipped(tail)].concat();
+        let members = [packed(head, packing), packed(tail, packing)].concat();
         assert!(unpacked(&members, len).unwrap() == bytes);
 
-        let failure = |packed: &[u8], most| {
-            let e = unpacked(packed, most).expect_err("refused");
-            assert!(e.is_in_the_file(), "{e}");
+        let failure = |stream: &[u8], most| {
+            let e = unpacked(stream, most).expect_err("refused");
+            assert!(e.is_in_the_file(), "{packing:?}: {e}");
             e
         };
         assert!(matches!(
@@ -1588,18 +1629,15 @@ mod tests {
             QueryDataError::Unpack(_)
         ));
         let mut damaged = whole.clone();
-        let checksum = damaged.len() - 8;
-        damaged[checksum] ^= 1;
+        // In gzip's trailing checksum; in bzip2's last compressed block.
+        let at = damaged.len() - if packing == Packing::Gzip { 8 } else { 40 };
+        damaged[at] ^= 1;
         assert!(matches!(failure(&damaged, len), QueryDataError::Unpack(_)));
         assert!(matches!(
-            failure(&gzipped(&[0; 4096]), len),
+            failure(&packed(&[0; 4096], packing), len),
             QueryDataError::BadMagic
         ));
         assert!(matches!(failure(&bytes, len), QueryDataError::Unpack(_)));
-        // A read or write that fails for another reason may work next time.
-        let transient = || std::io::Error::from(ErrorKind::TimedOut);
-        assert!(!QueryDataError::Unpack(transient()).is_in_the_file());
-        assert!(!QueryDataError::UnpackTo(transient()).is_in_the_file());
     }
 
     /// A header string is UTF-8 when it is valid UTF-8, else ISO-8859-1,

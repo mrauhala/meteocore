@@ -38,6 +38,9 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
+    # The BSD-style licence of bzip2: `libbz2-rs-sys`, its pure-Rust port,
+    # which engine-querydata reads `.sqd.bz2` files with (#39).
+    "bzip2-1.0.6",
 ]
 confidence-threshold = 0.8
 
