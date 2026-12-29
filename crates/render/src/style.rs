@@ -6,10 +6,9 @@
 //! api-edr's `f=png` plots can never drift apart — they previously did:
 //! the server and api-edr each carried their own copy of this logic.
 //!
-//! Engine-specific concerns stay out: the ODIM CELLS overlay wrap is
-//! injected by the server through the `wrap` hook of
-//! [`StyleContext::parameter_layer_styles`] (#410 will move it onto an
-//! `OverlaySpec`).
+//! Engine-specific concerns stay out: the overlay an engine reports for a
+//! layer (`MapEngine::layer_overlay`, #410) is applied by the server through
+//! the `wrap` hook of [`StyleContext::parameter_layer_styles`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -415,8 +414,7 @@ impl StyleContext {
     /// on the layers they name.
     ///
     /// `wrap` lets the caller decorate a parameter's colormaps (the server
-    /// wraps the ODIM CELLS overlay sentinel there — engine-specific logic
-    /// that must not live in this crate; #410). It is called with the
+    /// draws a layer's `MapEngine::layer_overlay` there, #410). It is called with the
     /// parameter short name and must return the (possibly wrapped) colormap.
     #[allow(clippy::type_complexity)]
     pub fn parameter_layer_styles(

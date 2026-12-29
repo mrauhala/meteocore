@@ -254,6 +254,14 @@ impl MapEngine for Mock {
         Some(hour(9))
     }
 
+    /// Every layer reports one, so only the wrapper can withhold it (#410).
+    fn layer_overlay(&self, _parameter: &str) -> Option<crate::map_engine::LayerOverlay> {
+        Some(crate::map_engine::LayerOverlay {
+            sentinel: -9999.0,
+            color: [60, 60, 60, 255],
+        })
+    }
+
     /// `2t` stands in for a layer that draws features (#1100).
     fn layer_picks_features(&self, parameter: &str) -> bool {
         parameter == "2t"
@@ -652,6 +660,8 @@ fn a_derived_parameter_has_no_time_in_a_run_without_an_input() {
 fn feature_picks_are_the_wrapped_engines() {
     let mock = Mock::new();
     let (derived, _) = wrap(&mock, Derivations::ALL);
+    assert!(derived.layer_overlay("2t").is_some());
+    assert!(derived.layer_overlay("gh").is_none());
     assert!(derived.layer_picks_features("2t"));
     assert!(!derived.layer_picks_features("gh"));
     assert!(!derived.layer_picks_features("10u"));

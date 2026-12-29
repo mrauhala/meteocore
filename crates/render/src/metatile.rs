@@ -269,11 +269,11 @@ fn weigh_tile_pixels(key: &TileKey, val: &CachedTilePixels) -> u64 {
 /// Distinct from the per-collection GeoTIFF *compressed-byte* tile cache and
 /// from the request-keyed [`crate::RenderedCache`]. This one is keyed on the
 /// fixed tile grid so overlapping fullscreen viewports reuse the same entries.
-pub struct TilePixelCache {
+pub struct MetaTileCache {
     cache: ds_cache::ByteBoundedCache<TileKey, CachedTilePixels>,
 }
 
-impl TilePixelCache {
+impl MetaTileCache {
     pub fn new(capacity_mb: u64) -> Self {
         // ~256 KB per RGBA tile for initial map sizing. A ghost ring tells
         // whether a larger cache would hit more (#1308).
@@ -625,7 +625,7 @@ pub fn render_metatiled<F>(
     colormap: &dyn ColorMap,
     format: ImageFormat,
     background: Option<[u8; 3]>,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     render_tile: F,
 ) -> Result<MetaTile, DataServerError>
 where
@@ -654,7 +654,7 @@ pub fn assemble_metatiled<F>(
     height: u32,
     prefix: &TileKeyPrefix,
     colormap: &dyn ColorMap,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     render_tile: F,
 ) -> Result<MetaTilePixels, DataServerError>
 where
@@ -699,7 +699,7 @@ pub fn render_metatiled_composite<F>(
     spec: &CompositeSpec,
     format: ImageFormat,
     background: Option<[u8; 3]>,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     render_bands: F,
 ) -> Result<MetaTile, DataServerError>
 where
@@ -728,7 +728,7 @@ pub fn assemble_metatiled_composite<F>(
     height: u32,
     prefix: &TileKeyPrefix,
     spec: &CompositeSpec,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     render_bands: F,
 ) -> Result<MetaTilePixels, DataServerError>
 where
@@ -779,7 +779,7 @@ pub fn assemble_metatiled_contours<F>(
     contour: &ContourStyle,
     fill: Option<&dyn ColorMap>,
     source_deg: Option<f64>,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     render_tile: F,
 ) -> Result<MetaTilePixels, DataServerError>
 where
@@ -845,7 +845,7 @@ fn render_metatiled_with<F>(
     width: u32,
     height: u32,
     prefix: &TileKeyPrefix,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
     on_steps_only: bool,
     tile_pixels: F,
 ) -> Result<MetaTilePixels, DataServerError>
@@ -1279,7 +1279,7 @@ mod tests {
             col: 1,
             row: 2,
         };
-        let cache = TilePixelCache::new(16);
+        let cache = MetaTileCache::new(16);
         let marker = CachedTilePixels { rgba: None };
         cache.cache.insert(key_for("radar"), marker.clone());
         cache.cache.insert(key_for("radar-fivih"), marker.clone());
@@ -1296,7 +1296,7 @@ mod tests {
     /// its shards' slices still hold 32 tiles.
     #[test]
     fn a_resized_tile_cache_keeps_what_fits() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         cache.fill_for_test("radar", 16);
         let before = cache.len();
         assert!(before > 0);
@@ -1513,7 +1513,7 @@ mod tests {
 
     #[test]
     fn assembles_solid_region_and_caches_tiles() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -1587,7 +1587,7 @@ mod tests {
     /// and without a background (#1181).
     #[test]
     fn assembled_pixels_encode_to_the_rendered_view() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -1738,7 +1738,7 @@ mod tests {
 
     /// The view several requests share in the single-flight tests, drawn
     /// through `tile`.
-    fn shared_view<F>(cache: &TilePixelCache, tile: F) -> Result<MetaTileStats, DataServerError>
+    fn shared_view<F>(cache: &MetaTileCache, tile: F) -> Result<MetaTileStats, DataServerError>
     where
         F: Fn([f64; 4], u32, u32, &OutputCrs) -> Result<RasterTile, DataServerError>,
     {
@@ -1764,7 +1764,7 @@ mod tests {
     #[test]
     fn concurrent_views_render_each_missing_tile_once() {
         const REQUESTS: usize = 8;
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let calls = std::sync::Mutex::new(Vec::new());
         let start = std::sync::Barrier::new(REQUESTS);
         let stats: Vec<MetaTileStats> = std::thread::scope(|scope| {
@@ -1807,10 +1807,10 @@ mod tests {
     }
 
     fn assert_waits_for_the_owner(owner_fails: bool) {
-        let tiles = shared_view(&TilePixelCache::new(64), solid_tile)
+        let tiles = shared_view(&MetaTileCache::new(64), solid_tile)
             .unwrap()
             .tiles;
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let calls = AtomicU64::new(0);
         let count = |bbox, w, h, output: &OutputCrs| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -1871,7 +1871,7 @@ mod tests {
     /// the engine returned as all-nodata becomes the no-TTL empty marker.
     #[test]
     fn engine_error_caches_no_tile_and_retry_renders() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -1910,7 +1910,7 @@ mod tests {
 
     #[test]
     fn all_nodata_returns_empty() {
-        let cache = TilePixelCache::new(16);
+        let cache = MetaTileCache::new(16);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -1948,7 +1948,7 @@ mod tests {
     /// from cached tiles reports neither.
     #[test]
     fn stats_split_engine_and_colorize_out_of_the_tile_loop() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2005,7 +2005,7 @@ mod tests {
 
     #[test]
     fn aspect_mismatch_tile_count_falls_back() {
-        let cache = TilePixelCache::new(16);
+        let cache = MetaTileCache::new(16);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2041,7 +2041,7 @@ mod tests {
 
     #[test]
     fn retina_viewport_above_old_cap_still_metatiles() {
-        let cache = TilePixelCache::new(256);
+        let cache = MetaTileCache::new(256);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2113,7 +2113,7 @@ mod tests {
             40,
             "in-range still snaps"
         );
-        let cache = TilePixelCache::new(16);
+        let cache = MetaTileCache::new(16);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2213,7 +2213,7 @@ mod tests {
     /// served from the very same cached RGBA tiles (no second engine call).
     #[test]
     fn background_composites_at_encode_and_shares_cached_tiles() {
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2326,7 +2326,7 @@ mod tests {
             lo: west_m,
             hi: east_m,
         };
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let out = render_metatiled(
             bbox,
             &OutputCrs::WebMercator,
@@ -2382,7 +2382,7 @@ mod tests {
             lo: south_m,
             hi: north_m,
         };
-        let cache_y = TilePixelCache::new(64);
+        let cache_y = MetaTileCache::new(64);
         let out_y = render_metatiled(
             bbox,
             &OutputCrs::WebMercator,
@@ -2449,7 +2449,7 @@ mod tests {
                 values: values.into(),
             })
         }
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "l".into(),
             parameter: None,
@@ -2605,7 +2605,7 @@ mod tests {
                 x_to_lon(x1 + turns * TURN),
                 y_to_lat(y1),
             ];
-            let cache = TilePixelCache::new(64);
+            let cache = MetaTileCache::new(64);
             let pixels = assemble_metatiled(
                 bbox,
                 &OutputCrs::WebMercator,
@@ -2723,7 +2723,7 @@ mod tests {
             ("EPSG:3035", 4_000_000.0, 3_000_000.0),
         ] {
             let crs = projected_output_crs(code).unwrap();
-            let cache = TilePixelCache::new(32);
+            let cache = MetaTileCache::new(32);
             let cmap = AxisEncode { lo: 0.0, hi: 255.0 };
             let (w, h) = (513, 337);
             for shift in [0.0, 125.0, 16_000.0] {
@@ -2767,7 +2767,7 @@ mod tests {
 
     #[test]
     fn projected_grids_and_every_product_selector_isolate_cached_tiles() {
-        let cache = TilePixelCache::new(32);
+        let cache = MetaTileCache::new(32);
         let bbox = [512_000.0, 6_528_000.0, 640_000.0, 6_656_000.0];
         for code in ["EPSG:3067", "EPSG:3035"] {
             let crs = projected_output_crs(code).unwrap();
@@ -2817,7 +2817,7 @@ mod tests {
                 assert!(actual <= res && actual >= res / std::f64::consts::SQRT_2);
             }
         }
-        let cache = TilePixelCache::new(16);
+        let cache = MetaTileCache::new(16);
         for code in ["EPSG:3067", "EPSG:3035"] {
             for bbox in [
                 [0.0, 0.0, 1e9, 1.0],     // extreme aspect exceeds tile budget
@@ -2860,7 +2860,7 @@ mod tests {
             ([7.0e6, 5.0e6, 1.2e7, 9.5e6], 1000, 900),
             ([-1.0e6, 6.0e6, 2.0e6, 1.05e7], 1000, 1500),
         ] {
-            let cache = TilePixelCache::new(64);
+            let cache = MetaTileCache::new(64);
             let read = std::sync::Mutex::new(Vec::new());
             let output = OutputCrs::Projected {
                 crs: crs.clone(),
@@ -2937,7 +2937,7 @@ mod tests {
                 Ok(vec![plane(Some(1.0)), plane(b)])
             }
         };
-        let cache = TilePixelCache::new(64);
+        let cache = MetaTileCache::new(64);
         let prefix = TileKeyPrefix {
             layer: "sat/rgb".into(),
             parameter: Some("rgb".into()),

@@ -40,8 +40,8 @@ pub use layer_style::{
 };
 pub use metatile::{
     assemble_metatiled, assemble_metatiled_composite, assemble_metatiled_contours,
-    render_metatiled, render_metatiled_composite, EncodedView, MetaTile, MetaTilePixels,
-    MetaTileStats, MetaTileView, TileKeyPrefix, TilePixelCache,
+    render_metatiled, render_metatiled_composite, EncodedView, MetaTile, MetaTileCache,
+    MetaTilePixels, MetaTileStats, MetaTileView, TileKeyPrefix,
 };
 pub use palette::{
     builtin_palette, builtin_palette_arc, builtin_palettes, Interpolation, Palette, PaletteInsert,
