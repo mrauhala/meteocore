@@ -1418,7 +1418,20 @@ async fn openapi_and_conformance_are_consistent_across_surfaces() {
                 .map(str::to_owned)
                 .collect()
         };
-        let shared = common("http");
+        // Common Part 3 is about a collection's own schemas: `/features`
+        // alone has one for every collection, its sortables (#683).
+        let (schemas, shared): (Vec<String>, Vec<String>) = common("http")
+            .into_iter()
+            .partition(|class| class.contains("ogcapi-common-3/"));
+        let part_3: &[&str] = if *surface == "features" {
+            &[
+                "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
+                "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(schemas, part_3, "{surface}");
         assert_eq!(shared.len(), 6);
         assert!(!shared.iter().any(|c| c.contains("common-4")));
         if let Some(ref baseline) = classes_baseline {
@@ -1904,6 +1917,7 @@ async fn shared_openapi_is_valid_and_blocks_agree_on_shared_components() {
     for path in [
         "/collections/c-match/items",
         "/collections/c-match/items/{featureId}",
+        "/collections/c-match/sortables",
         "/collections/c-match/map",
         "/collections/c-match/map/tiles/{tileMatrixSetId}/{tileMatrix}/{tileRow}/{tileCol}",
         "/collections/c-match/styles/{styleId}/map/tiles",
@@ -1964,6 +1978,27 @@ async fn shared_root_serves_items_only_for_feature_collections() {
         .any(|l| l["rel"] == "items"));
     let (status, _, _) = get(&app, "/base/collections/a-outside/items", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // Likewise the Sortables resource (#683), which is why this root does not
+    // declare its class: that one wants the link on all collections.
+    let sortables = "http://www.opengis.net/def/rel/ogc/1.0/sortables";
+    let has_link = |c: &Value| {
+        let mut links = c["links"].as_array().unwrap().iter();
+        links.any(|l| l["rel"] == sortables)
+    };
+    assert!(!has_link(&maps_only));
+    let (status, _, _) = get(&app, "/base/collections/a-outside/sortables", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(has_link(&get_json(&app, "/base/collections/c-match").await));
+    let (status, headers, body) = get(&app, "/base/collections/c-match/sortables", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/schema+json");
+    let schema: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        schema["$id"],
+        format!("{BASE}/collections/c-match/sortables")
+    );
+    let conformance = get_json(&app, "/base/conformance").await;
+    assert!(!conformance.to_string().contains("/conf/sortables"));
     let listed = get_json(&app, "/base/collections").await;
     let feature_collections = listed["collections"]
         .as_array()

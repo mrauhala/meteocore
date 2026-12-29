@@ -1,6 +1,7 @@
 //! OGC API - Features as a building block of the shared OGC API root (#789).
 //!
-//! Serves `/collections/{id}/items[/{featureId}]` from the per-API `/features`
+//! Serves `/collections/{id}/items[/{featureId}]` and
+//! `/collections/{id}/sortables` from the per-API `/features`
 //! service's state. The shared root lists its blocks as Maps, Tiles, Features,
 //! so where several describe one collection (CAP, nowcast, lightning events,
 //! vector-tiled GeoJSON) the earlier block's `extent`, `crs` and `dataType`
@@ -26,6 +27,11 @@ impl FeaturesBlock {
     pub fn new(state: AppState) -> Self {
         Self { state }
     }
+}
+
+/// The Sortables resource's route, on both surfaces: JSON Schema alone.
+pub(crate) fn sortables_route() -> axum::routing::MethodRouter<AppState> {
+    api_common::errors::json_only_get(handlers::sortables, "sortable properties")
 }
 
 /// Component names at the shared root: Maps already defines a different
@@ -104,6 +110,7 @@ impl BuildingBlock for FeaturesBlock {
 
     fn routes(&self) -> Router {
         Router::new()
+            .route("/collections/{id}/sortables", sortables_route())
             .route("/collections/{id}/items", get(handlers::items))
             .route("/collections/{id}/items/{feature_id}", get(handlers::item))
             // `/items` sets its own ETag with `timeStamp` blanked; the

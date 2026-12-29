@@ -38,7 +38,8 @@ use ds_core::datetime::parse_iso8601_duration;
 use ds_core::edr_engine::{EdrEngine, ItemRadius};
 use ds_core::error::DataServerError;
 use ds_core::feature::{
-    DatetimeInterval, Feature, FeaturePage, FeatureQuery, Geometry, PropertyValue,
+    DatetimeInterval, Feature, FeaturePage, FeatureQuery, Geometry, PropertyValue, Sortable,
+    SortableType,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::instances::{build_instances, format_instance_id, RunInfo};
@@ -91,39 +92,91 @@ const MAX_JOIN_STRIKES: usize = 200_000;
 /// (#644): the two must be one number or ranks and page order disagree.
 const SIGNIFICANCE_DECIMALS: i32 = 4;
 
-const SORTABLES_BASE: &[&str] = &[
-    "significance",
-    "significance_rank",
-    "max_dbz",
-    "area_km2",
-    "track_age",
-    "speed_ms",
-    "bearing_deg",
-    "intensity_trend_dbz_min",
-    "net_displacement_km",
-    "path_straightness",
+const SORTABLES_BASE: &[Sortable] = &[
+    Sortable::new("significance", "Significance, 0 to 1", SortableType::Number),
+    Sortable::new(
+        "significance_rank",
+        "Rank by significance, 1 first",
+        SortableType::Integer,
+    ),
+    Sortable::new(
+        "max_dbz",
+        "Maximum reflectivity (dBZ)",
+        SortableType::Number,
+    ),
+    Sortable::new("area_km2", "Area (km²)", SortableType::Number),
+    Sortable::new("track_age", "Frames tracked", SortableType::Integer),
+    Sortable::new("speed_ms", "Speed (m/s)", SortableType::Number),
+    Sortable::new(
+        "bearing_deg",
+        "Direction of motion (degrees)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "intensity_trend_dbz_min",
+        "Reflectivity trend (dBZ/min)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "net_displacement_km",
+        "Net displacement (km)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "path_straightness",
+        "Path straightness, 0 to 1",
+        SortableType::Number,
+    ),
     // #630: served, therefore sortable. A field a client can see but cannot
     // order by is a capability announced and withheld.
-    "likely_clutter",
+    Sortable::new("likely_clutter", "Likely clutter", SortableType::Boolean),
 ];
 /// Extras that exist only with `lightning_source` wired.
 ///
 /// `first_flash` is sortable because it is emitted as fixed-width RFC 3339
 /// with a `Z` suffix, which makes the string order chronological. A property
 /// serialized with mixed offsets would NOT belong here.
-const SORTABLES_LIGHTNING_EXTRAS: &[&str] = &[
-    "flash_count",
-    "flash_rate_per_min",
-    "flash_density_per_km2",
-    "jump_sigma",
-    "first_flash",
-    "cg_count",
-    "ic_count",
-    "cg_polarity_known",
-    "positive_cg_fraction",
+const SORTABLES_LIGHTNING_EXTRAS: &[Sortable] = &[
+    Sortable::new("flash_count", "Lightning flashes", SortableType::Integer),
+    Sortable::new(
+        "flash_rate_per_min",
+        "Lightning flash rate (1/min)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "flash_density_per_km2",
+        "Lightning flash density (1/km²)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "jump_sigma",
+        "Lightning jump (standard deviations)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "first_flash",
+        "First lightning flash",
+        SortableType::DateTime,
+    ),
+    Sortable::new("cg_count", "Cloud-to-ground flashes", SortableType::Integer),
+    Sortable::new("ic_count", "Intracloud flashes", SortableType::Integer),
+    Sortable::new(
+        "cg_polarity_known",
+        "Cloud-to-ground flashes of known polarity",
+        SortableType::Integer,
+    ),
+    Sortable::new(
+        "positive_cg_fraction",
+        "Positive share of cloud-to-ground flashes, 0 to 1",
+        SortableType::Number,
+    ),
 ];
 /// Extras that exist only with `impact_source` wired.
-const SORTABLES_IMPACT_EXTRAS: &[&str] = &["impact_eta_minutes"];
+const SORTABLES_IMPACT_EXTRAS: &[Sortable] = &[Sortable::new(
+    "impact_eta_minutes",
+    "Time to impact (min)",
+    SortableType::Number,
+)];
 
 /// Why [`NowcastEngine::generate`] returned no generation.
 enum NoGeneration {
@@ -458,7 +511,7 @@ pub struct NowcastEngine {
     /// source is wired. Stored rather than recomputed so the per-request
     /// accessor is a borrow — same effect as the four-constant version it
     /// replaces, with one source of truth instead of four to keep in step.
-    sortables: Vec<&'static str>,
+    sortables: Vec<Sortable>,
     filterables: ds_core::feature::FilterableProperties,
     /// Significance ranking for tracked cells: the default weight table with
     /// any per-collection overrides applied. Validated at construction, so a
@@ -3089,7 +3142,7 @@ impl FeatureEngine for NowcastEngine {
     /// `severity` is deliberately ABSENT: as a string it orders
     /// `moderate < severe < very_severe < weak`, which looks almost right and
     /// puts the weakest cells last. `significance` already incorporates it.
-    fn sortables(&self) -> &[&'static str] {
+    fn sortables(&self) -> &[Sortable] {
         &self.sortables
     }
 

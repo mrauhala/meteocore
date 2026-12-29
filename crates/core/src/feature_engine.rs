@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 
 use crate::error::DataServerError;
-use crate::feature::{DatetimeInterval, Feature, FeaturePage, FeatureQuery, FilterableProperties};
+use crate::feature::{
+    DatetimeInterval, Feature, FeaturePage, FeatureQuery, FilterableProperties, Sortable,
+};
 
 pub trait FeatureEngine: Send + Sync {
     /// Get a page of features matching the query.
@@ -101,7 +103,10 @@ pub trait FeatureEngine: Send + Sync {
     /// reads `moderate < severe < very_severe < weak`, putting the weakest
     /// cells last and looking almost right — sort on `significance` instead,
     /// which already incorporates it.
-    fn sortables(&self) -> &[&'static str] {
+    ///
+    /// The API serves the list as the collection's Sortables schema, so each
+    /// entry's type must be that of the property as served (#683).
+    fn sortables(&self) -> &[Sortable] {
         &[]
     }
 

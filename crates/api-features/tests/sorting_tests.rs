@@ -97,8 +97,8 @@ impl FeatureEngine for SortableEngine {
         self.filterables.clone()
     }
 
-    fn sortables(&self) -> &[&'static str] {
-        &["score", "size"]
+    fn sortables(&self) -> &[Sortable] {
+        SORTABLES
     }
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
@@ -226,7 +226,10 @@ fn ids(v: &Value) -> Vec<String> {
 // Parser
 // ---------------------------------------------------------------------------
 
-const SORTABLES: &[&str] = &["score", "size"];
+const SORTABLES: &[Sortable] = &[
+    Sortable::new("score", "Score", SortableType::Number),
+    Sortable::new("size", "Size", SortableType::Integer),
+];
 
 #[test]
 fn parses_directions_including_plus_decoded_as_space() {
@@ -498,7 +501,7 @@ async fn sortby_is_declared_with_the_schema_the_standard_requires() {
     assert_eq!(p["schema"]["type"], "array");
     assert_eq!(p["schema"]["minItems"], 1);
     assert_eq!(p["schema"]["items"]["type"], "string");
-    assert_eq!(p["schema"]["items"]["pattern"], "[+|-]?[A-Za-z_].*");
+    assert_eq!(p["schema"]["items"]["pattern"], r"^[+-]?[^+\-\s,][^\s,]*$");
     assert_eq!(p["style"], "form");
     assert_eq!(p["explode"], false);
 
@@ -713,4 +716,127 @@ async fn numeric_alternatives_are_ored_before_sorting_paging_and_survive_links()
         literal["numberMatched"], 0,
         "text alternatives are not enabled implicitly"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The Sortables resource (#683)
+// ---------------------------------------------------------------------------
+
+const SORTABLES_REL: &str = "http://www.opengis.net/def/rel/ogc/1.0/sortables";
+
+/// Features Part 5's abstract tests for the Sortables class: every collection
+/// links the resource, which answers as `application/schema+json` with a valid
+/// JSON Schema of scalar properties, its `$id` the address it was read from.
+#[tokio::test]
+async fn every_collection_links_a_valid_sortables_schema() {
+    let (_, list) = get("/collections").await;
+    let listed = list["collections"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    for collection in listed {
+        let id = collection["id"].as_str().unwrap();
+        let (_, detail) = get(&format!("/collections/{id}")).await;
+        let url = format!("http://test/features/collections/{id}/sortables");
+        for description in [collection, &detail] {
+            let link = description["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["rel"] == SORTABLES_REL)
+                .unwrap_or_else(|| panic!("{id}: no sortables link"));
+            assert_eq!(link["href"], url);
+            assert_eq!(link["type"], "application/schema+json");
+        }
+
+        let request = Request::builder()
+            .uri(format!("/collections/{id}/sortables"))
+            .header("accept", "application/schema+json")
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/schema+json"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let schema: Value = serde_json::from_slice(&body).unwrap();
+        jsonschema::draft202012::meta::validate(&schema)
+            .unwrap_or_else(|e| panic!("{id}: not a JSON Schema: {e}"));
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(schema["$id"], url);
+        assert_eq!(schema["type"], "object");
+        // An unknown name is a 400, which `false` states.
+        assert_eq!(schema["additionalProperties"], false);
+        for (name, property) in schema["properties"].as_object().unwrap() {
+            let value_type = property["type"].as_str().unwrap();
+            assert!(!["object", "array"].contains(&value_type), "{name}");
+            for direction in ["", "-", "%2B"] {
+                let (status, _) =
+                    get(&format!("/collections/{id}/items?sortby={direction}{name}")).await;
+                assert_eq!(status, StatusCode::OK, "{direction}{name}");
+            }
+        }
+        let expected = match id {
+            "sortable" => serde_json::json!({
+                "score": {"title": "Score", "type": "number"},
+                "size": {"title": "Size", "type": "integer"}
+            }),
+            _ => serde_json::json!({}),
+        };
+        assert_eq!(schema["properties"], expected, "{id}");
+    }
+}
+
+/// JSON Schema is the one representation, and no parameter is ignored.
+#[tokio::test]
+async fn sortables_turns_down_what_it_does_not_take() {
+    for (path, expected) in [
+        ("/collections/sortable/sortables?f=json", StatusCode::OK),
+        (
+            "/collections/sortable/sortables?f=html",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/collections/sortable/sortables?limit=1",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/collections/missing/sortables", StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = get(path).await;
+        assert_eq!(status, expected, "{path}: {body}");
+        // A request that asked for HTML gets its error as a page (#1132).
+        assert_eq!(body.is_object(), !path.contains("html"), "{path}");
+    }
+}
+
+/// `/features` declares the Schemas and Sortables classes, whose requirements
+/// it meets. Part 8's classes wait for `sortby` to turn down spaces around a
+/// name, which `/req/sorting/sortby-response` B asks for.
+#[tokio::test]
+async fn conformance_declares_sortables_but_not_part_8() {
+    let (_, doc) = get("/conformance").await;
+    let classes: Vec<&str> = doc["conformsTo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for class in ["schemas", "sortables"] {
+        let uri = format!("http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/{class}");
+        assert!(classes.contains(&uri.as_str()), "{uri}");
+    }
+    assert!(!classes.iter().any(|c| c.contains("ogcapi-features-8")));
+}
+
+#[tokio::test]
+async fn openapi_describes_every_sortables_resource() {
+    let (_, doc) = get("/api").await;
+    for id in ["sortable", "plain"] {
+        let operation = &doc["paths"][format!("/features/collections/{id}/sortables")]["get"];
+        assert_eq!(operation["tags"][0], id);
+        assert!(operation["responses"]["200"]["content"]["application/schema+json"].is_object());
+    }
 }
