@@ -9296,13 +9296,7 @@ mod tests {
                 PutPayload::from(bytes.clone()),
             ))
             .unwrap();
-        let counted = Arc::new(CountingStore {
-            inner: Arc::new(inner),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(Arc::new(inner));
         let source = Source::Remote {
             store: ds_storage::DataStore::new(counted.clone()),
             endpoint: "https://s3.example.com".to_string(),
@@ -9835,9 +9829,114 @@ mod tests {
         forbidden: Mutex<std::collections::HashSet<String>>,
         /// Prefixes whose LIST fails (#1398).
         failing_lists: Mutex<std::collections::HashSet<String>>,
+        /// The keys with a GET in flight, with how many, and the most keys
+        /// there were at once.
+        in_flight: Mutex<(HashMap<String, usize>, usize)>,
+        /// Set by [`CountingStore::hold_rounds`].
+        rounds: std::sync::OnceLock<Rounds>,
+    }
+
+    /// See [`CountingStore::hold_rounds`].
+    #[derive(Debug)]
+    struct Rounds {
+        keys: usize,
+        size: usize,
+        /// The keys asked for so far, in order; watched, so a held GET wakes.
+        asked: tokio::sync::watch::Sender<Vec<String>>,
+        /// Set once a round stayed incomplete: nothing is held any more.
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl Rounds {
+        /// Wait until the round of `key` is complete.
+        async fn join(&self, key: &str) {
+            use std::sync::atomic::Ordering;
+            let mut asked = self.asked.subscribe();
+            self.asked.send_if_modified(|asked| {
+                let new = !asked.iter().any(|k| k == key);
+                if new {
+                    asked.push(key.to_string());
+                }
+                new
+            });
+            let nth = asked.borrow().iter().position(|k| k == key).unwrap();
+            let complete = ((nth / self.size + 1) * self.size).min(self.keys);
+            if self.broken.load(Ordering::SeqCst) {
+                return;
+            }
+            // Only a walk that does not overlap its downloads waits this
+            // long, and its test then fails on `rounds_completed`.
+            let whole = asked.wait_for(|asked| asked.len() >= complete);
+            if tokio::time::timeout(Duration::from_secs(20), whole)
+                .await
+                .is_err()
+            {
+                self.broken.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A GET counted in [`CountingStore::in_flight`] until dropped.
+    struct InFlight<'a>(&'a CountingStore, String);
+
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            let mut in_flight = self.0.in_flight.lock().unwrap();
+            let count = in_flight.0.get_mut(&self.1).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                in_flight.0.remove(&self.1);
+            }
+        }
     }
 
     impl CountingStore {
+        fn new(inner: Arc<dyn ds_storage::object_store::ObjectStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                gets: Mutex::default(),
+                fail_first: Mutex::default(),
+                forbidden: Mutex::default(),
+                failing_lists: Mutex::default(),
+                in_flight: Mutex::default(),
+                rounds: std::sync::OnceLock::new(),
+            })
+        }
+
+        /// Hold the first GET of each of the `keys` files a walk reads until
+        /// `size` of them, or the last ones left, are asked for: the first
+        /// `size` together, then the next `size`. A walk then completes its
+        /// rounds only if it has that many files in flight at once, however
+        /// slow the machine is.
+        fn hold_rounds(&self, keys: usize, size: usize) {
+            let rounds = Rounds {
+                keys,
+                size,
+                asked: tokio::sync::watch::Sender::new(Vec::new()),
+                broken: std::sync::atomic::AtomicBool::new(false),
+            };
+            self.rounds.set(rounds).expect("held once");
+        }
+
+        /// Whether every round [`Self::hold_rounds`] held was completed.
+        fn rounds_completed(&self) -> bool {
+            let rounds = self.rounds.get().expect("rounds are held");
+            rounds.asked.borrow().len() == rounds.keys
+                && !rounds.broken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The most files that had a GET in flight at once.
+        fn most_in_flight(&self) -> usize {
+            self.in_flight.lock().unwrap().1
+        }
+
+        fn enter(&self, key: &str) -> InFlight<'_> {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            *in_flight.0.entry(key.to_string()).or_default() += 1;
+            in_flight.1 = in_flight.1.max(in_flight.0.len());
+            InFlight(self, key.to_string())
+        }
+
         /// The GETs of the volume file `file_id` so far.
         fn gets(&self, file_id: &str) -> usize {
             let key = ds_storage::object_store::path::Path::from(file_id).to_string();
@@ -9899,6 +9998,10 @@ mod tests {
                     path: key,
                     source: "Access Denied".into(),
                 });
+            }
+            let _in_flight = self.enter(&key);
+            if let Some(rounds) = self.rounds.get() {
+                rounds.join(&key).await;
             }
             let result = self.inner.get_opts(location, options).await;
             if self.fail_first.lock().unwrap().remove(&key) {
@@ -10011,13 +10114,7 @@ mod tests {
             wait_get_per_call: delay,
             ..ThrottleConfig::default()
         };
-        let counted = Arc::new(CountingStore {
-            inner: Arc::new(ThrottledStore::new(inner, config)),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(Arc::new(ThrottledStore::new(inner, config)));
         let source = Source::Remote {
             store: ds_storage::DataStore::new(counted.clone()),
             endpoint: "https://s3.example.com".to_string(),
@@ -10119,22 +10216,19 @@ mod tests {
     }
 
     /// #999: a walk over V cold remote volumes downloads them concurrently,
-    /// at most `MAX_WALK_VOLUMES_IN_FLIGHT` (four) at a time: its wall time
-    /// scales with ceil(V / 4) round trips, not V, and each file is
-    /// downloaded exactly once, ahead of the walk reaching it. For level
+    /// at most `MAX_WALK_VOLUMES_IN_FLIGHT` (four) at a time, and each file
+    /// is downloaded exactly once, ahead of the walk reaching it. For level
     /// series and profiles on a query runtime worker and cross-sections on
-    /// its blocking pool. 17 volumes are five rounds at four in flight but
-    /// four at five, so the lower bound pins the cap; the upper bound is
-    /// half the sequential walk's time, 0.7 s above the lower one for a
-    /// loaded runner.
+    /// its blocking pool. The store holds the downloads until four are in
+    /// flight, round after round, so the walk completes the rounds only by
+    /// overlapping them, and counts the most in flight at once: a fifth
+    /// would start while [`READ_DELAY`] keeps the four in flight.
     #[test]
     fn walks_download_volumes_concurrently_at_most_four_at_once() {
         let n: usize = 17;
-        let rounds = n.div_ceil(MAX_WALK_VOLUMES_IN_FLIGHT) as u32;
-        let sequential = READ_DELAY * n as u32;
         for walk in [Walk::Series, Walk::Profiles, Walk::Section] {
-            let (source, volumes) = throttled_remote_volumes(n, READ_DELAY, None);
-            let started = std::time::Instant::now();
+            let (source, volumes, counted) = counted_remote_volumes(n, READ_DELAY, None);
+            counted.hold_rounds(n, MAX_WALK_VOLUMES_IN_FLIGHT);
             let results = run_walk(
                 walk,
                 source.clone(),
@@ -10143,20 +10237,19 @@ mod tests {
                 None,
             )
             .unwrap_or_else(|e| panic!("{walk:?}: {e}"));
-            let elapsed = started.elapsed();
             let coverages = match walk {
                 Walk::Series => 2,
                 Walk::Profiles | Walk::Section => n,
             };
             assert_eq!(results.len(), coverages, "{walk:?}");
             assert!(
-                elapsed >= READ_DELAY * rounds,
-                "{walk:?}: {elapsed:?} for {n} volumes: more than \
-                 {MAX_WALK_VOLUMES_IN_FLIGHT} downloads overlapped"
+                counted.rounds_completed(),
+                "{walk:?}: the downloads did not overlap"
             );
-            assert!(
-                elapsed < sequential / 2,
-                "{walk:?}: {elapsed:?} is not well under the sequential {sequential:?}"
+            assert_eq!(
+                counted.most_in_flight(),
+                MAX_WALK_VOLUMES_IN_FLIGHT,
+                "{walk:?}: volumes in flight at once"
             );
             for e in volumes.iter() {
                 assert_eq!(file_fetches::count(&e.id), 1, "{walk:?}: `{}`", e.id);
@@ -10514,8 +10607,8 @@ mod tests {
     /// #1261: a walk over volumes whose moments have a byte-range plan reads
     /// ahead only those ranges, never the whole file: a GET per range, as
     /// many bytes as the plan, each volume read ahead once, and still at
-    /// most four volumes at a time (wall time ≈ ceil(V/4) GET delays, as in
-    /// `walks_download_volumes_concurrently_at_most_four_at_once`). The
+    /// most four volumes at a time, round after round, as in
+    /// `walks_download_volumes_concurrently_at_most_four_at_once`. The
     /// answers are the sequential walk's, which reads the same ranges as it
     /// reaches each volume.
     #[test]
@@ -10550,19 +10643,18 @@ mod tests {
             assert_eq!(bytes_read(&source), n as u64 * plan.bytes(), "{walk:?}");
 
             let n: usize = 17;
-            let rounds = n.div_ceil(MAX_WALK_VOLUMES_IN_FLIGHT) as u32;
-            let (source, volumes, _, _) = ranged_remote_volumes(n, READ_DELAY);
-            let started = std::time::Instant::now();
+            let (source, volumes, store, _) = ranged_remote_volumes(n, READ_DELAY);
+            store.hold_rounds(n, MAX_WALK_VOLUMES_IN_FLIGHT);
             run_walk(walk, source, volumes, Some(query_runtime()), None)
                 .unwrap_or_else(|e| panic!("{walk:?}: {e}"));
-            let elapsed = started.elapsed();
             assert!(
-                elapsed >= READ_DELAY * rounds,
-                "{walk:?}: {elapsed:?}: more than {MAX_WALK_VOLUMES_IN_FLIGHT} volumes in flight"
+                store.rounds_completed(),
+                "{walk:?}: the ranged reads did not overlap"
             );
-            assert!(
-                elapsed < READ_DELAY * n as u32 / 2,
-                "{walk:?}: {elapsed:?}: the ranged reads did not overlap"
+            assert_eq!(
+                store.most_in_flight(),
+                MAX_WALK_VOLUMES_IN_FLIGHT,
+                "{walk:?}: volumes in flight at once"
             );
         }
     }
@@ -14559,13 +14651,7 @@ mod tests {
         };
         put("scan-193/202609161200_test_PVOL.h5", COLD_BATCH).await;
         put("scan-193/202609161205_test_PVOL.h5", COLD_BATCH).await;
-        let counted = Arc::new(CountingStore {
-            inner: inner.clone(),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(inner.clone());
         let store = ds_storage::DataStore::new(counted.clone());
         let engine =
             PolarVolumeEngine::new_remote_for_test("pvol-remote-193", store, "scan-193/").unwrap();
@@ -14891,13 +14977,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let counted = Arc::new(CountingStore {
-            inner: inner.clone(),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(inner.clone());
         let store = ds_storage::DataStore::new(counted.clone());
         let source = Source::Remote {
             store: store.clone(),
@@ -15181,13 +15261,7 @@ mod tests {
     impl CountedRig {
         fn new(prefix_pattern: &str, time_window: Option<&str>, max_files: usize) -> Self {
             let inner = Arc::new(ds_storage::object_store::memory::InMemory::new());
-            let counted = Arc::new(CountingStore {
-                inner: inner.clone(),
-                gets: Mutex::default(),
-                fail_first: Mutex::default(),
-                forbidden: Mutex::default(),
-                failing_lists: Mutex::default(),
-            });
+            let counted = CountingStore::new(inner.clone());
             let source = Source::Remote {
                 store: ds_storage::DataStore::new(counted.clone()),
                 endpoint: "test://local".to_string(),
