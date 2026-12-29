@@ -216,16 +216,16 @@ fn write_request(writer: &mut Writer<Vec<u8>>, base_url: &str) {
     let _ = writer.write_event(Event::End(BytesEnd::new("GetCapabilities")));
 
     // GetMap and GetLegendGraphic accept the same image formats — iterate
-    // SUPPORTED_FORMATS so the advertised list can't drift from what the
+    // `ImageFormat::MIME_TYPES` so the advertised list can't drift from what the
     // handlers actually serve. GetFeatureInfo answers in INFO_FORMATS, and
     // the schema's sequence puts it right after GetMap. GetLegendGraphic is
     // SLD's operation, written `sld:GetLegendGraphic` (see `SLD_NAMESPACE`)
     // after them; its children stay WMS elements, of the WMS schema's
     // `OperationType`.
     for (op, formats) in [
-        ("GetMap", params::SUPPORTED_FORMATS),
+        ("GetMap", ds_render::ImageFormat::MIME_TYPES),
         ("GetFeatureInfo", params::INFO_FORMATS),
-        ("sld:GetLegendGraphic", params::SUPPORTED_FORMATS),
+        ("sld:GetLegendGraphic", ds_render::ImageFormat::MIME_TYPES),
     ] {
         let _ = writer.write_event(Event::Start(BytesStart::new(op)));
         for format in formats {

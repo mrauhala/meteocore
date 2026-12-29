@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use chrono::{SubsecRound, Utc};
 use serde_json::{json, Map, Value};
 
-use api_common::{collection_url, JsonError, JsonQuery, Mount};
+use api_common::{bad_request_msg, collection_url, with_vary, JsonError, JsonQuery, Mount};
 
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
@@ -220,18 +220,9 @@ fn engine_failure(e: &ds_core::error::DataServerError, route: &str) -> Response 
     .into_response()
 }
 
-/// A 400 from a plain message (used for `?f=` content negotiation errors).
-fn bad_request_msg(msg: &str) -> HandlerError {
-    JsonError(
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "code": "BadRequest", "description": msg })),
-    )
-}
-
 /// Resolve the requested representation from `?f=` + the `Accept` header.
 fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<ds_core::html::Wanted, HandlerError> {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(f, accept).map_err(|e| bad_request_msg(&e.to_string()))
+    api_common::negotiate(f, headers).map_err(|e| bad_request_msg(&e.to_string()))
 }
 
 /// Feature clients also use the GeoJSON media type as the format identifier.
@@ -251,16 +242,6 @@ fn negotiate_feature(
         }
     });
     negotiate(normalized, headers)
-}
-
-/// Tag a content-negotiated response with `Vary: Accept` so shared caches
-/// don't serve the JSON body to a client that asked for HTML (or vice versa).
-fn with_vary(mut resp: Response) -> Response {
-    // `append` (not `insert`) so a `Vary` set upstream (e.g. compression's
-    // `Vary: Accept-Encoding`) isn't clobbered.
-    resp.headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    resp
 }
 
 /// The response CRS from `crs` (Part 2). The HTML view draws its map and

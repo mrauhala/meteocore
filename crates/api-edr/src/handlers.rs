@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use api_common::{collection_url, JsonError, JsonQuery};
+use api_common::{bad_request_msg, collection_url, with_vary, JsonError, JsonQuery};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::edr_engine::{EdrEngine, TrajectoryShape};
@@ -698,14 +698,6 @@ pub(crate) fn server_error() -> HandlerError {
     )
 }
 
-/// A 400 from a plain message (used for `?f=` content negotiation errors).
-fn bad_request_msg(msg: &str) -> HandlerError {
-    JsonError(
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "code": "BadRequest", "description": msg })),
-    )
-}
-
 /// The formats `query_type` offers on `engine`: [`query_formats`] fed with
 /// the engine's traits, so negotiation and `data_queries` agree.
 fn engine_query_formats(engine: &dyn EdrEngine, query_type: &str) -> &'static [EdrFormat] {
@@ -741,18 +733,7 @@ pub(crate) fn with_format_vary(resp: Response, format: NegotiatedFormat) -> Resp
 
 /// Resolve the requested representation from `?f=` + the `Accept` header.
 fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<ds_core::html::Wanted, HandlerError> {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(f, accept).map_err(|e| bad_request_msg(&e.to_string()))
-}
-
-/// Tag a content-negotiated response with `Vary: Accept` so shared caches
-/// don't serve the JSON body to a client that asked for HTML (or vice versa).
-/// Uses `append` (not `insert`) so it never clobbers a `Vary` an upstream layer
-/// may have set (e.g. compression's `Vary: Accept-Encoding`).
-pub(crate) fn with_vary(mut resp: Response) -> Response {
-    resp.headers_mut()
-        .append(header::VARY, axum::http::HeaderValue::from_static("accept"));
-    resp
+    api_common::negotiate(f, headers).map_err(|e| bad_request_msg(&e.to_string()))
 }
 
 /// Attach the data-query `Cache-Control` policy (#499) to a success response:

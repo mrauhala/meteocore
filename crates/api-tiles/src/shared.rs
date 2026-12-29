@@ -220,18 +220,17 @@ fn style_parameter() -> Value {
     path_parameter("styleId", json!({"type": "string"}), "Style identifier")
 }
 
-fn binary(media_types: &[&str]) -> Value {
-    Value::Object(
-        media_types
-            .iter()
-            .map(|t| {
-                (
-                    t.to_string(),
-                    json!({"schema": {"type": "string", "format": "binary"}}),
-                )
-            })
-            .collect(),
-    )
+/// The OpenAPI `content` of a response in any of `media_types`.
+pub(crate) fn binary_content(media_types: &[&str]) -> Map<String, Value> {
+    media_types
+        .iter()
+        .map(|t| {
+            (
+                t.to_string(),
+                json!({"schema": {"type": "string", "format": "binary"}}),
+            )
+        })
+        .collect()
 }
 
 /// The list, tileset and tile operations below one `…/tiles` path, tagged
@@ -285,7 +284,7 @@ fn tileset_paths(
 /// Per-collection tile paths of the shared layout, keyed below the mount.
 fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
     let mut paths = Map::new();
-    let raster_formats = ["image/png", "image/jpeg", "image/webp"];
+    let raster_formats = ds_render::ImageFormat::MIME_TYPES;
     let raster_query = || {
         vec![
             json!({"$ref": "#/components/parameters/datetime"}),
@@ -317,7 +316,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
                 &format!("{} map", sources.config.title),
                 &[],
                 raster_query(),
-                binary(&raster_formats),
+                binary_content(raster_formats).into(),
             );
             tileset_paths(
                 &mut paths,
@@ -327,7 +326,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
                 &format!("{} styled map", sources.config.title),
                 &[style_parameter()],
                 raster_query(),
-                binary(&raster_formats),
+                binary_content(raster_formats).into(),
             );
             // The styled list and tileset take the `parameter-name` whose
             // layer offers a style the collection's own layer has not.
@@ -370,7 +369,7 @@ fn collection_openapi_paths(state: &TilesState, m: &str) -> Map<String, Value> {
                         "schema": {"type": "string", "enum": crate::params::MVT_FORMAT_TOKENS},
                         "description": "Optional; vector tiles are always Mapbox Vector Tiles."}),
                 ],
-                binary(&[MVT_CONTENT_TYPE]),
+                binary_content(&[MVT_CONTENT_TYPE]).into(),
             );
             let tile = format!(
                 "{collection}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"

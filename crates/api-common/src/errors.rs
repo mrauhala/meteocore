@@ -401,11 +401,7 @@ pub fn not_found(base: &str, uri: &Uri, headers: &HeaderMap) -> Response {
             json_url: &workbench::with_format(&href, "json"),
         },
     );
-    let mut response = (StatusCode::NOT_FOUND, Html(html)).into_response();
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    response
+    crate::with_vary((StatusCode::NOT_FOUND, Html(html)).into_response())
 }
 
 /// `f` of a resource served only as JSON: none, `json` or
