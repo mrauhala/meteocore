@@ -23,6 +23,17 @@
 //! leads are HEADed once the sentinel exists, so a MEPS run of 67 files
 //! costs 1 HEAD per poll, not 67, until it appears.
 //!
+//! # Parameters
+//!
+//! A source with one file per parameter as well as per lead lists its
+//! parameters in [`TemplateSpec::parameters`], each with the path token the
+//! keys name it with and leads of its own: an accumulation has no file at
+//! lead 0. `{parameter}` and the lead stand in the prefix or the filename,
+//! or both, and `{lead:3}` is a lead of three digits. A slot then holds one
+//! file per parameter and lead. It still has one sentinel, the first
+//! parameter's first lead, so a run not out yet costs one HEAD per poll
+//! however many parameters are listed.
+//!
 //! # Settling and publication
 //!
 //! Each file goes from absent to seen-unsettled to settled ([`Settling`]).
@@ -104,6 +115,16 @@ pub const DEFAULT_RUN_GRACE: Duration = Duration::minutes(30);
 /// [`Settling::Stable`]'s `min_age` in [`TemplateSpec::new`].
 pub const DEFAULT_MIN_AGE: Duration = Duration::minutes(10);
 
+/// The placeholder a key template names a file's parameter with: each
+/// [`TemplateParameter::token`] stands in its place.
+pub const PARAMETER_PLACEHOLDER: &str = "{parameter}";
+
+/// The most digits a `{lead:N}` placeholder writes.
+const MAX_LEAD_DIGITS: usize = 4;
+
+/// The most files a WARN of a slot published without them names.
+const MAX_NAMED_MISSING: usize = 20;
+
 /// Which times a template source's files are probed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Schedule {
@@ -135,21 +156,26 @@ pub enum Settling {
 /// struct-update syntax.
 #[derive(Debug, Clone)]
 pub struct TemplateSpec {
+    /// The parameters each slot holds files of, each with its own leads.
+    /// Empty when the keys have no [`PARAMETER_PLACEHOLDER`]; `leads` is
+    /// empty when they do.
+    pub parameters: Vec<TemplateParameter>,
     /// Literal key prefix every key starts with, such as an HTTP source's
     /// URL path. Never expanded.
     pub base: String,
     /// strftime prefix under `base`, expanded with the slot time: date and
-    /// hour codes, and [`RUN_PLACEHOLDER`] for [`Schedule::Runs`]. May be
-    /// empty.
+    /// hour codes, and for [`Schedule::Runs`] [`RUN_PLACEHOLDER`],
+    /// [`PARAMETER_PLACEHOLDER`] and the lead. May be empty.
     pub prefix_pattern: String,
     /// strftime filename, expanded with the slot time, with
-    /// [`RUN_PLACEHOLDER`] for [`Schedule::Runs`] and [`LEAD_PLACEHOLDER`]
-    /// when there are `leads`.
+    /// [`RUN_PLACEHOLDER`] and [`PARAMETER_PLACEHOLDER`] for
+    /// [`Schedule::Runs`], and the lead when there are any:
+    /// [`LEAD_PLACEHOLDER`], or `{lead:3}` for one of three digits.
     pub filename_template: String,
     pub schedule: Schedule,
-    /// The leads each slot holds, the first being the sentinel; each below
-    /// 10^[`LEAD_DIGITS`]. Empty when the filename has no
-    /// [`LEAD_PLACEHOLDER`].
+    /// The leads each slot holds, the first being the sentinel; each fits
+    /// the digits its placeholder writes. Empty when the keys name no lead,
+    /// or `parameters` have their own.
     pub leads: Vec<u32>,
     /// How far back from now slots are probed; its sign is ignored.
     /// Required for [`Schedule::Runs`]. A cadence without one probes
@@ -171,6 +197,17 @@ pub struct TemplateSpec {
     pub label: String,
 }
 
+/// One parameter of a source with one file per parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateParameter {
+    /// What [`PARAMETER_PLACEHOLDER`] stands for in this parameter's keys:
+    /// literal text, which may span directories (`T_2M`,
+    /// `AirTemp_IsbL-0850`, `T/lvt1/100/lv1/85000`).
+    pub token: String,
+    /// The leads it has files at. Empty when the keys name no lead.
+    pub leads: Vec<u32>,
+}
+
 impl TemplateSpec {
     /// A spec without a prefix pattern, leads, window or slot limit, at
     /// [`DEFAULT_MAX_HEADS_PER_POLL`], settling [`Settling::Stable`] at
@@ -183,6 +220,7 @@ impl TemplateSpec {
         label: impl Into<String>,
     ) -> Self {
         Self {
+            parameters: Vec::new(),
             base: base.into(),
             prefix_pattern: String::new(),
             filename_template: filename_template.into(),
@@ -207,6 +245,9 @@ impl TemplateSpec {
 pub struct ProbedFile {
     /// The slot time: the run's reference time, or the cadence step.
     pub time: DateTime<Utc>,
+    /// The position in [`TemplateSpec::parameters`] of the parameter it
+    /// holds; `None` for a source without them.
+    pub parameter: Option<usize>,
     pub lead: Option<u32>,
     /// The full object key.
     pub key: String,
@@ -277,15 +318,23 @@ pub type Answers = Vec<Result<Option<ObjectVersion>, DataServerError>>;
 #[derive(Debug)]
 pub struct TemplateProber {
     spec: TemplateSpec,
-    /// The leads of a slot, the sentinel first; `[None]` without leads.
-    leads: Vec<Option<u32>>,
+    /// The files of a slot, the sentinel first.
+    members: Vec<Member>,
     slots: BTreeMap<DateTime<Utc>, Slot>,
+}
+
+/// Which of a slot's files: its parameter and lead, each `None` for a
+/// source without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Member {
+    parameter: Option<usize>,
+    lead: Option<u32>,
 }
 
 #[derive(Debug, Default)]
 struct Slot {
-    /// The files HEADed, by lead. A lead not here has not been HEADed yet.
-    files: BTreeMap<Option<u32>, FileState>,
+    /// The files HEADed. A member not here has not been HEADed yet.
+    files: BTreeMap<Member, FileState>,
     /// When the sentinel was first seen; the grace period starts here.
     sentinel_seen: Option<DateTime<Utc>>,
     published: bool,
@@ -318,7 +367,7 @@ enum Why {
 #[derive(Debug)]
 struct Probe {
     time: DateTime<Utc>,
-    lead: Option<u32>,
+    member: Member,
     key: String,
     why: Why,
 }
@@ -328,14 +377,16 @@ impl TemplateProber {
     /// `spec` cannot be probed.
     pub fn new(spec: TemplateSpec) -> Result<Self, DataServerError> {
         validate(&spec)?;
-        let leads = if spec.leads.is_empty() {
-            vec![None]
+        let members = if spec.parameters.is_empty() {
+            members_of(None, &spec.leads)
         } else {
-            spec.leads.iter().copied().map(Some).collect()
+            let each = spec.parameters.iter().enumerate();
+            each.flat_map(|(i, parameter)| members_of(Some(i), &parameter.leads))
+                .collect()
         };
         Ok(Self {
             spec,
-            leads,
+            members,
             slots: BTreeMap::new(),
         })
     }
@@ -344,23 +395,40 @@ impl TemplateProber {
         &self.spec
     }
 
-    /// The key of `lead`'s file in the slot at `time`.
+    /// The key of `lead`'s file in the slot at `time`, of a source without
+    /// [`TemplateSpec::parameters`]; [`Self::files`] gives those of one with
+    /// them.
     pub fn key(&self, time: DateTime<Utc>, lead: Option<u32>) -> String {
+        self.member_key(
+            time,
+            Member {
+                parameter: None,
+                lead,
+            },
+        )
+    }
+
+    fn member_key(&self, time: DateTime<Utc>, member: Member) -> String {
         let run = matches!(self.spec.schedule, Schedule::Runs { .. });
+        let token = member
+            .parameter
+            .and_then(|i| self.spec.parameters.get(i))
+            .map(|parameter| parameter.token.as_str());
         let render = |pattern: &str| {
-            let mut pattern = pattern.to_string();
-            if run {
-                pattern = pattern.replace(RUN_PLACEHOLDER, &format!("{:02}", time.hour()));
-            }
-            if let Some(lead) = lead {
-                pattern = pattern.replace(
-                    LEAD_PLACEHOLDER,
-                    &format!("{lead:0width$}", width = LEAD_DIGITS),
-                );
-            }
             let mut rendered = String::new();
-            // `validate` rejected every specifier chrono cannot format.
-            let _ = write!(rendered, "{}", time.format(&pattern));
+            // `validate` rejected every specifier chrono cannot format. The
+            // placeholders are literal text to strftime, and are replaced
+            // after it so that it never reads what replaces them.
+            let _ = write!(rendered, "{}", time.format(pattern));
+            if run {
+                rendered = rendered.replace(RUN_PLACEHOLDER, &format!("{:02}", time.hour()));
+            }
+            if let Some(lead) = member.lead {
+                rendered = replace_leads(&rendered, |width| format!("{lead:0width$}"));
+            }
+            if let Some(token) = token {
+                rendered = rendered.replace(PARAMETER_PLACEHOLDER, token);
+            }
             rendered
         };
         let prefix = render(&self.spec.prefix_pattern);
@@ -377,7 +445,7 @@ impl TemplateProber {
     }
 
     /// The settled files of every published slot, oldest slot first, each
-    /// slot's in lead order.
+    /// slot's by parameter, then lead.
     pub fn files(&self) -> Vec<ProbedFile> {
         self.slots
             .iter()
@@ -414,18 +482,13 @@ impl TemplateProber {
             .collect();
         let mut restored = Vec::new();
         for time in self.slot_times(now) {
-            for &lead in &self.leads {
+            for &member in &self.members {
                 if held.is_empty() {
                     break;
                 }
-                let key = self.key(time, lead);
+                let key = self.member_key(time, member);
                 if let Some(version) = held.remove(&key) {
-                    restored.push(ProbedFile {
-                        time,
-                        lead,
-                        key,
-                        version,
-                    });
+                    restored.push(member.file(time, key, version));
                 }
             }
         }
@@ -434,7 +497,7 @@ impl TemplateProber {
             slot.published = true;
             let version = file.version.clone();
             slot.files
-                .insert(file.lead, FileState::Settled { version, recheck });
+                .insert(Member::of(file), FileState::Settled { version, recheck });
         }
         restored
     }
@@ -444,7 +507,7 @@ impl TemplateProber {
     pub fn has_pending_slot(&self) -> bool {
         self.slots
             .values()
-            .any(|slot| !slot.published && slot.is_seen(self.leads[0]))
+            .any(|slot| !slot.published && slot.is_seen(self.members[0]))
     }
 
     /// HEAD the settled file `key` again on the next poll, ahead of
@@ -456,21 +519,21 @@ impl TemplateProber {
     /// slot in the window.
     pub fn recheck(&mut self, key: &str) -> bool {
         let found = self.slots.iter().find_map(|(&time, slot)| {
-            self.leads
+            self.members
                 .iter()
-                .find(|&&lead| {
-                    matches!(slot.files.get(&lead), Some(FileState::Settled { .. }))
-                        && self.key(time, lead) == key
+                .find(|&&member| {
+                    matches!(slot.files.get(&member), Some(FileState::Settled { .. }))
+                        && self.member_key(time, member) == key
                 })
-                .map(|&lead| (time, lead))
+                .map(|&member| (time, member))
         });
-        let Some((time, lead)) = found else {
+        let Some((time, member)) = found else {
             return false;
         };
         if let Some(FileState::Settled { recheck, .. }) = self
             .slots
             .get_mut(&time)
-            .and_then(|slot| slot.files.get_mut(&lead))
+            .and_then(|slot| slot.files.get_mut(&member))
         {
             *recheck = true;
         }
@@ -482,7 +545,7 @@ impl TemplateProber {
     pub(super) fn slot_sentinels(&self) -> Vec<String> {
         self.slots
             .keys()
-            .map(|&time| self.key(time, self.leads[0]))
+            .map(|&time| self.member_key(time, self.members[0]))
             .collect()
     }
 
@@ -658,20 +721,20 @@ impl TemplateProber {
     /// What this poll would HEAD, in priority order, before the cap.
     fn plan(&self, now: DateTime<Utc>) -> Vec<Probe> {
         let mut plan = Vec::new();
-        let mut push = |time: DateTime<Utc>, lead: Option<u32>, why: Why| {
+        let mut push = |time: DateTime<Utc>, member: Member, why: Why| {
             plan.push(Probe {
                 time,
-                lead,
-                key: self.key(time, lead),
+                member,
+                key: self.member_key(time, member),
                 why,
             })
         };
-        let sentinel = self.leads[0];
+        let sentinel = self.members[0];
         for (&time, slot) in self.slots.iter().rev() {
-            for (&lead, state) in &slot.files {
+            for (&member, state) in &slot.files {
                 match state {
-                    FileState::Unsettled(_) => push(time, lead, Why::Unsettled),
-                    FileState::Settled { recheck: true, .. } => push(time, lead, Why::Recheck),
+                    FileState::Unsettled(_) => push(time, member, Why::Unsettled),
+                    FileState::Settled { recheck: true, .. } => push(time, member, Why::Recheck),
                     _ => {}
                 }
             }
@@ -684,9 +747,9 @@ impl TemplateProber {
                 push(time, sentinel, Why::Discover);
                 continue;
             }
-            for &lead in &self.leads[1..] {
-                if !slot.is_seen(lead) {
-                    push(time, lead, Why::Discover);
+            for &member in &self.members[1..] {
+                if !slot.is_seen(member) {
+                    push(time, member, Why::Discover);
                 }
             }
         }
@@ -698,12 +761,12 @@ impl TemplateProber {
                 if !slot.published || !due {
                     continue;
                 }
-                for &lead in &self.leads {
-                    match slot.files.get(&lead) {
-                        Some(FileState::Settled { recheck: false, .. }) if lead == sentinel => {
-                            push(time, lead, Why::Due)
+                for &member in &self.members {
+                    match slot.files.get(&member) {
+                        Some(FileState::Settled { recheck: false, .. }) if member == sentinel => {
+                            push(time, member, Why::Due)
                         }
-                        None | Some(FileState::Absent) => push(time, lead, Why::Due),
+                        None | Some(FileState::Absent) => push(time, member, Why::Due),
                         _ => {}
                     }
                 }
@@ -721,7 +784,7 @@ impl TemplateProber {
         answer: Result<Option<ObjectVersion>, DataServerError>,
         report: &mut ProbeReport,
     ) {
-        let sentinel = probe.lead == self.leads[0];
+        let sentinel = probe.member == self.members[0];
         let label = &self.spec.label;
         let Some(slot) = self.slots.get_mut(&probe.time) else {
             return;
@@ -729,7 +792,7 @@ impl TemplateProber {
         let Ok(found) = answer else {
             // Logged and counted by `poll_with`. Answered for the grace
             // period's sake; otherwise as it was.
-            slot.files.entry(probe.lead).or_insert(FileState::Absent);
+            slot.files.entry(probe.member).or_insert(FileState::Absent);
             return;
         };
         let version = found.filter(|version| {
@@ -743,7 +806,7 @@ impl TemplateProber {
             }
             !oversized
         });
-        let old = slot.files.remove(&probe.lead);
+        let old = slot.files.remove(&probe.member);
         let listed = match &old {
             Some(FileState::Settled { version, .. }) if slot.published => Some(version.clone()),
             _ => None,
@@ -786,12 +849,7 @@ impl TemplateProber {
             _ => None,
         };
         if listed != listing {
-            let file = |version| ProbedFile {
-                time: probe.time,
-                lead: probe.lead,
-                key: probe.key.clone(),
-                version,
-            };
+            let file = |version| probe.member.file(probe.time, probe.key.clone(), version);
             if let Some(version) = listed {
                 if sentinel && !self.spec.immutable {
                     // The sentinel was replaced or removed: so may the
@@ -808,7 +866,7 @@ impl TemplateProber {
                 report.added.push(file(version));
             }
         }
-        slot.files.insert(probe.lead, new);
+        slot.files.insert(probe.member, new);
     }
 
     /// Publish every unpublished slot that is complete or whose grace has
@@ -819,35 +877,42 @@ impl TemplateProber {
             if slot.published {
                 continue;
             }
-            let (settled, missing): (Vec<Option<u32>>, Vec<Option<u32>>) = self
-                .leads
-                .iter()
-                .partition(|lead| matches!(slot.files.get(lead), Some(FileState::Settled { .. })));
+            let (settled, missing): (Vec<Member>, Vec<Member>) =
+                self.members.iter().partition(|member| {
+                    matches!(slot.files.get(member), Some(FileState::Settled { .. }))
+                });
             if settled.is_empty() {
                 continue;
             }
-            // Partial only once every missing lead has been answered, so a
+            // Partial only once every missing file has been answered, so a
             // HEAD cap still working through a run does not cut it short.
             let graced = slot
                 .sentinel_seen
                 .is_some_and(|seen| now - seen >= self.spec.run_grace)
-                && missing.iter().all(|lead| slot.files.contains_key(lead));
+                && missing.iter().all(|member| slot.files.contains_key(member));
             if !missing.is_empty() && !graced {
                 continue;
             }
             if !missing.is_empty() {
-                let missing: Vec<String> = missing
+                let named: Vec<String> = missing
                     .iter()
-                    .map(|lead| lead.map_or_else(String::new, |lead| lead.to_string()))
+                    .take(MAX_NAMED_MISSING)
+                    .map(|member| member.describe(&self.spec.parameters))
                     .collect();
+                let more = missing.len() - named.len();
                 tracing::warn!(
-                    "[{}] publishing {} with {} of {} leads: leads {} have not settled {} min \
+                    "[{}] publishing {} with {} of {} files: {}{} have not settled {} min \
                      after its first file appeared",
                     self.spec.label,
                     time.to_rfc3339(),
                     settled.len(),
-                    self.leads.len(),
-                    missing.join(", "),
+                    self.members.len(),
+                    named.join(", "),
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    },
                     self.spec.run_grace.num_minutes()
                 );
             }
@@ -863,28 +928,86 @@ impl TemplateProber {
         }
     }
 
-    /// The settled files of `slot`, in lead order.
+    /// The settled files of `slot`, by parameter, then lead.
     fn settled(&self, time: DateTime<Utc>, slot: &Slot) -> Vec<ProbedFile> {
         slot.files
             .iter()
-            .filter_map(|(&lead, state)| match state {
-                FileState::Settled { version, .. } => Some(ProbedFile {
-                    time,
-                    lead,
-                    key: self.key(time, lead),
-                    version: version.clone(),
-                }),
+            .filter_map(|(&member, state)| match state {
+                FileState::Settled { version, .. } => {
+                    Some(member.file(time, self.member_key(time, member), version.clone()))
+                }
                 _ => None,
             })
             .collect()
     }
 }
 
+impl Member {
+    fn of(file: &ProbedFile) -> Self {
+        Self {
+            parameter: file.parameter,
+            lead: file.lead,
+        }
+    }
+
+    fn file(self, time: DateTime<Utc>, key: String, version: ObjectVersion) -> ProbedFile {
+        ProbedFile {
+            time,
+            parameter: self.parameter,
+            lead: self.lead,
+            key,
+            version,
+        }
+    }
+
+    /// How a log line names it.
+    fn describe(self, parameters: &[TemplateParameter]) -> String {
+        let token = self.parameter.and_then(|i| parameters.get(i));
+        let lead = self.lead.map(|lead| format!("lead {lead}"));
+        [token.map(|parameter| parameter.token.clone()), lead]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The files of a slot for one parameter, or for a source without them.
+fn members_of(parameter: Option<usize>, leads: &[u32]) -> Vec<Member> {
+    if leads.is_empty() {
+        return vec![Member {
+            parameter,
+            lead: None,
+        }];
+    }
+    let leads = leads.iter().copied().map(Some);
+    leads.map(|lead| Member { parameter, lead }).collect()
+}
+
+/// `pattern` with each lead placeholder, `{lead}` or `{lead:N}` with N of 1
+/// to 4 digits, replaced by `with` of its digits.
+fn replace_leads(pattern: &str, with: impl Fn(usize) -> String) -> String {
+    let mut replaced = pattern.replace(LEAD_PLACEHOLDER, &with(LEAD_DIGITS));
+    for width in 1..=MAX_LEAD_DIGITS {
+        replaced = replaced.replace(&format!("{{lead:{width}}}"), &with(width));
+    }
+    replaced
+}
+
+/// The digits of each lead placeholder in `pattern`.
+fn lead_widths(pattern: &str) -> Vec<usize> {
+    std::iter::once((LEAD_DIGITS, LEAD_PLACEHOLDER.to_string()))
+        .chain((1..=MAX_LEAD_DIGITS).map(|width| (width, format!("{{lead:{width}}}"))))
+        .filter(|(_, placeholder)| pattern.contains(placeholder))
+        .map(|(width, _)| width)
+        .collect()
+}
+
 impl Slot {
-    /// Whether `lead`'s file has been seen and not lost since.
-    fn is_seen(&self, lead: Option<u32>) -> bool {
+    /// Whether `member`'s file has been seen and not lost since.
+    fn is_seen(&self, member: Member) -> bool {
         matches!(
-            self.files.get(&lead),
+            self.files.get(&member),
             Some(FileState::Unsettled(_) | FileState::Settled { .. })
         )
     }
@@ -896,13 +1019,15 @@ fn validate(spec: &TemplateSpec) -> Result<(), DataServerError> {
         DataServerError::Config(format!("[{}] template discovery: {why}", spec.label))
     };
     let (prefix, filename) = (&spec.prefix_pattern, &spec.filename_template);
-    let bare = filename
-        .replace(RUN_PLACEHOLDER, "")
-        .replace(LEAD_PLACEHOLDER, "");
+    let strip = |pattern: &str| {
+        replace_leads(pattern, |_| String::new()).replace(PARAMETER_PLACEHOLDER, "")
+    };
+    let bare = strip(filename).replace(RUN_PLACEHOLDER, "");
     if bare.contains(['{', '}']) {
         return Err(invalid(format!(
             "filename_template '{filename}': '{{' and '}}' are only allowed as \
-             {RUN_PLACEHOLDER} and {LEAD_PLACEHOLDER}"
+             {RUN_PLACEHOLDER}, {PARAMETER_PLACEHOLDER}, {LEAD_PLACEHOLDER} and {{lead:N}} \
+             with N of 1 to {MAX_LEAD_DIGITS} digits"
         )));
     }
     // Whether the keys name the slot time at all.
@@ -945,7 +1070,7 @@ fn validate(spec: &TemplateSpec) -> Result<(), DataServerError> {
                     "a run's keys name its hour with {RUN_PLACEHOLDER}"
                 )));
             }
-            let prefix_dates = validate_run_prefix_pattern(prefix, run_hours)?;
+            let prefix_dates = validate_run_prefix_pattern(&strip(prefix), run_hours)?;
             let only_dates = || {
                 invalid(format!(
                     "filename_template '{filename}' may use only strftime date specifiers; \
@@ -964,21 +1089,54 @@ fn validate(spec: &TemplateSpec) -> Result<(), DataServerError> {
             "the keys name no time, so every slot would probe the same file".into(),
         ));
     }
-    let lead_count = filename.matches(LEAD_PLACEHOLDER).count();
-    if lead_count > 1 || (lead_count == 1) == spec.leads.is_empty() {
+    let in_keys = |placeholder| prefix.contains(placeholder) || filename.contains(placeholder);
+    if in_keys(PARAMETER_PLACEHOLDER) == spec.parameters.is_empty() {
         return Err(invalid(format!(
-            "the filename_template names {LEAD_PLACEHOLDER} once exactly when leads are \
-             configured"
+            "the prefix_pattern or filename_template names {PARAMETER_PLACEHOLDER} exactly when \
+             parameters are configured"
         )));
     }
-    let limit = 10u32.pow(LEAD_DIGITS as u32);
-    if let Some(lead) = spec.leads.iter().find(|&&lead| lead >= limit) {
-        return Err(invalid(format!(
-            "lead {lead} does not fit {LEAD_DIGITS} digits"
-        )));
+    if !spec.parameters.is_empty() && !spec.leads.is_empty() {
+        return Err(invalid("each parameter has leads of its own".into()));
     }
-    if spec.leads.iter().collect::<BTreeSet<_>>().len() != spec.leads.len() {
-        return Err(invalid("a lead is listed twice".into()));
+    let mut tokens = BTreeSet::new();
+    for TemplateParameter { token, .. } in &spec.parameters {
+        let whole = |part: &str| !part.is_empty() && part != "." && part != "..";
+        if !token.split('/').all(whole) || token.contains(['{', '}']) {
+            return Err(invalid(format!(
+                "'{token}' is not a parameter's path: names separated by '/', without \
+                 placeholders"
+            )));
+        }
+        if !tokens.insert(token) {
+            return Err(invalid(format!("parameter '{token}' is listed twice")));
+        }
+    }
+    let widths: Vec<usize> = [prefix, filename]
+        .into_iter()
+        .flat_map(|pattern| lead_widths(pattern))
+        .collect();
+    let lead_lists: Vec<&Vec<u32>> = if spec.parameters.is_empty() {
+        vec![&spec.leads]
+    } else {
+        spec.parameters.iter().map(|p| &p.leads).collect()
+    };
+    for leads in lead_lists {
+        if widths.is_empty() != leads.is_empty() {
+            return Err(invalid(format!(
+                "the prefix_pattern or filename_template names {LEAD_PLACEHOLDER} exactly when \
+                 leads are configured"
+            )));
+        }
+        for width in &widths {
+            let limit = 10u32.pow(*width as u32);
+            if let Some(lead) = leads.iter().find(|&&lead| lead >= limit) {
+                return Err(invalid(format!("lead {lead} does not fit {width} digits")));
+            }
+        }
+        if leads.iter().collect::<BTreeSet<_>>().len() != leads.len() {
+            return Err(invalid("a lead is listed twice".into()));
+        }
     }
     if spec.max_heads_per_poll == 0 {
         return Err(invalid("max_heads_per_poll must be at least 1".into()));
@@ -1421,6 +1579,165 @@ mod tests {
         assert_eq!(keys(&report.withdrawn), [meps_key(RUN_06, 2)]);
         assert_eq!(keys(&report.added), [meps_key(RUN_06, 2)]);
         assert_eq!(report.added[0].version.size, 120);
+    }
+
+    fn parameter(token: &str, leads: impl IntoIterator<Item = u32>) -> TemplateParameter {
+        TemplateParameter {
+            token: token.into(),
+            leads: leads.into_iter().collect(),
+        }
+    }
+
+    /// A source with a directory per parameter and a run directory in ISO
+    /// 8601, as DWD's open data server lays its models out.
+    fn parameter_directories(parameters: Vec<TemplateParameter>) -> TemplateSpec {
+        TemplateSpec {
+            parameters,
+            prefix_pattern: "p/{parameter}/r/%Y-%m-%dT{run}:00/s/".into(),
+            time_window: Some(TimeWindow::parse("-PT4H").unwrap()),
+            ..TemplateSpec::new(
+                "weather/nwp/v1/m/icon-eu",
+                "PT{lead:3}H00M.grib2",
+                Schedule::Runs {
+                    run_hours: (0..24).step_by(3).collect(),
+                },
+                "icon-eu",
+            )
+        }
+    }
+
+    /// The two published layouts with a file per parameter: a parameter
+    /// directory, and a parameter in the filename below a directory per
+    /// day, run and lead (the MSC Datamart). Keys copied from the servers'
+    /// listings.
+    #[test]
+    fn parameter_layouts_render_the_published_keys() {
+        let key = |spec: TemplateSpec, run: &str, parameter, lead| {
+            TemplateProber::new(spec).unwrap().member_key(
+                at(run),
+                Member {
+                    parameter: Some(parameter),
+                    lead: Some(lead),
+                },
+            )
+        };
+        let dwd = parameter_directories(vec![
+            parameter("T_2M", [0, 120]),
+            parameter("T/lvt1/100/lv1/85000", [0]),
+        ]);
+        let run = "2026-12-29T18:00:00Z";
+        assert_eq!(
+            key(dwd.clone(), run, 0, 120),
+            "weather/nwp/v1/m/icon-eu/p/T_2M/r/2026-12-29T18:00/s/PT120H00M.grib2"
+        );
+        assert_eq!(
+            key(dwd, run, 1, 0),
+            "weather/nwp/v1/m/icon-eu/p/T/lvt1/100/lv1/85000/r/2026-12-29T18:00/s/\
+             PT000H00M.grib2"
+        );
+        let msc = TemplateSpec {
+            parameters: vec![parameter("AirTemp_AGL-2m", [3])],
+            prefix_pattern: "%Y%m%d/WXO-DD/model_gdps/15km/{run}/{lead:3}/".into(),
+            time_window: Some(TimeWindow::parse("-PT24H").unwrap()),
+            ..TemplateSpec::new(
+                "",
+                "%Y%m%dT{run}Z_MSC_GDPS_{parameter}_LatLon0.15_PT{lead:3}H.grib2",
+                Schedule::Runs {
+                    run_hours: vec![0, 12],
+                },
+                "gdps",
+            )
+        };
+        assert_eq!(
+            key(msc, "2026-12-29T12:00:00Z", 0, 3),
+            "20261229/WXO-DD/model_gdps/15km/12/003/\
+             20261229T12Z_MSC_GDPS_AirTemp_AGL-2m_LatLon0.15_PT003H.grib2"
+        );
+    }
+
+    /// A run not out yet costs one HEAD however many parameters it has;
+    /// then each parameter's own leads are HEADed, and the run is published
+    /// whole without a file no parameter lists: the accumulation has none
+    /// at lead 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_of_parameters_has_one_sentinel_and_each_its_leads() {
+        let (meta, store, mut prober) = setup(parameter_directories(vec![
+            parameter("T_2M", 0..3),
+            parameter("TOT_PREC", 1..3),
+        ]));
+        let now = at("2026-10-17T08:00:00Z");
+        let key = |token: &str, lead: u32| {
+            format!("weather/nwp/v1/m/icon-eu/p/{token}/r/2026-10-17T06:00/s/PT{lead:03}H00M.grib2")
+        };
+        assert_eq!(prober.poll(&store, now).unwrap().heads, 1);
+        assert_eq!(meta.take_headed(), [key("T_2M", 0)]);
+
+        let published = [
+            key("T_2M", 0),
+            key("T_2M", 1),
+            key("T_2M", 2),
+            key("TOT_PREC", 1),
+            key("TOT_PREC", 2),
+        ];
+        for key in &published {
+            meta.set(key, 100, Some(at("2026-10-17T07:40:00Z")));
+        }
+        assert_eq!(prober.poll(&store, now).unwrap().heads, 1);
+        let report = prober.poll(&store, now).unwrap();
+        assert_eq!(report.heads, 4);
+        assert_eq!(report.published, [at(RUN_06)]);
+        assert_eq!(meta.take_headed()[1..].len(), 4);
+        let files = prober.files();
+        assert_eq!(keys(&files), published);
+        let members: Vec<_> = files.iter().map(|f| (f.parameter, f.lead)).collect();
+        assert_eq!(members[2..4], [(Some(0), Some(2)), (Some(1), Some(1))]);
+
+        // A restart lists them before any request.
+        let kept = files.iter().map(|file| RestoredFile {
+            key: file.key.clone(),
+            version: file.version.clone(),
+            listed: None,
+        });
+        let mut again = TemplateProber::new(prober.spec().clone()).unwrap();
+        assert_eq!(again.restore(kept.collect(), now), files);
+        assert!(prober.recheck(&published[4]));
+    }
+
+    /// Parameters the keys cannot tell apart, or cannot name, are config
+    /// errors.
+    #[test]
+    fn parameters_that_cannot_be_probed_are_rejected() {
+        let one = || parameter_directories(vec![parameter("T_2M", 0..3)]);
+        let rejected = |spec: TemplateSpec| TemplateProber::new(spec).is_err();
+        assert!(!rejected(one()));
+        for tokens in [
+            &["T_2M", "T_2M"][..],
+            &["../T_2M"],
+            &["/T_2M"],
+            &[""],
+            &["T/"],
+            &["{run}"],
+        ] {
+            let parameters = tokens.iter().map(|token| parameter(token, 0..3)).collect();
+            assert!(rejected(parameter_directories(parameters)), "{tokens:?}");
+        }
+        let without = |leads: &[u32]| vec![parameter("T_2M", leads.iter().copied())];
+        assert!(rejected(parameter_directories(vec![])));
+        assert!(rejected(parameter_directories(without(&[]))), "no leads");
+        assert!(rejected(parameter_directories(without(&[0, 0]))));
+        assert!(rejected(parameter_directories(without(&[1000]))));
+        assert!(rejected(TemplateSpec {
+            leads: vec![0],
+            ..one()
+        }));
+        assert!(rejected(TemplateSpec {
+            prefix_pattern: "r/%Y-%m-%dT{run}:00/s/".into(),
+            ..one()
+        }));
+        assert!(rejected(TemplateSpec {
+            filename_template: "PT{lead:5}H00M.grib2".into(),
+            ..one()
+        }));
     }
 
     /// Keys that cannot name one file per slot and lead are config errors.
