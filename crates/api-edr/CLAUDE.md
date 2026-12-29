@@ -342,6 +342,16 @@ and never under an instance.
   per panel, the `{collection}/{parameter}` layer WMS, Maps and Tiles draw
   it with, else the collection's, and `ds_render::Heatmap` carries that
   colormap. Never colour every panel with the collection's `default`.
+- A time series of vertical profiles is a time-height section in `f=png`
+  (#1568): `plot_convert::time_height_sections` answers `None` for every
+  other result, which `coverage_response_to_panels` then draws as before.
+  `MAX_OVERLAID_TIMES` (6) is the most times drawn as lines. The y axis
+  points as `VerticalKind::direction` says, never by a name or unit. Each
+  `TimeHeightColumn` keeps its profile's own levels; never resample them to
+  a common axis. Colours go through `panel_colours`, shared with the
+  cross-section. A section that does not fit the `height` falls back to the
+  lines, not to the cross-section's 400: those requests were always
+  answered.
 - `f=png` time-series plots are why this crate (alone among API crates)
   depends on ds-render.
 - A location with no data in the requested window returns `LocationNotFound`

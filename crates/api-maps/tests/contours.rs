@@ -22,6 +22,9 @@ use ds_core::map_engine::{
 };
 use ds_render::{RenderedCache, StyleContext};
 
+#[path = "../../api-common/tests/support/long_render_deadline.rs"]
+mod long_render_deadline;
+
 const ID: &str = "nwp";
 
 fn time() -> DateTime<Utc> {
@@ -386,6 +389,9 @@ async fn phases(
 /// what it was encoded as and its size class.
 #[tokio::test]
 async fn phases_and_image_labels_per_style_format_and_size() {
+    if long_render_deadline::ran_in_child("phases_and_image_labels_per_style_format_and_size") {
+        return;
+    }
     let app = app();
     let uri = |style: &str, extra: &str| {
         format!(
