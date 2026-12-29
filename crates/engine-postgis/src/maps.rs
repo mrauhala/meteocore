@@ -264,7 +264,7 @@ pub(crate) fn frame_is_settled(meta: &CollectionMeta, end: DateTime<Utc>) -> boo
 type WindowKey = (String, DateTime<Utc>, DateTime<Utc>, u64);
 
 /// The cache-key source component: collection id + qualified table + pool
-/// identity (`<user>@<host>:<port>/<db>` or the configured `pool_label`).
+/// label ([`PostgisEngine::pool_key_label`]).
 fn window_key_source(engine: &PostgisEngine, shape: &EventsShape) -> String {
     format!(
         "{}|{}.{}|{}",

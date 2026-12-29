@@ -15963,7 +15963,7 @@
         "spec": {
           "id": 100,
           "title": "Connection pool",
-          "description": "Per pool: open connections against capacity (dashed), connections acquirable now, and tasks waiting (amber). Sustained waiting > 0 = pool too small or slow queries.",
+          "description": "Per pool: open connections against capacity (dashed), connections acquirable now, and tasks waiting (amber). Sustained waiting > 0 = pool too small or slow queries. A pool is named by its pool_label, else by a hash; the log line \"connection pool created\" says which database it is.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
