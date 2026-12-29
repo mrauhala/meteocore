@@ -308,7 +308,7 @@ pub(crate) fn collection_parts(
     }
     // Only advertise `storageCrs` when the native CRS has a stable OGC URI.
     // Engines label projected/rotated grids with internal names ("TM",
-    // "LAEA", "projected", "rotated_ll", …) that have no URI; emitting CRS84
+    // "LAEA", "LCC", "rotated_ll", …) that have no URI; emitting CRS84
     // for those would mislabel the storage grid, so omit it instead.
     if let Some(storage_crs) = ds_core::geo::native_crs_uri(&info.native_crs) {
         fields.insert("storageCrs".into(), json!(storage_crs));

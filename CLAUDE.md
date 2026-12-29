@@ -811,6 +811,10 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    served unit and level, and `ParameterFacts::vertical =
    Some(VerticalKind::Pressure)` for a parameter spanning a pressure axis;
    add the engine type to `config::DERIVE_HUMIDITY_ENGINES` (#898).
+   **Label the grid's CRS with `Crs::label`** in `RasterInfo.native_crs`
+   (#262), never a `match` or string of the engine's own: `native_crs_uri`
+   turns that label into `storageCrs`. A lon-first grid is `CRS:84`, not
+   `EPSG:4326`.
    **If the engine reads a regular grid**, set `RasterInfo.native_grid`
    (`NativeGrid::from_geo_transform`/`from_edges`) once per load or poll.
    Give an EPSG code only when the source states it (a GeoKey, or an exact

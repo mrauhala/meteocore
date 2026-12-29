@@ -26,7 +26,7 @@ fn grid() -> FileGrid {
             pixel_height: -1.0,
             width: 2,
             height: 2,
-            crs: Crs::Wgs84,
+            crs: ds_core::geo::Crs::Wgs84,
         },
         flipped: false,
     }

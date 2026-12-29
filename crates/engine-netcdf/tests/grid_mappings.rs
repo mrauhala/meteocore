@@ -98,7 +98,7 @@ fn assert_lands_where_proj_says(engine: &NetcdfEngine, cases: &[(f64, f64, f64, 
 #[test]
 fn polar_stereographic_reads_where_proj_puts_it() {
     let engine = engine("polar-stereographic");
-    assert_eq!(engine.raster_info().native_crs, "projected");
+    assert_eq!(engine.raster_info().native_crs, "stere");
     assert_lands_where_proj_says(
         &engine,
         &[

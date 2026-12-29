@@ -48,8 +48,8 @@ struct Fixture {
     vertical: Option<VerticalDimension>,
     /// Render parameters, each with its own time axis if it has one (#819).
     parameters: Vec<(ParameterInfo, Option<Vec<DateTime<Utc>>>)>,
-    /// `RasterInfo.native_crs`: `"CRS:84"`, or `"projected"` as engine-netcdf
-    /// and engine-querydata label a CF projected grid.
+    /// `RasterInfo.native_crs`: `"CRS:84"`, or `"LCC"` as every engine
+    /// labels a Lambert grid (`Crs::label`).
     native_crs: &'static str,
     /// `RasterInfo.native_grid` (#1237).
     native_grid: Option<NativeGrid>,
@@ -2253,7 +2253,7 @@ async fn shared_root_extent_precedence_matches_discovery() {
 }
 
 /// A map collection on a projected grid (engine-netcdf's MEPS, #1067:
-/// `native_crs = "projected"`, 949 × 1069 cells of 2.5 km on a Lambert
+/// `native_crs = "LCC"`, 949 × 1069 cells of 2.5 km on a Lambert
 /// conformal conic) advertises neither a `storageCrs` nor a standard
 /// `grid`, which would be in degrees without one; its grid is the
 /// `meteocore:nativeGrid` member, CRS as WKT2 (#1237). A grid whose source
@@ -2294,7 +2294,7 @@ async fn native_grids_are_described_without_changing_storage_crs() {
         [2500.0, 5000.0],
     );
     for (id, native_crs, native_grid) in [
-        ("g-projected", "projected", meps),
+        ("g-projected", "LCC", meps),
         ("g-tm35fin", "EPSG:3067", tm35fin),
     ] {
         let mut config = configs["c-match"].clone();
