@@ -1572,7 +1572,7 @@ The engine caches **compressed** tile bytes of remote sources (not decoded pixel
 | `unit` | yes | — | Unit of measurement, e.g., `"dBZ"` |
 | `poll_interval_secs` | no | `30` | Directory poll interval in seconds. Must be > 0. |
 | `tile_cache_mb` | no | `256` | Remote tile cache size in MB. Set to 0 to disable. A local `data_path` builds none. A reload that changes only this key keeps the collection's engine and resizes its cache in place, unless it turns the cache on, or a new cache at that size would have fewer shards or over four times as many: then the collection is rebuilt with an empty cache. A number pins it; `{ min = …, max = … }` leaves it to the [memory plan](#cache-and-budget-sizes-memorycaches) within those bounds. |
-| `band` | no | `1` | Band number to read (1-based). |
+| `band` | no | `1` | Band number to read (1-based). A file without that band is skipped with a warning, and the collection fails to load when no file has it. A STAC asset without it reads as nodata, with a warning when its header is read. |
 | `max_files` | no | none | Keep only the N most recent files by timestamp. |
 | `nodata` | no | from file | Override nodata value. |
 | `scale` | no | from file | Override scale factor. `physical = raw * scale + offset` |
@@ -1597,7 +1597,8 @@ The engine caches **compressed** tile bytes of remote sources (not decoded pixel
 | "Raster dimensions exceed maximum" | File > 100,000 x 100,000 px | Downsample or use overviews |
 | "No matching GeoTIFF files found" | Pattern mismatch | Check `filename_template` against actual filenames |
 | "Either data_path, endpoint+bucket, or stac_url must be configured" | Missing data source | Set one of the three data source modes |
-| Empty results / all-None values | Wrong band or missing nodata | Check band count with `gdalinfo`; set `nodata` |
+| "band = 2, but … has 1 band(s)" | `band` names a band the file does not have | Check the band count with `gdalinfo`; set `band` |
+| Empty results / all-None values | Wrong band or missing nodata | Check the bands with `gdalinfo`; set `nodata` |
 | Slow poll cycles | Many remote files or non-COG layout | Set `max_files` and/or `time_window`; convert to COG |
 
 ### GRIB2

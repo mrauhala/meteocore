@@ -1210,6 +1210,12 @@ impl TiffMetadata {
         }
     }
 
+    /// Whether the file has the band at the 0-based `band_index` (#34).
+    /// Indexing a sample past the pixel's own would read the next pixel's.
+    pub(crate) fn has_band(&self, band_index: usize) -> bool {
+        band_index < self.samples_per_pixel as usize
+    }
+
     /// Apply config overrides for nodata, scale, and offset.
     /// Config values take precedence over file-embedded values.
     pub fn apply_overrides(
@@ -1915,7 +1921,8 @@ fn read_http_chunk(
 /// from a store that kept answering 429, 502, 503 or 504 (#1523), else
 /// `ResourceExhausted`, as a forbidden range is; a gone object's range is
 /// `None` (#1074).
-/// `band_index` selects which band (0-based) for multi-band files.
+/// `band_index` selects which band (0-based) for multi-band files; one the
+/// file does not have is nodata, with nothing read (#34).
 pub fn read_pixel(
     source: &DataSource,
     metadata: &TiffMetadata,
@@ -1925,6 +1932,9 @@ pub fn read_pixel(
     file_path: &Path,
     band_index: usize,
 ) -> Result<Option<f64>, DataServerError> {
+    if !metadata.has_band(band_index) {
+        return Ok(None);
+    }
     let tile_col = col / metadata.tile_width;
     let tile_row = row / metadata.tile_height;
     let chunk_index = safe_tile_index(tile_row, metadata.tiles_across, tile_col)?;
@@ -2196,6 +2206,9 @@ pub(crate) fn read_bbox_overview(
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
+    if !metadata.has_band(band_index) {
+        return Ok(vec![f64::NODATA; total_pixels]);
+    }
 
     // Build a temporary metadata for this overview level
     let ov_metadata = overview_metadata(metadata, overview);
@@ -2364,7 +2377,8 @@ pub fn read_bbox_u8(
     if matches!(
         source,
         DataSource::Remote { .. } | DataSource::HttpDirect { .. }
-    ) {
+    ) || !metadata.has_band(band_index)
+    {
         return Ok(None);
     }
     // The sentinel must be an exact integer in u8 range: `is_nodata_raw`
@@ -2453,29 +2467,71 @@ fn copy_u8_tile(
     tile_data_width: usize,
     band_index: usize,
 ) {
-    let spp = metadata.samples_per_pixel as usize;
+    let window = (col_start, row_start, col_end, row_end);
+    let layout = (metadata.samples_per_pixel as usize, band_index);
+    for_each_tile_row(
+        data,
+        result,
+        (tile_col, tile_row),
+        metadata,
+        window,
+        nx,
+        tile_data_width,
+        layout,
+        |out, samples| match layout {
+            (1, _) => out[..samples.len()].copy_from_slice(samples),
+            (spp, _) => {
+                for (out, sample) in out.iter_mut().zip(samples.iter().step_by(spp)) {
+                    *out = *sample;
+                }
+            }
+        },
+    );
+}
+
+/// The rows a decoded chunk shares with a source window (#210): `copy(out,
+/// samples)` gets each row's window cells and the chunk's samples from the
+/// row's first pixel's one of the band to its last's, every `spp`th that
+/// band's, so the copy itself checks no bounds. A clipped edge chunk, shorter
+/// than a full tile, gives shorter rows or none: the cells past it keep their
+/// nodata fill. `tile_data_width` is the chunk's row stride in pixels
+/// ([`local_tile_data_width`]).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn for_each_tile_row<T, P>(
+    data: &[T],
+    result: &mut [P],
+    (tile_col, tile_row): (u32, u32),
+    metadata: &TiffMetadata,
+    (col_start, row_start, col_end, row_end): (u32, u32, u32, u32),
+    nx: usize,
+    tile_data_width: usize,
+    (spp, band_index): (usize, usize),
+    mut copy: impl FnMut(&mut [P], &[T]),
+) {
     let tile_pixel_col_start = tile_col * metadata.tile_width;
     let tile_pixel_row_start = tile_row * metadata.tile_height;
 
-    let overlap_col_start = col_start.max(tile_pixel_col_start);
-    let overlap_col_end = col_end.min(tile_pixel_col_start + metadata.tile_width);
-    let overlap_row_start = row_start.max(tile_pixel_row_start);
-    let overlap_row_end = row_end.min(tile_pixel_row_start + metadata.tile_height);
+    let cols = col_start.max(tile_pixel_col_start)
+        ..col_end.min(tile_pixel_col_start + metadata.tile_width);
+    let rows = row_start.max(tile_pixel_row_start)
+        ..row_end.min(tile_pixel_row_start + metadata.tile_height);
+    if cols.is_empty() {
+        return;
+    }
+    let width = cols.len();
+    let local_col = (cols.start - tile_pixel_col_start) as usize;
+    let out_col = (cols.start - col_start) as usize;
 
-    for row in overlap_row_start..overlap_row_end {
-        for col in overlap_col_start..overlap_col_end {
-            let local_col = col - tile_pixel_col_start;
-            let local_row = row - tile_pixel_row_start;
-            let tile_idx = local_row as usize * tile_data_width + local_col as usize;
-            let sample_idx = tile_idx * spp + band_index;
-            // Out-of-buffer guard: clipped edge tiles are shorter than a
-            // full tile; the cell keeps its sentinel fill.
-            if sample_idx >= data.len() {
-                continue;
-            }
-            let out_idx = (row - row_start) as usize * nx + (col - col_start) as usize;
-            result[out_idx] = data[sample_idx];
-        }
+    for row in rows {
+        let local_row = (row - tile_pixel_row_start) as usize;
+        let first = (local_row * tile_data_width + local_col) * spp + band_index;
+        let end = (first + (width - 1) * spp + 1).min(data.len());
+        let Some(samples) = data.get(first..end) else {
+            return;
+        };
+        let out = (row - row_start) as usize * nx + out_col;
+        copy(&mut result[out..out + width], samples);
     }
 }
 
@@ -2596,6 +2652,9 @@ fn read_bbox_inner<T: Pixel>(
     nx: usize,
     total_pixels: usize,
 ) -> Result<Vec<T>, DataServerError> {
+    if !metadata.has_band(band_index) {
+        return Ok(vec![T::NODATA; total_pixels]);
+    }
     let tile_col_start = col_start / metadata.tile_width;
     let tile_col_end = (col_end - 1) / metadata.tile_width + 1;
     let tile_row_start = row_start / metadata.tile_height;
@@ -3238,35 +3297,31 @@ fn copy_raw_samples<T, P: Pixel>(
     row_end: u32,
     nx: usize,
     tile_data_width: usize,
-    (spp, band_index): (usize, usize),
+    band_layout: (usize, usize),
 ) {
-    let tile_pixel_col_start = tile_col * metadata.tile_width;
-    let tile_pixel_row_start = tile_row * metadata.tile_height;
-
-    let overlap_col_start = col_start.max(tile_pixel_col_start);
-    let overlap_col_end = col_end.min(tile_pixel_col_start + metadata.tile_width);
-    let overlap_row_start = row_start.max(tile_pixel_row_start);
-    let overlap_row_end = row_end.min(tile_pixel_row_start + metadata.tile_height);
-
-    for row in overlap_row_start..overlap_row_end {
-        for col in overlap_col_start..overlap_col_end {
-            let local_col = col - tile_pixel_col_start;
-            let local_row = row - tile_pixel_row_start;
-            let tile_idx = local_row as usize * tile_data_width + local_col as usize;
-            let sample_idx = tile_idx * spp + band_index;
-
-            // Out-of-buffer guard: clipped edge tiles are shorter than a full
-            // tile.
-            if sample_idx >= data.len() {
-                continue;
+    let pixel = |sample: &T| P::of(raw_sample_to_value(to_f64(sample), metadata));
+    for_each_tile_row(
+        data,
+        result,
+        (tile_col, tile_row),
+        metadata,
+        (col_start, row_start, col_end, row_end),
+        nx,
+        tile_data_width,
+        band_layout,
+        |out, samples| match band_layout {
+            (1, _) => {
+                for (out, sample) in out.iter_mut().zip(samples) {
+                    *out = pixel(sample);
+                }
             }
-
-            let out_col = (col - col_start) as usize;
-            let out_row = (row - row_start) as usize;
-            let out_idx = out_row * nx + out_col;
-            result[out_idx] = P::of(raw_sample_to_value(to_f64(&data[sample_idx]), metadata));
-        }
-    }
+            (spp, _) => {
+                for (out, sample) in out.iter_mut().zip(samples.iter().step_by(spp)) {
+                    *out = pixel(sample);
+                }
+            }
+        },
+    );
 }
 
 // ============================================================================
@@ -5622,6 +5677,72 @@ mod tests {
         // (row 1, col 0 of the window = result index `nx`.)
         let out_row1_col4 = result[nx];
         assert_eq!(out_row1_col4, Some(2.0)); // correct; the buggy stride gave 4.0
+    }
+
+    /// #210: the row copies place each sample where its index says, over
+    /// every window of an image of four tiles with clipped edges, whether
+    /// the chunk holds one band or three, is clipped or padded, or is cut
+    /// short: a cell past its end keeps the nodata fill.
+    #[test]
+    fn row_copies_place_every_sample_by_its_index() {
+        let (width, height, tile) = (7u32, 6u32, 4u32);
+        let windows = (0..width).flat_map(|c0| (c0 + 1..=width).map(move |c1| (c0, c1)));
+        let windows: Vec<_> = windows
+            .flat_map(|(c0, c1)| {
+                (0..height).flat_map(move |r0| (r0 + 1..=height).map(move |r1| (c0, r0, c1, r1)))
+            })
+            .collect();
+        for (spp, band) in [(1, 0), (3, 0), (3, 2)] {
+            let mut m = tiny_meta(width, height, tile);
+            m.samples_per_pixel = spp as u32;
+            m.scale = Some(0.5);
+            for (tile_col, tile_row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let clipped = local_tile_data_width(&m, tile_col);
+                for (stride, rows) in [(clipped, 4), (clipped, 2), (tile as usize, 4)] {
+                    let whole = stride * rows * spp;
+                    for len in [whole, whole - spp - 1] {
+                        // 255 is nodata.
+                        let data: Vec<u8> = (0..len).map(|i| (255 - i) as u8).collect();
+                        let chunk = DecodingResult::U8(data.clone());
+                        for &(c0, r0, c1, r1) in &windows {
+                            let nx = (c1 - c0) as usize;
+                            let cells = nx * (r1 - r0) as usize;
+                            let mut bytes = vec![255u8; cells];
+                            let mut values = vec![None; cells];
+                            copy_u8_tile(
+                                &data, &mut bytes, tile_col, tile_row, &m, c0, r0, c1, r1, nx,
+                                stride, band,
+                            );
+                            copy_raw_tile_to_result(
+                                &chunk,
+                                &mut values,
+                                tile_col,
+                                tile_row,
+                                &m,
+                                c0,
+                                r0,
+                                c1,
+                                r1,
+                                nx,
+                                stride,
+                                (spp, band),
+                            )
+                            .unwrap();
+                            for cell in 0..cells {
+                                let col = c0 + (cell % nx) as u32;
+                                let row = r0 + (cell / nx) as u32;
+                                let here = (col / tile, row / tile) == (tile_col, tile_row);
+                                let pixel = (row % tile) as usize * stride + (col % tile) as usize;
+                                let sample = data.get(pixel * spp + band).filter(|_| here);
+                                assert_eq!(bytes[cell], *sample.unwrap_or(&255));
+                                let value = sample.filter(|&&v| v != 255);
+                                assert_eq!(values[cell], value.map(|&v| f64::from(v) * 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Pins the load-bearing ASSUMPTION behind the #458 fix: the local

@@ -29,10 +29,10 @@ pub(crate) const TILE: u32 = 64;
 const EDGE_PX: f64 = 0.2;
 
 /// A temporary directory, removed on drop.
-pub(crate) struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "meteocore_area_grid_{name}_{}_{}",

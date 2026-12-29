@@ -9,6 +9,16 @@ apply here.
 
 - **Must be tiled COG.** Strip-based TIFFs are rejected. One parameter
   (band) per collection.
+- **`band` against the files (#34):** `do_scan` drops a scanned file without
+  the configured band with a WARN, from the header the scan reads anyway. A
+  first scan that keeps nothing for that reason is a load error; an empty
+  source is not. A STAC item is listed before its header is read, never at
+  boot, so its asset gets the WARN when its header loads
+  (`install_stac_metadata`) and reads as nodata. `TiffMetadata::has_band`
+  guards every read: an index past the pixel's samples is the next pixel's.
+  Pinned in `band_tests`.
+- **Window copies go row by row** (`reader::for_each_tile_row`, #210): one
+  bounds check a row, clipped edge chunks included, never one a pixel.
 - **CRS:** WGS84, TM, LAEA, LCC, Stereographic (math in
   `ds-core/src/geo.rs`). Earth model: `reader::stated_figure` (#1243),
   libgeotiff's order: semi-major axis (2057) with semi-minor (2058) or

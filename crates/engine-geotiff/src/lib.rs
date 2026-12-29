@@ -1,6 +1,8 @@
 mod area;
 #[cfg(test)]
 mod area_tests;
+#[cfg(test)]
+mod band_tests;
 mod cache;
 mod catalog;
 pub mod decode_budget;
@@ -514,10 +516,14 @@ struct PollScan {
     /// out because its metadata read failed, ran out of time or did not
     /// parse ([`catalog::RemoteCatalogScan`]). A scan that then catalogued
     /// nothing where the catalog held files failed, rather than found the
-    /// source empty (#1584). A local directory's scan fails when the
-    /// directory cannot be read and is never faulted, nor is a STAC poll,
-    /// which only adds to the catalog.
+    /// source empty (#1584). So does a file without the configured band. A
+    /// local directory's scan fails when the directory cannot be read and is
+    /// faulted by such a file only; a STAC poll, which only adds to the
+    /// catalog, never is.
     faulted: bool,
+    /// Why the scan left files out for want of the configured band (#34),
+    /// naming the newest.
+    without_band: Option<String>,
 }
 
 /// Circuit breaker threshold: number of consecutive failures before opening.
@@ -1252,7 +1258,14 @@ impl GeoTiffEngine {
             }
         } else {
             let empty = Catalog::empty();
-            let initial_catalog = engine.do_scan(&empty)?.catalog;
+            let scan = engine.do_scan(&empty)?;
+            // No file the scan read has the configured band (#34).
+            if let (true, Some(reason)) = (scan.catalog.entries.is_empty(), scan.without_band) {
+                return Err(DataServerError::Engine(format!(
+                    "[{collection_id}] {reason}"
+                )));
+            }
+            let initial_catalog = scan.catalog;
             let file_count = initial_catalog.entries.len();
             let total_bytes: u64 = initial_catalog.entries.values().map(|e| e.file_size).sum();
             engine.catalog.store(Arc::new(initial_catalog));
@@ -1453,6 +1466,26 @@ impl GeoTiffEngine {
             }
         };
 
+        // A file without the configured band has no data for this collection
+        // (#34). A STAC item stays: its header is read after it is listed
+        // (`install_stac_metadata`).
+        let is_stac = matches!(self.store_mode, StoreMode::RemoteStac { .. });
+        let without_band = (!is_stac)
+            .then(|| catalog.drop_without_band(self.band_index))
+            .flatten()
+            .map(|(count, path, bands)| {
+                let reason = format!(
+                    "band = {}, but {path} has {bands} band(s)",
+                    self.band_index + 1
+                );
+                tracing::warn!(
+                    "[{}] Skipping {count} file(s) without the configured band: {reason}",
+                    self.collection_id
+                );
+                reason
+            });
+        faulted |= without_band.is_some();
+
         // Apply config overrides for nodata/scale/offset
         if self.override_nodata.is_some()
             || self.override_scale.is_some()
@@ -1475,7 +1508,11 @@ impl GeoTiffEngine {
             catalog.trim_to_latest(max);
         }
 
-        Ok(PollScan { catalog, faulted })
+        Ok(PollScan {
+            catalog,
+            faulted,
+            without_band,
+        })
     }
 
     /// Fetch GeoTIFF metadata for a STAC asset: the one loader behind the
@@ -1677,6 +1714,17 @@ impl GeoTiffEngine {
         mut metadata: reader::TiffMetadata,
         source: reader::DataSource,
     ) {
+        // The item is in the catalog already and stays: its reads answer
+        // nodata, and those of the window's other items their data (#34).
+        if !metadata.has_band(self.band_index) {
+            tracing::warn!(
+                "[{}] band = {}, but the asset of {} has {} band(s): reading it as nodata",
+                self.collection_id,
+                self.band_index + 1,
+                timestamp.to_rfc3339(),
+                metadata.samples_per_pixel
+            );
+        }
         metadata.apply_overrides(
             self.override_nodata,
             self.override_scale,
@@ -2473,6 +2521,7 @@ impl GeoTiffEngine {
         let PollScan {
             catalog: mut new_catalog,
             faulted,
+            without_band: _,
         } = scan;
         let old_count = current.entries.len();
 
