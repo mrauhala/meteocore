@@ -96,9 +96,9 @@ pub(crate) struct Chart {
 
 impl DataPage<'_> {
     /// The workbench page's markup before and after its body, with the EDR
-    /// pages' styles in its head.
+    /// pages' styles and script in its head.
     fn shell(&self) -> (String, String) {
-        self.shell_with(crate::query_form::STYLE)
+        self.shell_with("")
     }
 
     /// [`Self::shell`] with `head` (trusted markup) in the page's head.
@@ -113,6 +113,7 @@ impl DataPage<'_> {
             .iter()
             .map(|(href, label)| (href.as_str(), label.as_str()))
             .collect();
+        let head = format!("{}{head}", ui::edr_head(self.base));
         let page = Page {
             surface: Surface {
                 base: self.base,
@@ -123,7 +124,7 @@ impl DataPage<'_> {
             title: &self.heading(),
             json_url: &self.json_url,
         }
-        .render_with_breadcrumbs(SLOT, head, &labels);
+        .render_with_breadcrumbs(SLOT, &head, &labels);
         match page.split_once(SLOT) {
             Some((head, tail)) => (head.to_owned(), tail.to_owned()),
             None => (page, String::new()),
@@ -654,7 +655,6 @@ fn coverage_body(
     }
     if let Some(form) = &page.form {
         body.push_str(form);
-        body.push_str(crate::query_form::SCRIPT);
     }
     body.push_str("<details class=\"edr-more spaced\"><summary>Request, links, parameters and document</summary>");
     body.push_str(&request_panel(page.raw_query));
@@ -769,10 +769,7 @@ fn chart_panel(body: &mut String, chart: &Chart) {
 /// `src` when it is an http(s) or root-relative URL, else nothing to load:
 /// the workbench anchor's rule (`safe_href`), for an `<img>`.
 fn image_src(src: &str) -> &str {
-    if src.starts_with("https://")
-        || src.starts_with("http://")
-        || (src.starts_with('/') && !src.starts_with("//"))
-    {
+    if src.starts_with("https://") || src.starts_with("http://") || ui::is_origin_path(src) {
         src
     } else {
         ""
@@ -1365,12 +1362,9 @@ fn panels_estimate(page: &DataPage) -> usize {
     let request = 512 + 6 * raw.len() + 40 * (raw.matches('&').count() + 1);
     // A handful of links: measured by writing them.
     let links = links_panel(&page.links).len();
-    // The form and its script are written as they are; the plot's URL
+    // The form is written as it is; the plot's URL
     // twice and its alt text, and the facts, escaped.
-    let form = page
-        .form
-        .as_ref()
-        .map_or(0, |form| form.len() + crate::query_form::SCRIPT.len());
+    let form = page.form.as_ref().map_or(0, String::len);
     let chart = page
         .chart
         .as_ref()
@@ -1464,9 +1458,7 @@ pub(crate) fn write_locations(
     view_datetime: Option<&str>,
     mut w: impl io::Write,
 ) -> io::Result<()> {
-    let mut head = crate::query_form::STYLE.to_owned();
-    head.push_str(&ui::map_head(page.base));
-    let (head, tail) = page.shell_with(&head);
+    let (head, tail) = page.shell_with(&ui::map_head(page.base));
     w.write_all(head.as_bytes())?;
     let shown = locations.len();
     let description = match counts {
@@ -1593,7 +1585,7 @@ pub(crate) fn write_locations(
     }
     let _ = write!(
         body,
-        "<dt>Every location's <code>type</code></dt><dd>Feature</dd><dt>Every location's <code>datetime</code></dt><dd>{}</dd><dt>Every location's <code>parameter-name</code></dt><dd>{}</dd></dl></div></section></details>{LOCATION_FILTER}",
+        "<dt>Every location's <code>type</code></dt><dd>Feature</dd><dt>Every location's <code>datetime</code></dt><dd>{}</dd><dt>Every location's <code>parameter-name</code></dt><dd>{}</dd></dl></div></section></details>",
         escape(&datetime),
         escape(&ctx.parameter_names.join(", "))
     );
@@ -1611,10 +1603,6 @@ fn page_offset(raw_query: Option<&str>) -> usize {
         .and_then(|offset| offset.trim().parse().ok())
         .unwrap_or(0)
 }
-
-/// The `/locations` page's filter: hides the rows whose id and label do not
-/// hold the typed text, and says how many are shown.
-const LOCATION_FILTER: &str = "<script>(()=>{const input=document.getElementById('location-filter'),status=document.querySelector('[data-filter-status]');if(!input)return;const rows=[...document.querySelectorAll('[data-locations] tbody tr')];input.addEventListener('input',()=>{const term=input.value.trim().toLowerCase();let shown=0;rows.forEach(row=>{const hit=!term||row.dataset.location.includes(term);row.hidden=!hit;if(hit)shown++});status.textContent=term?shown+' of '+rows.length+' shown':''})})()</script>";
 
 /// The bare form of a data query (#1138): what a query link opens when it
 /// gives no coordinates. Its heading names the query and the collection,
@@ -1651,7 +1639,6 @@ pub(crate) fn form_page(
             escape(&intro)
         );
         body.push_str(&markup);
-        body.push_str(crate::query_form::SCRIPT);
     })
 }
 

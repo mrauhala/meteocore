@@ -815,6 +815,34 @@ async fn an_f32_value_is_written_at_its_precision() {
     );
 }
 
+/// The HTML answer loads nothing, and map clients may still frame it (#1608).
+#[tokio::test]
+async fn html_answers_carry_a_policy_that_allows_framing() {
+    let app = router(Nwp::new(Answer::Value(271.25)));
+    let policy = |format: &str| {
+        let request = Request::builder()
+            .uri(format!(
+                "/?{}",
+                gfi("nwp/t2m", 0, 0, &format!("&INFO_FORMAT={format}"))
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            response
+                .headers()
+                .get("content-security-policy")
+                .map(|v| v.to_str().unwrap().to_owned())
+        }
+    };
+    assert_eq!(
+        policy("text/html").await.as_deref(),
+        Some("default-src 'none'; base-uri 'none'; form-action 'none'")
+    );
+    assert_eq!(policy("application/json").await, None);
+}
+
 /// `text/plain` and `text/html` carry the same fields; HTML escapes every
 /// one, and nodata is written as such.
 #[tokio::test]

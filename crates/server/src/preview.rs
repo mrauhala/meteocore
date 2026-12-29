@@ -11,11 +11,13 @@
 //!   self-contained demo.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
+use api_common::csp::Policy;
 use api_common::{collection_url, JsonQuery};
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -50,15 +52,20 @@ struct PreviewAssets;
 /// https://basemaps.example.com`) or expose basemap tiles through this
 /// server's own routes. Same caveat applies to `img-src` if tiles are
 /// rendered as `<img>` rather than fetched.
-const PREVIEW_CSP: &str = "default-src 'self'; \
-                           style-src 'self'; \
-                           script-src 'self'; \
-                           img-src 'self' data: blob:; \
-                           worker-src blob:; \
-                           connect-src 'self'; \
-                           object-src 'none'; \
-                           base-uri 'self'; \
-                           frame-ancestors 'none'";
+static PREVIEW_CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
+    let own = &["'self'"];
+    Policy::new()
+        .allow("default-src", own)
+        .allow("style-src", own)
+        .allow("script-src", own)
+        .allow("img-src", &["'self'", "data:", "blob:"])
+        .allow("worker-src", &["blob:"])
+        .allow("connect-src", own)
+        .allow("object-src", &["'none'"])
+        .allow("base-uri", own)
+        .allow("form-action", own)
+        .header_value()
+});
 
 /// Format the `[u8; 32]` SHA-256 hash that `rust-embed` exposes per asset
 /// into a weak quoted hex ETag (`W/"hexhexhex..."`, 64 hex chars). Weak, as
@@ -224,7 +231,7 @@ fn respond(
     if is_html {
         builder = builder.header(
             header::HeaderName::from_static("content-security-policy"),
-            PREVIEW_CSP,
+            PREVIEW_CSP.clone(),
         );
     }
     builder

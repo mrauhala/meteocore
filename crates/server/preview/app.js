@@ -494,11 +494,19 @@
 
     // A manifest URL as a path on this page's origin, like the tile
     // templates: the server's configured base can name another host
-    // (127.0.0.1 vs localhost). Anything not a path is dropped.
+    // (127.0.0.1 vs localhost). Anything not a path is dropped, and so is a
+    // path the browser resolves to another host: `//host`, `/\host`,
+    // `/<TAB>/host` (#1608).
     function samePageOriginPath(url) {
         if (typeof url !== 'string') return null;
         const path = url.replace(/^https?:\/\/[^/]+/i, '');
-        return path.charAt(0) === '/' && path.charAt(1) !== '/' ? path : null;
+        if (path.charAt(0) !== '/') return null;
+        try {
+            const resolved = new URL(path, window.location.origin);
+            return resolved.origin === window.location.origin ? resolved.pathname + resolved.search : null;
+        } catch (e) {
+            return null;
+        }
     }
 
     function formatExtent(e) {

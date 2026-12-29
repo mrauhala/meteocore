@@ -27,6 +27,8 @@ use tower::ServiceExt;
 
 #[path = "../../api-common/tests/support/openapi_schema.rs"]
 mod openapi_schema;
+#[path = "../../api-common/tests/support/page_policy.rs"]
+mod page_policy;
 #[path = "common_discovery/schema.rs"]
 mod schema;
 #[path = "common_discovery/tms.rs"]
@@ -1716,6 +1718,52 @@ async fn crawl(app: &Router, start: &str) -> Vec<(String, Value)> {
         visited.push((url, doc));
     }
     visited
+}
+
+/// #1608: every HTML page of every surface runs under the policy it is sent
+/// with, its errors and the unknown path's included; Swagger UI keeps its own
+/// and JSON has none. The links' base is another origin than the page's, as
+/// with a `base_url` set and the page opened at `localhost`.
+#[tokio::test]
+async fn html_pages_run_under_their_policy_on_every_surface() {
+    for surface in SURFACES {
+        let (app, prefix) = app(surface);
+        let app = api_common::csp::html_pages(app, |_| BASE.into());
+        let catalog = get_json(&app, &format!("{prefix}/collections")).await;
+        let mut pages = vec![
+            prefix.clone(),
+            format!("{prefix}/conformance"),
+            format!("{prefix}/collections"),
+            format!("{prefix}/collections?datetime=yesterday"),
+            format!("{prefix}/collections/nope"),
+        ];
+        for collection in catalog["collections"].as_array().unwrap() {
+            let id = collection["id"].as_str().unwrap();
+            pages.push(format!("{prefix}/collections/{id}"));
+            if matches!(*surface, "features" | "shared") {
+                pages.push(format!("{prefix}/collections/{id}/items"));
+                pages.push(format!("{prefix}/collections/{id}/items/f-1"));
+            }
+        }
+        let mut maps = 0;
+        for page in &pages {
+            let sep = if page.contains('?') { '&' } else { '?' };
+            let url = format!("{page}{sep}f=html");
+            let (_, headers, html) = get(&app, &url, None).await;
+            assert!(html.starts_with("<!DOCTYPE html>"), "{surface} {url}");
+            page_policy::assert_page_runs_under_its_policy(&url, &headers, &html);
+            maps += usize::from(html.contains("maplibre-gl.js"));
+        }
+        assert!(maps > 0, "{surface}: no page with a map");
+        let (_, headers, _) = get(&app, &format!("{prefix}/collections"), None).await;
+        assert!(headers.get("content-security-policy").is_none());
+        let (_, headers, _) = get(&app, &format!("{prefix}/api/docs"), None).await;
+        assert_eq!(
+            headers["content-security-policy"],
+            ds_core::openapi::SWAGGER_UI_CSP,
+            "{surface}"
+        );
+    }
 }
 
 /// Common Part 2 §6.2 and #789: one landing page, conformance declaration,

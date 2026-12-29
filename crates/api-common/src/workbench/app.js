@@ -56,7 +56,7 @@
     const form = details.closest('form') || details.querySelector('form');
     if (!form) return;
     const prefix = details.dataset.disclosure === 'collection-search' ? 'meteocore-search-disclosure:' : 'meteocore-disclosure:' + details.dataset.disclosure + ':';
-    const key = prefix + new URL(form.action,location.href).pathname;
+    const key = prefix + new URL(form.getAttribute('action') || '',location.href).pathname;
     // A field the request was rejected for stays in view (#1132), as does
     // the server's choice to open it: an items request that filters or
     // sorts (#1143). An Overview chip names the builder in the fragment.
@@ -97,7 +97,7 @@
         if (input.dataset.param && (input.value !== '' || input.dataset.keepEmpty === 'true')) input.name = input.dataset.param;
         else input.removeAttribute('name');
       });
-      const url = new URL(form.action, location.href);
+      const url = new URL(form.getAttribute('action') || '', location.href);
       url.search = new URLSearchParams(new FormData(form));
       url.searchParams.set('f', 'json');
       const draft = form.querySelector('[data-draft]');

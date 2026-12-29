@@ -34,7 +34,7 @@ struct Asset {
     body: &'static str,
 }
 
-const ASSETS: [Asset; 4] = [
+const ASSETS: [Asset; 6] = [
     Asset {
         name: "style.css",
         media_type: "text/css; charset=utf-8",
@@ -55,6 +55,16 @@ const ASSETS: [Asset; 4] = [
         media_type: "text/javascript; charset=utf-8",
         body: include_str!("map.js"),
     },
+    Asset {
+        name: "edr.css",
+        media_type: "text/css; charset=utf-8",
+        body: include_str!("edr.css"),
+    },
+    Asset {
+        name: "edr.js",
+        media_type: "text/javascript; charset=utf-8",
+        body: include_str!("edr.js"),
+    },
 ];
 
 /// Each asset's ETag, `W/"<16 hex>"`, whose hex is also its URL's version.
@@ -63,7 +73,7 @@ const ASSETS: [Asset; 4] = [
 /// is stable across toolchains and instances
 /// (`ds_core::http_cache::weak_etag_of`), so every server of one build links
 /// the same URLs. Hashed once, on first use.
-static ETAGS: LazyLock<[String; 4]> = LazyLock::new(|| {
+static ETAGS: LazyLock<[String; 6]> = LazyLock::new(|| {
     ASSETS
         .each_ref()
         .map(|asset| weak_etag_of(asset.body.as_bytes()))

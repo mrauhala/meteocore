@@ -31,6 +31,9 @@ use ds_core::instances::RunInfo;
 use ds_core::model::*;
 use ds_core::vertical::{VerticalDimension, VerticalKind};
 
+#[path = "../../api-common/tests/support/page_policy.rs"]
+mod page_policy;
+
 const HTML: &str = "text/html; charset=utf-8";
 const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
@@ -765,7 +768,8 @@ async fn get(uri: &str, accept: Option<&str>) -> (StatusCode, HeaderMap, String)
     if let Some(accept) = accept {
         req = req.header(header::ACCEPT, accept);
     }
-    let resp = router()
+    // As the server mounts it, with the pages' policy (#1608).
+    let resp = api_common::csp::html_pages(router(), |_| "https://example.org".into())
         .oneshot(req.body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -814,6 +818,7 @@ fn assert_html_page(uri: &str, headers: &HeaderMap, body: &str) {
     assert_eq!(headers[header::CONTENT_TYPE], HTML, "{uri}");
     assert!(body.starts_with("<!DOCTYPE html>"), "{uri}");
     assert!(body.ends_with("</html>"), "{uri}");
+    page_policy::assert_page_runs_under_its_policy(uri, headers, body);
 }
 
 #[tokio::test]

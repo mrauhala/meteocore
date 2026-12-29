@@ -476,14 +476,17 @@ function numDefault(rep, q) {
 function buildLegend() {
   const lg = legendData;
   const meta = REP_META[$rep.value || "points"] || REP_META.points;
-  if (!viewer || !meta.legend || !lg || !lg.stops || !lg.stops.length
+  // Only `#rrggbb[aa]` colours reach the CSS value below, as in the
+  // workbench's map (#1608).
+  const stops = ((lg && lg.stops) || []).filter(s => /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(s.color));
+  if (!viewer || !meta.legend || !stops.length
       || !Number.isFinite(lg.min) || !Number.isFinite(lg.max)) { $legend.hidden = true; return; }
   $legend.hidden = false;
   $legendTitle.textContent = (lg.title || "") + (lg.unit ? ` (${lg.unit})` : "");
   const span = (lg.max - lg.min) || 1;
   const frac = (v) => Math.max(0, Math.min(1, (v - lg.min) / span));
   // CSS gradient bottom→top, each stop placed at its value's fraction.
-  const css = lg.stops.map(s => `${s.color} ${(frac(s.value) * 100).toFixed(1)}%`).join(", ");
+  const css = stops.map(s => `${s.color} ${(frac(s.value) * 100).toFixed(1)}%`).join(", ");
   $legendBar.style.background = `linear-gradient(to top, ${css})`;
   $legendTicks.innerHTML = "";
   for (const val of legendTicks(lg.min, lg.max)) {

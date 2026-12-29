@@ -475,6 +475,11 @@ span, which carries its request id. Outside them, a panic unwinds past both
 and the client's connection just closes (#1500 M5). A new layer that should
 see every answer goes outside the panic layer.
 
+`main::with_html_pages` sits inside them: the HTML 404 of an unknown path, and
+the Content-Security-Policy and `nosniff` of every HTML answer without a
+policy of its own (`api_common::csp`, #1608). `frame-ancestors 'none'` there
+keeps other sites from framing a page; WMS's HTML GetFeatureInfo leaves it out.
+
 ## Listener (`src/listener.rs`)
 
 `main` serves the router through `listener::serve`, never `axum::serve`:

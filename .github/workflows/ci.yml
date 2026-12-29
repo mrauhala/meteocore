@@ -53,6 +53,12 @@ jobs:
     - name: Workbench map script tests
       run: node --test crates/api-common/tests/map.test.cjs
 
+    - name: EDR page script tests
+      run: node --test crates/api-common/tests/edr.test.cjs
+
+    - name: Preview script tests
+      run: node --test crates/server/tests/preview.test.cjs
+
     - name: Check formatting
       run: cargo fmt -- --check
 
