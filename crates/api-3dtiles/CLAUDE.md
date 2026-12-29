@@ -97,8 +97,10 @@ Opened from disk, the viewer targets the public instance.
   view it still fills the selects and shows a panel linking each
   collection's 3D Tiles JSON and its HTML page (`rel=related`) — never a
   blank page; a CesiumJS that arrives after the timeout still starts the
-  view. Self-hosting CesiumJS under `/3dtiles/vendor/` is the remaining fix
-  for blocked CDNs.
+  view. A `/collections` answer that is not 2xx is an error in the status line,
+  never "no collections", and the panel promises volumes only above a list.
+  Self-hosting CesiumJS under `/3dtiles/vendor/` is the remaining fix for
+  blocked CDNs.
 - **Collection page link**: `TilesState3d.collection_pages`, resolved by the
   server from the registries a site entered (shared root for Maps/Tiles,
   else EDR's mount). Never derive it from `apis`: `"features"` registers the

@@ -387,6 +387,7 @@ test('without CesiumJS the page still fills the selects and links every collecti
   assert.equal(h.elements.get('fallback').hidden, false);
   assert.equal(h.elements.get('fallbackTitle').textContent, '3D library could not be loaded');
   assert.equal(h.elements.get('status').className, 'err');
+  assert.match(h.elements.get('fallbackText').textContent, /The volumes are still served:$/);
   const [a, b] = h.elements.get('fallbackList').children;
   assert.equal(a.children[0].textContent, 'Radar A');
   assert.deepEqual(a.children.slice(1).map(l => [l.textContent, l.href]), [
@@ -397,6 +398,23 @@ test('without CesiumJS the page still fills the selects and links every collecti
   assert.equal(b.children[2].href, undefined);
   assert.equal(h.elements.get('legend').hidden, true);
   assert.equal(h.run('FrameResource'), null);
+});
+
+test('a collection list the server refuses is an error, never an empty server', async t => {
+  const h = harness(t, null, { cesium: false });
+  h.context.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: 'server busy' }) });
+  await h.run('loadCollections()');
+  const status = h.elements.get('status');
+  assert.match(status.textContent, /503/);
+  assert.doesNotMatch(status.textContent, /no 3D-Tiles collections/);
+  assert.equal(status.className, 'err');
+  // CesiumJS fails too: the panel does not promise volumes it cannot list.
+  h.cesiumScript().listeners.get('error')();
+  assert.equal(h.elements.get('fallback').hidden, false);
+  assert.equal(h.elements.get('fallbackList').children.length, 0);
+  assert.match(h.elements.get('fallbackText').textContent, /needs CesiumJS/);
+  assert.doesNotMatch(h.elements.get('fallbackText').textContent, /still served/);
+  assert.match(h.elements.get('fallbackText').textContent, /list of volumes could not be read/);
 });
 
 test('a CDN that never answers shows the fallback after the timeout; a late CesiumJS still starts the view', async t => {
