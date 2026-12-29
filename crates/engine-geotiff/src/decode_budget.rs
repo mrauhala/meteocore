@@ -6,8 +6,9 @@ pub(crate) use ds_executor::budget::{ByteBudget as Budget, BytePermit as Permit}
 
 /// Source-decode budget in bytes, `MC_GEOTIFF_DECODE_MEMORY_MB` (default
 /// 1024 MiB), shared by every GeoTIFF collection and API. Charged per source
-/// tile fetched or decoded and per source window they are copied into
-/// (`reader::WindowPixels`), not per output pixel; separate from both the
+/// tile fetched or decoded, and for the part of a map render's source
+/// windows its output does not bound (`reader::reserve_map_windows`), not
+/// per output pixel; separate from both the
 /// source-pixel cap `reader::MAX_MAP_PIXELS` and render output admission. A
 /// reservation that does not fit fails at once with `ResourceExhausted`:
 /// HTTP 503 in WMS/Maps/Tiles/EDR.

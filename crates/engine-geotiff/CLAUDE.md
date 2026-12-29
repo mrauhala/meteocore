@@ -280,19 +280,21 @@ apply here.
 
 ## Decode admission
 
-`[memory.caches] geotiff_decode` (default 1024; 0 rejects every read) bounds
+`[memory.caches] geotiff_decode` (default 1024; 0 rejects cold decodes) bounds
 transient local/remote GeoTIFF decoding across collections and APIs.
 Decoded-chunk cache hits reserve no tile; cache retention has its own budget. Local
 misses reserve native output plus the decoder’s capped 64 MiB intermediate
 buffer. Remote reservations include the encoded input, bounded raw output and
 the one-band native tile, and stay owned until parallel tile assembly releases
-them. The source window the tiles are copied into is reserved too, before
-the first tile is read, and held with its pixels (`reader::WindowPixels`,
-#1614): a map's holds `f64` with NaN for nodata (8 B a pixel), an EDR
-area's `Option<f64>` (16 B), the u8 path's bytes. `resample_nearest` turns
-a map's pixel into the output's `Option<f64>`. Never allocate a window
-beside it. Pinned by
-`source_windows_are_reserved_from_the_decode_budget`.
+them. A map's source windows (`f64` with NaN for nodata, 8 B a
+pixel, or the u8 path's bytes) are reserved by `reader::reserve_map_windows`
+before the first tile is read, but only the pixels past 16 a pixel of output
+(#1614). What the output bounds must stay uncharged: a view on the overview
+made for it reads 1 to 4 source pixels an output pixel, about 9 in square
+degrees at 68°N, and charged, 24 warm 2560 × 1440 renders side by side
+filled the default budget and were refused. Pinned by
+`only_source_windows_the_output_does_not_bound_are_reserved`. An EDR area's
+window is bounded by `MAX_AREA_VALUES`, not reserved.
 Exhaustion propagates as HTTP 503, never
 as transparent pixels or an error image. This is separate from render output
 admission and does not cover other engines.

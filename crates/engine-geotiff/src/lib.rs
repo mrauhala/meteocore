@@ -3325,6 +3325,9 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             // `Option<f64>`. `read_bbox_u8` gates itself (local source,
             // u8 chunks, integer u8 nodata) and returns `None` to fall back;
             // both branches render pixel-identically by construction.
+            let reserve =
+                |bytes: usize| reader::reserve_map_windows(read.pixels(), total_pixels, bytes);
+            let permit = reserve(1)?;
             let mut native = Vec::with_capacity(read.windows().len());
             for &(col_start, row_start, col_end, row_end) in read.windows() {
                 match reader::read_bbox_u8(
@@ -3369,6 +3372,8 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                 }
             } else {
                 // Boxed fallback: read from overview or full resolution.
+                drop((native, permit));
+                let _permit = reserve(std::mem::size_of::<f64>())?;
                 let tile_cache = self.request_tile_cache();
                 let mut reads = Vec::with_capacity(read.windows().len());
                 for &(col_start, row_start, col_end, row_end) in read.windows() {
