@@ -44,6 +44,11 @@ How a deployment exposes the server is the operator's choice. For example:
 - `/metrics` belongs behind a proxy or network policy that keeps it private.
 - Whoever can write `collections_dir` controls what the server serves: with
   `watch_collections_dir = true`, a written file is a reload.
+- The source URLs in the configuration, such as a `stac_url`, a feed, an
+  object store endpoint, a WIS2 broker or a database, are trusted and used as
+  written, internal addresses included. Addresses that come from the data
+  instead, such as a STAC item's assets, a CAP feed's entries or a WIS2
+  notification's links, are checked before they are fetched.
 
 A deployment that publishes these is not a vulnerability in MeteoCore. A
 default or a document that leads operators into it is: report that.
