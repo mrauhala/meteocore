@@ -39,6 +39,13 @@ pub use echo_top::{encode_echo_top_columns_glb, encode_echo_top_glb};
 /// voxel encoder and the isosurface mesher.
 mod smoothing;
 
+/// Quantized vertex attributes (`KHR_mesh_quantization`, #517) — shared by the
+/// isosurface and echo-top meshers.
+mod quantize;
+
+/// Palette colours in the linear space of glTF materials and vertex colours.
+mod color;
+
 /// True cylindrical voxels (#351): `VoxelGrid` → `EXT_primitive_voxels` glTF
 /// `.glb` + `3DTILES_content_voxels` tileset for CesiumJS volume ray-marching.
 pub mod voxels;

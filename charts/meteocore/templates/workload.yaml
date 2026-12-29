@@ -55,6 +55,10 @@ spec:
             - 0.0.0.0
             - --port
             - {{ .Values.containerPort | quote }}
+            {{- with .Values.opsPort }}
+            - --ops-listen
+            - 0.0.0.0:{{ . }}
+            {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -62,6 +66,11 @@ spec:
             - name: http
               containerPort: {{ .Values.containerPort }}
               protocol: TCP
+            {{- with .Values.opsPort }}
+            - name: ops
+              containerPort: {{ . }}
+              protocol: TCP
+            {{- end }}
           {{- if or .Values.env .Values.extraEnv }}
           env:
             {{- range $name, $value := .Values.env }}

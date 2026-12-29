@@ -157,7 +157,7 @@ fn a_global_grid_is_registered_over_the_pole() {
             let (fx, fy) = pixel_centre(ox, oy, size);
             let (lon, lat) = crs.project_node(bbox, fx, fy);
             let (col, row) = world_to_grid_px(gt, lon, lat);
-            let exact = sample_grid_bilinear(&data, col, row, 0, 0, 0)
+            let exact = sample_grid_bilinear(&data, col, row, 0, 0)
                 .unwrap_or_else(|| panic!("({ox}, {oy}) at ({lon}, {lat}) is off the grid"));
             let i = (oy * size.0 + ox) as usize;
             let got = rendered

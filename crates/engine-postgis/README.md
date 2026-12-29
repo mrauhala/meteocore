@@ -420,7 +420,7 @@ Formats: [api-edr](../api-edr/README.md),
 |---|---|
 | `metadata_refresh_secs` | 300 |
 | `pool_size` | 2 × CPUs, clamped to 4–16; at most 32 |
-| `pool_label` | `<user>@<host>:<port>/<db>`, the pool metrics label |
+| `pool_label` | the `pool_key` label of the pool metrics: a 12-digit hash of the connection's host, port, database, user and TLS settings, the same after every restart. See below |
 | `max_locations` | 200 000; 1–1 000 000, not for `events` |
 
 - A location list over `max_locations` is cut and served, `/health` reports
@@ -439,6 +439,12 @@ Formats: [api-edr](../api-edr/README.md),
 - Reload keeps unchanged collections' engines. Pools are shared: the first
   pool's size wins, and a second password for the same pool fails that
   collection.
+- Whoever can read `/metrics` sees the `pool_key` label, so by default it
+  names no user, host or database. An INFO log line, "connection pool
+  created", gives each label's host, port and database when the pool is
+  built. The hash is an identifier, not encryption: someone who guesses the
+  whole connection can confirm it. Set `pool_label` for a readable name; it
+  is served as written.
 - `/metrics`: `postgis_up`, `postgis_locations_truncated`, `postgis_pool_*`,
   refresh and ping counters, `lightning_strike_cache_*` (event maps) and
   `station_frame_cache_*` (station map layers).

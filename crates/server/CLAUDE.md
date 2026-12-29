@@ -13,6 +13,8 @@ flag also accepts `--flag=value`.
 - `--collections <id1,id2,…>` — only load these collection IDs.
 - `--host <HOST>` / `--port <PORT>` — override `[server].host`/`port` (CLI
   wins over config). `BASE_URL` env still wins for link generation.
+- `--ops-listen <IP:PORT>` — override `[server].ops_listen` ("Operations
+  listener" below).
 - `--config <PATH>` — config file path (wins over `CONFIG_PATH` env, then
   `./config.toml`). A missing `--config` path is a hard error.
 - `--auto-collections <DIR>` — auto-discover collections from a directory
@@ -550,6 +552,27 @@ and a client that stops reading, or reads just inside the timeout. `serve_connec
 gives each request its peer address as `ConnectInfo`, which only
 `client_network_middleware` reads. A reverse proxy in front keeps
 its own header, idle and response timeouts.
+
+## Operations listener (`[server] ops_listen`, #586)
+
+Off by default. Set, `main` binds a second `listener::serve` beside the public
+one, before loading; a failed bind is fatal.
+
+- `operational_routes` is the one place that mounts `/metrics` and `/health`:
+  the public router gets `/health`, and `/metrics` only without `ops_listen`;
+  the operations router gets both and nothing else. The landing page drops
+  its `/metrics` link with it (`related_services`).
+- The admin routes and `/mcp` stay on the public port: each has its own token
+  and failure budget, and reload scripts already call them there.
+- Its layers are `with_ops_request_layers`, the public ones without CORS, so
+  scrapes are still counted and logged, but no web page can read a loopback
+  `/metrics` through a visitor's browser. At most `OPS_MAX_CONNECTIONS` (64).
+- It gets no shutdown signal: it answers until the process exits, through
+  the drain and the state flush.
+- Fixed at boot: `init_ops_listen` keeps the file's value and a reload that
+  changes it WARNs. With `--ops-listen` the file's value is unused, so no WARN.
+- `tests/ops_listener.rs` runs the binary with and without it. The chart sets
+  it through `opsPort`.
 
 ## Memory plan (#1306)
 
@@ -1354,7 +1377,9 @@ PR:
   after the load started with some collection served, so a rolling update
   keeps the old pod serving.
   Liveness is a TCP check.
-- **Metrics:** `/metrics` on the main port, for the ServiceMonitor.
+- **Metrics:** `/metrics` on the main port, for the ServiceMonitor; with
+  `opsPort`, on `--ops-listen 0.0.0.0:<opsPort>` behind a ClusterIP Service
+  of its own, scraped under the same `job`. The probes stay on the main port.
 - **Shutdown:** the SIGTERM flush of `state_dir` snapshots must finish
   within `terminationGracePeriodSeconds`, 60 s.
 - **Open files:** engines keep local files open while they serve them,

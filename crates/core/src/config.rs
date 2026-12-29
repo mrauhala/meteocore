@@ -338,6 +338,20 @@ pub struct ServerSettings {
     /// reload that changes it logs a warning; restart to apply.
     #[serde(default, deserialize_with = "de_trimmed_opt_string")]
     pub state_dir: Option<String>,
+    /// An IP address and port of its own for `/metrics` and `/health`, such
+    /// as `127.0.0.1:9000` (#586). Set, `/metrics` is served there only and
+    /// `/health` on both ports; unset (default), both are on the public
+    /// port. [`parse_ops_listen`] reads it. Fixed at boot: a reload that
+    /// changes it logs a warning; restart to apply.
+    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
+    pub ops_listen: Option<String>,
+}
+
+/// The address of `[server] ops_listen` or `--ops-listen`.
+pub fn parse_ops_listen(value: &str) -> Result<std::net::SocketAddr, String> {
+    value.trim().parse().map_err(|_| {
+        format!("must be an IP address and a port, such as 127.0.0.1:9000 (got '{value}')")
+    })
 }
 
 /// Prints no admin token, nor a credential in `base_url` (#1609).
@@ -361,6 +375,7 @@ impl std::fmt::Debug for ServerSettings {
             startup_concurrency,
             startup_readiness_grace_secs,
             state_dir,
+            ops_listen,
         } = self;
         f.debug_struct("ServerSettings")
             .field("host", host)
@@ -379,6 +394,7 @@ impl std::fmt::Debug for ServerSettings {
             .field("startup_concurrency", startup_concurrency)
             .field("startup_readiness_grace_secs", startup_readiness_grace_secs)
             .field("state_dir", state_dir)
+            .field("ops_listen", ops_listen)
             .finish()
     }
 }
@@ -448,6 +464,7 @@ impl ServerConfig {
                 startup_concurrency: default_startup_concurrency(),
                 startup_readiness_grace_secs: default_startup_readiness_grace_secs(),
                 state_dir: None,
+                ops_listen: None,
             },
             collections: Vec::new(),
             style_bundles: Vec::new(),
@@ -2120,6 +2137,12 @@ pub struct QueryDataConfig {
     /// Default: 4. Set to 1 to keep only the latest run (no model-run history).
     #[serde(default = "default_querydata_max_runs")]
     pub max_runs: usize,
+    /// The vertical level to serve, by the value the file gives it: `850`
+    /// for 850 hPa in a pressure-level file (#41). Every map and EDR query
+    /// reads this one level. Unset: the file's first level. A file without
+    /// the level does not load, its error naming the levels it has.
+    #[serde(default)]
+    pub level: Option<f64>,
 }
 
 impl QueryDataConfig {
@@ -2130,6 +2153,7 @@ impl QueryDataConfig {
             wms_parameter: None,
             poll_interval_secs: default_poll_interval(),
             max_runs: default_querydata_max_runs(),
+            level: None,
         }
     }
 }
@@ -4567,8 +4591,9 @@ pub struct PostgisConfig {
     pub dsn_env: String,
     /// Optional connection pool size. Hard-capped at 32 at validate time.
     pub pool_size: Option<u32>,
-    /// Optional label used for the `pool_key` metrics tag when the host is
-    /// ephemeral. Defaults to `<user>@<host>:<port>/<db>`.
+    /// The `pool_key` label of the pool's metrics, as written: `/metrics` can
+    /// be public. Defaults to a short hash that names no user, host or
+    /// database; the log says which database it is when the pool is created.
     pub pool_label: Option<String>,
     /// Metadata cache refresh cadence. Default 300 s.
     pub metadata_refresh_secs: Option<u64>,
@@ -5782,6 +5807,11 @@ impl ServerConfig {
                 "[server] state_dir must not be empty; omit it to disable state snapshots".into(),
             ));
         }
+        if let Some(Err(e)) = self.server.ops_listen.as_deref().map(parse_ops_listen) {
+            return Err(crate::error::DataServerError::Config(format!(
+                "[server] ops_listen {e}; omit it to serve /metrics on the public port"
+            )));
+        }
         // Zero would load nothing.
         let n = self.server.startup_concurrency;
         if !(1..=MAX_STARTUP_CONCURRENCY).contains(&n) {
@@ -6087,6 +6117,14 @@ impl ServerConfig {
                              such as \"text/html\" or \"application/pdf\""
                         )));
                     }
+                }
+            }
+
+            if let Some(level) = collection.querydata.as_ref().and_then(|q| q.level) {
+                if !level.is_finite() {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': [collections.querydata] 'level' must be a finite number"
+                    )));
                 }
             }
 
@@ -8324,6 +8362,20 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         assert!(err.contains("'type' needs a 'url'"), "{err}");
     }
 
+    /// #41: `level` takes a TOML integer or float; unset is the first level.
+    #[test]
+    fn querydata_level_parses_and_must_be_finite() {
+        let level =
+            |line: &str| -> Option<f64> { toml::from_str::<QueryDataConfig>(line).unwrap().level };
+        assert_eq!(level("level = 850"), Some(850.0));
+        assert_eq!(level("level = 0.5"), Some(0.5));
+        assert_eq!(level(""), None);
+        for (value, ok) in [("850", true), ("nan", false), ("inf", false)] {
+            let config = collection_with(&format!("[collections.querydata]\nlevel = {value}\n"));
+            assert_eq!(config.validate().is_ok(), ok, "{value}");
+        }
+    }
+
     /// #325: `[attribution]` is trimmed and checked like the licence, and is
     /// served as Common Part 2's `attribution` with its media type.
     #[test]
@@ -8645,6 +8697,29 @@ description = "A test"
             load_render_concurrency("render_concurrency = 512"),
             Ok(Some(MAX_RENDER_CONCURRENCY))
         );
+    }
+
+    /// #586: a separate address for `/metrics`, off unless set; a value
+    /// that is no address fails the load.
+    #[test]
+    fn ops_listen_is_optional_and_must_be_an_address() {
+        let load = |line: &str| {
+            let tmp = TempDir::new().unwrap();
+            let toml = format!("[server]\nhost = \"127.0.0.1\"\nport = 8000\n{line}\n");
+            let path = write_config(tmp.path(), "config.toml", &toml);
+            ServerConfig::from_file(path.to_str().unwrap())
+                .map(|(config, _)| config.server.ops_listen)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(load(""), Ok(None));
+        for address in ["127.0.0.1:9000", "0.0.0.0:9000", "[::1]:9000"] {
+            let line = format!("ops_listen = \" {address} \"");
+            assert_eq!(load(&line), Ok(Some(address.to_string())));
+        }
+        for wrong in ["", "9000", "127.0.0.1", "localhost:9000", ":9000"] {
+            let error = load(&format!("ops_listen = \"{wrong}\"")).unwrap_err();
+            assert!(error.contains("[server] ops_listen must be"), "{error}");
+        }
     }
 
     #[test]

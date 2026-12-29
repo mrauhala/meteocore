@@ -186,7 +186,9 @@ max_runs = 4                         # default 4; 1 keeps only the latest run
 - Binary, little-endian gridded files of format version 6 or later.
   Station (point) QueryData, text-mode data, big-endian files and other
   area types fail to load.
-- Only the first vertical level is served. There is no vertical dimension.
+- One vertical level is served per collection: the file's first, or the one
+  `level` names. There is no vertical dimension, so EDR ignores `z` and WMS
+  offers no `ELEVATION`; say which level it is in the collection's title.
 - A parameter number without a known unit reports none, so unit-keyed
   default palettes do not match it: set its palette in `[wms]`. Maximum
   and minimum temperature (5, 6) and precipitation rate (49) are among
@@ -220,6 +222,8 @@ The tests are unit tests inside the crate:
   checked against PROJ, parameter lookup.
 - `src/units.rs`: the parameter-number unit table.
 - `src/engine/gzip_tests.rs`: compressed runs, their polling and refusal.
+- `src/engine/level_tests.rs`: `level` on a two-level file crafted from the
+  Kenya fixture, over maps and every EDR query.
 - `src/engine.rs`: EDR position, area and trajectory, map tiles, runs and
   instances, skipping temporary names, data age.
 - `src/engine/footprint_tests.rs`: the projected map path, world copies and

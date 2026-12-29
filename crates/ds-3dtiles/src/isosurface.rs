@@ -43,6 +43,8 @@
 //! sensible default for a reflectivity shell (otherwise echo→clear-air
 //! boundaries render as open vertical "curtains" instead of closed domes).
 
+use crate::color::linear_factor;
+use crate::quantize::{quantize_normal, MeshBuffer, PositionQuantizer, EXTENSION};
 use crate::Tiles3dError;
 use ds_core::geo::{destination_point, geodetic_to_ecef};
 use ds_core::volume::VoxelGrid;
@@ -50,23 +52,16 @@ use ds_render::ColorMap;
 use serde_json::json;
 
 /// Cap on emitted triangles. The mesh is indexed (#382): 12 bytes of `u32`
-/// indices per triangle plus 24 bytes (`POSITION`+`NORMAL`) per unique vertex —
-/// marching-tet surfaces share each crossing vertex ~5–6 ways, so this bounds
-/// the encode buffer at roughly 50 MB typical, ~250 MB in the no-sharing worst
-/// case. A radar reflectivity shell is far smaller; exceeding the cap means the
+/// indices per triangle (6 as `u16`) plus 12 bytes (`POSITION`+`NORMAL`, #517)
+/// per unique vertex — marching-tet surfaces share each crossing vertex ~5–6
+/// ways, so this bounds the encode buffer at roughly 55 MB typical, ~145 MB in
+/// the no-sharing worst case. A radar reflectivity shell is far smaller; exceeding the cap means the
 /// threshold is too low or the grid too fine — fail loudly rather than allocate
 /// unbounded.
 const MAX_TRIANGLES: usize = 3_000_000;
 
-/// glTF component types `FLOAT` (5126) / `UNSIGNED_INT` (5125) and primitive
-/// mode `TRIANGLES` (4).
-const COMPONENT_FLOAT: u32 = 5126;
-const COMPONENT_UNSIGNED_INT: u32 = 5125;
+/// glTF primitive mode `TRIANGLES`.
 const MODE_TRIANGLES: u32 = 4;
-/// glTF `bufferView.target`s `ARRAY_BUFFER` (34962) / `ELEMENT_ARRAY_BUFFER`
-/// (34963).
-const TARGET_ARRAY_BUFFER: u32 = 34962;
-const TARGET_ELEMENT_ARRAY_BUFFER: u32 = 34963;
 
 /// Cube-corner offsets `(Δradius, Δangle, Δheight)`, indexed by the standard
 /// corner numbering `bit0=Δr, bit1=Δa, bit2=Δh`.
@@ -144,11 +139,10 @@ pub fn nested_shells(thresholds: &[f64], colormap: &dyn ColorMap) -> Vec<IsoShel
 
 /// Accumulates an **indexed** triangle mesh with **smooth vertex normals**
 /// (#382): vertices are interned by exact position (the marching-tet topology
-/// computes every shared edge crossing from the same corner values, so shared
-/// vertices are bit-identical — no quantisation needed), each accumulating the
-/// area-weighted outward face normal of every triangle that touches it. The
-/// per-vertex normalize happens in [`MeshBuilder::smooth_normals`]. Also tracks
-/// the `POSITION` accessor's `min`/`max` (required by the glTF spec). Indexed +
+/// computes a shared edge crossing from the same corner values, so most shared
+/// vertices are bit-identical), each accumulating the area-weighted outward face
+/// normal of every triangle that touches it. [`MeshBuilder::quantized`] merges
+/// the rest and normalizes, once `min`/`max` are known. Indexed +
 /// smooth replaces the old non-indexed flat-shaded soup, killing the faceted
 /// "crumpled paper" look and shrinking the `.glb` by the vertex-sharing factor.
 struct MeshBuilder {
@@ -265,30 +259,65 @@ impl MeshBuilder {
         Ok(())
     }
 
-    /// The per-vertex smooth normals: normalized accumulated area-weighted face
-    /// normals. All contributions are outward-oriented, so they can only cancel
-    /// at a non-manifold pinch (two blobs touching at a point) — such a vertex
-    /// falls back to +Y rather than emitting a zero/NaN normal (invalid glTF).
-    fn smooth_normals(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.normal_acc.len());
-        for acc in self.normal_acc.as_chunks::<3>().0 {
-            let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
-            if len > 0.0 {
-                out.extend_from_slice(&[
-                    (acc[0] / len) as f32,
-                    (acc[1] / len) as f32,
-                    (acc[2] / len) as f32,
-                ]);
-            } else {
-                out.extend_from_slice(&[0.0, 1.0, 0.0]);
-            }
+    /// The mesh with its positions quantized and one smooth normal per vertex.
+    ///
+    /// Vertices that land on the same quantized position become one, their
+    /// normals summed, and a triangle left with fewer than three distinct corners
+    /// is dropped. So crossings that differ only in rounding are shared too.
+    ///
+    /// All face normals are outward-oriented, so they can only cancel at a
+    /// non-manifold pinch (two blobs touching at a point) — such a vertex falls
+    /// back to +Y rather than emitting a zero/NaN normal (invalid glTF).
+    fn quantized(&self, quantizer: &PositionQuantizer) -> QuantizedMesh {
+        let mut positions: Vec<[i16; 3]> = Vec::new();
+        let mut normal_acc: Vec<[f64; 3]> = Vec::new();
+        let mut ids = std::collections::HashMap::new();
+        let vertices = self.positions.as_chunks::<3>().0.iter();
+        let merged: Vec<u32> = vertices
+            .zip(self.normal_acc.as_chunks::<3>().0)
+            .map(|(&position, normal)| {
+                let position = quantizer.quantize(position);
+                let id = *ids.entry(position).or_insert_with(|| {
+                    positions.push(position);
+                    normal_acc.push([0.0; 3]);
+                    positions.len() as u32 - 1
+                });
+                for (sum, c) in normal_acc[id as usize].iter_mut().zip(normal) {
+                    *sum += c;
+                }
+                id
+            })
+            .collect();
+        let triangles = self.indices.as_chunks::<3>().0.iter();
+        let indices = triangles
+            .map(|t| t.map(|i| merged[i as usize]))
+            .filter(|[a, b, c]| a != b && b != c && a != c)
+            .flatten()
+            .collect();
+        let normals = normal_acc
+            .into_iter()
+            .map(|n| {
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if len > 0.0 {
+                    n.map(|c| (c / len) as f32)
+                } else {
+                    [0.0, 1.0, 0.0]
+                }
+            })
+            .collect();
+        QuantizedMesh {
+            positions,
+            normals,
+            indices,
         }
-        out
     }
+}
 
-    fn vertex_count(&self) -> usize {
-        self.positions.len() / 3
-    }
+/// A shell as its primitive stores it ([`MeshBuilder::quantized`]).
+struct QuantizedMesh {
+    positions: Vec<[i16; 3]>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
 }
 
 /// Map a fractional cell index `(fr, fa, fh)` to a glTF-space position (metres),
@@ -696,64 +725,32 @@ pub fn encode_isosurfaces_glb(
 /// < 255 gets `alphaMode: "BLEND"` (the glTF default OPAQUE ignores alpha
 /// entirely).
 fn build_glb(meshes: &[(MeshBuilder, [u8; 4])]) -> Result<Vec<u8>, Tiles3dError> {
-    // BIN buffer: per shell, POSITION (count·3·f32), NORMAL (count·3·f32), then
-    // indices (3·triangles·u32). Every section is a multiple of 4 bytes, so
-    // byte offsets stay 4-aligned for free.
-    let total_bytes: usize = meshes
-        .iter()
-        .map(|(m, _)| (m.vertex_count() * 6 + m.indices.len()) * 4)
-        .sum();
-    let mut bin = Vec::with_capacity(total_bytes);
+    // One quantization for all shells, since they share the mesh's node.
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for (mesh, _) in meshes {
+        for k in 0..3 {
+            min[k] = min[k].min(mesh.min[k]);
+            max[k] = max[k].max(mesh.max[k]);
+        }
+    }
+    let quantizer = PositionQuantizer::new(min, max);
+
+    // BIN buffer: per shell, POSITION, NORMAL, then indices.
+    let mut buffer = MeshBuffer::default();
     let mut primitives = Vec::with_capacity(meshes.len());
     let mut materials = Vec::with_capacity(meshes.len());
-    let mut accessors = Vec::with_capacity(meshes.len() * 3);
-    let mut buffer_views = Vec::with_capacity(meshes.len() * 3);
-    for (i, (mesh, color)) in meshes.iter().enumerate() {
-        let vertex_count = mesh.vertex_count();
-        let normals = mesh.smooth_normals();
-        let pos_off = bin.len();
-        for f in &mesh.positions {
-            bin.extend_from_slice(&f.to_le_bytes());
+    for (mesh, color) in meshes {
+        let mesh = mesh.quantized(&quantizer);
+        // A shell smaller than a quantization step has nothing left to draw.
+        if mesh.indices.is_empty() {
+            continue;
         }
-        let nrm_off = bin.len();
-        for f in &normals {
-            bin.extend_from_slice(&f.to_le_bytes());
-        }
-        let idx_off = bin.len();
-        for ix in &mesh.indices {
-            bin.extend_from_slice(&ix.to_le_bytes());
-        }
-        let pos_bytes = mesh.positions.len() * 4;
-        buffer_views.push(json!({
-            "buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes, "target": TARGET_ARRAY_BUFFER,
-        }));
-        buffer_views.push(json!({
-            "buffer": 0, "byteOffset": nrm_off, "byteLength": normals.len() * 4, "target": TARGET_ARRAY_BUFFER,
-        }));
-        buffer_views.push(json!({
-            "buffer": 0, "byteOffset": idx_off, "byteLength": mesh.indices.len() * 4, "target": TARGET_ELEMENT_ARRAY_BUFFER,
-        }));
-        accessors.push(json!({
-            "bufferView": 3 * i, "componentType": COMPONENT_FLOAT, "count": vertex_count,
-            "type": "VEC3", "min": mesh.min, "max": mesh.max,
-        }));
-        accessors.push(json!({
-            "bufferView": 3 * i + 1, "componentType": COMPONENT_FLOAT, "count": vertex_count,
-            "type": "VEC3",
-        }));
-        accessors.push(json!({
-            "bufferView": 3 * i + 2, "componentType": COMPONENT_UNSIGNED_INT, "count": mesh.indices.len(),
-            "type": "SCALAR",
-        }));
-        let base_color = [
-            color[0] as f64 / 255.0,
-            color[1] as f64 / 255.0,
-            color[2] as f64 / 255.0,
-            color[3] as f64 / 255.0,
-        ];
+        let position = buffer.positions(&mesh.positions);
+        let normal = buffer.normals(mesh.normals.iter().map(|&n| quantize_normal(n)));
+        let index = buffer.indices(&mesh.indices, mesh.positions.len());
         let mut material = json!({
             "pbrMetallicRoughness": {
-                "baseColorFactor": base_color,
+                "baseColorFactor": linear_factor(*color),
                 "metallicFactor": 0.0,
                 "roughnessFactor": 1.0,
             },
@@ -771,37 +768,36 @@ fn build_glb(meshes: &[(MeshBuilder, [u8; 4])]) -> Result<Vec<u8>, Tiles3dError>
         if color[3] < 255 {
             material["alphaMode"] = json!("BLEND");
         }
-        materials.push(material);
         primitives.push(json!({
-            "attributes": { "POSITION": 3 * i, "NORMAL": 3 * i + 1 },
-            "indices": 3 * i + 2,
-            "material": i,
+            "attributes": { "POSITION": position, "NORMAL": normal },
+            "indices": index,
+            "material": materials.len(),
             "mode": MODE_TRIANGLES,
         }));
+        materials.push(material);
     }
-    // BIN chunk must be 4-byte aligned; every section is a multiple of 4 bytes
-    // (f32 positions/normals, u32 indices), so this is a no-op — defensive.
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
+    if primitives.is_empty() {
+        return Err(Tiles3dError::Empty);
     }
 
     let gltf = json!({
         "asset": { "version": "2.0", "generator": "MeteoCore ds-3dtiles isosurface" },
+        "extensionsUsed": [EXTENSION],
+        "extensionsRequired": [EXTENSION],
         "scene": 0,
         "scenes": [ { "nodes": [0] } ],
-        "nodes": [ { "mesh": 0 } ],
+        "nodes": [ quantizer.node() ],
         "meshes": [ { "primitives": primitives } ],
         "materials": materials,
-        "accessors": accessors,
-        "bufferViews": buffer_views,
-        "buffers": [ { "byteLength": bin.len() } ],
+        "accessors": buffer.accessors,
+        "bufferViews": buffer.views,
+        "buffers": [ { "byteLength": buffer.bin.len() } ],
     });
 
     // Shared GLB assembler: 4-byte chunk padding + `u32`-checked total length +
-    // a serialize-error path instead of an `expect` panic. The BIN above holds
-    // only 4-byte units (f32 attributes, u32 indices — always 4-aligned), so
-    // the helper's padding is a no-op here.
-    crate::assemble_glb(&gltf, bin)
+    // a serialize-error path instead of an `expect` panic. The BIN is already
+    // 4-aligned, so the helper's padding is a no-op here.
+    crate::assemble_glb(&gltf, buffer.bin)
 }
 
 /// Build the `tileset.json` for an isosurface `.glb`. Like
@@ -835,6 +831,7 @@ pub fn tileset_json_glb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quantize::test_util;
 
     /// A small grid whose value is a function of height only, so a horizontal
     /// isosurface is a clean cylindrical sheet (predictable, easy to assert).
@@ -922,7 +919,7 @@ mod tests {
         let icount = idx["count"].as_u64().unwrap();
         assert!(icount > 0 && icount % 3 == 0, "indices {icount} = 3·tris");
         assert!(count < icount, "indexed mesh shares vertices");
-        assert_eq!(idx["componentType"].as_u64().unwrap() as u32, 5125);
+        assert_eq!(idx["componentType"], 5123, "few vertices take u16 indices");
         assert_eq!(
             json["meshes"][0]["primitives"][0]["indices"]
                 .as_u64()
@@ -930,25 +927,30 @@ mod tests {
             2
         );
 
-        // BIN holds exactly POSITION + NORMAL (count·3·f32 each) + the indices.
-        assert_eq!(
-            bin.len(),
-            (count as usize) * 3 * 4 * 2 + (icount as usize) * 4
-        );
+        // BIN holds exactly POSITION (8 B) + NORMAL (4 B) per vertex + the u16
+        // indices, padded to 4 bytes.
+        let index_bytes = (icount as usize * 2).next_multiple_of(4);
+        assert_eq!(bin.len(), count as usize * 12 + index_bytes);
         // The buffer byteLength matches the BIN payload.
         assert_eq!(
             json["buffers"][0]["byteLength"].as_u64().unwrap(),
             bin.len() as u64
         );
 
-        // Every position/normal float is finite (no NaN leaked from nodata)…
-        let float_bytes = (count as usize) * 3 * 4 * 2;
-        for w in bin[..float_bytes].as_chunks::<4>().0 {
-            assert!(f32::from_le_bytes(*w).is_finite());
+        // Normals are unit length, the accessor bounds are the data's own, every
+        // index points at a real vertex and no triangle collapsed.
+        for n in test_util::normals(&json, &bin, 1) {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 0.02, "normal length {len}");
         }
-        // …and every index points at a real vertex.
-        for w in bin[float_bytes..].as_chunks::<4>().0 {
-            assert!(u64::from(u32::from_le_bytes(*w)) < count);
+        assert_eq!(pos["min"].as_array().unwrap().len(), 3);
+        for k in 0..3 {
+            let (min, max) = (&pos["min"][k], &pos["max"][k]);
+            assert!(min.as_i64().unwrap() >= -32_767 && max.as_i64().unwrap() <= 32_767);
+        }
+        for &[a, b, c] in test_util::indices(&json, &bin, 2).as_chunks::<3>().0 {
+            assert!(u64::from(a.max(b).max(c)) < count);
+            assert!(a != b && b != c && a != c);
         }
     }
 
@@ -975,18 +977,12 @@ mod tests {
             let m = (rtc[0] * rtc[0] + rtc[1] * rtc[1] + rtc[2] * rtc[2]).sqrt();
             [rtc[0] / m, rtc[1] / m, rtc[2] / m] // geocentric up ≈ local up
         };
-        let pos_len = json["bufferViews"][0]["byteLength"].as_u64().unwrap() as usize;
-        let floats: Vec<f32> = bin[..pos_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| f32::from_le_bytes(*w))
-            .collect();
-        assert!(!floats.is_empty(), "surface has vertices");
-        for v in floats.as_chunks::<3>().0 {
+        let positions = test_util::positions(&json, &bin, 0);
+        assert!(!positions.is_empty(), "surface has vertices");
+        for v in positions {
             // Invert the stored Z-up→Y-up flip: glTF (x,y,z) → ECEF offset
             // (x,−z,y); height above antenna = offset · up.
-            let offset = [v[0] as f64, -(v[2] as f64), v[1] as f64];
+            let offset = [v[0], -v[2], v[1]];
             let h = offset[0] * up[0] + offset[1] * up[1] + offset[2] * up[2];
             assert!((h - 5000.0).abs() < 50.0, "vertex height {h} ≉ 5000 m");
         }
@@ -1006,18 +1002,11 @@ mod tests {
         let rtc = geodetic_to_ecef(grid.origin_lon, grid.origin_lat, grid.origin_height);
         let m = (rtc[0] * rtc[0] + rtc[1] * rtc[1] + rtc[2] * rtc[2]).sqrt();
         let up = [rtc[0] / m, rtc[1] / m, rtc[2] / m];
-        let nrm_off = json["bufferViews"][1]["byteOffset"].as_u64().unwrap() as usize;
-        let nrm_len = json["bufferViews"][1]["byteLength"].as_u64().unwrap() as usize;
-        let normals: Vec<f32> = bin[nrm_off..nrm_off + nrm_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| f32::from_le_bytes(*w))
-            .collect();
+        let normals = test_util::normals(&json, &bin, 1);
         assert!(!normals.is_empty(), "surface has normals");
-        for n in normals.as_chunks::<3>().0 {
+        for n in normals {
             // Invert the Y-up flip: glTF normal (x,y,z) → ECEF (x,−z,y).
-            let ne = [n[0] as f64, -(n[2] as f64), n[1] as f64];
+            let ne = [n[0], -n[2], n[1]];
             let up_comp = ne[0] * up[0] + ne[1] * up[1] + ne[2] * up[2];
             assert!(
                 up_comp < 0.0,
@@ -1256,7 +1245,8 @@ mod tests {
             assert!(count > 0);
             assert!(icount > 0 && icount % 3 == 0);
             assert_eq!(nrm["count"].as_u64().unwrap(), count);
-            total += (count as usize) * 3 * 4 * 2 + (icount as usize) * 4;
+            // 8 B + 4 B per vertex, u16 indices padded to 4 bytes (#517).
+            total += count as usize * 12 + (icount as usize * 2).next_multiple_of(4);
         }
         assert_eq!(total, bin.len(), "BIN holds exactly the shells' data");
     }
@@ -1491,6 +1481,43 @@ mod tests {
                 encode_isosurface_glb(&grid, 0.5, [255; 4], None),
                 Err(Tiles3dError::Empty)
             ));
+        }
+    }
+
+    /// Crossings that differ by less than a quantization step become one vertex
+    /// with their summed normal, and the sliver between them goes.
+    #[test]
+    fn vertices_on_one_quantized_position_merge() {
+        let mut mesh = MeshBuilder::new();
+        let mut budget = usize::MAX;
+        let (a, b, c) = (
+            [0.0, 0.0, 0.0],
+            [100_000.0, 0.0, 0.0],
+            [0.0, 0.0, 100_000.0],
+        );
+        let near_a = [0.01, 0.0, 0.0];
+        let above = [0.0, 1.0, 0.0];
+        for [p, q, r] in [[a, b, c], [near_a, c, b], [a, near_a, c]] {
+            mesh.push(&mut budget, p, q, r, above).unwrap();
+        }
+        assert_eq!(mesh.positions.len() / 3, 4);
+        let merged = mesh.quantized(&PositionQuantizer::new(mesh.min, mesh.max));
+        assert_eq!(merged.positions.len(), 3);
+        assert_eq!(merged.indices.len(), 6, "the sliver is dropped");
+        assert_eq!(merged.normals, [[0.0, 1.0, 0.0]; 3]);
+    }
+
+    /// `baseColorFactor` is linear in glTF, the palette colour sRGB.
+    #[test]
+    fn shell_colour_is_written_as_linear_light() {
+        let glb = encode_isosurface_glb(&ramp_grid(3, 8, 5), 1.5, [0, 128, 255, 128], None);
+        let (json, _) = parse_glb(&glb.unwrap());
+        let factor = &json["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"];
+        for (k, expected) in [0.0, 0.215_861, 1.0, 128.0 / 255.0].into_iter().enumerate() {
+            assert!(
+                (factor[k].as_f64().unwrap() - expected).abs() < 1e-6,
+                "{factor}"
+            );
         }
     }
 }

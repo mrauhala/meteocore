@@ -1730,6 +1730,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
