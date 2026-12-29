@@ -86,8 +86,9 @@ impl Footprint {
     /// `root`, the absolute URL of the API root serving the collection.
     pub fn of(features: &[Feature], collection_id: &str, root: &str) -> Self {
         let mut footprint = Self::default();
-        // Each of the two links repeats the root and the collection.
-        let link = 2 * (root.len() + collection_id.len()) as u64;
+        // Each of the two links repeats the root and the collection, its id
+        // percent-encoded: up to three bytes for one.
+        let link = 2 * (root.len() + 3 * collection_id.len()) as u64;
         for feature in features {
             footprint.features += 1;
             footprint.vertices += vertices(&feature.geometry);
