@@ -57,7 +57,9 @@ claiming correctness.**
   **innermost-first**: glTF has no draw order, but nested shells share a
   bounding-sphere centre, so CesiumJS's back-to-front translucency sort ties
   and primitive order breaks the tie (render-verified). The blur runs ONCE
-  (shells re-march the same smoothed field). A threshold above all data is
+  and `march_shells` meshes every shell in ONE traversal (#516), skipping the
+  columns and heights below the lowest threshold (#386); its bytes equal a full
+  traversal per shell (`one_traversal_gives_the_bytes_of_one_per_shell`). A threshold above all data is
   skipped (a weak storm still shows its envelope); all-empty ⇒ `Empty`;
   `background` must sit below the LOWEST threshold; the triangle cap bounds
   the SUM.
