@@ -4,6 +4,7 @@
 
 use super::wind_tests::KENYA;
 use super::*;
+use crate::parse::tests::packed;
 use ds_core::geo::{projected_output_crs, wgs84_envelope};
 
 const T2M: &str = "2 Metre Temperature (2t)";
@@ -154,22 +155,21 @@ fn a_missing_level_names_the_available_ones() {
 /// refused with the same reason.
 #[test]
 fn a_compressed_file_serves_its_configured_level() {
-    use std::io::Write;
-
     let plain = two_levels();
     let bytes = std::fs::read(plain.path().join("levels.sqd")).unwrap();
-    let packed = tempfile::tempdir().unwrap();
-    let file = std::fs::File::create(packed.path().join("levels.sqd.gz")).unwrap();
-    let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-    encoder.write_all(&bytes).unwrap();
-    encoder.finish().unwrap();
-
     let served = |dir: &Path, level| answers(&engine(dir, level).unwrap());
-    let upper = served(packed.path(), Some(500.0));
-    assert_eq!(upper, served(plain.path(), Some(500.0)));
-    assert_ne!(upper, served(packed.path(), None));
-    let Err(e) = engine(packed.path(), Some(700.0)) else {
-        panic!("no file has level 700");
-    };
-    assert!(e.to_string().contains("no level 700"), "{e}");
+    for (name, packing) in [
+        ("levels.sqd.gz", Packing::Gzip),
+        ("levels.sqd.bz2", Packing::Bzip2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), packed(&bytes, packing)).unwrap();
+        let upper = served(dir.path(), Some(500.0));
+        assert_eq!(upper, served(plain.path(), Some(500.0)), "{name}");
+        assert_ne!(upper, served(dir.path(), None), "{name}");
+        let Err(e) = engine(dir.path(), Some(700.0)) else {
+            panic!("no level 700 in {name}");
+        };
+        assert!(e.to_string().contains("no level 700"), "{name}: {e}");
+    }
 }

@@ -11,8 +11,11 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 memmap2 = "0.9"
-# Unpacks `.sqd.gz` runs (#39) into an unlinked temporary file.
+# Unpack `.sqd.gz` and `.sqd.bz2` runs (#39) into an unlinked temporary
+# file. bzip2's default backend, libbz2-rs-sys, is pure Rust; its `bzip2-sys`
+# feature would compile C.
 flate2 = "1"
+bzip2 = "0.6"
 tempfile = "3"
 arc-swap = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

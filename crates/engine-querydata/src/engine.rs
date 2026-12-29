@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use ds_core::temp_files;
 use ds_core::trajectory::{GridSpacing, TrajectoryAxes, TrajectoryPath, TrajectoryPlan};
 use ds_core::wind::{GridAxes, ParameterFacts, VectorFrame, WindFacts, WindRole, WindSource};
 
-use crate::parse::{is_compressed, FileVersion, ParamInfo, QueryData, QueryDataError};
+use crate::parse::{FileVersion, Packing, ParamInfo, QueryData, QueryDataError};
 use crate::units;
 
 /// The precision of every EDR range (#1341): QueryData stores each value as
@@ -917,9 +917,9 @@ impl MapEngine for QueryDataEngine {
 // Free functions (operate on QueryData snapshots, not &self)
 // ============================================================================
 
-/// List `.sqd` and gzip-compressed `.sqd.gz` files in a directory, a
-/// compressed one only while its plain file is not beside it (`gzip` keeps
-/// both until it is done), sorted ascending by filename (lexicographic
+/// List `.sqd` files and compressed `.sqd.gz` and `.sqd.bz2` ones in a
+/// directory, of the forms of one run only the best: the plain file (`gzip`
+/// and `bzip2` keep both until they are done), then gzip; sorted ascending by filename (lexicographic
 /// ≈ chronological for the usual `…YYYYMMDDHHMM.sqd` naming, so the last entry is
 /// the latest run). Returns empty on a directory read error.
 ///
@@ -948,18 +948,21 @@ fn list_sqd_files(dir: &Path) -> Vec<PathBuf> {
         })
         .collect();
     entries.sort();
-    let plain: HashSet<PathBuf> = entries
-        .iter()
-        .filter(|p| !is_compressed(p))
-        .cloned()
-        .collect();
-    entries.retain(|p| !is_compressed(p) || !plain.contains(plain_path(p).as_ref()));
+    // `None`, a plain file, orders before any packing.
+    let mut best: HashMap<PathBuf, Option<Packing>> = HashMap::new();
+    for path in &entries {
+        let packing = Packing::of(path);
+        best.entry(plain_path(path).into_owned())
+            .and_modify(|b| *b = packing.min(*b))
+            .or_insert(packing);
+    }
+    entries.retain(|p| best[plain_path(p).as_ref()] == Packing::of(p));
     entries
 }
 
-/// `path` without the `.gz` of a compressed run.
+/// `path` without the `.gz` or `.bz2` of a compressed run.
 fn plain_path(path: &Path) -> Cow<'_, Path> {
-    if is_compressed(path) {
+    if Packing::of(path).is_some() {
         Cow::Owned(path.with_extension(""))
     } else {
         Cow::Borrowed(path)
@@ -1119,7 +1122,7 @@ fn build_runset(
                 Err(e) => {
                     tracing::error!("[{collection_id}] Failed to load {}: {e}", path.display());
                     if let Some(version) =
-                        version.filter(|_| is_compressed(path) && e.is_in_the_file())
+                        version.filter(|_| Packing::of(path).is_some() && e.is_in_the_file())
                     {
                         refused.insert(path.clone(), version);
                     }
