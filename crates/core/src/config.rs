@@ -4556,8 +4556,9 @@ pub struct PostgisConfig {
     pub dsn_env: String,
     /// Optional connection pool size. Hard-capped at 32 at validate time.
     pub pool_size: Option<u32>,
-    /// Optional label used for the `pool_key` metrics tag when the host is
-    /// ephemeral. Defaults to `<user>@<host>:<port>/<db>`.
+    /// The `pool_key` label of the pool's metrics, as written: `/metrics` can
+    /// be public. Defaults to a short hash that names no user, host or
+    /// database; the log says which database it is when the pool is created.
     pub pool_label: Option<String>,
     /// Metadata cache refresh cadence. Default 300 s.
     pub metadata_refresh_secs: Option<u64>,
