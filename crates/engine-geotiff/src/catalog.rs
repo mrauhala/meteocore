@@ -1204,6 +1204,7 @@ mod tests {
             tiles_across: 1,
             tiles_down: 1,
             samples_per_pixel: 1,
+            planar: false,
             geo_transform: GeoTransform {
                 origin_x: 0.0,
                 origin_y: 0.0,

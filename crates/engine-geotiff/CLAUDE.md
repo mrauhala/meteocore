@@ -17,6 +17,15 @@ apply here.
   (`install_stac_metadata`) and reads as nodata. `TiffMetadata::has_band`
   guards every read: an index past the pixel's samples is the next pixel's.
   Pinned in `band_tests`.
+- **Where a band is (`PlanarConfiguration`):** interleaved by pixel, or
+  each band's tiles in a plane of its own (`TiffMetadata::planar`, per level
+  in `OverviewLevel::planar`). Take a chunk's index from
+  `TiffMetadata::band_chunk` and its samples from `chunk_layout` /
+  `chunk_samples`, never `safe_tile_index` and `samples_per_pixel`; the
+  pre-warm plans from the same `plane_start`. The range-read decoder swaps
+  big-endian samples, then undoes predictor 2 per band on whole samples, as
+  libtiff does. `band_tests` reads every layout of `tests/fixtures/bands/`
+  locally and by range.
 - **Window copies go row by row** (`reader::for_each_tile_row`, #210): one
   bounds check a row, clipped edge chunks included, never one a pixel.
 - **CRS:** WGS84, TM, LAEA, LCC, Stereographic (math in

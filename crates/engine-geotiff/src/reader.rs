@@ -63,6 +63,29 @@ fn safe_tile_index(
     Ok(index as u32)
 }
 
+/// The first chunk of the band at `band_index` in a level of `across` ×
+/// `down` tiles: 0 unless the bands are in planes of their own. `None` past
+/// `usize`.
+pub(crate) fn plane_start(
+    planar: bool,
+    across: u32,
+    down: u32,
+    band_index: usize,
+) -> Option<usize> {
+    if !planar {
+        return Some(0);
+    }
+    (across as usize)
+        .checked_mul(down as usize)?
+        .checked_mul(band_index)
+}
+
+/// Whether the current IFD stores each band in a plane of its own
+/// (`PlanarConfiguration` 2).
+fn is_planar(decoder: &mut DecoderWrapper) -> bool {
+    read_tag_u32(decoder, Tag::PlanarConfiguration) == Some(2)
+}
+
 /// Size of the initial header read for COG range reads (512 KB).
 /// Must be large enough to contain ALL IFDs (full-res + overviews) and their
 /// tile offset/byte count arrays. 64 KB was insufficient for files with
@@ -119,6 +142,8 @@ pub struct RemoteTileInfo {
     pub compression: TiffCompression,
     pub sample_type: SampleType,
     pub predictor: u16,
+    /// Whether the samples are big-endian (`MM`), as the whole file is.
+    pub big_endian: bool,
     pub tile_width: u32,
     pub tile_height: u32,
     /// Process-unique id of the header read this layout came from
@@ -699,6 +724,9 @@ pub struct OverviewLevel {
     pub tile_height: u32,
     pub tiles_across: u32,
     pub tiles_down: u32,
+    /// Whether the level stores its bands in planes of their own
+    /// ([`TiffMetadata::planar`]): an overview may differ from its image.
+    pub planar: bool,
     /// Tile info for remote byte-range reads (None for local sources).
     pub tile_info: Option<RemoteTileInfo>,
 }
@@ -731,6 +759,10 @@ pub struct TiffMetadata {
     pub tiles_across: u32,
     pub tiles_down: u32,
     pub samples_per_pixel: u32,
+    /// Whether each band has its tiles to itself, all of band 1's before
+    /// band 2's (`PlanarConfiguration` 2, GDAL `INTERLEAVE=BAND`), rather
+    /// than every tile interleaving the bands of each pixel.
+    pub planar: bool,
     pub geo_transform: GeoTransform,
     /// The EPSG code of the projected CRS the file states in its
     /// `ProjectedCSTypeGeoKey`, `None` for a user-defined or geographic
@@ -796,6 +828,7 @@ impl TiffMetadata {
         let tiles_across = width.div_ceil(tile_width);
         let tiles_down = height.div_ceil(tile_height);
         let samples_per_pixel = read_tag_u32(decoder, Tag::SamplesPerPixel).unwrap_or(1);
+        let planar = is_planar(decoder);
 
         // Security: check decoded tile size using actual sample size and band count.
         // samples_per_pixel could be large in multi-band files, so we use
@@ -809,7 +842,13 @@ impl TiffMetadata {
         let decoded_tile_bytes = (tile_width as usize)
             .checked_mul(tile_height as usize)
             .and_then(|v| v.checked_mul(bytes_per_sample))
-            .and_then(|v| v.checked_mul(samples_per_pixel as usize))
+            .and_then(|v| {
+                v.checked_mul(if planar {
+                    1
+                } else {
+                    samples_per_pixel as usize
+                })
+            })
             .ok_or_else(|| {
                 DataServerError::Engine(format!(
                     "Decoded tile size overflow ({}x{} px, {} bands, {} bytes/sample)",
@@ -854,6 +893,7 @@ impl TiffMetadata {
                         read_tag_u32(decoder, Tag::TileLength),
                     ) {
                         let ov_tile_info = extract_tile_info_at_level(decoder, ov_tw, ov_th);
+                        let planar = is_planar(decoder);
                         overviews.push(OverviewLevel {
                             ifd_index,
                             width: ov_width,
@@ -862,6 +902,7 @@ impl TiffMetadata {
                             tile_height: ov_th,
                             tiles_across: ov_width.div_ceil(ov_tw),
                             tiles_down: ov_height.div_ceil(ov_th),
+                            planar,
                             tile_info: ov_tile_info,
                         });
                     }
@@ -897,6 +938,7 @@ impl TiffMetadata {
             tiles_across,
             tiles_down,
             samples_per_pixel,
+            planar,
             geo_transform,
             nodata,
             scale,
@@ -1216,6 +1258,41 @@ impl TiffMetadata {
         band_index < self.samples_per_pixel as usize
     }
 
+    /// Samples a chunk holds per pixel: every band's, or in separate planes
+    /// one band's.
+    pub(crate) fn chunk_samples(&self) -> u32 {
+        if self.planar {
+            1
+        } else {
+            self.samples_per_pixel
+        }
+    }
+
+    /// `(samples per pixel, the band's place among them)` in a chunk with
+    /// the band at `band_index` ([`band_chunk`]).
+    fn chunk_layout(&self, band_index: usize) -> (usize, usize) {
+        if self.planar {
+            (1, 0)
+        } else {
+            (self.samples_per_pixel as usize, band_index)
+        }
+    }
+
+    /// The chunk holding the band at `band_index` of tile (`tile_row`,
+    /// `tile_col`): in separate planes, the tile of that band's own plane.
+    fn band_chunk(
+        &self,
+        tile_row: u32,
+        tile_col: u32,
+        band_index: usize,
+    ) -> Result<u32, DataServerError> {
+        let tile = safe_tile_index(tile_row, self.tiles_across, tile_col)?;
+        let first = plane_start(self.planar, self.tiles_across, self.tiles_down, band_index);
+        first
+            .and_then(|first| u32::try_from(first).ok()?.checked_add(tile))
+            .ok_or_else(|| DataServerError::Engine("Tile index overflow".into()))
+    }
+
     /// Apply config overrides for nodata, scale, and offset.
     /// Config values take precedence over file-embedded values.
     pub fn apply_overrides(
@@ -1303,6 +1380,7 @@ fn extract_tile_info(
         compression,
         sample_type,
         predictor,
+        big_endian: decoder.0.byte_order() == tiff::tags::ByteOrder::BigEndian,
         tile_width: metadata.tile_width,
         tile_height: metadata.tile_height,
         generation: RemoteTileInfo::next_generation(),
@@ -1345,6 +1423,7 @@ fn extract_tile_info_at_level(
         compression,
         sample_type,
         predictor,
+        big_endian: decoder.0.byte_order() == tiff::tags::ByteOrder::BigEndian,
         tile_width,
         tile_height,
         generation: RemoteTileInfo::next_generation(),
@@ -1440,21 +1519,44 @@ fn decompress_tile(
     Ok(output)
 }
 
-/// Apply horizontal differencing predictor (TIFF predictor=2).
-/// Undoes the differencing: each sample = prev_sample + delta.
-fn undo_horizontal_predictor(data: &mut [u8], tile_width: u32, bytes_per_sample: usize) {
-    let row_bytes = tile_width as usize * bytes_per_sample;
-    for row_start in (0..data.len()).step_by(row_bytes) {
-        let row_end = (row_start + row_bytes).min(data.len());
-        if row_end - row_start < 2 * bytes_per_sample {
-            continue;
+/// Undo horizontal differencing (TIFF predictor 2) in little-endian tile
+/// rows: each sample was stored less the same band's sample of the pixel
+/// before it, as an integer of the sample's own width, float samples too
+/// (libtiff's `horAcc8` to `horAcc64`).
+fn undo_horizontal_predictor(
+    data: &mut [u8],
+    tile_width: u32,
+    samples_per_pixel: usize,
+    bytes_per_sample: usize,
+) {
+    /// Add to each `N`-byte sample of `row` the one `step` bytes before it.
+    fn accumulate<const N: usize>(
+        row: &mut [u8],
+        step: usize,
+        add: fn([u8; N], [u8; N]) -> [u8; N],
+    ) {
+        for at in (step..=row.len().saturating_sub(N)).step_by(N) {
+            let sample = |at: usize| row[at..at + N].try_into().expect("N bytes");
+            let sum = add(sample(at), sample(at - step));
+            row[at..at + N].copy_from_slice(&sum);
         }
-        // For each byte position within the sample size, accumulate independently.
-        // This matches TIFF spec: differencing is per byte position.
-        for b in 0..bytes_per_sample {
-            for i in (row_start + bytes_per_sample + b..row_end).step_by(bytes_per_sample) {
-                data[i] = data[i].wrapping_add(data[i - bytes_per_sample]);
+    }
+    macro_rules! wrapping {
+        ($int:ty) => {
+            |a, b| {
+                <$int>::from_le_bytes(a)
+                    .wrapping_add(<$int>::from_le_bytes(b))
+                    .to_le_bytes()
             }
+        };
+    }
+    let step = samples_per_pixel * bytes_per_sample;
+    for row in data.chunks_mut((tile_width as usize * step).max(1)) {
+        match bytes_per_sample {
+            1 => accumulate::<1>(row, step, wrapping!(u8)),
+            2 => accumulate::<2>(row, step, wrapping!(u16)),
+            4 => accumulate::<4>(row, step, wrapping!(u32)),
+            _ => accumulate::<8>(row, step, wrapping!(u64)),
         }
     }
 }
@@ -1605,7 +1707,7 @@ fn read_encoded_chunk(
 ) -> Result<RemoteTile, TileReadError> {
     let idx = chunk_index as usize;
     let (raw_size, bytes, offset, byte_count) =
-        remote_chunk_layout(tile_info, metadata.samples_per_pixel, idx)
+        remote_chunk_layout(tile_info, metadata.chunk_samples(), idx)
             .map_err(TileReadError::Fatal)?;
 
     if byte_count == 0 {
@@ -1683,23 +1785,21 @@ fn read_encoded_chunk(
 
     let mut raw = decompress_tile(&compressed, tile_info.compression, raw_size)
         .map_err(TileReadError::Decode)?;
+    let (samples, band) = metadata.chunk_layout(band_index);
+    let bytes_per_sample = tile_info.sample_type.bytes_per_sample();
 
+    if tile_info.big_endian && bytes_per_sample > 1 {
+        for sample in raw.chunks_exact_mut(bytes_per_sample) {
+            sample.reverse();
+        }
+    }
     if tile_info.predictor == 2 {
-        undo_horizontal_predictor(
-            &mut raw,
-            tile_info.tile_width,
-            tile_info.sample_type.bytes_per_sample(),
-        );
+        undo_horizontal_predictor(&mut raw, tile_info.tile_width, samples, bytes_per_sample);
     }
 
     let chunk = Arc::new(
-        decode_raw_band(
-            &raw,
-            tile_info.sample_type,
-            metadata.samples_per_pixel as usize,
-            band_index,
-        )
-        .map_err(TileReadError::Decode)?,
+        decode_raw_band(&raw, tile_info.sample_type, samples, band)
+            .map_err(TileReadError::Decode)?,
     );
     if let Some(decoded) = decoded {
         crate::decoded_cache::insert(decoded, ifd_index, chunk_index, Arc::clone(&chunk));
@@ -1937,7 +2037,7 @@ pub fn read_pixel(
     }
     let tile_col = col / metadata.tile_width;
     let tile_row = row / metadata.tile_height;
-    let chunk_index = safe_tile_index(tile_row, metadata.tiles_across, tile_col)?;
+    let chunk_index = metadata.band_chunk(tile_row, tile_col, band_index)?;
 
     let local_col = col % metadata.tile_width;
     let local_row = row % metadata.tile_height;
@@ -2006,9 +2106,8 @@ pub fn read_pixel(
             let mut decoder = None;
             let chunk = read_chunk_cached(source, &scope, 0, chunk_index, &mut decoder)?;
             let stride = local_tile_data_width(metadata, tile_col);
-            let sample_idx = (local_row as usize * stride + local_col as usize)
-                * metadata.samples_per_pixel as usize
-                + band_index;
+            let (samples, band) = metadata.chunk_layout(band_index);
+            let sample_idx = (local_row as usize * stride + local_col as usize) * samples + band;
             return Ok(raw_sample_at(&chunk, sample_idx)?
                 .and_then(|raw| raw_sample_to_value(raw, metadata)));
         }
@@ -2297,7 +2396,7 @@ pub(crate) fn read_bbox_overview(
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, overview.tiles_across, tile_col)?;
+            let chunk_index = ov_metadata.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(
                 source,
                 &scope,
@@ -2318,7 +2417,7 @@ pub(crate) fn read_bbox_overview(
                 row_end,
                 nx,
                 local_tile_data_width(&ov_metadata, tile_col),
-                (ov_metadata.samples_per_pixel as usize, band_index),
+                ov_metadata.chunk_layout(band_index),
             )?;
         }
     }
@@ -2337,6 +2436,7 @@ fn overview_metadata(metadata: &TiffMetadata, overview: &OverviewLevel) -> TiffM
         tiles_across: overview.tiles_across,
         tiles_down: overview.tiles_down,
         samples_per_pixel: metadata.samples_per_pixel,
+        planar: overview.planar,
         geo_transform: metadata.overview_geo_transform(overview),
         nodata: metadata.nodata,
         scale: metadata.scale,
@@ -2422,7 +2522,7 @@ pub fn read_bbox_u8(
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, level_meta.tiles_across, tile_col)?;
+            let chunk_index = level_meta.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(source, &scope, ifd_index, chunk_index, &mut decoder)?;
             let DecodingResult::U8(raw) = chunk.as_ref() else {
                 // Mixed / non-u8 chunks: abandon the fast path entirely.
@@ -2468,7 +2568,7 @@ fn copy_u8_tile(
     band_index: usize,
 ) {
     let window = (col_start, row_start, col_end, row_end);
-    let layout = (metadata.samples_per_pixel as usize, band_index);
+    let layout = metadata.chunk_layout(band_index);
     for_each_tile_row(
         data,
         result,
@@ -2732,7 +2832,7 @@ fn read_bbox_inner<T: Pixel>(
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, metadata.tiles_across, tile_col)?;
+            let chunk_index = metadata.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(source, &scope, 0, chunk_index, &mut decoder)?;
 
             copy_raw_tile_to_result(
@@ -2747,7 +2847,7 @@ fn read_bbox_inner<T: Pixel>(
                 row_end,
                 nx,
                 local_tile_data_width(metadata, tile_col),
-                (metadata.samples_per_pixel as usize, band_index),
+                metadata.chunk_layout(band_index),
             )?;
         }
     }
@@ -2895,11 +2995,11 @@ fn read_bbox_tiles(
     let mut jobs = Vec::new();
     let mut misses = Vec::new();
     for (i, &(row, col)) in coords.iter().enumerate() {
-        let chunk = safe_tile_index(row, metadata.tiles_across, col)?;
+        let chunk = metadata.band_chunk(row, col, band_index)?;
         // Validate ALL tile layouts before any I/O; bad metadata cannot hide
         // behind retries or a transparent gap.
         let (_, _, offset, count) =
-            remote_chunk_layout(tile_info, metadata.samples_per_pixel, chunk as usize)?;
+            remote_chunk_layout(tile_info, metadata.chunk_samples(), chunk as usize)?;
         // With batching disabled, keep the original worker-time lookup:
         // another queued render may populate the cache before this job runs.
         // Speculation must neither count a second hit/miss nor retain Bytes
@@ -3966,6 +4066,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 1,
             tile_height: 1,
             generation: 0,
@@ -4272,6 +4373,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 1,
             tile_height: 1,
             generation: 0,
@@ -4823,6 +4925,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 8,
             tile_height: 8,
             generation: 0,
@@ -5287,6 +5390,7 @@ mod tests {
             tile_height: 256,
             tiles_across: w.div_ceil(256),
             tiles_down: h.div_ceil(256),
+            planar: false,
             tile_info: None,
         };
         TiffMetadata {
@@ -5297,6 +5401,7 @@ mod tests {
             tiles_across: 4963u32.div_ceil(256),
             tiles_down: 7316u32.div_ceil(256),
             samples_per_pixel: 1,
+            planar: false,
             // A valid WGS84 extent (20–30°E, 55–70°N) so bbox→pixel is a clean
             // affine scale; the absolute geography is irrelevant to the test.
             geo_transform: ds_core::geo::GeoTransform {
@@ -5386,6 +5491,7 @@ mod tests {
             tile_height: 256,
             tiles_across: w.div_ceil(256),
             tiles_down: h.div_ceil(256),
+            planar: false,
             tile_info: None,
         };
         let mut m = fmi_like_meta();
@@ -5459,6 +5565,7 @@ mod tests {
             tiles_across: 1,
             tiles_down: 1,
             samples_per_pixel: 1,
+            planar: false,
             geo_transform: ds_core::geo::GeoTransform {
                 origin_x: 0.0,
                 origin_y: 0.0,
@@ -5603,6 +5710,7 @@ mod tests {
             tiles_across: width.div_ceil(tile),
             tiles_down: height.div_ceil(tile),
             samples_per_pixel: 1,
+            planar: false,
             geo_transform: ds_core::geo::GeoTransform {
                 origin_x: 0.0,
                 origin_y: 0.0,
