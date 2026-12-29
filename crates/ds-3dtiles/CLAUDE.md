@@ -26,6 +26,11 @@ claiming correctness.**
 - glTF content: a runtime re-applies Y-up→Z-up to glTF, so mesh vertices are
   pre-flipped Z-up→Y-up at encode. The `.pnts` path skips this flip (pnts is
   not glTF).
+- Mesh `.glb`s use `KHR_mesh_quantization` through `quantize.rs` (#517):
+  `POSITION` normalized SHORT (stride 8) under a node `translation` + uniform
+  `scale`, `NORMAL` normalized BYTE (stride 4), `u16` indices up to 65 535
+  vertices. It must be in `extensionsRequired`: CesiumJS 1.142 normalizes the
+  accessor bounds only then. All shells share one node, so one quantization.
 - `.pnts` tilesets are region-only (RTC_CENTER self-places); glTF tilesets
   carry the antenna ECEF as the tile **`transform`** (`tileset_json_glb`) —
   glTF content has no embedded origin. The geodetic `region` is unaffected.
@@ -64,8 +69,8 @@ claiming correctness.**
   `background` must sit below the LOWEST threshold; the triangle cap bounds
   the SUM.
 - **Indexed mesh + smooth normals (#382):** `MeshBuilder` interns vertices by
-  exact position bits (marching-tet shared crossings are bit-identical — no
-  quantisation) and accumulates area-weighted outward face normals,
+  exact position bits, then again on the quantized position
+  (`MeshBuilder::quantized`, which drops the triangles that collapse) and accumulates area-weighted outward face normals,
   normalized at encode. Kills the flat-shaded facets and shrinks the `.glb`
   ~2.5×. Keep the `out_ref` outward-orientation logic — it keeps winding +
   normals consistent.
@@ -75,13 +80,19 @@ claiming correctness.**
 Two encoders off the per-`(radius, azimuth)`-column echo top (highest cell ≥
 threshold, crossing-interpolated), each a height-coloured `.glb` (per-vertex
 `COLOR_0`, normalized u8 VEC4; reuses `index_to_gltf_pos` +
-`tileset_json_glb`):
+`tileset_json_glb`). Both draw `echo_tops` (#384): per column the higher of its
+measured top and the field after one `NaN`-aware smoothing pass over radius and
+azimuth. **No column is drawn below its measured top** (the owner's decision;
+smoothing alone cut lone peaks by up to 2.6 km), notches and shoulders are
+raised, and a column without a top stays without one. Every triangle winds the way its normal points: CesiumJS flips the
+normals of a double-sided back face, so a wrong winding lights it from the wrong
+side (render-verified; all of them did until #384).
 
 - `encode_echo_top_columns_glb` — **extruded bins**: one solid box per column
   from the ground up to its echo top, walls + flat normals. The PREFERRED
   look (no open edges; reads as a 3-D bar field of storm depth). ~7 MB.
-- `encode_echo_top_glb` — thin draped surface (quad only where all four
-  corner columns have a top; clear air is a hole), smooth normals. ~0.3 MB;
+- `encode_echo_top_glb` — thin draped surface (a quad between four columns
+  with a top, one triangle where a corner is missing; clear air is a hole), smooth normals. ~0.3 MB;
   floats at echo-top height with no sides — columns look better.
 
 **Colormap gotcha:** colour by HEIGHT with stops AT height values
