@@ -47,7 +47,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use deadpool_postgres::Pool;
 use ds_core::error::DataServerError;
 use ds_core::map_engine::{OutputCrs, RasterTile};
 use ds_core::model::Location;
@@ -59,6 +58,7 @@ use futures::TryStreamExt;
 use crate::config::{PostgisEngineConfig, ValidatedParameter};
 use crate::engine::{fanout_limiter, fanout_width, map_pg_error, PostgisEngine};
 use crate::metadata::CollectionMeta;
+use crate::pool::DbPool;
 use crate::query::{build_area_set, build_frame_fingerprint, params_as_refs, BuiltQuery};
 use crate::schema::ObservationSchema;
 use crate::statement_deadline::Checkouts;
@@ -208,7 +208,7 @@ fn read_frame(
     }
     let time_column = crate::query::first_observation_column(true);
     let value_column = value_column(cfg);
-    let pool: &Pool = engine.pool();
+    let pool: &DbPool = engine.pool();
     let limiter = fanout_limiter(engine.pool_key_label(), fanout_width(pool));
     let mut latest = LatestValues::new(stations.len());
     let checkouts = Checkouts::for_fill();
@@ -278,7 +278,7 @@ fn read_frame(
 /// revised" to the API layers. Runs on the background poll runtime.
 pub(crate) async fn frame_version(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
     meta: &CollectionMeta,
 ) -> Result<u64, DataServerError> {
     let stations = distinct_stations(&meta.locations);

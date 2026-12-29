@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, TimeDelta, Utc};
-use deadpool_postgres::Pool;
 use ds_core::feature::{FilterableProperties, PropertyValue};
 use ds_core::map_engine::RasterInfo;
 use ds_core::model::{Location, LocationSnapshot, ParameterDescription, ParameterDescriptions};
@@ -27,6 +26,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Row;
 
 use crate::config::{PostgisEngineConfig, ValidatedParameter};
+use crate::pool::DbPool;
 use crate::query::{
     build_locations, build_locations_from_observations, build_temporal_extent, BuiltQuery,
 };
@@ -363,7 +363,7 @@ impl MetadataCache {
     pub async fn refresh(
         &self,
         cfg: &PostgisEngineConfig,
-        pool: &Pool,
+        pool: &DbPool,
     ) -> Result<(), MetadataError> {
         let locations = fetch_locations(cfg, pool).await?;
         let temporal = fetch_temporal_extent(cfg, pool).await?;
@@ -433,7 +433,7 @@ fn spatial_extent_from(locations: &[Location]) -> Option<[f64; 4]> {
 /// there as truncated (#1061).
 async fn fetch_locations(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     match &cfg.location_source {
         LocationSource::Stations(_) => fetch_station_rows(cfg, pool).await,
@@ -456,7 +456,7 @@ async fn fetch_locations(
 /// the rest (#1061).
 async fn fetch_station_rows(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     let stations = cfg.location_source.stations().ok_or_else(|| {
         MetadataError::Decode("fetch_station_rows called without a stations table".into())
@@ -527,7 +527,7 @@ async fn fetch_station_rows(
 /// pre-materialize if that bites.
 async fn fetch_observation_rows(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     // `Some(window)` ⇒ only stations seen since `now - window` (the default —
     // keeps the per-table DISTINCT ON on recent chunks); `None` ⇒ full history.
@@ -781,7 +781,7 @@ fn decode_property(row: &Row, col_idx: usize) -> Result<PropertyValue, MetadataE
 /// Every row after `now` leaves no extent at all.
 async fn fetch_temporal_extent(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<TemporalRead, MetadataError> {
     let build = |not_after| {
         build_temporal_extent(cfg, not_after).map_err(|e| MetadataError::Decode(e.to_string()))

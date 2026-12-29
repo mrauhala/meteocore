@@ -18,7 +18,6 @@ use futures::stream::{StreamExt, TryStreamExt};
 
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Utc};
-use deadpool_postgres::Pool;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{
@@ -36,6 +35,7 @@ use tokio_postgres::Row;
 use crate::config::PostgisEngineConfig;
 use crate::health::{Health, HealthSnapshot, HealthStatus, LiveHealth};
 use crate::metadata::{CollectionMeta, LocationsCut, MetadataCache};
+use crate::pool::DbPool;
 use crate::query::{
     build_area_set, build_events_area, build_events_feature, build_events_features,
     build_events_pick, build_events_window, build_location, build_position,
@@ -87,7 +87,7 @@ const SCHEMA_INVALID: u8 = 2;
 pub struct PostgisEngine {
     collection_id: String,
     config: Arc<PostgisEngineConfig>,
-    pool: Arc<Pool>,
+    pool: Arc<DbPool>,
     cache: Arc<MetadataCache>,
     /// DB reachability and metrics counters, independent of schema validity.
     health: Health,
@@ -127,14 +127,14 @@ impl PostgisEngine {
     pub fn new(
         collection_id: impl Into<String>,
         config: Arc<PostgisEngineConfig>,
-        pool: Arc<Pool>,
+        pool: Arc<DbPool>,
     ) -> Self {
         let collection_id = collection_id.into();
         // Pool label for /metrics: explicit `pool_label`, else the derived
         // `<user>@<host>:<port>/<db>` pool key (password never included).
         let pool_key_label = config.pool_label.clone().unwrap_or_else(|| {
             crate::pool::normalize_dsn(&config.dsn)
-                .map(|(_, key, _)| key.to_string())
+                .map(|dsn| dsn.key.to_string())
                 .unwrap_or_else(|_| "unknown".to_string())
         });
         // Seeded with what the config alone determines, so the parameter
@@ -166,7 +166,7 @@ impl PostgisEngine {
         &self.collection_id
     }
 
-    pub fn pool(&self) -> &Arc<Pool> {
+    pub fn pool(&self) -> &Arc<DbPool> {
         &self.pool
     }
 
@@ -324,7 +324,7 @@ impl PostgisEngine {
 
     // These errors reach public /health at boot: diagnostics belong in logs.
     async fn refresh_metadata_checked(&self) -> Result<(), DataServerError> {
-        if let Err(e) = crate::validation::validate(&self.config).await {
+        if let Err(e) = crate::validation::validate(&self.pool, &self.config).await {
             tracing::warn!(
                 collection = %self.collection_id, error = ?e,
                 "postgis: schema validation failed"
@@ -400,21 +400,16 @@ impl PostgisEngine {
 
     /// `SELECT 1` with a 2 s deadline — the `/health` reachability probe.
     ///
-    /// Uses a **dedicated** connection (`tokio_postgres::connect`), NOT the shared
+    /// Uses a **dedicated** connection (`DbPool::connect_apart`), NOT the shared
     /// pool: a busy pool (all connections checked out by request handlers) would
     /// otherwise make `pool.get()` time out and masquerade as DB unreachability,
     /// flipping a perfectly-healthy collection to `degraded`. The probe measures
     /// reachability only; pool saturation is observable via `postgis_pool_waiting`.
-    /// `NoTls` matches the engine's connection (TLS is the remaining #110 work).
+    /// It connects as the pool's connections do, TLS included, so the two cannot
+    /// disagree about the server.
     async fn ping(&self) -> bool {
         let probe = async {
-            // TODO(#110): when TLS lands, this connector MUST match the pool's
-            // (currently both `NoTls`). If the ping stays `NoTls` against a
-            // TLS-required server, it would be rejected while the pool works —
-            // falsely degrading a healthy collection.
-            let (client, conn) = tokio_postgres::connect(&self.config.dsn, tokio_postgres::NoTls)
-                .await
-                .ok()?;
+            let (client, conn) = self.pool.connect_apart().await.ok()?;
             // Drive the connection INLINE (no `tokio::spawn`): if the outer
             // timeout drops this future, both the query and the connection driver
             // drop with it — a detached spawned task would instead leak one
@@ -1508,7 +1503,7 @@ fn lookup_station_coords(
 /// detected at the row that crosses the line instead of after an unbounded
 /// fetch — this is what lets a single station return a long time series.
 fn run_queries_budgeted_sync(
-    pool: &Pool,
+    pool: &DbPool,
     mut queries: Vec<BuiltQuery>,
 ) -> Result<Vec<Vec<Row>>, DataServerError> {
     let checkouts = Checkouts::current();
@@ -1576,7 +1571,7 @@ pub(crate) fn fanout_limiter(pool_key: &str, width: usize) -> Arc<tokio::sync::S
 /// [`MAX_OBSERVATION_ROWS`] rows. The pre-query `load` bail below keeps
 /// queued stations from adding to that once a breach is visible.
 fn run_area_fanout(
-    pool: &Pool,
+    pool: &DbPool,
     pool_key: &str,
     config: &Arc<PostgisEngineConfig>,
     stations: &[Location],
@@ -1660,7 +1655,7 @@ fn run_area_fanout(
 
 /// Area connections one pool key may hold at once: the pool size minus a
 /// two-connection headroom, between 1 and 16.
-pub(crate) fn fanout_width(pool: &Pool) -> usize {
+pub(crate) fn fanout_width(pool: &DbPool) -> usize {
     (pool.status().max_size.saturating_sub(2)).clamp(1, 16)
 }
 
@@ -1698,7 +1693,7 @@ pub(crate) fn fanout_width(pool: &Pool) -> usize {
 /// (the id list, the id index and a series slot), on top of the
 /// prefilter's `Location` (see [`MAX_STATIONS_IN_POLYGON`]).
 fn run_area_set(
-    pool: &Pool,
+    pool: &DbPool,
     pool_key: &str,
     config: &PostgisEngineConfig,
     stations: &[Location],
@@ -1788,7 +1783,7 @@ fn run_area_set(
 /// Run one built query on a pooled connection (sync bridge). Used by the
 /// events area path — a single statement, no fan-out, no budget rewrite
 /// (the LIMIT bind already carries the budget sentinel).
-fn run_single_query_sync(pool: &Pool, built: BuiltQuery) -> Result<Vec<Row>, DataServerError> {
+fn run_single_query_sync(pool: &DbPool, built: BuiltQuery) -> Result<Vec<Row>, DataServerError> {
     let checkouts = Checkouts::current();
     checkouts.block_on(async { checkouts.get(pool).await?.rows(&built).await })
 }
@@ -1841,7 +1836,7 @@ impl EventIdBind {
 /// without executing. Any other column type runs `text` instead, the id
 /// compared as text after the time index's probe.
 fn run_event_by_key_sync(
-    pool: &Pool,
+    pool: &DbPool,
     column: BuiltQuery,
     text: BuiltQuery,
     id: &str,
