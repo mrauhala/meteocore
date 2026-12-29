@@ -31,6 +31,9 @@ claiming correctness.**
   `scale`, `NORMAL` normalized BYTE (stride 4), `u16` indices up to 65 535
   vertices. It must be in `extensionsRequired`: CesiumJS 1.142 normalizes the
   accessor bounds only then. All shells share one node, so one quantization.
+- glTF colours are **linear**: `baseColorFactor` and `COLOR_0` go through
+  `color::linear_factor` / `linear_bytes`, never palette bytes as they are
+  (sRGB), which draw too light. `.pnts` `RGB` is sRGB and stays so.
 - `.pnts` tilesets are region-only (RTC_CENTER self-places); glTF tilesets
   carry the antenna ECEF as the tile **`transform`** (`tileset_json_glb`) —
   glTF content has no embedded origin. The geodetic `region` is unaffected.

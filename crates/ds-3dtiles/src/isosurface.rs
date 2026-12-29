@@ -43,6 +43,7 @@
 //! sensible default for a reflectivity shell (otherwise echo→clear-air
 //! boundaries render as open vertical "curtains" instead of closed domes).
 
+use crate::color::linear_factor;
 use crate::quantize::{quantize_normal, MeshBuffer, PositionQuantizer, EXTENSION};
 use crate::Tiles3dError;
 use ds_core::geo::{destination_point, geodetic_to_ecef};
@@ -747,15 +748,9 @@ fn build_glb(meshes: &[(MeshBuilder, [u8; 4])]) -> Result<Vec<u8>, Tiles3dError>
         let position = buffer.positions(&mesh.positions);
         let normal = buffer.normals(mesh.normals.iter().map(|&n| quantize_normal(n)));
         let index = buffer.indices(&mesh.indices, mesh.positions.len());
-        let base_color = [
-            color[0] as f64 / 255.0,
-            color[1] as f64 / 255.0,
-            color[2] as f64 / 255.0,
-            color[3] as f64 / 255.0,
-        ];
         let mut material = json!({
             "pbrMetallicRoughness": {
-                "baseColorFactor": base_color,
+                "baseColorFactor": linear_factor(*color),
                 "metallicFactor": 0.0,
                 "roughnessFactor": 1.0,
             },
@@ -1510,5 +1505,19 @@ mod tests {
         assert_eq!(merged.positions.len(), 3);
         assert_eq!(merged.indices.len(), 6, "the sliver is dropped");
         assert_eq!(merged.normals, [[0.0, 1.0, 0.0]; 3]);
+    }
+
+    /// `baseColorFactor` is linear in glTF, the palette colour sRGB.
+    #[test]
+    fn shell_colour_is_written_as_linear_light() {
+        let glb = encode_isosurface_glb(&ramp_grid(3, 8, 5), 1.5, [0, 128, 255, 128], None);
+        let (json, _) = parse_glb(&glb.unwrap());
+        let factor = &json["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"];
+        for (k, expected) in [0.0, 0.215_861, 1.0, 128.0 / 255.0].into_iter().enumerate() {
+            assert!(
+                (factor[k].as_f64().unwrap() - expected).abs() < 1e-6,
+                "{factor}"
+            );
+        }
     }
 }
