@@ -309,16 +309,32 @@ fn parses_multiple_terms_in_precedence_order() {
 }
 
 #[test]
-fn rejects_unknown_empty_and_duplicate_terms() {
+fn rejects_unknown_and_empty_terms() {
     let err = parse_sortby("nope", SORTABLES).unwrap_err().to_string();
     assert!(err.contains("nope"), "must name the bad key: {err}");
     assert!(err.contains("score"), "must list valid keys: {err}");
 
     assert!(parse_sortby("", SORTABLES).is_err());
     assert!(parse_sortby("score,", SORTABLES).is_err());
-    assert!(parse_sortby("score,score", SORTABLES).is_err());
+    assert!(parse_sortby("score,,score", SORTABLES).is_err());
     // Part 8 pattern: a property starts with a letter or underscore.
     assert!(parse_sortby("1score", SORTABLES).is_err());
+}
+
+/// Part 8's schema allows a property twice, so it is no 400: the first
+/// occurrence orders the features, and a later one has nothing left to order.
+#[test]
+fn a_property_listed_again_changes_nothing() {
+    for (value, expected) in [
+        ("score,score", vec![SortKey::ascending("score")]),
+        ("-score,score", vec![SortKey::descending("score")]),
+        (
+            "score,-size,-score",
+            vec![SortKey::ascending("score"), SortKey::descending("size")],
+        ),
+    ] {
+        assert_eq!(parse_sortby(value, SORTABLES).unwrap(), expected, "{value}");
+    }
 }
 
 #[test]
@@ -442,6 +458,38 @@ async fn pagination_links_preserve_every_query_axis() {
 async fn multi_key_sort_end_to_end() {
     let (_, body) = get("/collections/sortable/items?sortby=-score,size").await;
     assert_eq!(ids(&body), ["top", "mid", "low", "nul"]);
+}
+
+/// Spaces around a name are outside Part 8's schema and accepted on purpose
+/// (#683): a space after a comma, or a `+` sent unencoded.
+#[tokio::test]
+async fn a_padded_sortby_sorts_as_the_bare_one() {
+    for (padded, bare) in [
+        ("+score", "score"),
+        ("%20-score%20", "-score"),
+        ("-score,%20size", "-score,size"),
+        ("size,+-score", "size,-score"),
+    ] {
+        let (status, body) = get(&format!("/collections/sortable/items?sortby={padded}")).await;
+        assert_eq!(status, StatusCode::OK, "{padded}: {body}");
+        let (_, expected) = get(&format!("/collections/sortable/items?sortby={bare}")).await;
+        assert_eq!(ids(&body), ids(&expected), "{padded}");
+    }
+    let (_, body) = get("/collections/sortable/items?sortby=%20-score%20").await;
+    assert_eq!(ids(&body), ["top", "mid", "low", "nul"]);
+}
+
+/// The invalid values of Part 8's abstract test `sortby-invalid`.
+#[tokio::test]
+async fn the_abstract_tests_invalid_values_are_400s() {
+    for value in [
+        "THIS%20IS%20NOT%20A%20SORTBY%20EXPRESSION",
+        "",
+        "score,,score",
+    ] {
+        let (status, _) = get(&format!("/collections/sortable/items?sortby={value}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value:?}");
+    }
 }
 
 #[tokio::test]
@@ -813,8 +861,8 @@ async fn sortables_turns_down_what_it_does_not_take() {
 }
 
 /// `/features` declares the Schemas and Sortables classes, whose requirements
-/// it meets. Part 8's classes wait for `sortby` to turn down spaces around a
-/// name, which `/req/sorting/sortby-response` B asks for.
+/// it meets. Part 8's are not declared: `sortby` accepts spaces around a name
+/// on purpose, where `/req/sorting/sortby-response` B asks for a 400.
 #[tokio::test]
 async fn conformance_declares_sortables_but_not_part_8() {
     let (_, doc) = get("/conformance").await;

@@ -30,7 +30,8 @@ without reading code.
   engine's test holds its features to them (`SortableType::admits`). The
   Schemas and Sortables classes are `/features`' own claim
   (`PER_API_CONFORMANCE`), never the shared root's; Part 8 is undeclared
-  while `parse_sortby` accepts spaces around a name.
+  because `parse_sortby` accepts spaces around a name, which its
+  `/req/sorting/sortby-response` B makes a 400. Keep accepting them (#683).
 - **Pagination links carry the caller's filters and sort** (`preserved_query`).
   A `next` link that drops them serves page 2 unfiltered. Past the end,
   `prev` is the last page with features, not another empty one (#1143).

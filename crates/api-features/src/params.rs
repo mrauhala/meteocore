@@ -199,6 +199,10 @@ impl ItemQueryParams {
 /// arrives here as `" id"`. A leading space is therefore treated as the
 /// ascending marker it actually is; clients that percent-encode it as `%2B`
 /// (as the spec's own example does) land on the same result.
+///
+/// Spaces around a name are outside Part 8's schema, whose
+/// `/req/sorting/sortby-response` B wants a 400 for them. They are accepted
+/// on purpose (#683): rejecting them would break requests that work today.
 pub fn parse_sortby(s: &str, sortables: &[Sortable]) -> Result<Vec<SortKey>, DataServerError> {
     let invalid = |msg: String| DataServerError::InvalidParameter(msg);
     let valid_list = || {
@@ -250,10 +254,10 @@ pub fn parse_sortby(s: &str, sortables: &[Sortable]) -> Result<Vec<SortKey>, Dat
                 )
             }));
         }
+        // Part 8's schema allows a property twice. The first occurrence
+        // decides: features equal in it are equal in the later one too.
         if keys.iter().any(|k| k.property == property) {
-            return Err(invalid(format!(
-                "sortby: property '{property}' listed more than once"
-            )));
+            continue;
         }
         keys.push(SortKey {
             property: property.to_string(),

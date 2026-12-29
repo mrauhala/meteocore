@@ -312,7 +312,8 @@ collection.
    ([#683](https://github.com/mrauhala/meteocore/issues/683)); `/features`
    declares Part 3 `schemas` and `sortables`. The shared root serves the
    resource and the link for feature collections but declares neither class,
-   as Req 24 wants the link on all collections. The property filters have no
+   as Req 24 wants the link on all collections. Features Part 8 Sorting stays
+   undeclared, as `sortby` accepts spaces around a name. The property filters have no
    `/queryables` resource. OpenAPI schemas and
    EDR `parameter_names` likewise do not establish Part 3 support.
 9. Four- and six-number boxes are accepted; six-number input discards the vertical
