@@ -68,6 +68,28 @@ around `ds-storage` calls (Critical Rules 6–7).
     asks, and its reads fail.
   - EDR answers 404 for `position` and the site's location, and lists no
     location.
+- **What may become a site (#1619, `src/sites.rs`).** Every `NOD` a scan
+  accepts becomes a collection the server keeps until an explicit reload, so
+  `sites.rs` bounds them:
+  - `is_url_safe_nod`: ASCII alphanumeric, 1 to `MAX_NOD_LEN` (16).
+  - `[odim] max_sites` (default 256) caps collections, not one scan's sites:
+    each `PolarVolumeSiteView` holds its site's `SiteSlot`, and
+    `SiteSlots::held` counts the sites with a live view, in the catalog or
+    not. So changing `NOD`s cannot add sites one after another, and a reload,
+    which registers only the catalog's sites, frees the others' places with
+    their views. Anything that keeps a view keeps its place. A source whose
+    `apis` names only `features` keeps no views: there the cap bounds the
+    catalog alone.
+  - `sites_over_cap` gives free places to the sites of the catalog being
+    replaced, then to those with the most volumes. A site below a prefix that
+    failed to list keeps its place.
+  - A site past the cap has all its volumes in `ParseCache::left_out`, so
+    they are read once, and `back_in_catalog` takes none of them back until
+    it has a place. `ScanMetrics::sites_over_cap` is the last scan's count;
+    the WARN comes at most once an hour.
+  - `[odim] nod_key_pattern` (`NodKeyPattern`) checks the `NOD` against the
+    end of the file's key. It fails closed: a key of another shape confirms
+    no radar. A refused volume is remembered in `left_out` too.
 - **Map metadata is a snapshot (#1485).** Each site's `RasterInfo` is
   built in `derive_site_meta` and kept in its `SiteMeta`, so a view's
   `raster_info_shared` is an `Arc` clone that swaps with the catalog; a
@@ -738,7 +760,8 @@ not guarantee monotonic improvement. This baseline does not enable #642.
 - **A volume left out is read once (#1398).** The catalog drops volumes after
   reading them, since a volume's site and time are in the file, and the parse
   cache holds exactly the catalog's. So `ParseCache::left_out` remembers the
-  site, time and version of each volume the cap or `time_window` left out,
+  site, time and version of each volume `max_files`, `time_window`,
+  `max_sites` or `nod_key_pattern` left out,
   about 300 B per file, counted in `catalog_bytes`. `list_and_build` leaves
   those files unread and, after reading the others, re-ranks them against
   what it holds (`back_in_catalog`). One ranking among its site's newest

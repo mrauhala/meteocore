@@ -3817,6 +3817,34 @@ pub struct OdimConfig {
     /// retained volumes × `prewarm_sweeps` × quantities × one sweep (#476).
     #[serde(default)]
     pub prewarm_quantities: Option<Vec<String>>,
+
+    /// Most radar sites one PVOL source (`engine_type = "odim-volume"`)
+    /// registers, each a collection of its own (#1619). A site past it is
+    /// left out with a rate-limited WARN, so a producer writing a changing or
+    /// garbled `NOD` cannot add collections without end. A registered site
+    /// keeps its place while its volumes are gone, until a reload drops its
+    /// collection. Default `256`, well above a national network; `0` is a load error.
+    #[serde(default = "default_max_sites")]
+    pub max_sites: usize,
+
+    /// Where a PVOL source's layout names the radar (`engine_type =
+    /// "odim-volume"`, #1619): the last `/`-separated segments of an object
+    /// key or path, with `{nod}` exactly once and `*` for any other text
+    /// inside a segment. `"{nod}/*/*"` reads the folder two levels above the
+    /// file, `"*_{nod}_PVOL.h5"` its name. A volume whose `NOD` is not the one
+    /// its key names there, ASCII case aside, is skipped with a WARN: set it
+    /// for a source spanning several producers, so one's file cannot appear
+    /// under another's radar. Unset: the `NOD` comes from the file alone.
+    #[serde(default)]
+    pub nod_key_pattern: Option<String>,
+}
+
+/// Default [`OdimConfig::max_sites`]. Exposed so the COMP engine, which
+/// ignores the setting, can tell it was set.
+pub const DEFAULT_MAX_SITES: usize = 256;
+
+fn default_max_sites() -> usize {
+    DEFAULT_MAX_SITES
 }
 
 /// Default lowest-sweep pre-warm depth: the base tilt (the common animation
@@ -12390,5 +12418,17 @@ mod netcdf_tests {
         assert!(error.contains("requires a [collections.netcdf]"), "{error}");
         let error = validate(&config("csv", true)).unwrap_err().to_string();
         assert!(error.contains("[collections.netcdf] is set"), "{error}");
+    }
+
+    /// #1619: an `[odim]` table that names neither registers up to 256 sites
+    /// and takes a volume's `NOD` from its file alone.
+    #[test]
+    fn odim_site_settings_default_to_a_cap_and_no_key_check() {
+        let odim: super::OdimConfig = toml::from_str("").unwrap();
+        assert_eq!((odim.max_sites, odim.nod_key_pattern), (256, None));
+        let odim: super::OdimConfig =
+            toml::from_str("max_sites = 12\nnod_key_pattern = \"{nod}/*\"").unwrap();
+        assert_eq!(odim.max_sites, 12);
+        assert_eq!(odim.nod_key_pattern.as_deref(), Some("{nod}/*"));
     }
 }
