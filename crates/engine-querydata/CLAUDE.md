@@ -41,6 +41,18 @@ runtime).
   `bbox_with_poles`: a held pole at every longitude, `west > east` across
   the antimeridian, #1194); the
   per-request metadata reads them, never re-projects edges (#881).
+- **Antimeridian (#882):** newbase writes a lat/lon area across it with the
+  east corner past 180° (`170`, `190`; `qdpoint` answers both sides of that
+  form only). `GridInfo::new` moves a wrapped east corner (`-170`) a turn
+  east, so the cell width is always positive. `lonlat_extent` is the corner
+  points through `ds_core::geo::grid_extent` (`west > east`), a global
+  grid's −180…180. A point goes to the grid through `source().position`
+  and is read by `sample_grid_bilinear`, which is
+  `SourceGrid::sample_cells` over the memory map: they place the longitude
+  in the grid's own turn, a Lambert grid's within half a turn of its centre.
+  Never project a longitude with `Crs::forward` directly here. Not handled:
+  a rotated lat/lon area across its own ±180° meridian.
+  `engine/antimeridian_tests.rs`.
 - **Corner gotchas (`GridInfo::new`):** the stored corners are grid-point
   *centres* (spacing = span / (n − 1)). A lat/lon area starts at its first
   stored corner even when that is the north edge (ECMWF Kenya). A projected

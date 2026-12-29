@@ -10,7 +10,6 @@ use ds_poll::{FirstTick, Shutdown};
 use ds_core::edr_engine::EdrEngine;
 use ds_core::error::DataServerError;
 use ds_core::feature::{parse_area_coords, MAX_EXACT_AREA_CELLS};
-use ds_core::geo::crs84_lon;
 use ds_core::instances::{self, RunInfo};
 use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile};
 use ds_core::model::{
@@ -465,11 +464,11 @@ impl EdrEngine for QueryDataEngine {
         plan.require_extent(Some(extent))?;
 
         // Project each sample once (per vertex, never per output pixel).
-        let gt = data.grid.geo_transform();
+        let source = data.grid.source();
         let pixels: Vec<(f64, f64)> = plan
             .points()
             .iter()
-            .map(|&(lon, lat)| world_to_grid_px(gt, lon, lat))
+            .map(|&(lon, lat)| source.position(lon, lat))
             .collect();
         let values: Vec<Vec<Vec<Option<f64>>>> = selected
             .iter()
@@ -559,22 +558,23 @@ impl EdrEngine for QueryDataEngine {
         // output→source map the map path uses, as a map pixel's does
         // (#1190, #1436).
         let mask = polygon.cell_mask(&axes);
-        let gt = data.grid.geo_transform();
-        let exact = matches!(gt.crs, ds_core::geo::Crs::Wgs84) || nx * ny <= MAX_EXACT_AREA_CELLS;
+        let source = data.grid.source();
+        let exact = matches!(data.grid.area.crs, ds_core::geo::Crs::Wgs84)
+            || nx * ny <= MAX_EXACT_AREA_CELLS;
         let cell_px: Vec<Option<(f64, f64)>> = if exact {
             axes.y
                 .iter()
                 .enumerate()
                 .flat_map(|(iy, &y)| {
-                    let (gt, axes, mask) = (gt, &axes, &mask);
+                    let (axes, mask) = (&axes, &mask);
                     axes.x.iter().enumerate().map(move |(ix, &x)| {
-                        mask[axes.index(ix, iy)].then(|| world_to_grid_px(gt, crs84_lon(x), y))
+                        mask[axes.index(ix, iy)].then(|| source.position(x, y))
                     })
                 })
                 .collect()
         } else {
             let b = &polygon.bbox;
-            let map = data.grid.source().output_map_quiet(
+            let map = source.output_map_quiet(
                 [b.west, b.south, b.east, b.north],
                 nx as u32,
                 ny as u32,
@@ -760,43 +760,24 @@ impl MapEngine for QueryDataEngine {
         let per_pixel = matches!(output_crs, OutputCrs::Wgs84 | OutputCrs::WebMercator)
             && matches!(gt.crs, ds_core::geo::Crs::Wgs84);
         if per_pixel {
-            // The lat/lon grid is sampled in its own longitude frame, one
-            // turn from a cell west of its first column (as far west as
-            // `sample_grid_bilinear` reaches). A viewport may reach past
-            // ±180° (OGC API Maps unwraps a bbox crossing the antimeridian,
-            // #828), and such a pixel shows the meridian a turn away: 185°
-            // is 175°W. A longitude already in the frame is used as is. A
-            // box given `west > east` (170, 10, -170, 20) is unwrapped
-            // first, as the shared map unwraps it.
+            // A viewport may reach past ±180° (OGC API Maps unwraps a bbox
+            // crossing the antimeridian, #828), and such a pixel shows the
+            // meridian a turn away: 185° is 175°W, whichever way the grid
+            // names it (`SourceGrid::sample_cells`). A box given `west >
+            // east` (170, 10, -170, 20) is unwrapped first, as the shared
+            // map unwraps it.
             let [west, south, mut east, north] = bbox;
             if west > east {
                 east += 360.0;
             }
             let bbox = [west, south, east, north];
-            let frame = (gt.pixel_width > 0.0).then(|| {
-                let west = gt.origin_x - 0.5 * gt.pixel_width;
-                west..west + 360.0
-            });
-            let in_frame = |lon: f64| match &frame {
-                Some(frame) if !frame.contains(&lon) => {
-                    frame.start + (lon - frame.start).rem_euclid(360.0)
-                }
-                _ => lon,
-            };
             for row in 0..height {
                 ds_core::deadline::check()?;
                 let fy = (row as f64 + 0.5) / height as f64;
                 for col in 0..width {
                     let fx = (col as f64 + 0.5) / width as f64;
                     let (lon, lat) = output_crs.project_node(bbox, fx, fy);
-                    values.push(interpolate(
-                        &data,
-                        in_frame(lon),
-                        lat,
-                        param_idx,
-                        0,
-                        time_idx,
-                    ));
+                    values.push(interpolate(&data, lon, lat, param_idx, 0, time_idx));
                 }
             }
         } else {
@@ -1203,8 +1184,7 @@ fn interpolate(
     if !lon.is_finite() || !lat.is_finite() {
         return None;
     }
-    let gt = data.grid.geo_transform();
-    let (col_f, row_f) = world_to_grid_px(gt, lon, lat);
+    let (col_f, row_f) = data.grid.source().position(lon, lat);
     sample_grid_bilinear(data, col_f, row_f, param_idx, level_idx, time_idx)
 }
 
@@ -1289,11 +1269,10 @@ fn select_parameter<'a>(data: &'a QueryData, name: &str) -> Option<Selected<'a>>
     by(|p| p.name.as_str()).or_else(|| by(|p| map_name(&p.name)))
 }
 
-/// Map WGS84 (lon, lat) to fractional source-grid pixel `(col_f, row_f)` — the
-/// source `Crs::forward` plus the grid's affine, with the half-pixel centre
-/// offset: the position `ds_core::resample::SourceGrid` measures, and the
-/// front half of [`interpolate`]. A map render projected per node takes its
-/// positions from the shared map instead (`OutputMap::position`).
+/// The position the tests check [`interpolate`]'s and the maps' against:
+/// the source `Crs::forward` plus the grid's affine, with the half-pixel
+/// centre offset, the longitude taken as given.
+#[cfg(test)]
 fn world_to_grid_px(gt: &ds_core::geo::GeoTransform, lon: f64, lat: f64) -> (f64, f64) {
     let (x, y) = gt.crs.forward(lon, lat);
     (
@@ -1303,21 +1282,15 @@ fn world_to_grid_px(gt: &ds_core::geo::GeoTransform, lon: f64, lat: f64) -> (f64
 }
 
 /// Bilinearly sample the grid at fractional source pixel `(col_f, row_f)`,
-/// falling back to nearest when a bilinear neighbour is nodata.
+/// falling back to nearest when a bilinear neighbour is nodata: the shared
+/// sampler (`ds_core::resample::SourceGrid::sample_cells`) over the memory
+/// map instead of a decoded field.
 ///
-/// Returns `None` (transparent) for non-finite inputs or points off the grid.
-/// Non-finite is the out-of-domain projected pixel case (`project_node` → NaN):
-/// rejected up front because NaN comparisons are false and `NaN as i64/usize`
-/// saturates to 0, so the bounds guards would otherwise pass and return
-/// grid-origin data.
-///
-/// A global lat/lon grid's columns repeat every turn
-/// (`SourceGrid::global_period`, #1188): the column is taken within the
-/// turn from the first, and the column one past the last is the first, so
-/// a pixel or point across the grid's seam interpolates between its last
-/// and first columns. These are the shared sampler's rules
-/// (`ds_core::resample::SourceGrid`), read from the memory map instead of a
-/// decoded field.
+/// `None` (transparent) for non-finite inputs, such as an out-of-domain
+/// projected pixel, or points off the grid. A lat/lon grid's columns repeat
+/// every turn, so a column a turn away is the same one, on a grid across the
+/// antimeridian too (#882), and a global grid's last column interpolates
+/// with its first (#1188).
 fn sample_grid_bilinear(
     data: &QueryData,
     col_f: f64,
@@ -1326,66 +1299,12 @@ fn sample_grid_bilinear(
     level_idx: usize,
     time_idx: usize,
 ) -> Option<f64> {
-    if !col_f.is_finite() || !row_f.is_finite() {
-        return None;
-    }
-
-    let nx = data.grid.nx as i64;
-    let ny = data.grid.ny as i64;
-    let period = data.grid.source().global_period();
-    let col_f = period.map_or(col_f, |p| col_f.rem_euclid(p));
-
-    let col0 = col_f.floor() as i64;
-    let row0 = row_f.floor() as i64;
-
-    if row0 < -1 || row0 >= ny || (period.is_none() && (col0 < -1 || col0 >= nx)) {
-        return None;
-    }
-
-    // The stored column of grid column `c`: on a global grid, one past the
-    // last is the first.
-    let column = |c: i64| {
-        if period.is_some() && c >= nx {
-            Some(0)
-        } else {
-            (0..nx).contains(&c).then_some(c)
-        }
-    };
-    let at = |c: Option<i64>, r: i64| {
-        let c = c.filter(|_| (0..ny).contains(&r))?;
-        let qd_row = (ny - 1 - r) as usize;
-        data.value(
-            param_idx,
-            qd_row * nx as usize + c as usize,
-            level_idx,
-            time_idx,
-        )
-    };
-
-    let dx = col_f - col0 as f64;
-    let dy = row_f - row0 as f64;
-    let (c0, c1) = (column(col0), column(col0 + 1));
-
-    match (
-        at(c0, row0),
-        at(c1, row0),
-        at(c0, row0 + 1),
-        at(c1, row0 + 1),
-    ) {
-        (Some(tl), Some(tr), Some(bl), Some(br)) => {
-            let top = tl + (tr - tl) * dx;
-            let bot = bl + (br - bl) * dx;
-            Some(top + (bot - top) * dy)
-        }
-        _ => {
-            let nearest = |f: f64, n: i64| ((f + 0.5).floor() as i64).clamp(0, n - 1);
-            let nc = match period {
-                Some(_) => column((col_f + 0.5).floor() as i64),
-                None => Some(nearest(col_f, nx)),
-            };
-            at(nc, nearest(row_f, ny))
-        }
-    }
+    let (nx, ny) = (data.grid.nx as usize, data.grid.ny as usize);
+    data.grid.source().sample_cells(col_f, row_f, |col, row| {
+        // The file's rows run from the south.
+        let qd_row = ny - 1 - row;
+        data.value(param_idx, qd_row * nx + col, level_idx, time_idx)
+    })
 }
 
 /// Find the time index closest to the requested time.
@@ -2691,6 +2610,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod antimeridian_tests;
 #[cfg(test)]
 mod empty_tests;
 #[cfg(test)]
