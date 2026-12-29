@@ -75,8 +75,8 @@ claiming correctness.**
 Two encoders off the per-`(radius, azimuth)`-column echo top (highest cell ≥
 threshold, crossing-interpolated), each a height-coloured `.glb` (per-vertex
 `COLOR_0`, normalized u8 VEC4; reuses `index_to_gltf_pos` +
-`tileset_json_glb`). Both draw `echo_tops`, the height field after two
-`NaN`-aware smoothing passes over radius and azimuth (#384): a column without a
+`tileset_json_glb`). Both draw `echo_tops`, the height field after one
+`NaN`-aware smoothing pass over radius and azimuth (#384): a column without a
 top stays without one, clear air never lowers a neighbour, and a lone peak is
 drawn lower than measured, so read exact echo tops from the grid, never from
 the mesh. Every triangle winds the way its normal points: CesiumJS flips the
