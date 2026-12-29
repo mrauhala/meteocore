@@ -12,7 +12,7 @@ use serde_json::json;
 use api_common::map_frame;
 use api_common::subset::{self, RequestedTime};
 use api_common::workbench::Surface;
-use api_common::{rel, JsonQuery, Mount};
+use api_common::{collection_url, rel, JsonQuery, Mount};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::error::DataServerError;
@@ -398,7 +398,7 @@ pub(crate) fn collection_parts(
         Layout::PerApi => {
             // One list may hold both kinds, as the standard allows; each
             // registered relation names a kind it holds.
-            let tilesets = format!("{root}/collections/{id}/tiles");
+            let tilesets = format!("{}/tiles", collection_url(root, id));
             if raster_info.is_some() {
                 links.push(tileset_link(
                     tilesets.clone(),
@@ -417,14 +417,14 @@ pub(crate) fn collection_parts(
         Layout::Shared => {
             if raster_info.is_some() {
                 links.push(tileset_link(
-                    format!("{root}/collections/{id}/map/tiles"),
+                    format!("{}/map/tiles", collection_url(root, id)),
                     rel::TILESETS_MAP,
                     "Map tilesets",
                 ));
             }
             if sources.has_vector {
                 links.push(tileset_link(
-                    format!("{root}/collections/{id}/tiles"),
+                    format!("{}/tiles", collection_url(root, id)),
                     rel::TILESETS_VECTOR,
                     "Vector tilesets",
                 ));
@@ -443,7 +443,7 @@ fn build_collection_metadata(
     let config = sources.config;
     let (fields, access) = collection_parts(sources, styles, Layout::PerApi, root);
     let mut links = vec![json!({
-        "href": format!("{root}/collections/{}", config.id),
+        "href": collection_url(root, &config.id),
         "rel": "self",
         "type": "application/json",
         "title": config.title
@@ -645,7 +645,8 @@ pub(crate) fn collection_openapi_paths(
         let has_raster = state.map_engines.contains_key(id);
         let has_vector = state.feature_engines.contains_key(id);
 
-        collection_paths[format!("{m}/collections/{id}")] = json!({
+        let collection = collection_url(m, id);
+        collection_paths[&collection] = json!({
             "get": {
                 "summary": format!("Get {} collection metadata", config.title),
                 "operationId": format!("getCollection_{id}"),
@@ -659,7 +660,7 @@ pub(crate) fn collection_openapi_paths(
             }
         });
 
-        let tilesets = format!("{m}/collections/{id}/tiles");
+        let tilesets = format!("{collection}/tiles");
         collection_paths[&tilesets] = json!({
             "get": {
                 "summary": format!("List tilesets for {}", config.title),
@@ -672,7 +673,7 @@ pub(crate) fn collection_openapi_paths(
         });
         api_common::errors::declare_json_only(&mut collection_paths[&tilesets]);
 
-        let tileset = format!("{m}/collections/{id}/tiles/{{tileMatrixSetId}}");
+        let tileset = format!("{collection}/tiles/{{tileMatrixSetId}}");
         collection_paths[&tileset] = json!({
             "get": {
                 "summary": format!("Get tileset metadata for {}", config.title),
@@ -716,7 +717,7 @@ pub(crate) fn collection_openapi_paths(
         }
 
         let tile_path = format!(
-            "{m}/collections/{id}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+            "{collection}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
         );
         collection_paths[&tile_path] = json!({
             "get": {
@@ -785,7 +786,7 @@ pub(crate) fn collection_openapi_paths(
         // have no styles registry entry and the route would 404, so only
         // advertise it where a MapEngine is registered.
         if has_raster {
-            collection_paths[format!("{m}/collections/{id}/styles/{{styleId}}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}")] = json!({
+            collection_paths[format!("{collection}/styles/{{styleId}}/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}")] = json!({
                 "get": {
                     "summary": format!("Get styled map tile for {}", config.title),
                     "operationId": format!("getStyledTile_{id}"),
@@ -862,7 +863,7 @@ pub(crate) fn collection_openapi_paths(
                     }
                 }
             });
-            collection_paths[format!("{m}/collections/{id}/styles/{{styleId}}/legend")] =
+            collection_paths[format!("{collection}/styles/{{styleId}}/legend")] =
                 legend_openapi_path(config);
         }
     }
@@ -1495,7 +1496,7 @@ pub(crate) struct TilesetList<'a> {
 impl<'a> TilesetList<'a> {
     fn per_api(root: &str, id: &str) -> Self {
         Self {
-            url: format!("{root}/collections/{id}/tiles"),
+            url: format!("{}/tiles", collection_url(root, id)),
             vector_query: "?f=mvt",
             style: None,
             query: String::new(),
@@ -1508,7 +1509,7 @@ impl<'a> TilesetList<'a> {
             TileKind::Vector => "tiles",
         };
         Self {
-            url: format!("{root}/collections/{id}/{path}"),
+            url: format!("{}/{path}", collection_url(root, id)),
             vector_query: "",
             style: None,
             query: String::new(),
@@ -1547,8 +1548,8 @@ impl<'a> TilesetList<'a> {
 fn style_path(root: &str, id: &str, style: &str) -> String {
     use api_common::workbench::path_segment;
     format!(
-        "{root}/collections/{}/styles/{}",
-        path_segment(id),
+        "{}/styles/{}",
+        collection_url(root, id),
         path_segment(style)
     )
 }
@@ -1590,7 +1591,7 @@ fn tileset_json(
         "type": "application/json"
     }));
     links.push(json!({
-        "href": format!("{root}/collections/{id}"),
+        "href": collection_url(root, id),
         "rel": rel::GEODATA,
         "type": "application/json",
         "title": sources.config.title

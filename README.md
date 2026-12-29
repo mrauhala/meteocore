@@ -1225,7 +1225,7 @@ changes a size silently. The
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `id` | yes | — | Unique collection identifier, used in URL paths |
+| `id` | yes | — | Unique collection identifier, used in URL paths and WMS layer names. Prefer `A–Z a–z 0–9 - . _ ~`: any other character loads with a WARN and is percent-encoded in every link. `/`, a control character, or an id of only `.` or `..` is a load error |
 | `title` | yes | — | Human-readable collection title |
 | `description` | yes | — | Collection description |
 | `data_path` | yes* | — | Path to data file (CSV, GeoJSON) or directory (GeoTIFF) |

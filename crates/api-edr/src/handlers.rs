@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use api_common::{JsonError, JsonQuery};
+use api_common::{collection_url, JsonError, JsonQuery};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::edr_engine::{EdrEngine, TrajectoryShape};
@@ -208,7 +208,7 @@ impl GeoJsonRequest {
             }
         }
         links.push(GeoJsonLink {
-            href: format!("{}/edr/collections/{}", self.base, self.collection_id),
+            href: edr_collection_url(&self.base, &self.collection_id),
             rel: "collection",
             kind: "application/json",
             title: self.collection_title.clone(),
@@ -376,7 +376,7 @@ impl GeoJsonRequest {
     /// `{base}/edr/collections/{id}`: the root of each feature's
     /// `edrqueryendpoint`.
     fn collection_url(&self) -> String {
-        format!("{}/edr/collections/{}", self.base, self.collection_id)
+        edr_collection_url(&self.base, &self.collection_id)
     }
 
     /// The location table of this query's HTML page: on a query the
@@ -882,6 +882,12 @@ fn resolve_instance(
         )
     })?;
     Ok(Some(rt))
+}
+
+/// `{base}/edr/collections/{id}`, the id percent-encoded
+/// ([`collection_url`], #1534).
+pub(crate) fn edr_collection_url(base: &str, id: &str) -> String {
+    collection_url(&format!("{base}{}", api_common::mounts::EDR), id)
 }
 
 /// The `{instanceId}` segment of a link to an instance resource: the
@@ -1433,7 +1439,7 @@ pub async fn api_definition(
             |query_type: &str| query_formats(query_type, station_series, trajectory_shape);
 
         // Collection detail
-        let detail_path = format!("/edr/collections/{id}");
+        let detail_path = edr_collection_url("", id);
         collection_paths[&detail_path] = json!({
             "get": {
                 "summary": format!("Get {} collection metadata", config.title),
@@ -1447,7 +1453,7 @@ pub async fn api_definition(
         // Locations, gated like every data query: an engine without
         // location support has neither path, and both routes answer 404.
         if supported.contains("locations") {
-            let locations_path = format!("/edr/collections/{id}/locations");
+            let locations_path = format!("{detail_path}/locations");
             let mut list_responses = responses(
                 json!({
                     "description": "Locations in GeoJSON format: the complete inventory, or the locations inside bbox with an observation in datetime; with limit one page of that list carrying numberMatched, numberReturned and self/next/prev links",
@@ -1485,7 +1491,7 @@ pub async fn api_definition(
             // bundle writes it: the requirement's fragment puts
             // `style`/`explode` in the schema and says `required: false`,
             // neither valid for an OpenAPI path parameter.
-            let location_path = format!("/edr/collections/{id}/locations/{{locationId}}");
+            let location_path = format!("{detail_path}/locations/{{locationId}}");
             let mut location_responses = responses(
                 json!({
                     "description": "Coverage data",
@@ -1531,7 +1537,7 @@ pub async fn api_definition(
 
         // Position query
         if supported.contains("position") {
-            let position_path = format!("/edr/collections/{id}/position");
+            let position_path = format!("{detail_path}/position");
             collection_paths[&position_path] = json!({
                 "get": {
                     "summary": format!("Position query for {}", config.title),
@@ -1556,7 +1562,7 @@ pub async fn api_definition(
 
         // Area query
         if supported.contains("area") {
-            let area_path = format!("/edr/collections/{id}/area");
+            let area_path = format!("{detail_path}/area");
             collection_paths[&area_path] = json!({
                 "get": {
                     "summary": format!("Area query for {}", config.title),
@@ -1583,7 +1589,7 @@ pub async fn api_definition(
         // `radius` get the path, matching `data_queries` and the handler's
         // 404 capability guard.
         if supported.contains("radius") {
-            let radius_path = format!("/edr/collections/{id}/radius");
+            let radius_path = format!("{detail_path}/radius");
             collection_paths[&radius_path] = json!({
                 "get": {
                     "summary": format!("Radius query for {}", config.title),
@@ -1611,7 +1617,7 @@ pub async fn api_definition(
         // Cube query (#925). Gated like every data query: only engines
         // advertising `cube` get the path (#668).
         if supported.contains("cube") {
-            let cube_path = format!("/edr/collections/{id}/cube");
+            let cube_path = format!("{detail_path}/cube");
             collection_paths[&cube_path] = cube_operation(
                 format!("Cube query for {}", config.title),
                 format!("getCube_{id}"),
@@ -1629,7 +1635,7 @@ pub async fn api_definition(
         // for that collection). The engine's shape picks the variant:
         // along-path sampling (gridded) or a radar cross-section.
         if supported.contains("trajectory") {
-            let trajectory_path = format!("/edr/collections/{id}/trajectory");
+            let trajectory_path = format!("{detail_path}/trajectory");
             collection_paths[&trajectory_path] = trajectory_operation(
                 &config.title,
                 id,
@@ -1664,7 +1670,7 @@ pub async fn api_definition(
                 "schema": {"type": "string"},
                 "example": "2026-06-07T06:00:00Z"
             });
-            let instances_path = format!("/edr/collections/{id}/instances");
+            let instances_path = format!("{detail_path}/instances");
             collection_paths[&instances_path] = json!({
                 "get": {
                     "summary": format!("List model runs (instances) for {}", config.title),
@@ -1682,7 +1688,7 @@ pub async fn api_definition(
                     )
                 }
             });
-            let instance_path = format!("/edr/collections/{id}/instances/{{instanceId}}");
+            let instance_path = format!("{detail_path}/instances/{{instanceId}}");
             collection_paths[&instance_path] = json!({
                 "get": {
                     "summary": format!("Get one model run's metadata for {}", config.title),
@@ -1696,7 +1702,7 @@ pub async fn api_definition(
                 }
             });
             if supported.contains("position") {
-                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/position");
+                let p = format!("{detail_path}/instances/{{instanceId}}/position");
                 collection_paths[&p] = json!({
                     "get": {
                         "summary": format!("Position query against a model run for {}", config.title),
@@ -1720,7 +1726,7 @@ pub async fn api_definition(
                 });
             }
             if supported.contains("radius") {
-                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/radius");
+                let p = format!("{detail_path}/instances/{{instanceId}}/radius");
                 collection_paths[&p] = json!({
                     "get": {
                         "summary": format!("Radius query against a model run for {}", config.title),
@@ -1746,7 +1752,7 @@ pub async fn api_definition(
                 });
             }
             if supported.contains("cube") {
-                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/cube");
+                let p = format!("{detail_path}/instances/{{instanceId}}/cube");
                 collection_paths[&p] = cube_operation(
                     format!("Cube query against a model run for {}", config.title),
                     format!("getInstanceCube_{id}"),
@@ -1756,7 +1762,7 @@ pub async fn api_definition(
                 );
             }
             if supported.contains("trajectory") {
-                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/trajectory");
+                let p = format!("{detail_path}/instances/{{instanceId}}/trajectory");
                 collection_paths[&p] = trajectory_operation(
                     &config.title,
                     id,
@@ -1766,7 +1772,7 @@ pub async fn api_definition(
                 );
             }
             if supported.contains("area") {
-                let p = format!("/edr/collections/{id}/instances/{{instanceId}}/area");
+                let p = format!("{detail_path}/instances/{{instanceId}}/area");
                 collection_paths[&p] = json!({
                     "get": {
                         "summary": format!("Area query against a model run for {}", config.title),
@@ -2436,7 +2442,7 @@ pub async fn instances(
             ds_core::collection_search::page_window(reference_times.len(), page.offset, page.limit);
         (page, window)
     });
-    let list_href = format!("{base}/edr/collections/{}/instances", config.id);
+    let list_href = format!("{}/instances", edr_collection_url(base, &config.id));
     // This list's href at `offset` (ignored unpaged) with `f`: a page names
     // its `limit` and `offset`.
     let href = |offset: usize, f: Option<&str>| match (paging, f) {
@@ -2482,7 +2488,7 @@ pub async fn instances(
     let mut nav = vec![
         LinkView::new(href(offset, Some("json")), "alternate", Some("JSON")),
         LinkView::new(
-            format!("{base}/edr/collections/{}", config.id),
+            edr_collection_url(base, &config.id),
             "collection",
             Some(&config.title),
         ),
@@ -2547,7 +2553,7 @@ fn instances_list_links(
 ) -> Vec<serde_json::Value> {
     let config = metadata.config;
     let mut links = vec![json!({
-        "href": format!("{}/edr/collections/{}", metadata.base_url, config.id),
+        "href": edr_collection_url(metadata.base_url, &config.id),
         "rel": "collection",
         "type": "application/json",
         "title": config.title
@@ -2740,7 +2746,7 @@ pub async fn locations(
             temporal_extent: temporal,
             base_url: &base_url,
         };
-        let href = format!("{base_url}/edr/collections/{id}/locations");
+        let href = format!("{}/locations", edr_collection_url(&base_url, &id));
         let mut links = Vec::new();
         let (page_locs, number_matched) = match &request.paging {
             // The whole list. A filtered one names its query in `self`; an
@@ -2995,6 +3001,7 @@ pub async fn location_query(
     let z = resolve_request_z(engine, params.z.as_deref())?;
     let limit = request_limit(params.limit.as_deref(), format.format)?;
 
+    let collection = collection_url("", &id);
     let mut geojson = GeoJsonRequest {
         engine: engine.clone(),
         base: request_base_url(&state, &headers),
@@ -3002,8 +3009,8 @@ pub async fn location_query(
         collection_title: config.title.clone(),
         // A list's links repeat its segment as the client sent it.
         path: match &ids[..] {
-            [one] => format!("/collections/{id}/locations/{}", encode_path_segment(one)),
-            _ => format!("/collections/{id}/locations/{segment}"),
+            [one] => format!("{collection}/locations/{}", encode_path_segment(one)),
+            _ => format!("{collection}/locations/{segment}"),
         },
         raw_query,
         offered,
@@ -3284,13 +3291,13 @@ impl DataRequest {
         config: &CollectionConfig,
         query_type: &str,
     ) -> GeoJsonRequest {
+        let collection = collection_url("", &config.id);
         let path = match &self.instance_id {
             Some(iid) => format!(
-                "/collections/{}/instances/{}/{query_type}",
-                config.id,
+                "{collection}/instances/{}/{query_type}",
                 instance_path_segment(iid)
             ),
-            None => format!("/collections/{}/{query_type}", config.id),
+            None => format!("{collection}/{query_type}"),
         };
         GeoJsonRequest {
             engine: engine.clone(),
@@ -4273,6 +4280,7 @@ impl<'a> CollectionMetadata<'a> {
     fn build(&self, instance: Option<&ds_core::instances::RunInfo>) -> serde_json::Value {
         let (engine, config, base_url) = (self.engine, self.config, self.base_url);
         let coll_id = &config.id;
+        let collection = edr_collection_url(base_url, coll_id);
         // The self id and the base path every data-query href hangs off — scoped to
         // the instance when one is given.
         let (self_id, query_base) = match instance {
@@ -4280,13 +4288,10 @@ impl<'a> CollectionMetadata<'a> {
                 // RFC 3339 (#947); its colons are valid in a path segment (RFC 3986
                 // `pchar`), so the hrefs carry them unencoded.
                 let iid = run.instance_id();
-                let base = format!("{base_url}/edr/collections/{coll_id}/instances/{iid}");
+                let base = format!("{collection}/instances/{iid}");
                 (iid, base)
             }
-            None => (
-                coll_id.clone(),
-                format!("{base_url}/edr/collections/{coll_id}"),
-            ),
+            None => (coll_id.clone(), collection.clone()),
         };
 
         // Temporal extent + advertised timesteps: the run's for an instance, the
@@ -4387,7 +4392,7 @@ impl<'a> CollectionMetadata<'a> {
                 "instances".to_string(),
                 json!({
                     "link": {
-                        "href": format!("{base_url}/edr/collections/{coll_id}/instances"),
+                        "href": format!("{collection}/instances"),
                         "rel": "data",
                         "variables": { "query_type": "instances" }
                     }
@@ -4416,7 +4421,7 @@ impl<'a> CollectionMetadata<'a> {
         if instance.is_some() {
             // Link an instance document back to its parent collection.
             links.push(json!({
-                "href": format!("{base_url}/edr/collections/{coll_id}"),
+                "href": collection.clone(),
                 "rel": "collection",
                 "type": "application/json",
                 "title": config.title

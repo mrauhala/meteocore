@@ -634,7 +634,7 @@ fn merge(contributions: Vec<Contribution>, root: &str, discovery: &Discovery) ->
         items = items.or(contribution.items);
     }
     let mut all = vec![json!({
-        "href": format!("{root}/collections/{}", config.id),
+        "href": crate::collection_url(root, &config.id),
         "rel": "self",
         "type": "application/json",
         "title": config.title
@@ -799,7 +799,7 @@ fn services_served<'a>(
 
 /// A collection's URL in the API mounted at `mount` below `base`.
 fn collection_url(base: &str, mount: &str, id: &str) -> String {
-    format!("{base}{mount}/collections/{}", workbench::path_segment(id))
+    crate::collection_url(&format!("{base}{mount}"), id)
 }
 
 /// GET {mount}/collections/{id} — one collection, merged from every block
