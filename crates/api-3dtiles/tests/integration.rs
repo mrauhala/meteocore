@@ -21,8 +21,15 @@ use ds_render::{BuiltinColormap, LutColorMap};
 #[path = "../../api-common/tests/support/engine_errors.rs"]
 mod engine_errors;
 
-/// Mock engine: a tiny fixed cloud, one quantity (`DBZH`), a coverage region.
+/// Mock engine: a tiny fixed cloud, one quantity (`DBZH`), a coverage region,
+/// and a voxel grid of [`MOCK_DIMS`] whatever the resolution tier.
 struct MockVolume;
+
+/// Radius × angle × height cells of [`MockVolume`]'s grid. A real tier is 2 to
+/// 12 million cells, which an unoptimised build on a loaded machine can smooth
+/// and mesh for longer than the 30 s volume deadline. These tests are about
+/// admission, caching and the encoded structure, which a small grid shows too.
+const MOCK_DIMS: [usize; 3] = [32, 24, 16];
 
 impl VolumeEngine for MockVolume {
     fn read_point_cloud(
@@ -67,7 +74,7 @@ impl VolumeEngine for MockVolume {
         &self,
         quantity: Option<&str>,
         _time: Option<chrono::DateTime<chrono::Utc>>,
-        dims: Option<[usize; 3]>,
+        _dims: Option<[usize; 3]>,
         _reference_time: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Arc<VoxelGrid>, DataServerError> {
         if let Some(q) = quantity {
@@ -75,14 +82,14 @@ impl VolumeEngine for MockVolume {
                 return Err(DataServerError::InvalidParameter(format!("unknown {q}")));
             }
         }
-        let dims = dims.unwrap_or([16, 16, 16]);
+        let dims = MOCK_DIMS;
         let [n_r, n_a, n_h] = dims;
         // Clear air is the finite no-echo floor (matching the post-#360 engine
         // fill), with a finite >threshold echo core spanning the middle half of
         // the radius/height axes (full angle ring) — so the isosurface (which
         // the handler seals with `background=Some(floor)` and then smooths
-        // before marching, #381) produces a non-empty mesh: the core scales
-        // with the requested grid and its interior survives the blur against
+        // before marching, #381) produces a non-empty mesh: the core spans
+        // half of each axis and its interior survives the blur against
         // the floor, like a physical echo spanning many cells (a fixed
         // 2-cell-wide ring would smooth entirely below the threshold).
         let mut values = vec![ds_core::volume::NO_ECHO_FLOOR_DBZ; n_r * n_a * n_h];
@@ -1591,12 +1598,14 @@ async fn content_computes_while_every_raster_render_slot_is_taken() {
         "/collections/radar-raster-busy/content.glb?resolution=low",
         "/collections/radar-raster-busy/content.glb?representation=echotop&resolution=low",
     ] {
-        // Far inside the 30 s volume deadline a raster-slot wait would burn.
-        let (status, _, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), get_on(&app, uri))
-                .await
-                .unwrap_or_else(|_| panic!("{uri} waited for a raster render slot"));
-        assert_eq!(status, StatusCode::OK, "{uri}");
+        // No raster slot is ever given back here, so a compute waiting for one
+        // would answer 503 at its volume deadline.
+        let (status, _, _) = get_on(&app, uri).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri} waited for a raster render slot"
+        );
     }
     assert_eq!(raster.available_permits(), 0);
 }
@@ -1689,8 +1698,7 @@ impl VolumeEngine for SlowVoxels {
     ) -> Result<Arc<VoxelGrid>, DataServerError> {
         self.voxel_reads.lock().unwrap().push(time);
         std::thread::sleep(self.delay);
-        // A small grid whatever the tier: the test counts reads, not cells.
-        MockVolume.read_voxel_grid(quantity, time, Some([8, 16, 8]), reference_time)
+        MockVolume.read_voxel_grid(quantity, time, None, reference_time)
     }
 
     fn resolve_volume_time(

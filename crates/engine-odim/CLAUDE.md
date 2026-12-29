@@ -370,7 +370,7 @@ around `ds-storage` calls (Critical Rules 6–7).
   as the walk reaches it, inside the per-file lock. Never
   loop `Pixels::prefetch` over remote volumes outside `walk_volumes`.
   Pinned by `walks_download_volumes_concurrently_at_most_four_at_once`
-  (wall time ≈ ceil(V/4) GET delays, each file once),
+  (four downloads in flight at once, round after round, each file once),
   `read_ahead_walks_answer_as_the_sequential_walk`,
   `read_ahead_walk_stops_at_the_deadline`,
   `walks_read_ahead_only_their_moments_byte_ranges` and
