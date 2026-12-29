@@ -1201,9 +1201,15 @@ remote alike: a local drop directory that is empty at a restart is
 `has_pending_radar` and local fail-fast are unchanged: a missing local
 `data_path` still fails the load and is never retried.
 
-Only an added site counts, and a recovery pass never drops one, or an
-outage would remove collections one by one at whatever pass came next. The
-pass hands the live `pvol_sites` to `load_collections`
+Only an added site counts, and a recovery pass drops none, or an
+outage would remove collections one by one at whatever pass came next.
+The one exception is opt-in, `[odim] forget_sites_after` (#1619):
+`sites_to_forget` names the registered sites absent that long from a source
+that goes on delivering (`crates/engine-odim/CLAUDE.md`). They start a pass
+that neither keeps them nor lists them as absent, so they leave every API
+and `/health`; one that returns is registered again.
+
+The pass hands the live `pvol_sites` to `load_collections`
 (`EngineReuse::pvol_sites`), which registers a reused source's sites that
 left the catalog again with their recorded label and quantities, so titles
 and layer styles stay. An explicit reload or the watcher hands none over:

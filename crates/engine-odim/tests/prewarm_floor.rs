@@ -65,6 +65,7 @@ fn config() -> OdimConfig {
         prewarm_quantities: Some(vec!["DBZH".into(), "VRAD".into()]),
         max_sites: ds_core::config::DEFAULT_MAX_SITES,
         nod_key_pattern: None,
+        forget_sites_after: None,
     }
 }
 

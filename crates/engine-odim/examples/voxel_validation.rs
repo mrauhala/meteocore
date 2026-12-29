@@ -130,6 +130,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         prewarm_quantities: None,
         max_sites: ds_core::config::DEFAULT_MAX_SITES,
         nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = PolarVolumeEngine::new("voxel-validation", isolated.path().to_str(), &config)?;
     let sites = engine.sites();

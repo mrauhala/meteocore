@@ -40,8 +40,8 @@ around `ds-storage` calls (Critical Rules 6–7).
   snapshot. The server's recovery loop registers a site a later poll finds,
   local or remote, an initially empty source included, within 30 s of that
   poll, reusing the engine (#1462, `crates/server/CLAUDE.md`). A site whose
-  volumes leave the catalog keeps its collection until an explicit reload,
-  `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
+  volumes leave the catalog keeps its collection until an explicit reload
+  or, opt-in, `forget_sites_after` (below), `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
   entry (`PolarVolumeSiteView::listed`), so it serves this until its
   volumes return:
   - WMS lists one layer under the site's id, with the default style, no
@@ -71,27 +71,37 @@ around `ds-storage` calls (Critical Rules 6–7).
   - EDR answers 404 for `position` and the site's location, and lists no
     location.
 - **What may become a site (#1619, `src/sites.rs`).** Every `NOD` a scan
-  accepts becomes a collection the server keeps until an explicit reload, so
+  accepts becomes a collection the server by default keeps until a reload, so
   `sites.rs` bounds them:
   - `is_url_safe_nod`: ASCII alphanumeric, 1 to `MAX_NOD_LEN` (16).
   - `[odim] max_sites` (default 256) caps collections, not one scan's sites:
-    each `PolarVolumeSiteView` holds its site's `SiteSlot`, and
-    `SiteSlots::held` counts the sites with a live view, in the catalog or
+    each `PolarVolumeSiteView` and each site the server lists as registered
+    (`RegisteredSite::slot`, `hold_site`) holds the site's `SiteSlot`, and
+    `SiteSlots::held` counts the sites whose slot is held, in the catalog or
     not. So changing `NOD`s cannot add sites one after another, and a reload,
     which registers only the catalog's sites, frees the others' places with
-    their views. Anything that keeps a view keeps its place. A source whose
-    `apis` names only `features` keeps no views: there the cap bounds the
-    catalog alone.
+    them. Anything that keeps a view or a slot keeps the place. A source
+    whose `apis` names only `features` keeps no views, but its registered
+    sites, each a `/health` entry, hold their slots all the same.
   - `sites_over_cap` gives free places to the sites of the catalog being
     replaced, then to those with the most volumes. A site below a prefix that
     failed to list keeps its place.
   - A site past the cap has all its volumes in `ParseCache::left_out`, so
     they are read once, and `back_in_catalog` takes none of them back until
-    it has a place. `ScanMetrics::sites_over_cap` is the last scan's count;
+    it has a place. `ScanMetrics::sites_over_cap` is the last scan's count,
+    `pvol_sites_over_cap` on `/metrics`;
     the WARN comes at most once an hour.
   - `[odim] nod_key_pattern` (`NodKeyPattern`) checks the `NOD` against the
     end of the file's key. It fails closed: a key of another shape confirms
     no radar. A refused volume is remembered in `left_out` too.
+  - `[odim] forget_sites_after` (off by default, at least a day): each good
+    scan tells `AbsenceClock` which held sites it lacks, and
+    `sites_to_forget` names those absent that long, for the server's
+    recovery pass to drop. An outage must not (#1462, #1511): the clock
+    moves only with the source's newest volume time (none in the future), at
+    most an hour a step, and not on a scan that failed to list a prefix or
+    to read a file. Never replace it by wall time since a site was last seen:
+    the first radar back after a long outage would drop all the others.
 - **Map metadata is a snapshot (#1485).** Each site's `RasterInfo` is
   built in `derive_site_meta` and kept in its `SiteMeta`, so a view's
   `raster_info_shared` is an `Arc` clone that swaps with the catalog; a
