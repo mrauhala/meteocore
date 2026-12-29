@@ -368,9 +368,11 @@ and never under an instance.
   answered.
 - Size a line chart with `params::chart_plot_dimensions`, never a fixed
   default: a panel under `ds_render::CHART_MIN_PANEL_PX` draws nothing, and
-  ten parameters in 600 px were a blank image. Up to nine keep 600 px (their
-  bytes are unchanged); more grow it, and a misfit is the cross-section's
-  400. The HTML data page embeds its chart only when the same function says
+  ten parameters in 600 px were a blank image. It grows from four parameters as
+  the cross-section does (`grown_height`), and a misfit is the
+  cross-section's 400. Its font is `glyph` in ds-render's `plot.rs`: a
+  character it lacks is a hollow box, so a new unit or title character gets
+  a glyph there. The HTML data page embeds its chart only when the same function says
   it fits, by `plot_convert::panel_count`.
 - `f=png` time-series plots are why this crate (alone among API crates)
   depends on ds-render.

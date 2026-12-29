@@ -3,8 +3,9 @@
 //! Renders EDR vertical-profile and time-series responses to PNG without a
 //! charting or font crate — it draws into an RGBA buffer with a small
 //! embedded 5×7 bitmap font and hands the buffer to [`crate::encode_png`].
-//! All label text is upper-cased before drawing so the font only needs
-//! `A–Z`, `0–9`, space and a handful of symbols.
+//! All label text is upper-cased before drawing, so the font needs no
+//! lower-case letters. It covers printable ASCII and the other characters
+//! that units and titles use.
 //!
 //! One [`Panel`] is drawn per parameter (stacked vertically); within a panel
 //! every [`Series`] is overlaid in a cycling colour with a legend.
@@ -420,10 +421,7 @@ fn draw_heatmap_panel(cv: &mut Canvas, hm: &Heatmap, top: i32, panel_h: i32) {
         return;
     }
 
-    // Centred title.
-    let title = hm.title.to_ascii_uppercase();
-    let tw = text_width(&title, 2);
-    cv.text((cv.w - tw) / 2, top + 6, &title, BLACK, 2);
+    draw_title(cv, &hm.title, top);
 
     let nx = hm.x_values.len();
     let nz = hm.y_values.len();
@@ -488,13 +486,9 @@ fn draw_heatmap_panel(cv: &mut Canvas, hm: &Heatmap, top: i32, panel_h: i32) {
         let frac = (y - ymin) / (ymax - ymin).max(f64::EPSILON);
         y1 - (frac * (y1 - y0) as f64).round() as i32
     };
-    for t in nice_ticks(ymin, ymax, 5) {
-        if t < ymin || t > ymax {
-            continue;
-        }
+    for (t, label) in value_ticks(ymin, ymax) {
         let yy = py(t);
         cv.hline(x0 - 3, x0, yy, FRAME);
-        let label = format_value(t);
         let lw = text_width(&label, 1);
         cv.text(x0 - 6 - lw, yy - 3, &label, BLACK, 1);
     }
@@ -504,13 +498,9 @@ fn draw_heatmap_panel(cv: &mut Canvas, hm: &Heatmap, top: i32, panel_h: i32) {
         let frac = (x - xmin) / (xmax - xmin).max(f64::EPSILON);
         x0 + (frac * (x1 - x0) as f64).round() as i32
     };
-    for t in nice_ticks(xmin, xmax, 5) {
-        if t < xmin || t > xmax {
-            continue;
-        }
+    for (t, label) in value_ticks(xmin, xmax) {
         let xx = px(t);
         cv.vline(xx, y1, y1 + 3, FRAME);
-        let label = format_value(t);
         let lw = text_width(&label, 1);
         cv.text(xx - lw / 2, y1 + 6, &label, BLACK, 1);
     }
@@ -604,9 +594,7 @@ fn draw_time_height_panel(cv: &mut Canvas, th: &TimeHeight, top: i32, panel_h: i
     if x1 <= x0 + 4 || y1 <= y0 + 4 {
         return;
     }
-    let title = th.title.to_ascii_uppercase();
-    let tw = text_width(&title, 2);
-    cv.text((cv.w - tw) / 2, top + 6, &title, BLACK, 2);
+    draw_title(cv, &th.title, top);
     draw_captions(cv, "Time (UTC)", &th.y_label, x0, x1, y1, top);
 
     // The y axis runs over every profile's levels, as `render_heatmap`'s
@@ -678,10 +666,7 @@ fn draw_time_height_panel(cv: &mut Canvas, th: &TimeHeight, top: i32, panel_h: i
     }
     cv.rect(x0, y0, x1, y1, FRAME);
 
-    for l in nice_ticks(lo, hi, 5) {
-        if l < lo || l > hi {
-            continue;
-        }
+    for (l, label) in value_ticks(lo, hi) {
         let down = (l - lo) / (hi - lo) * ph as f64;
         let yy = if th.y_invert {
             y0 + down.round() as i32
@@ -689,7 +674,6 @@ fn draw_time_height_panel(cv: &mut Canvas, th: &TimeHeight, top: i32, panel_h: i
             y1 - down.round() as i32
         };
         cv.hline(x0 - 3, x0, yy, FRAME);
-        let label = format_value(l);
         let lw = text_width(&label, 1);
         cv.text(x0 - 6 - lw, yy - 3, &label, BLACK, 1);
     }
@@ -838,7 +822,7 @@ fn draw_colorbar(cv: &mut Canvas, bar: &ColorBar<'_>, x1: i32, y0: i32, y1: i32)
     // Three labels: max (top), mid, min (bottom).
     let label_at = |cv: &mut Canvas, frac: f64, v: f64| {
         let yy = y1 - (frac * h as f64).round() as i32;
-        let label = format_value(v);
+        let label = format_value(v, (bar.max - bar.min) / 10.0);
         cv.hline(bar_x + bar_w, bar_x + bar_w + 3, yy, FRAME);
         cv.text(bar_x + bar_w + 5, yy - 3, &label, BLACK, 1);
     };
@@ -856,12 +840,11 @@ fn draw_colorbar(cv: &mut Canvas, bar: &ColorBar<'_>, x1: i32, y0: i32, y1: i32)
 
 fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
     // Margins carve the plot frame out of the panel's slice.
-    let m_left = 58;
+    let mut x0 = 58;
     let m_right = 12;
     let m_top = CHART_MARGIN_TOP;
     let m_bottom = CHART_MARGIN_BOTTOM;
 
-    let x0 = m_left;
     let x1 = cv.w - m_right;
     let y0 = top + m_top;
     let y1 = top + panel_h - m_bottom;
@@ -869,10 +852,7 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
         return; // panel too small to draw anything meaningful
     }
 
-    // Centred panel title.
-    let title = panel.title.to_ascii_uppercase();
-    let tw = text_width(&title, 2);
-    cv.text((cv.w - tw) / 2, top + 6, &title, BLACK, 2);
+    draw_title(cv, &panel.title, top);
 
     // Collect finite data bounds across every series.
     let mut xmin = f64::INFINITY;
@@ -892,9 +872,19 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
         }
     }
 
+    let has_data = xmin.is_finite() && ymin.is_finite();
+    let (ymin, ymax) = pad_range(ymin, ymax);
+    let y_ticks = if has_data {
+        value_ticks(ymin, ymax)
+    } else {
+        vec![]
+    };
+    // A narrow range far from zero needs long labels, and the room for them.
+    let widest = y_ticks.iter().map(|(_, label)| text_width(label, 1)).max();
+    x0 = x0.max(widest.unwrap_or(0) + 8).min(x1 - 5);
     cv.rect(x0, y0, x1, y1, FRAME);
 
-    if !xmin.is_finite() || !ymin.is_finite() {
+    if !has_data {
         let msg = "NO DATA";
         let w = text_width(msg, 2);
         cv.text((x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - 7, msg, FRAME, 2);
@@ -903,9 +893,11 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
         return;
     }
 
-    // Pad ranges; expand a degenerate (single-value) range so it maps.
-    let (xmin, xmax) = pad_range(xmin, xmax);
-    let (ymin, ymax) = pad_range(ymin, ymax);
+    let (xmin, xmax) = if panel.x_is_time {
+        pad_times(xmin, xmax)
+    } else {
+        pad_range(xmin, xmax)
+    };
 
     let px =
         |x: f64| -> i32 { x0 + (((x - xmin) / (xmax - xmin)) * (x1 - x0) as f64).round() as i32 };
@@ -921,35 +913,33 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
     };
 
     // Y ticks + gridlines + labels.
-    for t in nice_ticks(ymin, ymax, 5) {
-        if t < ymin || t > ymax {
-            continue;
-        }
-        let yy = py(t);
+    for (t, label) in &y_ticks {
+        let yy = py(*t);
         cv.hline(x0 + 1, x1 - 1, yy, GRID);
         cv.hline(x0 - 3, x0, yy, FRAME);
-        let label = format_value(t);
-        let lw = text_width(&label, 1);
-        cv.text(x0 - 6 - lw, yy - 3, &label, BLACK, 1);
+        let lw = text_width(label, 1);
+        cv.text(x0 - 6 - lw, yy - 3, label, BLACK, 1);
     }
 
     // X ticks + gridlines + labels. A time axis spanning more than a day
     // needs the date too, else both ends can read "00:00".
-    let multiday = panel.x_is_time && (xmax - xmin) > 86_400.0;
-    for t in x_ticks(panel, xmin, xmax, 5) {
-        if t < xmin || t > xmax {
-            continue;
-        }
+    let x_ticks = if panel.x_is_time {
+        let multiday = (xmax - xmin) > 86_400.0;
+        time_ticks(xmin, xmax, 5)
+            .into_iter()
+            .map(|t| (t, format_time(t, multiday)))
+            .collect()
+    } else {
+        value_ticks(xmin, xmax)
+    };
+    for (t, label) in x_ticks {
         let xx = px(t);
         cv.vline(xx, y0 + 1, y1 - 1, GRID);
         cv.vline(xx, y1, y1 + 3, FRAME);
-        let label = if panel.x_is_time {
-            format_time(t, multiday)
-        } else {
-            format_value(t)
-        };
         let lw = text_width(&label, 1);
-        cv.text(xx - lw / 2, y1 + 6, &label, BLACK, 1);
+        // The last time's label is wider than the right margin: it ends at
+        // the image's edge instead of past it.
+        cv.text((xx - lw / 2).min(cv.w - lw), y1 + 6, &label, BLACK, 1);
     }
 
     // Series polylines + point markers.
@@ -973,6 +963,14 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
 
     draw_legend(cv, panel, x0, y0);
     draw_captions(cv, &panel.x_label, &panel.y_label, x0, x1, y1, top);
+}
+
+/// Centred panel title, in rows of its own above the y-axis caption's: a
+/// caption that repeats a long parameter name reaches under it.
+fn draw_title(cv: &mut Canvas, title: &str, top: i32) {
+    let title = title.to_ascii_uppercase();
+    let tw = text_width(&title, 2);
+    cv.text((cv.w - tw) / 2, top + 1, &title, BLACK, 2);
 }
 
 /// Y-axis caption (horizontal, top-left above the frame) and centred X-axis
@@ -1015,9 +1013,11 @@ fn draw_legend(cv: &mut Canvas, panel: &Panel, x0: i32, y0: i32) {
     }
 }
 
-/// Expand a data range by 5%, widening a degenerate range to ±1 (or ±|v|).
+/// Expand a data range by 5%, widening a constant one to ±1 (or ±10 %). A
+/// spread under a millionth of the values is rounding noise of `f32` data,
+/// and counts as constant.
 fn pad_range(min: f64, max: f64) -> (f64, f64) {
-    if (max - min).abs() < f64::EPSILON {
+    if max - min <= 1e-6 * min.abs().max(max.abs()) {
         let d = if min.abs() > 1.0 {
             min.abs() * 0.1
         } else {
@@ -1026,6 +1026,17 @@ fn pad_range(min: f64, max: f64) -> (f64, f64) {
         return (min - d, max + d);
     }
     let pad = (max - min) * 0.05;
+    (min - pad, max + pad)
+}
+
+/// [`pad_range`] for epoch seconds, which are far from zero however short
+/// the series: a single time gets half an hour either side.
+fn pad_times(min: f64, max: f64) -> (f64, f64) {
+    let pad = if max > min {
+        (max - min) * 0.05
+    } else {
+        1800.0
+    };
     (min - pad, max + pad)
 }
 
@@ -1061,28 +1072,57 @@ pub(crate) fn nice_ticks(min: f64, max: f64, n: usize) -> Vec<f64> {
     out
 }
 
-/// Tick values for the x axis — nice numbers for values, evenly spaced for time.
-fn x_ticks(panel: &Panel, min: f64, max: f64, n: usize) -> Vec<f64> {
-    if panel.x_is_time {
-        if max <= min {
-            return vec![min];
-        }
-        (0..=n)
-            .map(|i| min + (max - min) * i as f64 / n as f64)
-            .collect()
-    } else {
-        nice_ticks(min, max, n)
+/// `n + 1` evenly spaced times from `min` to `max`.
+fn time_ticks(min: f64, max: f64, n: usize) -> Vec<f64> {
+    if max <= min {
+        return vec![min];
     }
+    (0..=n)
+        .map(|i| min + (max - min) * i as f64 / n as f64)
+        .collect()
 }
 
-/// Format a numeric tick: integer when whole, else one decimal, dropping a
-/// trailing `.0`.
-fn format_value(v: f64) -> String {
-    let r = (v * 10.0).round() / 10.0;
-    if (r - r.round()).abs() < 0.05 && r.abs() < 1e7 {
-        format!("{}", r.round() as i64)
+/// About five round ticks within `[min, max]`, labelled so that neighbours
+/// differ.
+fn value_ticks(min: f64, max: f64) -> Vec<(f64, String)> {
+    let ticks = nice_ticks(min, max, 5);
+    let step = match ticks[..] {
+        [a, b, ..] => b - a,
+        _ => max - min,
+    };
+    ticks
+        .into_iter()
+        .filter(|t| (min..=max).contains(t))
+        .map(|t| (t, format_value(t, step)))
+        .collect()
+}
+
+/// Format a value on a scale where a difference of `resolution` must show:
+/// at least one decimal, trailing zeros dropped, and scientific notation for
+/// what would be a long run of zeros.
+fn format_value(v: f64, resolution: f64) -> String {
+    // The power of ten of `x`; a hair more keeps 0.001 out of 10⁻⁴.
+    let exponent = |x: f64| (x.abs().log10() + 1e-9).floor() as i32;
+    let trim = |s: &str| match s.contains('.') {
+        true => s.trim_end_matches('0').trim_end_matches('.').to_string(),
+        false => s.to_string(),
+    };
+    let finest = if resolution.is_finite() && resolution > 0.0 {
+        exponent(resolution)
     } else {
-        format!("{r:.1}")
+        0
+    };
+    let decimals = (-finest).clamp(1, 300) as usize;
+    let size = v.abs();
+    if size >= 1e7 || (decimals > 5 && size > 0.0 && size < 1e-4) {
+        let digits = (exponent(v) - finest).clamp(0, 8) as usize;
+        let text = format!("{v:.digits$e}");
+        let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+        return format!("{}e{power}", trim(mantissa));
+    }
+    match trim(&format!("{v:.decimals$}")) {
+        zero if zero == "-0" => "0".to_string(),
+        text => text,
     }
 }
 
@@ -1098,8 +1138,13 @@ fn format_time(epoch_secs: f64, with_date: bool) -> String {
 
 const GLYPH_W: usize = 5;
 
-/// 5×7 glyph (7 rows, low 5 bits each, MSB = leftmost column). Covers the
-/// upper-cased label charset; unknown glyphs render as a hollow box.
+/// What [`glyph`] draws for a character it lacks: a hollow box.
+const BOX: [u8; 7] = [
+    0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+];
+
+/// 5×7 glyph (7 rows, low 5 bits each, MSB = leftmost column) of an
+/// ASCII-upper-cased character; one the font lacks is a [`BOX`].
 fn glyph(c: char) -> [u8; 7] {
     match c {
         ' ' => [0; 7],
@@ -1238,9 +1283,123 @@ fn glyph(c: char) -> [u8; 7] {
         '%' => [
             0b11001, 0b11010, 0b00100, 0b01000, 0b10011, 0b00011, 0b00000,
         ],
-        _ => [
-            0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+        // The rest of printable ASCII, then what units, titles and place
+        // names use beyond it.
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
         ],
+        '"' => [
+            0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '#' => [
+            0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010,
+        ],
+        '$' => [
+            0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100,
+        ],
+        '&' => [
+            0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101,
+        ],
+        '\'' | '´' | '’' => [
+            0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '*' => [
+            0b00000, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0b00000,
+        ],
+        ';' => [
+            0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b11000,
+        ],
+        '<' => [
+            0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        '>' => [
+            0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100,
+        ],
+        '@' => [
+            0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        '\\' => [
+            0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '^' => [
+            0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '`' => [
+            0b01000, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '{' => [
+            0b00010, 0b00100, 0b00100, 0b01000, 0b00100, 0b00100, 0b00010,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '}' => [
+            0b01000, 0b00100, 0b00100, 0b00010, 0b00100, 0b00100, 0b01000,
+        ],
+        '~' => [
+            0b00000, 0b00000, 0b01000, 0b10101, 0b00010, 0b00000, 0b00000,
+        ],
+        '°' => [
+            0b01100, 0b10010, 0b10010, 0b01100, 0b00000, 0b00000, 0b00000,
+        ],
+        '¹' => [
+            0b00100, 0b01100, 0b00100, 0b01110, 0b00000, 0b00000, 0b00000,
+        ],
+        '²' => [
+            0b01100, 0b00010, 0b00100, 0b01110, 0b00000, 0b00000, 0b00000,
+        ],
+        '³' => [
+            0b01100, 0b00100, 0b00010, 0b01100, 0b00000, 0b00000, 0b00000,
+        ],
+        '⁻' => [
+            0b00000, 0b00000, 0b01110, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        'µ' | 'μ' => [
+            0b00000, 0b10010, 0b10010, 0b10010, 0b11101, 0b10000, 0b10000,
+        ],
+        '·' => [
+            0b00000, 0b00000, 0b00000, 0b00110, 0b00110, 0b00000, 0b00000,
+        ],
+        '×' => [
+            0b00000, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b00000,
+        ],
+        '±' => [
+            0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000, 0b11111,
+        ],
+        'Ä' | 'ä' => [
+            0b01010, 0b00000, 0b01110, 0b10001, 0b11111, 0b10001, 0b10001,
+        ],
+        'Å' | 'å' => [
+            0b00100, 0b01010, 0b00100, 0b01110, 0b10001, 0b11111, 0b10001,
+        ],
+        'Ö' | 'ö' => [
+            0b01010, 0b00000, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'É' | 'é' => [
+            0b00010, 0b00100, 0b11111, 0b10000, 0b11110, 0b10000, 0b11111,
+        ],
+        '℃' => [
+            0b11000, 0b11000, 0b00111, 0b01000, 0b01000, 0b01000, 0b00111,
+        ],
+        '−' | '–' | '—' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        _ => BOX,
     }
 }
 
@@ -1373,25 +1532,61 @@ mod tests {
 
     #[test]
     fn time_axis_ticks_are_evenly_spaced() {
-        let p = Panel {
-            title: "T".into(),
-            x_label: "TIME".into(),
-            y_label: "V".into(),
-            y_invert: false,
-            x_is_time: true,
-            series: vec![],
-        };
-        let t = x_ticks(&p, 0.0, 3600.0, 4);
-        assert_eq!(t.len(), 5);
-        assert_eq!(t[0], 0.0);
-        assert_eq!(t[4], 3600.0);
+        let t = time_ticks(0.0, 3600.0, 4);
+        assert_eq!(t, [0.0, 900.0, 1800.0, 2700.0, 3600.0]);
     }
 
     #[test]
     fn format_value_drops_trailing_zero() {
-        assert_eq!(format_value(2.0), "2");
-        assert_eq!(format_value(2.5), "2.5");
-        assert_eq!(format_value(-12.34), "-12.3");
+        assert_eq!(format_value(2.0, 1.0), "2");
+        assert_eq!(format_value(2.5, 0.5), "2.5");
+        assert_eq!(format_value(-12.34, 5.0), "-12.3");
+        assert_eq!(format_value(-0.0, 0.2), "0");
+        assert_eq!(format_value(0.0, 0.0), "0");
+    }
+
+    /// Ticks of a range under about 0.5 all read "0" or "-0.2".
+    #[test]
+    fn ticks_of_a_small_range_have_labels_of_their_own() {
+        let labels = |min, max| -> Vec<String> {
+            value_ticks(min, max).into_iter().map(|(_, l)| l).collect()
+        };
+        assert_eq!(labels(0.0, 10.0), ["0", "2", "4", "6", "8", "10"]);
+        assert_eq!(
+            labels(-0.21, 0.31),
+            ["-0.2", "-0.1", "0", "0.1", "0.2", "0.3"]
+        );
+        assert_eq!(
+            labels(-0.0041, 0.0061),
+            ["-0.004", "-0.002", "0", "0.002", "0.004", "0.006"]
+        );
+        assert_eq!(
+            labels(-0.2151, -0.1949),
+            ["-0.215", "-0.21", "-0.205", "-0.2", "-0.195"]
+        );
+        assert_eq!(
+            labels(0.0, 5.1e-8),
+            ["0", "1e-8", "2e-8", "3e-8", "4e-8", "5e-8"]
+        );
+        assert_eq!(labels(1e7, 1.4e7)[1], "1.1e7");
+        for (min, max) in [(101_325.0, 101_325.3), (0.5, 0.500_002), (3e-7, 3.1e-7)] {
+            let mut all = labels(min, max);
+            let n = all.len();
+            assert!(n >= 4, "{all:?}");
+            all.dedup();
+            assert_eq!(all.len(), n, "{all:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_of_rounding_noise_is_constant() {
+        assert_eq!(pad_range(0.5, 0.5), (-0.5, 1.5));
+        let (min, max) = pad_range(280.0, 280.000_03);
+        assert!(min < 253.0 && max > 307.0, "{min} {max}");
+        // Small values are not noise, and neither is a short time series.
+        assert!(pad_range(0.0, 1e-18).1 < 2e-18);
+        assert_eq!(pad_times(1.8e9, 1.8e9), (1.8e9 - 1800.0, 1.8e9 + 1800.0));
+        assert_eq!(pad_times(1.8e9, 1.8e9 + 600.0).1, 1.8e9 + 630.0);
     }
 
     #[test]
@@ -1797,6 +1992,72 @@ mod tests {
         // A century on the narrowest image: few ticks, none crowded.
         assert!(round_time_ticks(0.0, 36_500.0 * 24.0 * H, 38, 74).len() <= 1);
         assert!(round_time_ticks(5.0, 5.0, 678, 38).is_empty());
+    }
+
+    /// Units and titles hold these; each was a hollow box.
+    #[test]
+    fn font_covers_the_characters_of_units_and_titles() {
+        let ascii = (' '..='~').map(|c| c.to_ascii_uppercase());
+        for c in ascii.chain("°¹²³⁻µμ·×±−–—’äöåÄÖÅé℃".chars()) {
+            assert_ne!(glyph(c), BOX, "{c}");
+            assert_eq!(glyph(c) == [0; 7], c == ' ', "{c} is blank");
+        }
+        assert_eq!(glyph('番'), BOX);
+    }
+
+    /// The caption of a time series repeats the parameter's name, so a long
+    /// one reaches under the title, and used to run through it.
+    #[test]
+    fn a_long_y_caption_and_the_title_have_rows_of_their_own() {
+        let long = "Precipitation amount accumulated over one hour (mm)";
+        let mut panel = sample_panel();
+        panel.title = long.into();
+        panel.y_label = long.into();
+        let at = decode_pixels(&render_chart(&[panel], 800, 120).unwrap());
+        let ink = |y: u32| (0..800).any(|x| at(x, y) == BLACK);
+        assert!(ink(1) && ink(14), "title rows");
+        assert!(!ink(15), "a clear row between them");
+        assert!(ink(16) && ink(22), "caption rows");
+    }
+
+    /// Dates make a long series' last time label wider than the right
+    /// margin; its last digits were cut off.
+    #[test]
+    fn the_last_time_label_ends_inside_the_image() {
+        let mut panel = sample_panel();
+        panel.x_is_time = true;
+        panel.series[0].points = vec![(Some(0.0), Some(1.0)), (Some(864_000.0), Some(2.0))];
+        let at = decode_pixels(&render_chart(&[panel], 800, 200).unwrap());
+        // 01-11 12:00, whose last glyph is a whole '0' at the edge.
+        let y = 200 - 30 + 6;
+        let zero = glyph('0');
+        for row in 0..7u32 {
+            for col in 0..5u32 {
+                let lit = zero[row as usize] & (1 << (4 - col)) != 0;
+                assert_eq!(at(794 + col, y + row) == BLACK, lit, "{col},{row}");
+            }
+        }
+    }
+
+    /// Labels longer than the default margin move the frame, not their
+    /// first digits off the image.
+    #[test]
+    fn long_tick_labels_get_the_room_they_need() {
+        let mut panel = sample_panel();
+        panel.y_label.clear();
+        let row_with_ink_at_left = |points: Vec<(Option<f64>, Option<f64>)>| {
+            let mut panel = panel.clone();
+            panel.series[0].points = points;
+            let at = decode_pixels(&render_chart(&[panel], 800, 200).unwrap());
+            (0..200).any(|y| (0..2).any(|x| at(x, y) != WHITE))
+        };
+        let wide = |a, b| vec![(Some(0.0), Some(a)), (Some(1.0), Some(b))];
+        assert!(!row_with_ink_at_left(wide(-0.500_002, -0.5)));
+        assert!(!row_with_ink_at_left(wide(0.0, 1.0)));
+        // The narrowest image still draws.
+        let mut narrow = sample_panel();
+        narrow.series[0].points = wide(-0.500_002, -0.5);
+        assert!(render_chart(&[narrow], 160, 120).is_ok());
     }
 
     #[test]

@@ -578,22 +578,17 @@ const DEFAULT_PLOT_HEIGHT: u32 = 600;
 pub const DEFAULT_PANEL_PX: u32 = 160;
 
 /// The `(width, height)` of a line chart stacking one panel per parameter.
-/// Without `height` the image keeps the 600 px default while each panel can
-/// draw in it, up to nine; more grow it as a cross-section's do, so a chart
-/// of every parameter shows its data. What cannot fit is a 400, as in
+/// Without `height` it grows with the panel count as a cross-section's does:
+/// 600 px up to three parameters, [`DEFAULT_PANEL_PX`] for each from four,
+/// so every plot stays readable. What cannot fit is a 400, as in
 /// [`section_plot_dimensions`], never a blank image.
 pub fn chart_plot_dimensions(
     width: Option<u32>,
     height: Option<u32>,
     panels: usize,
 ) -> Result<(u32, u32), DataServerError> {
+    let height = height.unwrap_or_else(|| grown_height(panels));
     let min_panel = ds_render::CHART_MIN_PANEL_PX;
-    let default_height = if panels <= (DEFAULT_PLOT_HEIGHT / min_panel) as usize {
-        DEFAULT_PLOT_HEIGHT
-    } else {
-        grown_height(panels)
-    };
-    let height = height.unwrap_or(default_height);
     stacked_plot_dimensions(width, height, panels, min_panel, "plot")
 }
 
@@ -2819,14 +2814,17 @@ mod tests {
         }
     }
 
-    /// A line chart keeps the 600 px default while its panels draw in it,
-    /// then grows; a named height is kept as long as every panel draws.
+    /// A line chart keeps the 600 px default up to three panels, then grows
+    /// by 160 px each; a named height is kept as long as every panel draws.
     #[test]
     fn chart_plot_dimensions_grow_and_reject() {
         for (height, panels, size) in [
             (None, 1, (800, 600)),
-            (None, 9, (800, 600)),
-            (None, 10, (800, 1600)),
+            (None, 3, (800, 600)),
+            (None, 4, (800, 640)),
+            (None, 9, (800, 1440)),
+            (None, 12, (800, 1920)),
+            (None, 13, (800, 2000)),
             (None, 32, (800, 2000)),
             (Some(100), 1, (800, 100)),
             (Some(549), 9, (800, 549)),
