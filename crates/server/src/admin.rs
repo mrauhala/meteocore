@@ -7198,6 +7198,11 @@ fn load_collections_scoped(
         ],
         &mut edr_styles,
     );
+    drop_foreign_root_styles([
+        (&map_engines, &map_collections, &mut map_styles),
+        (&maps_engines, &maps_collections, &mut maps_styles),
+        (&tiles_engines, &tiles_collections, &mut tiles_styles),
+    ]);
     default_root_contours(
         style_ctx,
         &bundle_index,
@@ -7663,6 +7668,52 @@ fn default_generic_root_layers(
     for (id, default) in decided {
         if let (Some(default), Some(layer)) = (default, edr_styles.get_mut(&id)) {
             layer.insert("default".to_string(), default);
+        }
+    }
+}
+
+/// Take off the root layer of every map collection that draws one parameter
+/// the named styles tagged with another one (`parameter = "..."`, #97). A
+/// style bundle shared by several collections tags a style for the
+/// collections that have its parameter; elsewhere it would paint this
+/// collection's data with another quantity's colours. A multi-parameter
+/// collection keeps its tagged styles on the root layer, where each draws
+/// its own parameter ([`ds_render::resolve_layer_style`]).
+fn drop_foreign_root_styles(registries: [MapRegistry<'_>; 3]) {
+    let mut logged: HashSet<String> = HashSet::new();
+    for (engines, collections, styles) in registries {
+        for (id, engine) in engines {
+            let (Some(collection), Some(layer)) = (collections.get(id), styles.get_mut(id)) else {
+                continue;
+            };
+            let info = engine.raster_info_shared();
+            // GRIB lists no parameters only while it has no data, and then
+            // names a placeholder default: nothing says what it will draw.
+            let unknown = info.parameter.is_empty()
+                || (info.parameters.is_empty() && collection.engine_type == "grib");
+            if unknown || info.parameters.len() > 1 {
+                continue;
+            }
+            let drawn = |p: &str| {
+                p == info.parameter || info.parameters.iter().any(|listed| listed.name == p)
+            };
+            let mut dropped: Vec<String> = Vec::new();
+            layer.retain(|name, style| {
+                let foreign = style.parameter.as_deref().is_some_and(|p| !drawn(p));
+                if foreign {
+                    dropped.push(name.clone());
+                }
+                !foreign
+            });
+            if !dropped.is_empty() && logged.insert(id.clone()) {
+                dropped.sort_unstable();
+                info!(
+                    "Collection '{id}': style(s) {} not offered, their 'parameter' is not '{}', \
+                     the one the collection draws",
+                    dropped.join(", "),
+                    info.parameter
+                );
+            }
         }
     }
 }
@@ -17770,6 +17821,117 @@ max = 30.0
             &bundles,
         );
         assert!(!layers["obs-params/msl"].contains_key(ds_render::CONTOUR_STYLE));
+    }
+
+    /// #97: a bundle style tagged with one parameter is not offered on the
+    /// root layer of a collection drawing another one, in any map API. The
+    /// collection drawing that parameter, a multi-parameter collection and a
+    /// GRIB collection without data yet keep it.
+    #[test]
+    fn root_layers_of_one_parameter_drop_styles_tagged_with_another() {
+        use ds_core::map_engine::{MapEngine, ParameterInfo, RasterInfo};
+        struct Info(RasterInfo);
+        impl MapEngine for Info {
+            fn get_raster_tile(
+                &self,
+                _: [f64; 4],
+                _: u32,
+                _: u32,
+                _: Option<chrono::DateTime<chrono::Utc>>,
+                _: &ds_core::map_engine::OutputCrs,
+                _: Option<&str>,
+                _: Option<f64>,
+                _: Option<chrono::DateTime<chrono::Utc>>,
+            ) -> Result<ds_core::map_engine::RasterTile, ds_core::error::DataServerError>
+            {
+                unreachable!("styles never render")
+            }
+            fn raster_info(&self) -> RasterInfo {
+                self.0.clone()
+            }
+        }
+        let info = |parameter: &str, listed: &[&str]| RasterInfo {
+            native_crs: "CRS:84".into(),
+            spatial_extent: None,
+            times: Vec::new(),
+            parameter: parameter.into(),
+            unit: String::new(),
+            parameters: listed
+                .iter()
+                .map(|name| ParameterInfo {
+                    name: name.to_string(),
+                    title: name.to_string(),
+                    unit: String::new(),
+                })
+                .collect(),
+            vertical: None,
+            grid_size: None,
+            layer_subtitle: None,
+            reference_times: Vec::new(),
+            native_grid: None,
+        };
+        let bundle: StyleBundle = toml::from_str(
+            r#"
+id = "shared"
+[default]
+colormap = "radar_dbz"
+[[extras]]
+name = "wind"
+colormap = "wind_speed"
+parameter = "wind_speed"
+[[extras]]
+name = "gray"
+colormap = "grayscale"
+"#,
+        )
+        .unwrap();
+        let bundles = HashMap::from([("shared", &bundle)]);
+        let ctx = ds_render::StyleContext::with_builtins();
+        let mut engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::new();
+        let mut collections = HashMap::new();
+        let mut cache = HashMap::new();
+        let mut styles = HashMap::new();
+        for (id, engine_type, info) in [
+            ("radar", "geotiff", info("reflectivity", &[])),
+            ("listed", "netcdf", info("t2m", &["t2m"])),
+            ("wind", "geotiff", info("wind_speed", &[])),
+            ("many", "grib", info("t2m", &["t2m", "wind_speed"])),
+            ("empty", "grib", info("2t", &[])),
+        ] {
+            let config: CollectionConfig = toml::from_str(&format!(
+                "id = \"{id}\"\ntitle = \"t\"\ndescription = \"d\"\n\
+                 engine_type = \"{engine_type}\"\n[wms]\nstyle_bundle = \"shared\"\n"
+            ))
+            .unwrap();
+            styles.extend(collection_layer_styles(
+                &ctx,
+                &mut cache,
+                &config,
+                &info.parameters,
+                &bundles,
+            ));
+            engines.insert(id.to_string(), Arc::new(Info(info)));
+            collections.insert(id.to_string(), config);
+        }
+        let (mut maps, mut tiles) = (styles.clone(), styles.clone());
+        super::drop_foreign_root_styles([
+            (&engines, &collections, &mut styles),
+            (&engines, &collections, &mut maps),
+            (&engines, &collections, &mut tiles),
+        ]);
+        for registry in [&styles, &maps, &tiles] {
+            let names = |layer: &str| {
+                let mut names: Vec<&str> = registry[layer].keys().map(String::as_str).collect();
+                names.sort_unstable();
+                names
+            };
+            for without in ["radar", "listed", "listed/t2m", "many/t2m"] {
+                assert_eq!(names(without), ["default", "gray"], "{without}");
+            }
+            for with in ["wind", "many", "many/wind_speed", "empty"] {
+                assert_eq!(names(with), ["default", "gray", "wind"], "{with}");
+            }
+        }
     }
 
     #[test]
