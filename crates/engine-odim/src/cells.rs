@@ -89,6 +89,12 @@ pub const CELLS_TRACK_SENTINEL: f64 = -9999.0;
 /// Neutral colour the `CELLS` track trails render as (dark grey — contrasts
 /// with both the warm dBZ outline colours and light basemaps). RGBA.
 pub const CELLS_TRACK_COLOR: [u8; 4] = [60, 60, 60, 255];
+/// The track trails as the server styles the `CELLS` layer with them.
+pub(crate) const CELLS_OVERLAY: ds_core::map_engine::LayerOverlay =
+    ds_core::map_engine::LayerOverlay {
+        sentinel: CELLS_TRACK_SENTINEL,
+        color: CELLS_TRACK_COLOR,
+    };
 
 /// Default [`CELL_SET_CACHE`] size (MB) when `MC_PVOL_CELL_SET_CACHE_MB` is
 /// unset. An entry's dominant cost is the per-cell footprint ring; a typical

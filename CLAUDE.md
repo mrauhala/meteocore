@@ -760,6 +760,11 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `MapEngine::layer_shows_values` (O(1)) to return `false` for it.
    Otherwise WMS advertises it `queryable="1"` and answers with nodata or
    a 400 (#1064).
+   **If a layer paints marks at a reserved value** among its own values
+   (the ODIM `CELLS` track trails), override `MapEngine::layer_overlay`
+   (O(1)) with that value and its colour; the server wraps the layer's
+   styles with it. Never name an engine's layer in the style registration
+   (#410).
    **If a layer draws features** (alert areas, cell outlines, strikes),
    override `MapEngine::layer_picks_features` (O(1)) and `pick_features`
    with the SAME selection `get_raster_tile` draws them by (time rule, world

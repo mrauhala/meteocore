@@ -16,7 +16,8 @@ use crate::feature_pick::{FeaturePick, PickedFeatures};
 use crate::geo::Convergence;
 use crate::instances::RunInfo;
 use crate::map_engine::{
-    CompositeDef, MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile, RasterValues,
+    CompositeDef, LayerOverlay, MapEngine, OutputCrs, ParameterInfo, RasterInfo, RasterTile,
+    RasterValues,
 };
 use crate::model::{
     CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
@@ -1296,6 +1297,14 @@ impl MapEngine for Derived {
     /// query derives too; every other layer is the wrapped engine's.
     fn layer_shows_values(&self, parameter: &str) -> bool {
         self.plan().get(parameter).is_some() || self.map.layer_shows_values(parameter)
+    }
+
+    /// A derived parameter paints no marks of its own (#410).
+    fn layer_overlay(&self, parameter: &str) -> Option<LayerOverlay> {
+        if self.plan().get(parameter).is_some() {
+            return None;
+        }
+        self.map.layer_overlay(parameter)
     }
 
     /// A derived parameter shows values and draws no features; every other

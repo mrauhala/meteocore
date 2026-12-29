@@ -6,7 +6,7 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use ds_core::map_engine::{OutputCrs, RasterTile, RasterValues};
 use ds_render::{
     assemble_metatiled, render_metatiled, BuiltinColormap, ColorMap, ImageFormat, LutColorMap,
-    MetaTile, MetaTilePixels, MetaTileStats, TilePixelCache,
+    MetaTile, MetaTileCache, MetaTilePixels, MetaTileStats,
 };
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ fn render_png(
     layer: &Layer,
     (width, height): (u32, u32),
     background: Option<[u8; 3]>,
-    cache: &TilePixelCache,
+    cache: &MetaTileCache,
 ) -> (Vec<u8>, MetaTileStats) {
     let bbox = view_bbox(width, height);
     let image = render_metatiled(
@@ -99,7 +99,7 @@ fn bench_view_png(c: &mut Criterion) {
     let radar = radar();
     let mut group = c.benchmark_group("metatile_view_png_warm");
     for size @ (width, height) in [(768u32, 1500u32), (1640, 2247), (3640, 1650)] {
-        let cache = TilePixelCache::new(256);
+        let cache = MetaTileCache::new(256);
         let render = || {
             let (bytes, stats) = render_png(&radar, size, None, &cache);
             black_box(bytes);
@@ -128,7 +128,7 @@ fn bench_view_png(c: &mut Criterion) {
         ),
         ("total_field", &field(), None, (2560, 1440)),
     ] {
-        let cache = TilePixelCache::new(256);
+        let cache = MetaTileCache::new(256);
         render_png(layer, size, background, &cache);
         group.throughput(Throughput::Elements(u64::from(width * height)));
         group.bench_function(format!("{name}/{width}x{height}"), |b| {
@@ -148,7 +148,7 @@ fn bench_full_buffer(c: &mut Criterion) {
     let mut group = c.benchmark_group("metatile_assembly_warm_jemalloc");
     for (width, height) in [(1640u32, 2247u32), (2560, 1440)] {
         let bbox = view_bbox(width, height);
-        let cache = TilePixelCache::new(256);
+        let cache = MetaTileCache::new(256);
         let assemble = || {
             let pixels = assemble_metatiled(
                 bbox,
@@ -189,7 +189,7 @@ fn bench_view_png_cold(c: &mut Criterion) {
             b.iter_custom(|n| {
                 let mut total = Duration::ZERO;
                 for _ in 0..n {
-                    let cache = TilePixelCache::new(256);
+                    let cache = MetaTileCache::new(256);
                     let start = Instant::now();
                     let (bytes, stats) = render_png(&layer, size, None, &cache);
                     total += start.elapsed() - stats.engine;
@@ -214,7 +214,7 @@ fn bench_concurrent_cold(c: &mut Criterion) {
     group.throughput(Throughput::Elements(u64::from(width * height)));
     group.bench_function(format!("field/{width}x{height}/{REQUESTS}"), |b| {
         b.iter_batched(
-            || TilePixelCache::new(256),
+            || MetaTileCache::new(256),
             |cache| {
                 std::thread::scope(|scope| {
                     for _ in 0..REQUESTS {

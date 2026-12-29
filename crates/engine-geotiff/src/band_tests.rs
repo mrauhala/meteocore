@@ -276,7 +276,7 @@ async fn the_prewarm_reads_the_configured_bands_plane() {
         let catalog = engine.catalog.load();
         let entry = catalog.entries.values().next().unwrap();
         let (metadata, source) = (entry.metadata().unwrap(), entry.source().unwrap());
-        let cache = cache::TileCache::new(1024 * 1024);
+        let cache = cache::SourceTileCache::new(1024 * 1024);
         let plan = |cap| {
             prewarm::plan_frame(
                 &entry.path,

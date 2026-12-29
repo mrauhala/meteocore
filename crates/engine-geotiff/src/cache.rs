@@ -9,7 +9,7 @@
 //! compressed bytes gives 58x better memory efficiency than decoded tiles.
 //! The WMS meta-tile loop still decodes each hot tile several times per
 //! frame, so decoded tiles are also memoized in the process-global
-//! [`crate::decoded_cache`] under this cache's [`TileCache::namespace`] (#468).
+//! [`crate::decoded_cache`] under this cache's [`SourceTileCache::namespace`] (#468).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +43,7 @@ pub(crate) fn tile_weight(len: usize) -> u64 {
     len as u64 + 32
 }
 
-/// Source of [`TileCache::namespace`] ids; never reused within a process.
+/// Source of [`SourceTileCache::namespace`] ids; never reused within a process.
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
 
 /// Share of each cache shard's budget targeted for `quick_cache`'s "hot"
@@ -71,8 +71,11 @@ const HOT_ALLOCATION: f64 = 0.5;
 /// host.
 const APPROX_TILE_BYTES: u64 = 32 * 1024;
 
-/// Thread-safe tile cache backed by the shared byte-bounded LRU (#480).
-pub struct TileCache {
+/// The *source* tiles of a remote COG, as the object holds them (still
+/// compressed), so a second read saves the fetch: `tile_cache_mb`,
+/// `tile_cache_*` on `/metrics` (#239). Thread-safe, over the shared
+/// byte-bounded LRU (#480).
+pub struct SourceTileCache {
     inner: ByteBoundedCache<TileCacheKey, Bytes>,
     namespace: u64,
     /// The size its settings give it ([`Self::configured`]): what its keep
@@ -81,11 +84,11 @@ pub struct TileCache {
     configured: AtomicU64,
 }
 
-impl TileCache {
+impl SourceTileCache {
     /// Create a new tile cache with the given capacity in bytes.
     /// Pass 0 to create a no-op cache that never stores anything.
     pub fn new(max_bytes: u64) -> Self {
-        TileCache {
+        SourceTileCache {
             // Filled ahead of reads by the COG pre-warm (#1318): its
             // eviction and ghost numbers undervalue it. A ghost ring, as
             // every cache the memory plan sizes keeps (#1314).
@@ -269,7 +272,7 @@ mod tests {
 
     #[test]
     fn cache_hit_and_miss() {
-        let cache = TileCache::new(1024 * 1024); // 1 MB
+        let cache = SourceTileCache::new(1024 * 1024); // 1 MB
         let path = Path::new("test/file.tif");
         let data = Bytes::from(vec![1u8; 100]);
 
@@ -284,7 +287,7 @@ mod tests {
 
     #[test]
     fn cache_separates_ifd_levels() {
-        let cache = TileCache::new(1024 * 1024);
+        let cache = SourceTileCache::new(1024 * 1024);
         let path = Path::new("test/file.tif");
         let full_res = Bytes::from(vec![1u8; 100]);
         let overview = Bytes::from(vec![2u8; 50]);
@@ -301,7 +304,7 @@ mod tests {
     /// tiles of its new layout never hit the bytes it replaced.
     #[test]
     fn cache_separates_layout_generations() {
-        let cache = TileCache::new(1024 * 1024);
+        let cache = SourceTileCache::new(1024 * 1024);
         let path = Path::new("test/file.tif");
         let old = Bytes::from(vec![1u8; 100]);
         cache.insert(path, 1, 0, 0, old.clone());
@@ -317,7 +320,7 @@ mod tests {
     #[test]
     fn cache_evicts_by_weight() {
         // 500-byte cache, insert entries that exceed it
-        let cache = TileCache::new(500);
+        let cache = SourceTileCache::new(500);
         let path = Path::new("test/file.tif");
 
         for i in 0..20 {
@@ -349,7 +352,7 @@ mod tests {
     #[test]
     fn a_full_cache_keeps_a_freshly_prewarmed_frame_until_it_is_read() {
         let budget = 8 * 1024 * 1024;
-        let cache = TileCache::new(budget);
+        let cache = SourceTileCache::new(budget);
         let tile = Bytes::from(vec![0u8; 4096]);
         let tiles = |bytes: u64| 0..(bytes / (tile.len() as u64 + 32)) as u32;
         let old = Path::new("old.tif");
@@ -383,7 +386,7 @@ mod tests {
         let largest = Bytes::from(vec![0u8; 512 * 1024 - 32]);
         let path = Path::new("large.tif");
         for mb in [1, 4, 16, 64, 256] {
-            let cache = TileCache::new(mb * MIB);
+            let cache = SourceTileCache::new(mb * MIB);
             cache.insert(path, 1, 0, 0, largest.clone());
             assert!(
                 cache.contains_untracked(path, 1, 0, 0),
@@ -393,7 +396,7 @@ mod tests {
         }
         let heavier = Bytes::from(vec![0u8; largest.len() + 1]);
         for mb in [1, 4] {
-            let cache = TileCache::new(mb * MIB);
+            let cache = SourceTileCache::new(mb * MIB);
             cache.insert(path, 1, 0, 0, heavier.clone());
             assert!(!cache.contains_untracked(path, 1, 0, 0), "{mb} MiB");
         }
@@ -407,33 +410,33 @@ mod tests {
     fn a_tile_cache_grows_in_place() {
         const MIB: u64 = 1024 * 1024;
         let path = Path::new("d/kept.tif");
-        let cache = TileCache::new(256 * MIB);
+        let cache = SourceTileCache::new(256 * MIB);
         cache.insert(path, 1, 0, 0, Bytes::from(vec![1u8; 100]));
         assert!(cache.resizes_in_place_to(1024 * MIB));
         cache.resize(1024 * MIB);
         assert_eq!(cache.capacity(), 1024 * MIB);
         assert!(cache.contains_untracked(path, 1, 0, 0));
         assert!((cache.inner.hot_allocation() - HOT_ALLOCATION).abs() < 1e-6);
-        let shards = |mb: u64| TileCache::new(mb * MIB).inner.shards();
+        let shards = |mb: u64| SourceTileCache::new(mb * MIB).inner.shards();
         // 1 MiB is one shard; 8 GiB, four per CPU.
         assert_eq!(shards(1), 1);
         assert_eq!(
-            TileCache::new(MIB).resizes_in_place_to(8192 * MIB),
+            SourceTileCache::new(MIB).resizes_in_place_to(8192 * MIB),
             4 >= shards(8192)
         );
         assert_eq!(
-            TileCache::new(256 * MIB).resizes_in_place_to(MIB),
+            SourceTileCache::new(256 * MIB).resizes_in_place_to(MIB),
             shards(256) == 1
         );
-        assert!(!TileCache::new(0).resizes_in_place_to(256 * MIB));
-        assert!(TileCache::new(256 * MIB).resizes_in_place_to(0));
+        assert!(!SourceTileCache::new(0).resizes_in_place_to(256 * MIB));
+        assert!(SourceTileCache::new(256 * MIB).resizes_in_place_to(0));
     }
 
     /// #1318: an unread collection's cache keeps one object's tiles, every
     /// level and layout generation of it, and `None` keeps nothing.
     #[test]
     fn keep_only_drops_every_other_object() {
-        let cache = TileCache::new(1024 * 1024);
+        let cache = SourceTileCache::new(1024 * 1024);
         let (newest, older) = (Path::new("d/newest.tif"), Path::new("d/older.tif"));
         let tile = Bytes::from(vec![1u8; 100]);
         for (path, generation, ifd) in [(newest, 1, 0), (newest, 2, 1), (older, 3, 0)] {
@@ -450,7 +453,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_cache_stores_nothing() {
-        let cache = TileCache::new(0);
+        let cache = SourceTileCache::new(0);
         let path = Path::new("test/file.tif");
         cache.insert(path, 1, 0, 0, Bytes::from(vec![1u8; 100]));
         assert!(cache.get(path, 1, 0, 0).is_none());

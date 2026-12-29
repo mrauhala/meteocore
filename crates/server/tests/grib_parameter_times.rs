@@ -189,14 +189,14 @@ fn styles() -> HashMap<String, HashMap<String, StyleInfo>> {
 }
 
 fn wms(engine: Arc<DerivedWind>, dir: &Path) -> axum::Router {
-    wms_with(engine, dir, Arc::new(ds_render::TilePixelCache::new(64)))
+    wms_with(engine, dir, Arc::new(ds_render::MetaTileCache::new(64)))
 }
 
 /// [`wms`] over the meta-tile cache `tile_cache`.
 fn wms_with(
     engine: Arc<DerivedWind>,
     dir: &Path,
-    tile_cache: Arc<ds_render::TilePixelCache>,
+    tile_cache: Arc<ds_render::MetaTileCache>,
 ) -> axum::Router {
     api_wms::router(Arc::new(ArcSwap::from_pointee(api_wms::WmsState {
         engines: HashMap::from([(ID.to_string(), engine as Arc<dyn MapEngine>)]),
@@ -599,7 +599,7 @@ async fn a_scan_adding_other_steps_keeps_a_frames_cached_tiles() {
         ],
     );
     let grib = Arc::new(GribEngine::new(ID, &grib_config(dir.path())).unwrap());
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
     let app = wms_with(wrapped(grib.clone()), dir.path(), tile_cache.clone());
     // Web Mercator: drawn from meta-tiles.
     let map = |extra: &str| {
