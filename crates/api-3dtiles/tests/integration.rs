@@ -1751,8 +1751,11 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     let waited = start.elapsed();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[axum::http::header::RETRY_AFTER], "1");
+    // The deadline is 30 s of the system clock from admission, while this
+    // clock stood still: `waited` is longer by the real time up to admission.
+    let latest = std::time::Duration::from_millis(30_100) + start.into_std().elapsed();
     assert!(
-        waited >= std::time::Duration::from_secs(30) && waited < std::time::Duration::from_secs(31),
+        waited >= std::time::Duration::from_secs(30) && waited < latest,
         "{waited:?}"
     );
     // The flight ended with its deadline: a free slot starts nothing.
@@ -1762,24 +1765,17 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     }
     assert!(engine.voxel_reads().is_empty());
     assert_eq!(pool.available_permits(), 1);
-    // The next request computes. Let real time run from here: on a paused
-    // clock the runtime jumps to the next timer whenever it idles waiting on
-    // the blocking computation. The render queue is process-wide, so the
-    // waiters of tests running alongside can fill it for a moment, and a
-    // busy answer is retried a bounded number of times; under that load an
-    // attempt can compute and still answer busy, so the reads are counted as
-    // at least one.
-    tokio::time::resume();
-    let mut status = StatusCode::SERVICE_UNAVAILABLE;
-    for _ in 0..50 {
-        status = get_on(&app, uri).await.0;
-        if status != StatusCode::SERVICE_UNAVAILABLE {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert_eq!(status, StatusCode::OK);
-    assert!(!engine.voxel_reads().is_empty());
+    // The next request computes. It runs on a runtime of its own: this one's
+    // clock has jumped the 30 s ahead of the system clock the deadline is
+    // taken from, and stays ahead when resumed, so a request here would have
+    // only the few milliseconds the test has run left of its 30 s.
+    let next = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async { get_on(&app, uri).await.0 })
+    });
+    assert_eq!(next.join().unwrap(), StatusCode::OK);
+    assert_eq!(engine.voxel_reads().len(), 1);
 }
 
 /// Voxel content keys the volume the engine selects, not the instant asked
