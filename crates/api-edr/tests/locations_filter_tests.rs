@@ -147,6 +147,7 @@ fn collection(id: &str) -> CollectionConfig {
         engine_type: "csv".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

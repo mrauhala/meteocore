@@ -1235,6 +1235,7 @@ changes a size silently. The
 | `engine_type` | no | `"csv"` | Data engine: `"csv"`, `"geojson"`, `"geotiff"`, `"grib"`, `"odim"` (radar composite), `"odim-volume"` (radar polar volumes), `"querydata"`, `"zarr"`, `"postgis"`, `"satellite"`, `"netcdf"`, `"station-grid"` (station observations gridded on the fly), `"period"` (rolling-window statistics such as rain accumulation) |
 | `keywords` | no | — | Array of discovery keyword strings, e.g. `["radar", "reflectivity"]`. Surfaced in collection JSON, WMS capabilities, and matched by `/collections?q=`. |
 | `license` | no | — | `[collections.license]` table with `title` (required — SPDX id or human name), optional `url` and optional `type`, the media type `url` serves (default `text/html`; only with `url`). When `url` is omitted and `title` is an SPDX id, the URL is synthesized from `https://spdx.org/licenses/<id>.html`. The `rel="license"` link carries the `type`. |
+| `attribution` | no | — | `[collections.attribution]` table naming the data provider to credit, who need not be you: `title` (required) and an optional http(s) `url`, the provider's page. Served as `attribution` with `attributionMediaType` in collection JSON, before the licence in the WMS `<Attribution>`, and as "Data: …" on the HTML pages and their maps. Keep the terms in `license`. |
 | `discovery` | no | — | `[collections.discovery]` table: `wis2_topic`, a WIS2 topic served as the collection's `themes`, and `wcmp2_record`, a WCMP2 record id linked as `describedby`. See [Discovery](#discovery-wis2-topics-and-wcmp2-records). |
 | `wms` | no | — | WMS rendering config. Required when `apis` contains `"wms"`. |
 | `csv` | no | — | `engine_type = "csv"` only: `[collections.csv.map]`, the [station symbol layers](#station-symbol-layers). Any other key is a load error. |
@@ -2721,7 +2722,7 @@ Each per-site PVOL collection exposes four product representations selectable at
 |--------------------|---------|----------|
 | `points` (default) | `.pnts` point cloud — one point per radar echo cell, placed at its true ECEF position via the 4/3-Earth beam model | `content.pnts` |
 | `isosurface` | glTF `.glb` isosurface mesh (marching tetrahedra) — a constant-value shell such as the 20 dBZ surface, with nested translucent shells supported via `?threshold=20,35,50` | `content.glb` |
-| `echotop` | glTF `.glb` echo-top column mesh — extruded bins from ground up to the highest echo ≥ threshold, heights smoothed over neighbouring columns, height-coloured | `content.glb` |
+| `echotop` | glTF `.glb` echo-top column mesh — extruded bins from ground up to the highest echo ≥ threshold, notches between higher columns filled, height-coloured | `content.glb` |
 | `voxels` | glTF `.glb` cylindrical voxel grid (`EXT_primitive_voxels` draft extension, CesiumJS ≥ 1.142 only) | `voxel/tileset.json` + content |
 
 The two mesh representations require the glTF extension `KHR_mesh_quantization` (16-bit positions, 8-bit normals), which CesiumJS supports.
@@ -3197,6 +3198,15 @@ max = 50.0
 parameters = ["t", "2t", "TMP", "temperature_2m"]   # names that don't exist are ignored
 ```
 
+A collection that draws one parameter does not offer a style whose
+`parameter` is another one, so a bundle shared by radar and wind
+collections can carry both kinds. The names must match: a style with
+`parameter = "DBZH"` is not offered on a collection whose parameter is
+`reflectivity`; the load logs which styles were left out.
+
+A named style with no `colormap`, `color_stops` or `contour` loads, but
+logs a warning: it draws the generic `viridis` palette.
+
 Style names are unique per collection, so the list is also how one style
 reaches several layers. It works in `[[style_bundles.extras]]` too: one
 shared bundle can list every model's temperature names, and each
@@ -3499,7 +3509,7 @@ The Memory & admission tab stacks RSS less the caches into the stores, the heap 
 | `loading` | Configured, not built yet: the server serves from boot and each collection once it is built, a few at a time, a derived collection after its sources. Every API answers for it as for an unknown collection until then |
 | `ready` | Engine loaded and has data |
 | `degraded` | Engine loaded but no data yet, or none now: a radar site whose volumes left its source. Also a collection whose background polling panicked: it serves the data it had, and is `ready` again once polling has run on for two poll intervals and ten minutes. And a nowcast whose last three generations or more failed, until one succeeds |
-| `failed` | Engine failed to load (error message included) |
+| `failed` | Engine failed to load. `error` is one of `invalid configuration`, `source unavailable`, `source could not be read` and `failed to load`: the endpoint is public, so the full error is in the server log and in the answer of `POST /admin/collections/reload` only |
 
 The overall `status` is `loading` while any collection is, else `healthy`, `degraded` or `unhealthy`. Returns HTTP 200 while collections load, so a container health check passes during a long boot, and 503 only once none is loading and every collection has failed; a server whose every collection failed then exits, unless each is a remote radar source it retries. `GET /health?loaded` is the readiness check: also 503 while collections load, until `[server] startup_readiness_grace_secs` (default 300) after the load started with some collection ready or degraded, and its `loaded` member says why it answers as it does (`settled`, `N still loading`, `N loading, none ready`, `grace elapsed, N still loading`). A load that never ends needs a restart: reloads keep answering 409 meanwhile, and `CollectionsLoading` fires. A reload requested while collections load answers 409; a `collections_dir` change the watcher sees then is applied once they have. Catalog and metadata documents (collection lists, landing pages, WMS GetCapabilities) carry `Cache-Control: no-cache` while collections load, so no cache keeps a partial list.
 
@@ -3703,7 +3713,7 @@ Replace `tile_` with `rendered_` or `grid_` for the other two caches. Drop the o
 
 ### Structured Logging
 
-The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`, and on an error response `error`. `query_type` comes from the matched route, and is `unmatched` for a path no route serves, `mcp` for the MCP endpoint. In the human-readable format, free-text fields such as `request_id`, `error`, `query` and `user_agent` are quoted with their control characters escaped.
+The server emits one structured log line per HTTP request with the fields needed to diagnose slow queries and correlate them with client-side errors: `request_id`, `method`, `path`, `route`, `api`, `collection`, `query_type`, `query`, `user_agent`, `referer`, `status`, `duration_ms`, `result_size`, and on an error response `error`. `query_type` comes from the matched route, and is `unmatched` for a path no route serves, `mcp` for the MCP endpoint. `query` is the raw query string, cut to 1024 bytes on a character boundary and then ending in `…`. In the human-readable format, free-text fields such as `request_id`, `error`, `query` and `user_agent` are quoted with their control characters escaped.
 
 `user_agent` and `referer` identify where traffic comes from. Both are client-controlled, so each is cut to 256 bytes on a character boundary, and the referer is logged without its query string and fragment, which can carry tokens of the referring page. A request without the header logs an empty string, as `query` does. The client IP is not logged.
 
@@ -3865,7 +3875,7 @@ baseline before adding CodeQL to required merge checks. The existing RustSec
 - STAC metadata discovery retries transport failures and server errors up to three times with backoff; it does not use conditional HTTP caching (ETag/Last-Modified).
 - Tiles: WebMercatorQuad and WorldCRS84Quad only; fixed 256x256 raster tiles; MVT is supported via `?f=mvt` for `FeatureEngine`-backed collections
 - GRIB: regular lat/lon grids only, GRIB2 only, requires index sidecar files. Wgrib2 accumulation/average fields over windows of whole hours or days use keys qualified by the duration in hours (e.g. `APCP_acc_6h`, `DSWRF_avg_6h`, `APCP_acc_384h`) at the window end; source units are preserved without division by duration. ECMWF JSON sidecars retain their existing naming and semantics.
-- QueryData: uncompressed `.sqd` files only; EDR supports position, area and radius, but only level index 0 is exposed (no selectable vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
+- QueryData: `.sqd` and gzip-compressed `.sqd.gz` files, not `.sqd.bz2`; EDR supports position, area and radius, but only level index 0 is exposed (no selectable vertical dimension). Retains up to `max_runs` (default 4) most-recent files as model runs.
 - Zarr: geographic (WGS84 lat/lon) grids only; EDR supports position, area and radius. Forecast stores expose runs as EDR instances and WMS `DIM_REFERENCE_TIME`, defaulting to the latest run. Native 0–360° longitude axes are not normalized; STAC per-item-CRS and kerchunk modes are not implemented.
 - Zarr/Icechunk: requires the `icechunk` build feature, anonymous (public) S3 only; branch snapshots refresh on poll, explicit snapshot IDs remain pinned
 - 3D Tiles: only `odim-volume` collections support `VolumeEngine`; voxel representation (`EXT_primitive_voxels`) requires CesiumJS ≥ 1.142 and is a CesiumGS draft extension (not in the Khronos registry); voxel octree/time-dynamic voxels are follow-ups; the 3D Tiles API has no `reference_time` parameter yet (model-run pinning; `datetime` selects valid time only)

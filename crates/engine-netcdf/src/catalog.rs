@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ds_core::error::DataServerError;
-use ds_core::geo::Crs;
 use ds_core::map_engine::{ParameterInfo, RasterInfo};
 use ds_core::model::ParameterDescriptions;
 use ds_core::native_grid::NativeGrid;
@@ -795,15 +794,11 @@ pub(crate) fn raster_info(
         native_crs: match grid {
             // Lon-first degrees, OGC `storageCrs` CRS84. A projected grid
             // has no stable OGC URI, so its label leaves `storageCrs` and
-            // the Common grid out, as engine-querydata's does; a
-            // curvilinear one (#1174) has no CRS at all.
+            // the Common grid out (`Crs::label`, #262); a curvilinear one
+            // (#1174) has no CRS at all.
             None => "CRS:84",
             Some(FileGrid::Curvilinear(_)) => "curvilinear",
-            Some(FileGrid::Regular { transform, .. }) => match transform.crs {
-                Crs::Wgs84 => "CRS:84",
-                Crs::Geostationary { .. } => "geos",
-                _ => "projected",
-            },
+            Some(FileGrid::Regular { transform, .. }) => transform.crs.label(),
         }
         .to_string(),
         // A polar grid's edges circle its pole: the extent reaches the

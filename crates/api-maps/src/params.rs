@@ -45,15 +45,6 @@ use crate::error::MapsError;
 /// derived size: HTTP 400 `BadRequest`.
 pub use api_common::map_frame::{MAX_MAP_DIMENSION, MAX_MAP_PIXELS};
 
-/// Supported output formats.
-///
-/// `image/png` auto-selects an 8-bit indexed-palette encoding ("PNG8") when
-/// the rendered image carries ≤256 distinct colours (every colormap layer);
-/// the encoder falls back to 32-bit RGBA above that. Content-type is
-/// `image/png` either way — clients can't tell, and no second `f=` value is
-/// needed.
-const SUPPORTED_FORMATS: &[&str] = &["image/png", "image/jpeg", "image/webp"];
-
 /// `subset` axes of the map routes (`/req/spatial-subsetting/subset-definition`
 /// B with the aliases of `/rec/spatial-subsetting/subset-crs-axis-names`, and
 /// `/req/datetime/axis` with the aliases of `/req/datetime/subset-definition`
@@ -338,17 +329,12 @@ impl MapQueryParams {
     ) -> Result<MapRequest, MapsError> {
         // FORMAT — default image/png
         let format_str = self.format.as_deref().unwrap_or("image/png");
-        if !SUPPORTED_FORMATS.contains(&format_str) {
-            return Err(bad(format!(
+        let format = ds_render::ImageFormat::from_mime(format_str).ok_or_else(|| {
+            bad(format!(
                 "Format '{format_str}' is not supported. Supported: {}",
-                SUPPORTED_FORMATS.join(", ")
-            )));
-        }
-        let format = match format_str {
-            "image/jpeg" => ds_render::ImageFormat::JPEG,
-            "image/webp" => ds_render::ImageFormat::WEBP,
-            _ => ds_render::ImageFormat::Png,
-        };
+                ds_render::ImageFormat::MIME_TYPES.join(", ")
+            ))
+        })?;
         // QUALITY — JPEG/WebP only; a value on PNG is an error, not ignored.
         let quality = ds_render::parse_quality("quality", self.quality.as_deref(), format)
             .map_err(MapsError::BadRequest)?;

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequestParts, Query};
-use axum::http::{header, request::Parts, HeaderValue, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -23,7 +23,7 @@ use ds_core::collection_search::{
 };
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
-use ds_core::html::{self, LinkView, Wanted};
+use ds_core::html::{self, LinkView, NegotiationError, Wanted};
 use ds_core::map_engine::{CompositeDef, RasterInfo};
 use serde_json::{json, Value};
 
@@ -187,6 +187,26 @@ impl IntoResponse for JsonError {
     }
 }
 
+/// The representation `f` and the `Accept` header ask for
+/// ([`ds_core::html::negotiate`]), or why `f` names none: a 400, which each
+/// API answers in its own error type (#306). The response chosen carries
+/// [`with_vary`].
+pub fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<Wanted, NegotiationError> {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    html::negotiate(f, accept)
+}
+
+/// Tag a content-negotiated response with `Vary: Accept` so shared caches
+/// don't serve the JSON body to a client that asked for HTML (or vice versa).
+/// Appended, so a `Vary` set by another layer, such as compression's
+/// `Vary: Accept-Encoding`, is kept.
+pub fn with_vary(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept"));
+    response
+}
+
 pub fn conformance_classes(api_classes: &[&'static str]) -> Vec<&'static str> {
     CONFORMANCE_CLASSES
         .iter()
@@ -222,15 +242,11 @@ impl<S: Send + Sync> FromRequestParts<S> for CollectionRequest {
         let Query(pairs) = Query::<Vec<(String, String)>>::from_request_parts(parts, state)
             .await
             .map_err(|_| bad_request("Invalid collection query string"))?;
-        let accept = parts
-            .headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok());
         let f = pairs
             .iter()
             .find(|(k, _)| k == "f")
             .map(|(_, v)| v.as_str());
-        let wanted = html::negotiate(f, accept);
+        let wanted = negotiate(f, &parts.headers);
         let parsed = SearchQueryParams::from_pairs(pairs.clone()).and_then(|query| {
             let search = query.parse()?;
             Ok((query, search))
@@ -287,11 +303,15 @@ fn query_rejection(rejection: QueryRejection) -> Response {
 }
 
 fn bad_request(description: &str) -> Response {
+    bad_request_msg(description).into_response()
+}
+
+/// The JSON 400 of a plain message, such as a [`negotiate`] error (#306).
+pub fn bad_request_msg(description: &str) -> JsonError {
     JsonError(
         StatusCode::BAD_REQUEST,
         Json(json!({"code": "BadRequest", "description": description})),
     )
-    .into_response()
 }
 
 /// The OpenAPI response of a JSON 400 whose cause `description` names: the
@@ -435,7 +455,7 @@ pub fn collections_response(
             })
         })
         .collect();
-    let mut response = match request.wanted {
+    let response = match request.wanted {
         Wanted::Json => {
             let collections: Vec<_> = result.page.iter().map(|&i| &entries[i].metadata).collect();
             Json(json!({
@@ -450,7 +470,7 @@ pub fn collections_response(
                 .iter()
                 .map(|&i| workbench::CollectionView {
                     metadata: &entries[i].metadata,
-                    license: entries[i].config.license.as_ref(),
+                    credits: workbench::Credits::of(entries[i].config),
                 })
                 .collect();
             Html(workbench::collections_html(
@@ -465,10 +485,7 @@ pub fn collections_response(
             .into_response()
         }
     };
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    response
+    with_vary(response)
 }
 
 /// The 400 of an HTML catalog search whose parameters failed: the catalog
@@ -487,10 +504,7 @@ fn rejected_search(surface: workbench::Surface<'_>, rejected: RejectedSearch) ->
         .insert(ds_core::error::ErrorReason(format!(
             "BadRequest: {message}"
         )));
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    response
+    with_vary(response)
 }
 
 /// Assemble shared collection fields and representation/license links. Explicit
@@ -500,6 +514,7 @@ fn rejected_search(surface: workbench::Surface<'_>, rejected: RejectedSearch) ->
 ///
 /// The collection's WIS2 topics become its `themes`, and each WCMP2 record
 /// describing it a `describedby` link into `discovery`'s catalogue (#1356).
+/// Its data provider is `attribution` with `attributionMediaType` (#325).
 pub fn collection_metadata(
     config: &CollectionConfig,
     discovery: &Discovery,
@@ -539,6 +554,11 @@ pub fn collection_metadata(
     });
     if !config.keywords.is_empty() {
         metadata["keywords"] = json!(config.keywords);
+    }
+    if let Some(attribution) = &config.attribution {
+        let (text, media_type) = attribution.markup();
+        metadata["attribution"] = json!(text);
+        metadata["attributionMediaType"] = json!(media_type);
     }
     let themes = ds_core::discovery::themes(&ds_core::discovery::topics(config));
     if !themes.is_empty() {
@@ -641,6 +661,12 @@ pub fn parameter_names(
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Some(Value::Object(entries.into_iter().collect()))
+}
+
+/// The `alternate` link of a JSON landing page at `href` to its HTML form,
+/// as [`collection_metadata`] adds to a collection's JSON (#307).
+pub fn html_landing_link(href: &str) -> Value {
+    json!({"href": format!("{href}?f=html"), "rel": "alternate", "type": "text/html", "title": "This document as HTML"})
 }
 
 /// The EDR `unit` object of a parameter served in `unit`, or `None` when
@@ -1084,6 +1110,33 @@ mod tests {
         ));
         assert_eq!(pdf["href"], "https://x/terms.pdf");
         assert_eq!(pdf["type"], "application/pdf");
+    }
+
+    /// The data provider (#325) is Common Part 2's `attribution`, typed as
+    /// HTML when it links to the provider's page and plain text otherwise;
+    /// a collection without one, licensed or not, has neither member.
+    #[test]
+    fn a_data_provider_is_the_attribution_member() {
+        let metadata = |attribution: Value| {
+            let config = serde_json::from_value(json!({
+                "id": "c", "title": "C", "description": "",
+                "license": {"title": "CC-BY-4.0"}, "attribution": attribution
+            }))
+            .unwrap();
+            collection_metadata(&config, &Discovery::default(), json!({}), vec![])
+        };
+        let linked = metadata(json!({"title": "Met & Co", "url": "https://met.example/"}));
+        assert_eq!(
+            linked["attribution"],
+            "<a href=\"https://met.example/\">Met &amp; Co</a>"
+        );
+        assert_eq!(linked["attributionMediaType"], "text/html");
+        let plain = metadata(json!({"title": "Met & Co"}));
+        assert_eq!(plain["attribution"], "Met & Co");
+        assert_eq!(plain["attributionMediaType"], "text/plain");
+        let none = metadata(Value::Null);
+        assert!(none.get("attribution").is_none() && none.get("attributionMediaType").is_none());
+        assert_eq!(none["links"], linked["links"]);
     }
 
     /// A collection's WIS2 topic is one `themes` concept (#1356), and its

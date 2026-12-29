@@ -157,6 +157,18 @@ Any other query parameter, or `datetime` with `subset`, is a 400.
   intersects the selection, and features without time. A time subset entirely
   outside the temporal extent is a 204. A collection without a time dimension
   ignores the time.
+- **Vector tiles of nowcast cells and CAP alerts** select features as their
+  `/items` does, which is not plain intersection
+  ([api-features](../api-features/README.md#per-engine-matrix), #956):
+  - Nowcast: an interval draws only the newest retained generation inside it,
+    never the cells of several. An instant between two generations draws no
+    cells. No time draws the latest generation.
+  - CAP: an alert without `<expires>` matches every time from its start on,
+    unless the collection sets `default_ttl`. No time draws every loaded
+    alert, expired and future ones included, where the map tiles draw the
+    ones active now. The temporal extent ends at the latest `<expires>` or the
+    catalog's build time, whichever is later, so a `subset` beyond the extent is a 204
+    where the same instant as `datetime` still draws an open-ended alert.
 - **Encoding.** PNG uses an 8-bit palette when the tile has at most 256
   colours. JPEG defaults to quality 85. WebP is lossless unless `quality` or
   the collection's `[wms] webp_quality` sets a lossy quality. An RGB composite

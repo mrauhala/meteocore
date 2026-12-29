@@ -24,6 +24,11 @@ style_bundle = "radar_multi"
 [license]
 title = "CC-BY-4.0"
 
+# The data provider to credit (#325), beside the licence.
+[attribution]
+title = "Finnish Meteorological Institute"
+url = "https://en.ilmatieteenlaitos.fi/open-data"
+
 # Discovery (#1356): the WIS2 topic is served as the collection's themes.
 [discovery]
 wis2_topic = "weather/surface-based-observations/weather-radar"

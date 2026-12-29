@@ -132,6 +132,16 @@ fn csv_fixture_serves_maps_and_edr() {
     assert_eq!(info.parameters.len(), 1);
     assert_eq!(info.parameters[0].unit, "°C");
     assert_eq!(engine.content_version(), 1);
+    // The storage CRS Maps and Tiles advertise is lon-first, as the grid is,
+    // so the collection's extent describes that grid (#262).
+    assert_eq!(
+        ds_core::geo::native_crs_uri(&info.native_crs),
+        Some("http://www.opengis.net/def/crs/OGC/1.3/CRS84")
+    );
+    let extent = ds_core::ogc_extent::raster_extent(&info).unwrap();
+    let axes = extent.spatial.unwrap().grid.expect("a degree grid");
+    let axes: Vec<_> = axes.iter().map(|a| (a.cells_count, a.resolution)).collect();
+    assert_eq!(axes, [(130, 0.1), (120, 0.1)]);
 
     // Time snaps to the latest analysis not after it, in every resolver.
     let t = utc(15, 12, 0);

@@ -281,8 +281,11 @@ pub struct CellTrack {
     /// observation.
     pub velocity_kms: Option<(f32, f32)>,
     /// Consecutive generations the track-vs-field residual exceeded the
-    /// deviant gates.
-    pub deviant_streak: u32,
+    /// deviant gates. `None` when this observation could not be tested: a
+    /// newborn has no motion yet, and flow no block match supports
+    /// ([`MotionField::matched_at`]) is a guess, not something to deviate
+    /// from (#651).
+    pub deviant_streak: Option<u32>,
     /// Centroid (pixels) where this track was first detected.
     pub first_centroid: (f32, f32),
     /// Straight-line distance from first detection to now, km.
@@ -357,7 +360,6 @@ pub struct CellTrack {
 }
 
 impl CellTrack {
-    /// Sustained deviant mover?
     /// Net displacement divided by path-integrated distance, 0..=1.
     ///
     /// Real advection sits near 1: a storm that travels 30 km gets 30 km from
@@ -376,8 +378,10 @@ impl CellTrack {
             .then(|| (self.net_displacement_km / self.path_length_km).clamp(0.0, 1.0))
     }
 
-    pub fn deviant(&self) -> bool {
-        self.deviant_streak >= DEVIANT_STREAK
+    /// Sustained deviant mover? `None` when the latest observation could not
+    /// be tested.
+    pub fn deviant(&self) -> Option<bool> {
+        self.deviant_streak.map(|streak| streak >= DEVIANT_STREAK)
     }
 
     /// Ground speed in m/s.
@@ -619,7 +623,7 @@ pub fn advance_tracks_with_stats(
                     age: 1,
                     tracked_secs: 0.0,
                     velocity_kms: None,
-                    deviant_streak: 0,
+                    deviant_streak: None,
                     growing: None,
                     intensity_tendency: 0.0,
                     lightning_coverage: None,
@@ -688,6 +692,13 @@ pub fn advance_tracks_with_stats(
                     let deviant_now = residual_ms > DEVIANT_RESIDUAL_MS
                         && cell_speed_ms > DEVIANT_MIN_CELL_SPEED_MS
                         && coherent;
+                    // An untested generation breaks the streak: the flag needs
+                    // consecutive evidence.
+                    let tested = field.matched_at(blob.centroid.0, blob.centroid.1);
+                    let deviant_streak = tested.then(|| match deviant_now {
+                        true => prev.deviant_streak.unwrap_or(0) + 1,
+                        false => 0,
+                    });
 
                     // Measured from the anchor — the volume where the verdict
                     // was last confirmed — not from the previous frame, so a
@@ -719,11 +730,7 @@ pub fn advance_tracks_with_stats(
                         trend_anchor_volume,
                         intensity_tendency,
                         velocity_kms: Some((vx_km, vy_km)),
-                        deviant_streak: if deviant_now {
-                            prev.deviant_streak + 1
-                        } else {
-                            0
-                        },
+                        deviant_streak,
                         // The join (apply_lightning) fills this generation's
                         // stats after matching; the baseline history rides
                         // the track.
@@ -985,7 +992,7 @@ mod tests {
             net_displacement_km: 0.0,
             path_length_km: 0.0,
             velocity_kms: None,
-            deviant_streak: 0,
+            deviant_streak: None,
             severity: Severity::Weak,
             growing: None,
             trend_anchor_volume: 0.0,
@@ -1014,6 +1021,7 @@ mod tests {
             u: vec![0.0],
             v: vec![0.0],
             measured: vec![false],
+            matched: vec![false],
         };
         for row in [0.5, 1828.5] {
             let mut tracks = vec![bare_track(42, 400.0, row)];
@@ -1059,6 +1067,7 @@ mod tests {
             u: vec![0.0],
             v: vec![0.0],
             measured: vec![false],
+            matched: vec![false],
         };
         let scale = PixelScale::uniform(1.0, 1.0);
         let mut initial = bare_track(42, 0.0, 0.0);
@@ -1124,6 +1133,7 @@ mod tests {
             u: vec![0.0],
             v: vec![0.0],
             measured: vec![false],
+            matched: vec![false],
         };
         let scale = PixelScale::uniform(1.0, 1.0);
         let at = |x: f32| bare_track(0, x, 0.0).blob;
@@ -1269,6 +1279,7 @@ mod tests {
             u: vec![0.0; 4],
             v: vec![0.0; 4],
             measured: vec![true; 4],
+            matched: vec![true; 4],
         };
         let scale = PixelScale::uniform(1.0, 1.0);
 
@@ -1337,7 +1348,7 @@ mod tests {
             age: 1,
             tracked_secs: 0.0,
             velocity_kms: None,
-            deviant_streak: 0,
+            deviant_streak: None,
             severity: Severity::Weak,
             growing: None,
             trend_anchor_volume: 0.0,
@@ -1366,6 +1377,7 @@ mod tests {
             u: vec![30.0; 4],
             v: vec![0.0; 4],
             measured: vec![true; 4],
+            matched: vec![true; 4],
         };
         let scale = PixelScale::uniform(1.0, 1.0);
         let mut next = 100u64;
@@ -1467,11 +1479,15 @@ mod tests {
         let small = tracks.iter().find(|t| t.blob.area < 200).unwrap();
         let big = tracks.iter().find(|t| t.blob.area >= 200).unwrap();
         assert!(
-            small.deviant(),
-            "counter-flow cell must be flagged (streak {})",
+            small.deviant() == Some(true),
+            "counter-flow cell must be flagged (streak {:?})",
             small.deviant_streak
         );
-        assert!(!big.deviant(), "with-flow cell must not be flagged");
+        assert_eq!(
+            big.deviant(),
+            Some(false),
+            "with-flow cell must not be flagged"
+        );
         // ~4 km / 300 s ≈ 13 m/s, moving due west vs due east.
         assert!((small.speed_ms().unwrap() - 13.3).abs() < 4.0);
         assert!((big.bearing_deg().unwrap() - 90.0).abs() < 20.0);
@@ -2098,6 +2114,50 @@ mod tests {
         assert!(len_p > 30.0 && net_p < 1.0);
     }
 
+    /// #651: flow grown into a block that had no match is a guess. A cell
+    /// there is not tested against it, and says so instead of "not deviant".
+    #[test]
+    fn a_cell_over_unmatched_blocks_is_not_tested_for_deviance() {
+        let blob = |x: f32| CellBlob {
+            centroid: (x, 8.0),
+            area: 20,
+            physical_area_km2: None,
+            volume: 800.0,
+            max_value: 42.0,
+        };
+        // Flow +4 px east everywhere; the cell moves 4 px west in block 1.
+        let mut field = MotionField {
+            block: 16,
+            bw: 4,
+            bh: 1,
+            u: vec![4.0; 4],
+            v: vec![0.0; 4],
+            measured: vec![true, true, true, true],
+            matched: vec![true, true, true, true],
+        };
+        let run = |field: &MotionField| {
+            let mut next = 0u64;
+            let mut tracks = Vec::new();
+            for x in [30.0f32, 26.0, 22.0] {
+                let scale = PixelScale::uniform(1.0, 1.0);
+                tracks = advance_tracks(&tracks, vec![blob(x)], scale, field, 300.0, 300.0, || {
+                    next += 1;
+                    next
+                });
+            }
+            assert_eq!(tracks[0].age, 3, "one track throughout");
+            tracks[0].deviant()
+        };
+        assert_eq!(run(&field), Some(true));
+        // Matched, then rejected by the outlier gate: the flow filled in is
+        // the neighbours', which is what the cell deviates from.
+        field.measured[1] = false;
+        assert_eq!(run(&field), Some(true));
+        // Never matched: only a guess is there.
+        field.matched[1] = false;
+        assert_eq!(run(&field), None);
+    }
+
     #[test]
     fn an_incoherent_track_cannot_raise_the_deviant_flag() {
         // A track jumping between two fixed echoes produces a large residual
@@ -2105,9 +2165,9 @@ mod tests {
         // raised `deviant_mover`, which then appeared in
         // `significance_reasons` and inflated the cell's rank.
         let mut t = bare_track(1, 0.0, 0.0);
-        t.deviant_streak = DEVIANT_STREAK + 1;
+        t.deviant_streak = Some(DEVIANT_STREAK + 1);
         // The flag itself is still a pure function of the streak...
-        assert!(t.deviant());
+        assert_eq!(t.deviant(), Some(true));
         // ...but the streak can no longer accumulate on an incoherent track,
         // which is enforced where `deviant_now` is computed. Pin the gate
         // value so the two cannot drift apart.
@@ -2212,6 +2272,7 @@ mod tests {
             u: vec![3.0; 64],
             v: vec![0.0; 64],
             measured: vec![true; 64],
+            matched: vec![true; 64],
         };
         let blobs = || {
             vec![
@@ -2280,6 +2341,7 @@ mod tests {
             u: vec![0.0; 4],
             v: vec![0.0; 4],
             measured: vec![true; 4],
+            matched: vec![true; 4],
         };
         let previous = vec![bare_track(1, 0.0, 0.0)];
         let grown = CellBlob {
@@ -2316,6 +2378,7 @@ mod tests {
             u: vec![0.0; 4],
             v: vec![0.0; 4],
             measured: vec![true; 4],
+            matched: vec![true; 4],
         };
         let scale = PixelScale::UNIT;
         let mut next = 100u64;
@@ -2409,6 +2472,7 @@ mod tests {
             u: vec![3.0; 64],
             v: vec![0.0; 64],
             measured: vec![true; 64],
+            matched: vec![true; 64],
         };
         let blob = |x: f32| CellBlob {
             centroid: (x, 50.0),

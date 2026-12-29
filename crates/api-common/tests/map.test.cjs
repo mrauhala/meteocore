@@ -1529,6 +1529,9 @@ test('the attribution names Natural Earth and the collection licence, escaped; t
   const odd = await page({ mapData: r => { r.license = { title: '<b>Own & "terms"</b>', href: 'javascript:alert(1)' }; } });
   const [[{ options }]] = odd.map.controls.filter(([control]) => control.options?.customAttribution);
   assert.equal(JSON.stringify(options.customAttribution), JSON.stringify(['Data: &lt;b&gt;Own &amp; &quot;terms&quot;&lt;/b&gt;']));
+  const provided = await page({ mapData: r => { r.attribution = { title: 'Met <Co>', href: 'https://met.example/' }; } });
+  const [[{ options: both }]] = provided.map.controls.filter(([control]) => control.options?.customAttribution);
+  assert.equal(JSON.stringify(both.customAttribution), JSON.stringify(['Data: <a href="https://met.example/">Met &lt;Co&gt;</a>, <a href="https://spdx.org/licenses/CC-BY-4.0.html">CC-BY-4.0</a>']));
   // The legend folds to its title and bar, and opens again.
   showFirst(p);
   await p.click('map-legend-toggle');

@@ -194,7 +194,9 @@ pub struct ImpactFacts {
     pub over: Option<String>,
     /// Named area the cell reaches next along its motion vector.
     pub approaching: Option<String>,
-    /// Minutes until it reaches `approaching`.
+    /// Minutes until its centre crosses the edge of `approaching`, not until
+    /// it reaches the place the area is named after (#622). Served as
+    /// `impact_boundary_eta_minutes`, and as `impact_eta_minutes`.
     pub eta_minutes: Option<f64>,
     /// Pre-normalized 0..=1 exposure, so the scorer stays domain-agnostic
     /// about how "how much does this matter to people" was computed. Served

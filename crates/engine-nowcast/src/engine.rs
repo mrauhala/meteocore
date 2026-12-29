@@ -172,11 +172,19 @@ const SORTABLES_LIGHTNING_EXTRAS: &[Sortable] = &[
     ),
 ];
 /// Extras that exist only with `impact_source` wired.
-const SORTABLES_IMPACT_EXTRAS: &[Sortable] = &[Sortable::new(
-    "impact_eta_minutes",
-    "Time to impact (min)",
-    SortableType::Number,
-)];
+const SORTABLES_IMPACT_EXTRAS: &[Sortable] = &[
+    Sortable::new(
+        "impact_boundary_eta_minutes",
+        "Time to the edge of the next area (min)",
+        SortableType::Number,
+    ),
+    // The same value under its first name (#622).
+    Sortable::new(
+        "impact_eta_minutes",
+        "Time to the edge of the next area (min), older name",
+        SortableType::Number,
+    ),
+];
 
 /// Why [`NowcastEngine::generate`] returned no generation.
 enum NoGeneration {
@@ -1642,6 +1650,7 @@ impl NowcastEngine {
             u: vec![0.0],
             v: vec![0.0],
             measured: vec![false],
+            matched: vec![false],
         };
         let times: Vec<_> = info
             .times
@@ -1687,7 +1696,7 @@ impl NowcastEngine {
             // track motion, but cannot establish sustained deviation from an
             // ambient flow it never measured.
             for track in &mut tracks {
-                track.deviant_streak = 0;
+                track.deviant_streak = None;
             }
             coasts = next_coasts;
             coast_at = at;
@@ -2181,8 +2190,9 @@ fn score_cells(
                 bearing_deg: bearing_raw.map(|b| round_to(b, 0) % 360.0),
                 // Only knowable once the track has a velocity. A newborn
                 // cannot be shown to move with the flow or against it, and
-                // `false` would assert non-deviance from unknown motion.
-                deviant_mover: t.velocity_kms.map(|_| t.deviant()),
+                // `false` would assert non-deviance from unknown motion. Nor
+                // where no block match supports the flow around it (#651).
+                deviant_mover: t.deviant(),
                 // Only meaningful once there is a track: a newborn has not
                 // had the chance to go anywhere, which is not the same as
                 // having failed to.
@@ -2334,6 +2344,7 @@ fn cell_filterables(
         names.extend([
             "impact_over",
             "impact_approaching",
+            "impact_boundary_eta_minutes",
             "impact_eta_minutes",
             "impact_exposure",
         ]);
@@ -2501,11 +2512,14 @@ fn cell_feature(
             "impact_approaching".into(),
             name(i.and_then(|i| i.approaching.as_ref())),
         );
-        props.insert(
-            "impact_eta_minutes".into(),
-            i.and_then(|i| i.eta_minutes)
-                .map_or(PropertyValue::Null, PropertyValue::Float),
-        );
+        // The time to the edge of `impact_approaching`, not to the place it
+        // is named after. `impact_eta_minutes` is the same value under its
+        // first name, which read as an arrival there (#622).
+        let boundary_eta = i
+            .and_then(|i| i.eta_minutes)
+            .map_or(PropertyValue::Null, PropertyValue::Float);
+        props.insert("impact_boundary_eta_minutes".into(), boundary_eta.clone());
+        props.insert("impact_eta_minutes".into(), boundary_eta);
         // The input to the most heavily weighted term, and a number whenever
         // the join ran (0.0 = measured, nothing near). That also makes it the
         // group's joined-this-generation marker: a null `impact_over` beside
@@ -3329,6 +3343,7 @@ mod tests {
             u: Vec::new(),
             v: Vec::new(),
             measured: Vec::new(),
+            matched: Vec::new(),
         };
         let off = no_motion_grid(motion_grid::NoMotionGrid::OffGrid, anchor, &field, 300.0);
         assert!(matches!(off, DataServerError::LocationNotFound(_)), "{off}");
@@ -3421,6 +3436,7 @@ mod tests {
             "lightning_jump",
             "impact_over",
             "impact_approaching",
+            "impact_boundary_eta_minutes",
             "impact_eta_minutes",
             "impact_exposure",
             "nearest_radar_id",
@@ -3433,6 +3449,23 @@ mod tests {
         let unwired = served(facts(), (false, false, false));
         for key in keys {
             assert!(!unwired.contains_key(key), "{key}");
+        }
+    }
+
+    /// #622: the time to the next area's edge is served under a name that
+    /// says so, and under its first name with the same value.
+    #[test]
+    fn the_impact_eta_is_served_as_a_boundary_time() {
+        let mut f = facts();
+        f.impact = Some(ds_core::cell_facts::ImpactFacts {
+            over: Some("Padasjoki".into()),
+            approaching: Some("Hämeenlinna".into()),
+            eta_minutes: Some(2.0),
+            exposure: 0.5,
+        });
+        let p = served(f, (false, true, false));
+        for key in ["impact_boundary_eta_minutes", "impact_eta_minutes"] {
+            assert_eq!(p.get(key), Some(&PropertyValue::Float(2.0)), "{key}");
         }
     }
 

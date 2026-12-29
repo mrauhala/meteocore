@@ -133,6 +133,9 @@ for you.
   with a concept per topic (`id` the topic path, `url` the scheme plus the
   path, `title` the hierarchy's description of its last level). The encoding
   lives in `ds_core::discovery::themes` alone.
+- `attribution` and `attributionMediaType` when `[collections.attribution]`
+  names the data provider (#325): `<a href="url">title</a>` as `text/html`,
+  or the bare title as `text/plain` without a `url`.
 - An HTML alternate of the caller's `self` link.
 - A `license` link when a license is configured:
   - It points to the configured `url`, or to
@@ -396,7 +399,8 @@ resource as currently filtered and paged.
     tileset). Then the title, the description, a line on what one item is
     when the engine gives one, the keywords as chips that search the
     catalog, the WIS2 topics as chips that search the catalog for them, the
-    WCMP2 records as links, and the licence with its link. Catalog rows show
+    WCMP2 records as links, and a line with the data provider and the
+    licence, each with its link. Catalog rows show
     the topics and records the same way, under the keywords.
   - **Extent.** One box, a row each for the spatial, temporal and vertical
     extent, showing only what the document carries. Spatial: the bounds in
@@ -480,8 +484,8 @@ resource as currently filtered and paged.
       highest in the atmosphere on top;
     - bottom left, the legend card, which folds to its title and bar;
     - across the bottom, the time bar; bottom right, the scale and a
-      compact attribution naming Natural Earth and the collection's
-      licence;
+      compact attribution naming Natural Earth and the collection's data
+      provider and licence;
     - top centre, a status chip for a load, a retry or a frame without
       data. The status line, visually hidden once the map runs, is the
       live region that says the same.
