@@ -934,8 +934,11 @@ function filterLabel() {
   return Number.isFinite(m) ? `≥ ${m}${unit ? " " + unit : ""}` : "";
 }
 
-// #rrggbb → "vec3(r,g,b)" (0..1) for GLSL.
+// #rrggbb[aa] → "vec3(r,g,b)" (0..1) for GLSL. Anything else throws: it would
+// put a literal "NaN" into the shader, which then fails to compile and leaves
+// the volume black without a message.
 function hexToGlslVec3(hex) {
+  if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex)) throw new Error("invalid legend colour: " + hex);
   const r = parseInt(hex.slice(1, 3), 16) / 255;
   const g = parseInt(hex.slice(3, 5), 16) / 255;
   const b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -989,10 +992,16 @@ function voxelShader(quantity, legend, min) {
 }
 
 // The voxel floor updates the transfer-function shader live (no reload):
-// rebuild the customShader with the new threshold and reassign it.
+// rebuild the customShader with the new threshold and reassign it. A shader
+// that cannot be built is reported and counts as handled: reloading the volume
+// would only fail the same way.
 function voxelClientFilter() {
   if (($rep.value || "points") !== "voxels" || currentRep !== "voxels" || !voxelPrimitive) return false;
-  try { voxelPrimitive.customShader = voxelShader($qty.value, legendData, voxelMin()); } catch (e) { console.error(e); return false; }
+  try { voxelPrimitive.customShader = voxelShader($qty.value, legendData, voxelMin()); } catch (e) {
+    console.error(e);
+    setStatus("voxels unavailable — " + e.message, true);
+    return true;
+  }
   viewer.scene.requestRender();
   updateStatus(filterLabel());
   return true;

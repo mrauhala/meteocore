@@ -479,6 +479,27 @@ test('the legend draws only hex colours', async t => {
   assert.equal(h.elements.get('legend').hidden, true);
 });
 
+// #374: a malformed legend colour must not reach the GLSL as "NaN", and must be
+// reported once instead of reloading the volume on every change of the field.
+test('a voxel shader that cannot be built is reported without reloading the volume', async t => {
+  const h = harness(t);
+  h.Cesium.CustomShader = class { constructor(options) { Object.assign(this, options); } };
+  assert.equal(h.run(`hexToGlslVec3('#ff0080')`), 'vec3(1.0000,0.0000,0.5020)');
+  assert.equal(h.run(`hexToGlslVec3('#ff008040')`), 'vec3(1.0000,0.0000,0.5020)');
+  for (const bad of ['red', '#fff', '#ff00zz', '#1g1g1g', '', null]) {
+    h.context.bad = bad;
+    assert.throws(() => h.run('hexToGlslVec3(bad)'), /invalid legend colour/, String(bad));
+  }
+  h.run(`$rep.value = currentRep = 'voxels'; voxelPrimitive = {}; let loads = 0; loadFrames = async () => { loads++; };
+    legendData = { min: 0, max: 70, stops: [{ color: '#000000' }, { color: '#ffffff' }] }; onNumCommit();`);
+  assert.match(h.run('voxelPrimitive.customShader.fragmentShaderText'), /vec3\(1\.0000,1\.0000,1\.0000\)/);
+  assert.equal(h.elements.get('status').className, '');
+  h.run(`legendData.stops[1].color = 'white'; onNumCommit();`);
+  assert.equal(h.elements.get('status').textContent, 'voxels unavailable — invalid legend colour: white');
+  assert.equal(h.elements.get('status').className, 'err');
+  assert.equal(h.run('loads'), 0);
+});
+
 test('a quantity relabels the filter in its own unit and rebuilds the legend', async t => {
   const h = harness(t);
   serve(h, { '/3dtiles/collections/A': { legend: reflectivity.legend, times: volumeTimes,

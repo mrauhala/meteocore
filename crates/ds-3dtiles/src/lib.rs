@@ -95,7 +95,8 @@ pub enum Tiles3dError {
 }
 
 /// Reject a `content`/`subtree` URI that is not a safe **server-relative** path:
-/// empty, absolute (`/…`), scheme-qualified (`…://…`), or `..`-traversing.
+/// empty, absolute (`/…`), scheme-qualified (`…://…`, `data:…`), or
+/// `..`-traversing.
 /// CesiumJS fetches whatever URL a tileset names, so every encoder that embeds a
 /// caller-supplied URI runs it through this guard (defence-in-depth for a `pub`
 /// API — today's callers all build the URIs server-side).
@@ -103,11 +104,14 @@ pub(crate) fn validate_uri(uri: &str) -> Result<(), Tiles3dError> {
     // Scan for `..` over the PATH only (drop any `?query`/`#fragment` first):
     // a `..` directly before the query (`a/..?x=1`) must still be caught, while
     // a `..` *inside* a query value (`a.glb?from=../b`) is not a path segment and
-    // is harmless. The empty/absolute/scheme checks apply to the whole URI.
+    // is harmless. A colon is likewise rejected in the path only: it marks a
+    // scheme (`data:…`), but content URIs carry `?datetime=…T10:50:00Z`. The
+    // empty/absolute/`://` checks apply to the whole URI.
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
     if uri.is_empty()
         || uri.starts_with('/')
         || uri.contains("://")
+        || path.contains(':')
         || path.split('/').any(|s| s == "..")
     {
         return Err(Tiles3dError::InvalidUri(uri.to_string()));
@@ -121,12 +125,20 @@ pub(crate) fn validate_uri(uri: &str) -> Result<(), Tiles3dError> {
 /// tile errors rather than wrapping. Shared by every `.glb` encoder in the crate
 /// (voxels, isosurface, echo-top) so the overflow guard and the serialize-error
 /// path are written once.
+///
+/// `bin` must already be 4-byte aligned: the caller serialized its length into
+/// `buffers[].byteLength`, which padding added here would understate.
 pub(crate) fn assemble_glb(
     gltf: &serde_json::Value,
     mut bin: Vec<u8>,
 ) -> Result<Vec<u8>, Tiles3dError> {
     let mut json_bytes =
         serde_json::to_vec(gltf).map_err(|e| Tiles3dError::Serialize(e.to_string()))?;
+    debug_assert!(
+        bin.len().is_multiple_of(4),
+        "BIN must be 4-byte aligned, got {} bytes",
+        bin.len()
+    );
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
@@ -533,6 +545,31 @@ mod tests {
         // (the implicit-tiling content URIs carry `?datetime=…` query strings).
         assert!(validate_uri("content/0/0/0/0.glb?from=../other").is_ok());
         assert!(validate_uri("content/{level}/{x}/{y}/{z}.glb?quantity=DBZH").is_ok());
+    }
+
+    #[test]
+    fn validate_uri_rejects_a_scheme_without_slashes() {
+        for uri in [
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "file:///etc/x",
+            "a/b:c.glb",
+        ] {
+            assert!(
+                matches!(validate_uri(uri), Err(Tiles3dError::InvalidUri(_))),
+                "{uri}"
+            );
+        }
+        // The content URIs carry the volume time, colons and all, in the query.
+        assert!(validate_uri("content/x.glb?datetime=2026-05-19T10:50:00Z").is_ok());
+    }
+
+    /// Padding here would leave the caller's `byteLength`s short of the chunk.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "BIN must be 4-byte aligned")]
+    fn assemble_glb_asserts_an_aligned_bin() {
+        let _ = assemble_glb(&serde_json::json!({}), vec![0; 6]);
     }
 
     #[test]
