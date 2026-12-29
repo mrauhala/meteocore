@@ -24,6 +24,7 @@
 //! glTF-Y-up mapping ([`crate::isosurface::index_to_gltf_pos`]) and pair with
 //! [`crate::tileset_json_glb`] (antenna-ECEF tile transform).
 
+use crate::color::linear_bytes;
 use crate::isosurface::index_to_gltf_pos;
 use crate::quantize::{quantize_normal, MeshBuffer, PositionQuantizer, EXTENSION};
 use crate::Tiles3dError;
@@ -150,7 +151,7 @@ pub fn encode_echo_top_glb(
                 continue;
             }
             let pos = index_to_gltf_pos(grid, rtc, i_r as f64, i_a as f64, fh);
-            let color = height_colormap.color(Some(height_at(grid, fh)));
+            let color = linear_bytes(height_colormap.color(Some(height_at(grid, fh))));
             vidx[i_r * n_a + i_a] = positions.len() as u32;
             for c in 0..3 {
                 min[c] = min[c].min(pos[c]);
@@ -336,7 +337,7 @@ pub fn encode_echo_top_columns_glb(
                 let p = index_to_gltf_pos(grid, rtc, fr, fa, fh);
                 let h = if top { height_at(grid, fh_top) } else { 0.0 };
                 corner_pos[c] = p;
-                corner_col[c] = height_colormap.color(Some(h));
+                corner_col[c] = linear_bytes(height_colormap.color(Some(h)));
                 for k in 0..3 {
                     center[k] += p[k] / 8.0;
                 }
@@ -759,6 +760,29 @@ mod tests {
                 checked += 1;
             }
             assert!(checked > 50);
+        }
+    }
+
+    /// `COLOR_0` is linear in glTF, the palette colour sRGB.
+    #[test]
+    fn height_colours_are_written_as_linear_light() {
+        let grey = [0.0, 12_000.0].map(|value| ColorStop {
+            value,
+            color: [128, 128, 128, 255],
+        });
+        let grey = LutColorMap::from_stops(&grey, 0.0, 12_000.0);
+        let grid = ramp_top_grid(6, 12, 8);
+        for glb in [
+            encode_echo_top_glb(&grid, 20.0, &grey).unwrap(),
+            encode_echo_top_columns_glb(&grid, 20.0, &grey).unwrap(),
+        ] {
+            let json = parse_glb(&glb);
+            let view = &json["bufferViews"][2];
+            let offset = view["byteOffset"].as_u64().unwrap() as usize;
+            let length = view["byteLength"].as_u64().unwrap() as usize;
+            for color in bin_of(&glb)[offset..offset + length].as_chunks::<4>().0 {
+                assert_eq!(color, &[55, 55, 55, 255]);
+            }
         }
     }
 }

@@ -43,6 +43,9 @@ mod smoothing;
 /// isosurface and echo-top meshers.
 mod quantize;
 
+/// Palette colours in the linear space of glTF materials and vertex colours.
+mod color;
+
 /// True cylindrical voxels (#351): `VoxelGrid` → `EXT_primitive_voxels` glTF
 /// `.glb` + `3DTILES_content_voxels` tileset for CesiumJS volume ray-marching.
 pub mod voxels;
