@@ -1053,6 +1053,11 @@ one, before loading; a failed bind is fatal.
   viewed instant or the new axis's nearest — the collection axis is the
   union, and scrubbing a lagging parameter across it would request instants
   it doesn't have.
+- `styles[]` comes from `ds_render::collection_style_offers`, as the Maps
+  and Tiles lists do (#567). A style only some parameter layers offer (the
+  built-in `contours`) carries `parameters`: the SPA lists it while one of
+  them is selected, and falls back to the parameter's first style on a
+  switch away. It is never the raster descriptor's `default_style`.
 - RGB composites (`MapEngine::composites`, #819) join `parameters[]` with
   `"composite": true`, an empty unit and their own `temporal_extent`. The SPA
   requests them on the unstyled tile route: a composite has only the
