@@ -183,10 +183,13 @@ pub fn encode_echo_top_glb(
             let b = vidx[(i_r + 1) * n_a + i_a];
             let c = vidx[(i_r + 1) * n_a + (i_a + 1)];
             let d = vidx[i_r * n_a + (i_a + 1)];
-            // The corners that have a top, still in order around the quad.
+            // The corners that have a top, in order around the quad:
+            // counter-clockwise seen from above (azimuth runs clockwise), so the
+            // front face is the one the normals point out of. A renderer flips
+            // the normals of a back face, which would light the sheet from below.
             let mut corners = [u32::MAX; 4];
             let mut n = 0;
-            for corner in [a, b, c, d] {
+            for corner in [a, d, c, b] {
                 if corner != u32::MAX {
                     corners[n] = corner;
                     n += 1;
@@ -263,8 +266,8 @@ const CORNER_BITS: [(bool, bool, bool); 8] = [
 ];
 
 /// The 6 faces of a column, each 4 corner indices wound around the quad. The
-/// outward orientation is enforced at emit time (vs the box centre), so the
-/// winding here only needs to form the quad.
+/// outward orientation of normal and winding is enforced at emit time (vs the
+/// box centre), so the order here only needs to form the quad.
 const COLUMN_FACES: [[usize; 4]; 6] = [
     [4, 5, 7, 6], // top (at echo-top height)
     [0, 2, 3, 1], // bottom (on the ground)
@@ -362,6 +365,9 @@ pub fn encode_echo_top_columns_glb(
                     let (p0, p1, p2) = (corner_pos[a], corner_pos[b], corner_pos[cc]);
                     let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
                     let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    // Outward in winding as well as normal: a renderer flips the
+                    // normals of a back face, lighting it from the wrong side.
+                    let mut corners = [a, b, cc];
                     let mut nrm = [
                         u[1] * v[2] - u[2] * v[1],
                         u[2] * v[0] - u[0] * v[2],
@@ -372,11 +378,12 @@ pub fn encode_echo_top_columns_glb(
                         nrm = [nrm[0] / len, nrm[1] / len, nrm[2] / len];
                         if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
                             nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                            corners = [a, cc, b];
                         }
                     } else {
                         nrm = up_gltf; // degenerate triangle — no zero normal
                     }
-                    for ci in [a, b, cc] {
+                    for ci in corners {
                         let p = corner_pos[ci];
                         positions.push(p);
                         normals.push(nrm);
@@ -764,5 +771,54 @@ mod tests {
         assert_eq!(triangles(&[(1, 1)]), 8);
         // A quad missing two corners is gone, its neighbour keeps one triangle.
         assert_eq!(triangles(&[(0, 0), (1, 0)]), 9);
+    }
+
+    /// A renderer flips the normals of a double-sided material's back faces, so a
+    /// triangle wound against its normals is lit from the wrong side.
+    #[test]
+    fn triangles_wind_the_way_their_normals_point() {
+        let grid = ramp_top_grid(6, 12, 8);
+        for glb in [
+            encode_echo_top_glb(&grid, 20.0, &height_map()).unwrap(),
+            encode_echo_top_columns_glb(&grid, 20.0, &height_map()).unwrap(),
+        ] {
+            let json = parse_glb(&glb);
+            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            let bin = &glb[20 + json_len + 8..];
+            let words = |view: usize| {
+                let view = &json["bufferViews"][view];
+                let offset = view["byteOffset"].as_u64().unwrap() as usize;
+                let length = view["byteLength"].as_u64().unwrap() as usize;
+                bin[offset..offset + length].as_chunks::<4>().0
+            };
+            let vec3s = |view: usize| -> Vec<[f32; 3]> {
+                let floats = words(view).iter().map(|w| f32::from_le_bytes(*w));
+                floats.collect::<Vec<_>>().as_chunks::<3>().0.to_vec()
+            };
+            let (positions, normals) = (vec3s(0), vec3s(1));
+            let indices: Vec<usize> = words(3)
+                .iter()
+                .map(|w| u32::from_le_bytes(*w) as usize)
+                .collect();
+            let mut checked = 0;
+            for &[i, j, k] in indices.as_chunks::<3>().0 {
+                let [p, q, r] = [i, j, k].map(|v| positions[v]);
+                let u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                let v = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+                let face = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                if face == [0.0; 3] {
+                    continue; // the inner wall of a column at the antenna
+                }
+                let n = normals[i];
+                let dot = face[0] * n[0] + face[1] * n[1] + face[2] * n[2];
+                assert!(dot > 0.0, "triangle ({i}, {j}, {k}) faces away");
+                checked += 1;
+            }
+            assert!(checked > 50);
+        }
     }
 }

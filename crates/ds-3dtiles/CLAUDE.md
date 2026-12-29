@@ -79,7 +79,9 @@ threshold, crossing-interpolated), each a height-coloured `.glb` (per-vertex
 `NaN`-aware smoothing passes over radius and azimuth (#384): a column without a
 top stays without one, clear air never lowers a neighbour, and a lone peak is
 drawn lower than measured, so read exact echo tops from the grid, never from
-the mesh.
+the mesh. Every triangle winds the way its normal points: CesiumJS flips the
+normals of a double-sided back face, so a wrong winding lights it from the wrong
+side (render-verified; all of them did until #384).
 
 - `encode_echo_top_columns_glb` — **extruded bins**: one solid box per column
   from the ground up to its echo top, walls + flat normals. The PREFERRED
