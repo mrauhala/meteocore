@@ -42,6 +42,7 @@ Engines never use this crate.
 | `Mount`, `mounts`, `rel`, `openapi_tags`, `ApiKind` | Link roots, per-API paths, registered OGC relations, OpenAPI tags, API label for logs and metrics |
 | `shared` | The shared OGC API root, composed from building blocks |
 | `caching` | `conditional_get` middleware: `Cache-Control`, weak ETag (`etag`), 304 on a weak `If-None-Match` match |
+| `csp` | The Content-Security-Policy builder, and the layer that gives HTML pages theirs |
 | `errors` | HTML error pages for browsers, the 404 fallback, JSON-only routes |
 | `subset`, `map_frame` | Request rules that Maps and Tiles share |
 | `workbench` | Server-rendered HTML pages for all four APIs |
@@ -440,8 +441,9 @@ resource as currently filtered and paged.
     radar volume's network inventory keeps the configured id for Features
     alone. Without the snapshot the page reads them from `apis` and gives
     no EDR example. Per-API pages show the APIs their document advertises.
-- **Static assets.** The stylesheets (`style.css`, and `map.css` on pages
-  with a map) and scripts (`app.js`, `map.js`) are not inlined. The server
+- **Static assets.** The stylesheets (`style.css`, `map.css` on pages with
+  a map, `edr.css` on EDR data pages) and scripts (`app.js`, `map.js`,
+  `edr.js`) are not inlined. The server
   mounts `workbench::assets::router()` at its root and serves them at
   `{base}/workbench/{hash}/{file}`, where the hash is the FNV-1a hash of
   the file's bytes. That URL is answered `public, max-age=31536000,
@@ -450,7 +452,15 @@ resource as currently filtered and paged.
   build's hash still gets the current bytes, but `no-cache`. Pages on
   every API mount and on the shared root link the same URLs, so the
   browser keeps one copy. Only `theme.js`, which sets the theme before the
-  first paint, and the request bar's fold stay inline.
+  first paint, stays inline.
+- **Content-Security-Policy.** The server sends one with every HTML page
+  (`csp::html_pages`), and `X-Content-Type-Options: nosniff`. Scripts,
+  styles, images, requests and form targets are this server's own: the
+  page's origin and that of the external base URL its links are built from.
+  The one inline script runs by its hash; no `unsafe-inline`, no
+  `unsafe-eval`. `frame-ancestors 'none'` keeps other sites from embedding
+  a page. The 3D Tiles viewer, `/preview`, Swagger UI and WMS's HTML
+  GetFeatureInfo send policies of their own.
 - **Map preview.** Drawn with MapLibre over Natural Earth outlines, which
   the server serves under `/preview/vendor/`.
   - **Layout.** A collection with a map opens its Overview on it: the
@@ -625,6 +635,7 @@ resource as currently filtered and paged.
 ```sh
 cargo test -p api-common                          # unit tests
 node --test crates/api-common/tests/map.test.cjs  # map script, stub DOM and MapLibre
+node --test crates/api-common/tests/edr.test.cjs  # EDR data pages' script, stub form
 cargo test -p server --test common_discovery      # cross-API contracts
 ```
 

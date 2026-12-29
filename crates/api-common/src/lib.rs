@@ -2,6 +2,7 @@
 //! and extent policy stays in ds-core; adapters supply metadata and engine facets.
 
 pub mod caching;
+pub mod csp;
 pub mod errors;
 pub mod map_frame;
 pub mod shared;

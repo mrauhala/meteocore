@@ -34,7 +34,8 @@ names.
 - Styles resolve through `ds-render`, as in Maps and Tiles, so a layer looks
   the same in all three.
 - All XML and the HTML GetFeatureInfo are written with `quick-xml`, which
-  escapes every value.
+  escapes every value. The HTML answer's Content-Security-Policy lets it load
+  nothing; other sites may show it in a frame, as map clients do.
 
 Contributor rules and gotchas live in [CLAUDE.md](CLAUDE.md).
 

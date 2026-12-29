@@ -111,12 +111,24 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   `Contribution::items`, rendered by `collection_page`) open the items
   builder through the URL fragment (`#filter=<name>`, `#sort=<name>`), never
   a query parameter: `/items` rejects unknown ones (#1143).
-- Static assets (#1220): `style.css`, `map.css`, `app.js` and `map.js` are
+- Static assets (#1220): `style.css`, `map.css`, `edr.css`, `app.js`, `map.js` and `edr.js` are
   served by `workbench::assets::router()` (server root) at
   `{base}/workbench/{fnv-hash}/{file}`, immutable with a weak ETag of the
   same hash (gzipped by the server's compression layer, #1500). Pages
   link them via `assets::href(base, name)` from the base URL, never a mount;
   never inline them. Only `theme.js` stays inline.
+- The pages' Content-Security-Policy (#1608): `csp::Policy` is the one builder
+  (the viewer, `/preview` and WMS's HTML feature info use it too; Swagger UI's
+  is a constant in ds-core), and `csp::html_pages`, mounted by the server's
+  `with_html_pages`, gives the workbench's to every HTML answer that has none.
+  It refuses inline scripts except `theme.js`, by its hash, and inline
+  `<style>`, `style=` and `on…=`: put code and rules in an asset, set styles
+  from script through `element.style`. It lists the external base URL's origin
+  beside `'self'`, since every link is built from the base. A page that loads
+  from a new kind of source widens `workbench_policy`. Tests of pages call
+  `tests/support/page_policy.rs`.
+- A root-relative link goes through `workbench::is_origin_path`: a browser
+  reads `/\host` and `/<TAB>/host` as another host.
 - The map's look (#1220): every map colour is a `--map-*` token in
   style.css's `:root`/`[data-theme=dark]` blocks; `map.js` reads them with
   `getComputedStyle`, holds no hex colour (map.test.cjs checks) and re-reads

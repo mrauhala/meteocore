@@ -1,0 +1,27 @@
+/* The EDR data pages: the query form's grid and URL line, a page's facts and
+   chart, and the locations filter, in the workbench's tokens. */
+.edr-query-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:4px 16px}
+.edr-query-fields .edr-wide{grid-column:1/-1}
+.edr-query input:not([type=checkbox]),.edr-query select{width:100%}
+.edr-parameters{border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:0 0 16px}
+.edr-parameters legend{font-weight:600;padding:0 6px}
+.edr-parameters .hint{color:var(--muted);font-size:14px;margin:0 0 8px}
+.edr-parameter-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px 16px;max-height:320px;overflow:auto}
+.edr-parameter-list label{display:flex;gap:10px;align-items:flex-start;font-weight:400;margin:0}
+.edr-parameter-list input{flex:0 0 auto;width:18px;height:18px;min-height:0;padding:0;margin:3px 0 0}
+.edr-parameter-list small{display:block;color:var(--muted);overflow-wrap:anywhere}
+.edr-query-run{display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap}
+.edr-query-run .field{flex:0 1 260px;margin:0}
+.edr-query-url{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.edr-query-url code{flex:1 1 300px;overflow-wrap:anywhere}
+.edr-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px 20px;margin:0}
+.edr-facts dt{font-size:14px;color:var(--muted)}
+.edr-facts dd{margin:2px 0 0;font-weight:600;overflow-wrap:anywhere}
+.edr-chart{margin:24px 0 0}
+.edr-chart img{display:block;width:100%;max-width:960px;height:auto;margin:0 auto;background:#fff;border-radius:6px}
+[data-locations] tbody th{min-width:14ch}
+[data-locations] tbody th a{overflow-wrap:normal}
+.edr-chart figcaption{color:var(--muted);font-size:14px;margin-top:8px}
+.edr-more>summary{cursor:pointer;font-weight:600;padding:14px 0}
+.edr-filter{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 12px}
+.edr-filter input{flex:1 1 240px}

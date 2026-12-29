@@ -22,8 +22,9 @@ pub use metadata::{i18n_text, unit_text};
 /// static asset (`assets`).
 #[cfg(test)]
 const CSS: &str = include_str!("workbench/style.css");
-/// Sets the theme before the first paint, so it stays inline.
-const THEME: &str = include_str!("workbench/theme.js");
+/// Sets the theme before the first paint, so it stays inline: the pages' one
+/// inline script, which their policy admits by its hash (`crate::csp`).
+pub(crate) const THEME: &str = include_str!("workbench/theme.js");
 /// API workspaces offered by the switcher: (kind, label, mount path). The
 /// shared OGC API root (#789) is mounted at the server root.
 const APIS: &[(&str, &str, &str)] = &[
@@ -203,10 +204,19 @@ pub fn media_badge(media: &str) -> String {
     )
 }
 
+/// Whether `href` is a path on the page's own origin: one leading `/` that a
+/// browser does not read as the start of `//host`. It takes `\` for `/` and
+/// drops a tab or line break anywhere, so `/\host` and `/<TAB>/host` leave the
+/// origin too (#1608).
+pub fn is_origin_path(href: &str) -> bool {
+    href.strip_prefix('/')
+        .is_some_and(|rest| !rest.starts_with(['/', '\\', '\t', '\n', '\r']))
+}
+
 fn safe_href(href: &str) -> &str {
     if href.starts_with("https://")
         || href.starts_with("http://")
-        || (href.starts_with('/') && !href.starts_with("//"))
+        || is_origin_path(href)
         || href.starts_with('#')
     {
         href
@@ -856,6 +866,16 @@ const MAP_EXTENT_FALLBACK: &str = "The advertised extent is listed below.";
 /// map requests are listed.
 const MAP_REQUEST_FALLBACK: &str =
     "Map requests are listed below, under Request data from this collection.";
+
+/// What an EDR data page links in its head: the styles and the script of its
+/// query form, chart and locations filter.
+pub fn edr_head(base: &str) -> String {
+    format!(
+        "<link rel=\"stylesheet\" href=\"{}\"><script src=\"{}\" defer></script>",
+        escape(&assets::href(base, "edr.css")),
+        escape(&assets::href(base, "edr.js"))
+    )
+}
 
 /// What a page with a map links in its head: MapLibre's stylesheet and the
 /// map's own (`map.css`, a static asset).
@@ -3561,6 +3581,34 @@ mod tests {
             "<p class=\"error-text field-error\" role=\"alert\">Unknown collection query parameter &#39;typo&#39;</p>"
         ));
         assert!(!html.contains("aria-errormessage"));
+    }
+
+    /// #1608: a path is this origin's only if a browser reads it so: it takes
+    /// `\` for `/` and drops tabs and line breaks.
+    #[test]
+    fn safe_href_refuses_paths_that_leave_the_origin() {
+        for href in [
+            "/",
+            "/a",
+            "/a//b",
+            "/?f=html",
+            "#top",
+            "https://x/a",
+            "http://x",
+        ] {
+            assert_eq!(safe_href(href), href);
+        }
+        for href in [
+            "//host/x",
+            "/\\host/x",
+            "/\t/host/x",
+            "/\n/host/x",
+            "/\r\\host/x",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert_eq!(safe_href(href), "#", "{href:?}");
+        }
     }
 
     /// Links that open something other than an HTML page say what they

@@ -16,9 +16,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use api_common::csp::Policy;
 use arc_swap::ArcSwap;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -471,16 +472,23 @@ const VIEWER_JS: &str = include_str!("../viewer/viewer.js");
 /// (without it no globe tile is meshed). The basemap tiles come from CARTO.
 /// Styles allow `'unsafe-inline'` for the page's own `<style>` block. API
 /// requests stay on this origin (`?base=` is same-origin only).
-const VIEWER_CSP: &str = "default-src 'none'; \
-    script-src 'self' 'unsafe-eval' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
-    style-src 'self' 'unsafe-inline' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
-    img-src 'self' data: blob: https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://*.basemaps.cartocdn.com; \
-    connect-src 'self' https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/ https://*.basemaps.cartocdn.com; \
-    worker-src blob: https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/; \
-    object-src 'none'; \
-    base-uri 'none'; \
-    form-action 'none'; \
-    frame-ancestors 'none'";
+static VIEWER_CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
+    Policy::new()
+        .allow("script-src", &["'self'", "'unsafe-eval'", CESIUM_RELEASE])
+        .allow("style-src", &["'self'", "'unsafe-inline'", CESIUM_RELEASE])
+        .allow(
+            "img-src",
+            &["'self'", "data:", "blob:", CESIUM_RELEASE, BASEMAP_TILES],
+        )
+        .allow("connect-src", &["'self'", CESIUM_RELEASE, BASEMAP_TILES])
+        .allow("worker-src", &["blob:", CESIUM_RELEASE])
+        .header_value()
+});
+
+/// The pinned CesiumJS release's CDN prefix, as `viewer.js` names it.
+const CESIUM_RELEASE: &str = "https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/";
+/// The viewer's basemap tiles.
+const BASEMAP_TILES: &str = "https://*.basemaps.cartocdn.com";
 
 /// The media type of [`VIEWER_JS`].
 const VIEWER_JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
@@ -494,10 +502,16 @@ static VIEWER_JS_ETAG: LazyLock<String> = LazyLock::new(|| weak_etag_of(VIEWER_J
 pub async fn get_viewer() -> Response {
     (
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::CONTENT_SECURITY_POLICY, VIEWER_CSP),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::CONTENT_SECURITY_POLICY, VIEWER_CSP.clone()),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
         ],
         VIEWER_HTML,
     )

@@ -268,6 +268,16 @@ pub(crate) async fn get_feature_info(
         header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
+    // The page is tables and loads nothing. Map clients show it in a frame of
+    // their own, so unlike the workbench's pages it may be embedded (#1608).
+    if params.info_format == InfoFormat::Html {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            api_common::csp::Policy::new()
+                .without("frame-ancestors")
+                .header_value(),
+        );
+    }
     Ok(response)
 }
 

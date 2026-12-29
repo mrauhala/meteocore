@@ -941,7 +941,7 @@ async fn serve(cli: CliArgs) {
     // API's links do, so a reload that changes `base_url` or
     // `trust_proxy_headers` moves it too.
     let edr_state = server_state.edr.clone();
-    let app = with_not_found(public.merge(admin_routes), move |headers| {
+    let app = with_html_pages(public.merge(admin_routes), move |headers| {
         let edr = edr_state.load();
         api_common::request_base_url(&edr.base_url, edr.trust_proxy_headers, headers)
     });
@@ -1076,17 +1076,22 @@ fn related_services() -> Vec<api_common::shared::RelatedLink> {
 /// a request that asked for HTML, the empty 404 for any other. Nested APIs
 /// without a fallback of their own inherit it. `base_url` resolves the
 /// external base URL of a request, as every API's links do.
-fn with_not_found<B>(router: Router, base_url: B) -> Router
+///
+/// Every HTML answer, that page included, then carries a
+/// Content-Security-Policy (#1608): `api_common::csp::html_pages`.
+fn with_html_pages<B>(router: Router, base_url: B) -> Router
 where
     B: Fn(&axum::http::HeaderMap) -> String + Clone + Send + Sync + 'static,
 {
-    router.fallback(
+    let page_base = base_url.clone();
+    let router = router.fallback(
         move |axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
               headers: axum::http::HeaderMap| {
             let base = base_url(&headers);
             async move { api_common::errors::not_found(&base, &uri, &headers) }
         },
-    )
+    );
+    api_common::csp::html_pages(router, page_base)
 }
 
 #[cfg(test)]
@@ -1105,7 +1110,7 @@ mod tests {
             api_common::mounts::EDR,
             api_common::errors::pages(|_| "https://x".into(), |_| false),
         );
-        let app = with_not_found(Router::new().nest(api_common::mounts::EDR, edr), |_| {
+        let app = with_html_pages(Router::new().nest(api_common::mounts::EDR, edr), |_| {
             "https://x".to_owned()
         });
         let fetch = |uri: &str, accept: Option<&str>| {
@@ -1122,9 +1127,17 @@ mod tests {
                     .headers()
                     .get(axum::http::header::CONTENT_TYPE)
                     .map(|v| v.to_str().unwrap().to_owned());
+                let csp = response
+                    .headers()
+                    .contains_key(axum::http::header::CONTENT_SECURITY_POLICY);
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
                     .unwrap();
+                // #1608: the HTML pages, and only they, carry the policy.
+                assert_eq!(
+                    csp,
+                    media.as_deref().is_some_and(|m| m.starts_with("text/html"))
+                );
                 (status, media, String::from_utf8(body.to_vec()).unwrap())
             }
         };

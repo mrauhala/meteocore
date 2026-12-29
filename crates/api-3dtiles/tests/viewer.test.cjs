@@ -428,6 +428,23 @@ test('a CDN that never answers shows the fallback after the timeout; a late Cesi
   assert.equal(h.elements.get('status').textContent, 'Reflectivity · Point cloud · ≥ 5 dBZ · Radar A');
 });
 
+// #1608: a stop's colour goes into a CSS value, so only `#rrggbb[aa]` does.
+test('the legend draws only hex colours', async t => {
+  const h = harness(t);
+  h.run('loadFrames = async () => {}');
+  const load = async colors => {
+    const legend = { ...reflectivity.legend, stops: colors.map((color, i) => ({ value: i * 35, color })) };
+    serve(h, { '/3dtiles/collections/A': { legend, times: volumeTimes, quantities: [{ ...reflectivity, legend }], representations: ['points'] } });
+    await h.run('loadCollectionMeta(true)');
+  };
+  const bar = h.elements.get('legend').querySelector('.lbar');
+  await load(['#000000', 'red, url(https://evil.example/x)', '#FFFFFF80']);
+  assert.equal(h.elements.get('legend').hidden, false);
+  assert.equal(bar.style.background, 'linear-gradient(to top, #000000 0.0%, #FFFFFF80 100.0%)');
+  await load(['red', undefined]);
+  assert.equal(h.elements.get('legend').hidden, true);
+});
+
 test('a quantity relabels the filter in its own unit and rebuilds the legend', async t => {
   const h = harness(t);
   serve(h, { '/3dtiles/collections/A': { legend: reflectivity.legend, times: volumeTimes,
