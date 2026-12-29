@@ -1757,6 +1757,59 @@ impl SortKey {
     }
 }
 
+/// The JSON type of a sortable property's values, as the Sortables schema of
+/// OGC API - Features Part 5 (Common Part 3) names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortableType {
+    Number,
+    Integer,
+    String,
+    Boolean,
+    /// An instant, served as an RFC 3339 string of fixed width in UTC, so
+    /// that its text order is its time order.
+    DateTime,
+}
+
+impl SortableType {
+    /// Whether `value` is what this type declares: engines' tests hold the
+    /// features they serve to the sortables they advertise. A missing (null)
+    /// value fits every type.
+    pub fn admits(self, value: &PropertyValue) -> bool {
+        match (self, value) {
+            (_, PropertyValue::Null)
+            | (Self::Number, PropertyValue::Float(_) | PropertyValue::Integer(_))
+            | (Self::Integer, PropertyValue::Integer(_))
+            | (Self::String, PropertyValue::String(_))
+            | (Self::Boolean, PropertyValue::Bool(_)) => true,
+            (Self::DateTime, PropertyValue::String(text)) => {
+                text.ends_with('Z') && DateTime::parse_from_rfc3339(text).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A property a feature collection can be sorted by
+/// ([`FeatureEngine::sortables`](crate::feature_engine::FeatureEngine::sortables)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sortable {
+    /// The property's name in the served features, and in `sortby`.
+    pub name: &'static str,
+    /// What the property is, for people, its unit in brackets.
+    pub title: &'static str,
+    pub value_type: SortableType,
+}
+
+impl Sortable {
+    pub const fn new(name: &'static str, title: &'static str, value_type: SortableType) -> Self {
+        Self {
+            name,
+            title,
+            value_type,
+        }
+    }
+}
+
 /// Where a value type sorts relative to other types, so a mixed-type property
 /// still yields a total order instead of an inconsistent comparator (which
 /// would make `sort_by` misbehave rather than merely look odd).

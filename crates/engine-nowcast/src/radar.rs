@@ -5,11 +5,23 @@
 //! [`radar_facts`] per tracked cell.
 
 use ds_core::cell_facts::RadarFacts;
+use ds_core::feature::{Sortable, SortableType};
 use ds_core::geo::{beam_height_at_ground, great_circle_distance_m};
 use ds_core::radar_sites::RadarSiteInfo;
 
 /// Sortable properties added when a radar source is wired.
-pub const SORTABLES_RADAR_EXTRAS: &[&str] = &["nearest_radar_distance_km", "beam_height_m"];
+pub const SORTABLES_RADAR_EXTRAS: &[Sortable] = &[
+    Sortable::new(
+        "nearest_radar_distance_km",
+        "Distance to the nearest radar (km)",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "beam_height_m",
+        "Height of that radar's lowest beam (m)",
+        SortableType::Number,
+    ),
+];
 
 use crate::engine::round_to;
 

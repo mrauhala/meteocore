@@ -46,6 +46,11 @@ pub fn router_at(state: AppState, mount: &'static str) -> Router {
             "/collections/{id}/tiles/{tileMatrixSetId}",
             api_common::errors::json_only_get(handlers::collection_tileset, "a tileset"),
         )
+        // The vector tileset where the route above answers the map one (#793).
+        .route(
+            "/collections/{id}/vector/tiles/{tileMatrixSetId}",
+            api_common::errors::json_only_get(handlers::mixed_vector_tileset, "a tileset"),
+        )
         .route(
             "/collections/{id}/tiles/{tileMatrixSetId}/{tileMatrix}/{tileRow}/{tileCol}",
             get(handlers::get_tile),

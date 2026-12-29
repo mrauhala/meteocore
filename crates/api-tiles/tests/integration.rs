@@ -3876,6 +3876,10 @@ async fn tileset_list_entries_link_to_resolvable_tileset_resources() {
             "/collections/radar/tiles/{tms_id}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
         )));
     }
+    // One kind of tiles, one path: the vector path of a collection serving
+    // both kinds (#793) is not a second address here.
+    let (status, _) = get("/collections/radar/vector/tiles/WebMercatorQuad").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = get("/collections/radar/tiles/NotATileMatrixSet").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = get("/collections/nonexistent/tiles/WebMercatorQuad").await;

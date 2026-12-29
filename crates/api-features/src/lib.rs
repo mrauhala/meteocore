@@ -36,6 +36,7 @@ pub fn router_at(state: AppState, mount: &'static str) -> Router {
         .route("/conformance", get(handlers::conformance))
         .route("/collections", get(handlers::collections))
         .route("/collections/{id}", get(handlers::collection))
+        .route("/collections/{id}/sortables", shared::sortables_route())
         .route("/collections/{id}/items", get(handlers::items))
         .route("/collections/{id}/items/{feature_id}", get(handlers::item))
         // Cache-Control + ETag/If-None-Match on every 200 (#499).

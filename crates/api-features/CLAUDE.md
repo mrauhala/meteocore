@@ -25,6 +25,12 @@ without reading code.
 - **Sort before paging.** Engines that advertise sortables apply `sortby`
   via `ds_core::feature::sort_features` before `offset`/`limit`; sorting a
   slice returns the wrong rows.
+- **`FeatureEngine::sortables` is published (#683)**: each `Sortable`'s type
+  is the served property's JSON type in `/collections/{id}/sortables`. An
+  engine's test holds its features to them (`SortableType::admits`). The
+  Schemas and Sortables classes are `/features`' own claim
+  (`PER_API_CONFORMANCE`), never the shared root's; Part 8 is undeclared
+  while `parse_sortby` accepts spaces around a name.
 - **Pagination links carry the caller's filters and sort** (`preserved_query`).
   A `next` link that drops them serves page 2 unfiltered. Past the end,
   `prev` is the last page with features, not another empty one (#1143).

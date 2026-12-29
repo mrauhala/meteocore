@@ -674,26 +674,32 @@ pub(crate) fn collection_openapi_paths(
         });
         api_common::errors::declare_json_only(&mut collection_paths[&tilesets]);
 
-        let tileset = format!("{collection}/tiles/{{tileMatrixSetId}}");
-        collection_paths[&tileset] = json!({
-            "get": {
-                "summary": format!("Get tileset metadata for {}", config.title),
-                "operationId": format!("getTileset_{id}"),
-                "tags": [id],
-                "parameters": [{
-                    "name": "tileMatrixSetId",
-                    "in": "path",
-                    "required": true,
-                    "schema": {"type": "string", "enum": SUPPORTED_TILE_MATRIX_SETS},
-                    "description": "Tile matrix set identifier"
-                }],
-                "responses": {
-                    "200": {"description": "Tileset metadata"},
-                    "404": {"description": "Collection or tile matrix set not found"}
+        let mut tilesets = vec![("tiles", "getTileset", "tileset")];
+        if has_raster && has_vector {
+            tilesets.push(("vector/tiles", "getVectorTileset", "vector tileset"));
+        }
+        for (path, operation, what) in tilesets {
+            let tileset = format!("{collection}/{path}/{{tileMatrixSetId}}");
+            collection_paths[&tileset] = json!({
+                "get": {
+                    "summary": format!("Get {what} metadata for {}", config.title),
+                    "operationId": format!("{operation}_{id}"),
+                    "tags": [id],
+                    "parameters": [{
+                        "name": "tileMatrixSetId",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string", "enum": SUPPORTED_TILE_MATRIX_SETS},
+                        "description": "Tile matrix set identifier"
+                    }],
+                    "responses": {
+                        "200": {"description": "Tileset metadata"},
+                        "404": {"description": "Collection or tile matrix set not found"}
+                    }
                 }
-            }
-        });
-        api_common::errors::declare_json_only(&mut collection_paths[&tileset]);
+            });
+            api_common::errors::declare_json_only(&mut collection_paths[&tileset]);
+        }
 
         let mut content = serde_json::Map::new();
         if has_raster {
@@ -1406,10 +1412,16 @@ impl TileSources<'_> {
         map.into_iter().chain(vector)
     }
 
-    /// The kind `…/tiles/{tileMatrixSetId}` describes. That path holds one
-    /// tileset per tiling scheme, so a collection serving both kinds exposes
-    /// its map tileset there; the shared root gives each kind its own tileset
-    /// resource (#789 Phase 1: map tiles under `…/map/tiles`).
+    /// Whether the collection serves map tiles and vector tiles.
+    fn has_both_kinds(&self) -> bool {
+        self.raster_info.is_some() && self.has_vector
+    }
+
+    /// The kind `…/tiles/{tileMatrixSetId}` describes on the per-API service.
+    /// That path holds one tileset per tiling scheme, so a collection serving
+    /// both kinds has its map tileset there, and its vector tileset at
+    /// `…/vector/tiles/{tileMatrixSetId}` (#793). The shared root gives each
+    /// kind a path of its own (#789 Phase 1: map tiles under `…/map/tiles`).
     fn resource_kind(&self) -> TileKind {
         if self.raster_info.is_some() {
             TileKind::Map
@@ -1479,9 +1491,13 @@ pub(crate) fn tile_sources<'a>(
         .ok_or_else(|| TilesError::NotFound(format!("Collection '{id}' has no tile source")))
 }
 
-/// Where a list of tilesets lives: tilesets are at `{url}/{tileMatrixSetId}`.
+/// Where a list of tilesets lives: tilesets are at `{url}/{tileMatrixSetId}`,
+/// their tiles below that.
 pub(crate) struct TilesetList<'a> {
     url: String,
+    /// Where vector tilesets are when `url` holds map tilesets too, whose
+    /// tiling schemes take its paths (#793). Their tiles stay below `url`.
+    vector_url: Option<String>,
     /// Query that selects vector tiles in tile URL templates (`?f=mvt` on the
     /// per-API service, where both kinds share one path).
     vector_query: &'static str,
@@ -1495,9 +1511,13 @@ pub(crate) struct TilesetList<'a> {
 }
 
 impl<'a> TilesetList<'a> {
-    fn per_api(root: &str, id: &str) -> Self {
+    fn per_api(root: &str, sources: &TileSources<'_>) -> Self {
+        let id = &sources.config.id;
         Self {
             url: format!("{}/tiles", collection_url(root, id)),
+            vector_url: sources
+                .has_both_kinds()
+                .then(|| format!("{}/vector/tiles", collection_url(root, id))),
             vector_query: "?f=mvt",
             style: None,
             query: String::new(),
@@ -1511,6 +1531,7 @@ impl<'a> TilesetList<'a> {
         };
         Self {
             url: format!("{}/{path}", collection_url(root, id)),
+            vector_url: None,
             vector_query: "",
             style: None,
             query: String::new(),
@@ -1528,6 +1549,7 @@ impl<'a> TilesetList<'a> {
     ) -> Self {
         Self {
             url: format!("{}/map/tiles", style_path(root, id, style_id)),
+            vector_url: None,
             vector_query: "",
             style: Some((style_id, style)),
             query: parameter_query(parameter),
@@ -1563,12 +1585,11 @@ fn parameter_query(parameter: Option<&str>) -> String {
 }
 
 /// Tileset metadata for one tiling scheme and kind of tiles (Tiles Req 8):
-/// the registered tiling scheme, the source collection and a templated link to
-/// tiles of that kind. A tileset served at `{list}/{tileMatrixSetId}` also
-/// carries the `self` link a tileset list entry needs (Req 10 B).
+/// the registered tiling scheme, the source collection, a templated link to
+/// tiles of that kind, and the `self` link to its own resource that a tileset
+/// list entry needs (Req 10 B).
 fn tileset_json(
     list: &TilesetList<'_>,
-    with_self: bool,
     root: &str,
     sources: &TileSources<'_>,
     tms: &tilematrixset::TileMatrixSetDef,
@@ -1577,26 +1598,29 @@ fn tileset_json(
     let id = &sources.config.id;
     let tms_id = tms.id;
     let tileset = format!("{}/{tms_id}", list.url);
-    let mut links = Vec::new();
-    if with_self {
-        links.push(json!({
-            "href": format!("{tileset}{}", list.query),
+    let own = match (&list.vector_url, kind) {
+        (Some(vector), TileKind::Vector) => format!("{vector}/{tms_id}"),
+        _ => format!("{tileset}{}", list.query),
+    };
+    let mut links = vec![
+        json!({
+            "href": own,
             "rel": "self",
             "type": "application/json",
             "title": "This tileset"
-        }));
-    }
-    links.push(json!({
-        "href": format!("{root}/tileMatrixSets/{tms_id}"),
-        "rel": rel::TILING_SCHEME,
-        "type": "application/json"
-    }));
-    links.push(json!({
-        "href": collection_url(root, id),
-        "rel": rel::GEODATA,
-        "type": "application/json",
-        "title": sources.config.title
-    }));
+        }),
+        json!({
+            "href": format!("{root}/tileMatrixSets/{tms_id}"),
+            "rel": rel::TILING_SCHEME,
+            "type": "application/json"
+        }),
+        json!({
+            "href": collection_url(root, id),
+            "rel": rel::GEODATA,
+            "type": "application/json",
+            "title": sources.config.title
+        }),
+    ];
     let (data_type, query, media_type) = match kind {
         TileKind::Map => ("map", list.query.as_str(), "image/png"),
         TileKind::Vector => ("vector", list.vector_query, MVT_CONTENT_TYPE),
@@ -1657,15 +1681,12 @@ pub async fn collection_tilesets(
     let state = state.load_full();
     let sources = tile_sources(&state, &id)?;
     let root = &mount.root(&request_base_url(&state, &headers));
-    let list = TilesetList::per_api(root, &id);
+    let list = TilesetList::per_api(root, &sources);
     let tilesets = supported_tile_matrix_sets()
         .flat_map(|tms| {
             sources
                 .kinds()
-                .map(|kind| {
-                    let with_self = kind == sources.resource_kind();
-                    tileset_json(&list, with_self, root, &sources, tms, kind)
-                })
+                .map(|kind| tileset_json(&list, root, &sources, tms, kind))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -1683,15 +1704,32 @@ pub async fn collection_tileset(
     let sources = tile_sources(&state, &id)?;
     let tms = lookup_tile_matrix_set(&tms_id)?;
     let root = &mount.root(&request_base_url(&state, &headers));
-    let list = TilesetList::per_api(root, &id);
-    Ok(Json(tileset_json(
-        &list,
-        true,
-        root,
-        &sources,
-        tms,
-        sources.resource_kind(),
-    )))
+    let list = TilesetList::per_api(root, &sources);
+    let kind = sources.resource_kind();
+    Ok(Json(tileset_json(&list, root, &sources, tms, kind)))
+}
+
+/// GET {mount}/collections/{id}/vector/tiles/{tileMatrixSetId} — the vector
+/// tileset of a collection whose `…/tiles/{tileMatrixSetId}` is its map
+/// tileset (#793). Any other collection has all its tilesets there: 404.
+pub async fn mixed_vector_tileset(
+    Path((id, tms_id)): Path<(String, String)>,
+    State(state): State<AppState>,
+    Extension(mount): Extension<Mount>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, TilesError> {
+    let state = state.load_full();
+    let sources = tile_sources(&state, &id)?;
+    if !sources.has_both_kinds() {
+        return Err(TilesError::NotFound(format!(
+            "Collection '{id}' does not serve both map and vector tiles; its tilesets are under /tiles"
+        )));
+    }
+    let tms = lookup_tile_matrix_set(&tms_id)?;
+    let root = &mount.root(&request_base_url(&state, &headers));
+    let list = TilesetList::per_api(root, &sources);
+    let kind = TileKind::Vector;
+    Ok(Json(tileset_json(&list, root, &sources, tms, kind)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,17 +1814,10 @@ async fn shared_tilesets(
         None => TilesetList::shared(root, id, kind),
     };
     Ok(Json(match tms_id {
-        Some(tms_id) => tileset_json(
-            &list,
-            true,
-            root,
-            &sources,
-            lookup_tile_matrix_set(tms_id)?,
-            kind,
-        ),
+        Some(tms_id) => tileset_json(&list, root, &sources, lookup_tile_matrix_set(tms_id)?, kind),
         None => list.json(
             supported_tile_matrix_sets()
-                .map(|tms| tileset_json(&list, true, root, &sources, tms, kind))
+                .map(|tms| tileset_json(&list, root, &sources, tms, kind))
                 .collect(),
         ),
     })
