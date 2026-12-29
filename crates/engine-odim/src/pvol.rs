@@ -17,6 +17,10 @@
 //!   - `/datasetN/where` — `elangle`, `nbins`, `nrays`, `rscale`,
 //!     `rstart` (default 0.0; kilometres before V2.4, see
 //!     `rstart_metres`), `a1gate` (default 0).
+//!   - `/datasetN/how`, else `/how` — `beamwH`, `beamwV`, `beamwidth`
+//!     and `NI`, all optional ([`SweepHow`]).
+//!   - `/datasetN/quality1` .. and `/datasetN/dataM/quality1` .. — who
+//!     computed each quality field ([`QualityGroup`]); not its values.
 //!   - `/datasetN/data1` .. `/datasetN/dataM` — one group per radar
 //!     moment, enumerated by probing until it errors.
 //!     - `/datasetN/dataM/what` — `quantity`, `gain`, `offset`,
@@ -87,6 +91,35 @@ pub struct PolarMoment {
     /// #1047), so a cold miss fetches only these. `None` when not recorded
     /// or not followable: a miss then reads the whole file.
     pub(crate) spans: Option<Box<[crate::layout::Span]>>,
+    /// The quality groups of this moment (`/datasetN/dataM/qualityK`).
+    pub quality: Vec<QualityGroup>,
+}
+
+/// What the file's `how` groups state about one sweep. An attribute the file
+/// does not carry, or carries as something other than one finite positive
+/// number, is `None`: never a typical value, nor one computed from others.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SweepHow {
+    /// Horizontal half-power beam width, degrees (`beamwH`, else the one
+    /// `beamwidth`).
+    pub beamwidth_h: Option<f64>,
+    /// Vertical half-power beam width, degrees (`beamwV`, else the one
+    /// `beamwidth`).
+    pub beamwidth_v: Option<f64>,
+    /// Nyquist velocity (`NI`), m/s: the largest radial velocity the sweep
+    /// measures without folding.
+    pub nyquist: Option<f64>,
+}
+
+/// One ODIM quality group (`qualityK`): what it describes, without its
+/// values. Producers fill in either, both or neither.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QualityGroup {
+    /// The algorithm that computed it (`how/task`), e.g.
+    /// `"se.smhi.detector.beamblockage"`.
+    pub task: Option<String>,
+    /// Its quantity (`what/quantity`), e.g. `"QIND"`.
+    pub quantity: Option<String>,
 }
 
 /// One elevation sweep of a polar volume: all moments measured at a
@@ -105,6 +138,10 @@ pub struct Sweep {
     pub rstart: f64,
     /// Index of the first radiated azimuth ray.
     pub a1gate: usize,
+    /// Beam widths and Nyquist velocity, where the file states them.
+    pub how: SweepHow,
+    /// The quality groups of the whole sweep (`/datasetN/qualityK`).
+    pub quality: Vec<QualityGroup>,
     /// Radar moments measured in this sweep.
     pub moments: Vec<PolarMoment>,
 }
@@ -143,12 +180,19 @@ impl HeapSize for PolarMoment {
             + self.spans.as_ref().map_or(0, |spans| {
                 std::mem::size_of_val::<[crate::layout::Span]>(spans)
             })
+            + self.quality.heap_size()
+    }
+}
+
+impl HeapSize for QualityGroup {
+    fn heap_size(&self) -> usize {
+        self.task.heap_size() + self.quantity.heap_size()
     }
 }
 
 impl HeapSize for Sweep {
     fn heap_size(&self) -> usize {
-        self.moments.heap_size()
+        self.moments.heap_size() + self.quality.heap_size()
     }
 }
 
@@ -339,6 +383,50 @@ fn rstart_metres(conventions: Option<&str>) -> f64 {
     }
 }
 
+/// What `/datasetN/how`, else the file's `/how`, states about the sweep at
+/// `ds_path`. ODIM lets a lower level override a higher one, so the nearest
+/// level that carries an attribute decides, and one level's own `beamwH` or
+/// `beamwV` comes before its `beamwidth`.
+fn read_how(file: &Hdf5File, ds_path: &str) -> SweepHow {
+    let levels = [format!("{ds_path}/how"), "/how".to_string()];
+    let groups: Vec<_> = levels.iter().filter_map(|p| file.group(p).ok()).collect();
+    let stated = |names: &[&str]| {
+        let attr = groups
+            .iter()
+            .find_map(|g| names.iter().find_map(|name| g.attribute(name).ok()))?;
+        let one = attr.num_elements().is_ok_and(|n| n == 1);
+        let value = one.then(|| attr.read_as_f64().ok()).flatten()?;
+        (value.is_finite() && value > 0.0).then_some(value)
+    };
+    SweepHow {
+        beamwidth_h: stated(&["beamwH", "beamwidth"]),
+        beamwidth_v: stated(&["beamwV", "beamwidth"]),
+        nyquist: stated(&["NI"]),
+    }
+}
+
+/// The quality groups directly under `parent`, numbered contiguously from 1
+/// as datasets are. Their arrays are not read.
+fn read_quality(
+    file: &Hdf5File,
+    parent: &str,
+    read_string_attr: &impl Fn(&str, &str) -> Result<String, ReadError>,
+) -> Vec<QualityGroup> {
+    let text = |group: String, name: &str| {
+        let value = read_string_attr(&group, name).ok()?;
+        let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    (1usize..)
+        .map(|k| format!("{parent}/quality{k}"))
+        .take_while(|path| file.group(path).is_ok())
+        .map(|path| QualityGroup {
+            task: text(format!("{path}/how"), "task"),
+            quantity: text(format!("{path}/what"), "quantity"),
+        })
+        .collect()
+}
+
 /// Read one `/datasetN` elevation sweep, including every moment group.
 /// `rstart_scale` is the file's [`rstart_metres`].
 fn read_sweep(
@@ -391,6 +479,8 @@ fn read_sweep(
         rscale,
         rstart,
         a1gate,
+        how: read_how(file, ds_path),
+        quality: read_quality(file, ds_path, read_string_attr),
         moments,
     })
 }
@@ -464,6 +554,7 @@ fn read_moment(
         dataset_path,
         cell_bytes,
         spans: None,
+        quality: read_quality(file, data_path, read_string_attr),
     })
 }
 
@@ -564,11 +655,11 @@ fn parse_odim_timestamp(date: &str, time: &str) -> Result<DateTime<Utc>, ReadErr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The committed polar volume (`testdata/make_pvol_cold_batch.py`).
-    const COLD_BATCH: &[u8] = include_bytes!("../../../testdata/pvol-cold-batch.h5");
+    pub(crate) const COLD_BATCH: &[u8] = include_bytes!("../../../testdata/pvol-cold-batch.h5");
 
     #[test]
     fn batch_continues_after_bad_sibling() {
@@ -756,6 +847,70 @@ mod tests {
                 assert_eq!(px.dim(), (4, 8), "{path}");
                 assert!(px.iter().all(|&v| v == n * 10 + m), "{path}: {px:?}");
             }
+        }
+    }
+
+    /// The committed volume with `how` attributes and quality groups at each
+    /// level (`testdata/make_pvol_how_quality.py`).
+    pub(crate) const HOW_QUALITY: &[u8] = include_bytes!("../../../testdata/pvol-how-quality.h5");
+
+    /// #653: the nearest level that carries an attribute decides, and what
+    /// is absent or not a positive number is `None`, not a typical value.
+    #[test]
+    fn how_attributes_come_from_the_nearest_level_that_states_them() {
+        let hows = |bytes: &'static [u8]| -> Vec<SweepHow> {
+            let volume = read_polar_volume(&Bytes::from_static(bytes)).unwrap();
+            volume.sweeps.iter().map(|s| s.how).collect()
+        };
+        let how = |beamwidth_h, beamwidth_v, nyquist| SweepHow {
+            beamwidth_h,
+            beamwidth_v,
+            nyquist,
+        };
+        assert_eq!(
+            hows(HOW_QUALITY),
+            [
+                // The root's `beamwidth` and its own `beamwV`.
+                how(Some(1.1), Some(0.9), Some(24.0)),
+                // The sweep's one `beamwidth` overrides the root's `beamwV`.
+                how(Some(0.8), Some(0.8), Some(40.125)),
+                // Its zeros say unknown, and override the root's values.
+                how(None, Some(0.9), None),
+            ]
+        );
+        for bytes in [COLD_BATCH, RSTART] {
+            assert_eq!(hows(bytes), [SweepHow::default(); 2], "states nothing");
+        }
+    }
+
+    /// #653: quality groups under a sweep and under a moment, each with
+    /// what its producer wrote.
+    #[test]
+    fn quality_groups_name_their_task_and_quantity() {
+        let volume = read_polar_volume(&Bytes::from_static(HOW_QUALITY)).unwrap();
+        let group = |task: Option<&str>, quantity: Option<&str>| QualityGroup {
+            task: task.map(String::from),
+            quantity: quantity.map(String::from),
+        };
+        assert_eq!(
+            volume.sweeps[0].quality,
+            [
+                group(Some("pl.imgw.quality.qi_total"), None),
+                group(Some("se.smhi.detector.beamblockage"), None),
+            ]
+        );
+        assert_eq!(
+            volume.sweeps[0].moments[0].quality,
+            [
+                group(
+                    Some("fi.fmi.rack.AnDRe.Detector.OverallQuality"),
+                    Some("QIND")
+                ),
+                group(None, Some("CLASS")),
+            ]
+        );
+        for sweep in &volume.sweeps[1..] {
+            assert!(sweep.quality.is_empty() && sweep.moments[0].quality.is_empty());
         }
     }
 

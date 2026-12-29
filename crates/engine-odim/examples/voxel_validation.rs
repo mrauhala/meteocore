@@ -5,7 +5,7 @@ use std::path::Path;
 use ds_core::config::OdimConfig;
 use ds_core::volume::VolumeEngine;
 use engine_odim::pvol::{read_polar_volume, visit_moments_pixels};
-use engine_odim::voxel_diagnostics::{compare, NativeSweep};
+use engine_odim::voxel_diagnostics::{compare, stated_beamwidth, NativeSweep};
 use engine_odim::PolarVolumeEngine;
 
 fn value(v: Option<f64>) -> String {
@@ -15,13 +15,17 @@ fn value(v: Option<f64>) -> String {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or(
-        "usage: voxel_validation FILE.h5 [QUANTITY=DBZH] [BEAMWIDTH_DEG=1] [NR,NA,NH;...]",
+        "usage: voxel_validation FILE.h5 [QUANTITY=DBZH] [BEAMWIDTH_DEG|file=file] [NR,NA,NH;...]",
     )?;
     let quantity = args.next().unwrap_or_else(|| "DBZH".into());
     if engine_odim::quantities::quantity_unit(&quantity) != "dBZ" {
         return Err("quantity must have dBZ units; no fallback to TH or another moment".into());
     }
-    let beamwidth: f64 = args.next().unwrap_or_else(|| "1".into()).parse()?;
+    // `None`: the width the file states.
+    let beamwidth: Option<f64> = match args.next().as_deref() {
+        None | Some("file") => None,
+        Some(degrees) => Some(degrees.parse()?),
+    };
     let dims = args
         .next()
         .unwrap_or_else(|| "48,180,24;128,360,48;256,360,96".into());
@@ -38,9 +42,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "each grid needs three dimensions".to_string())
         })
         .collect::<Result<_, _>>()?;
-    if !beamwidth.is_finite() || beamwidth <= 0.0 || beamwidth > 10.0 {
-        return Err("beam width must be in (0, 10] degrees".into());
-    }
     // Bound the offline tool too: don't silently sample or truncate native data.
     if std::fs::metadata(&path)?.len() > 256 * 1024 * 1024 {
         return Err("input exceeds the offline 256 MiB file limit".into());
@@ -57,6 +58,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|m| (s, m))
         })
         .collect();
+    let stated = stated_beamwidth(requested.iter().map(|(sweep, _)| *sweep));
+    let (beamwidth, width_source) = match (beamwidth, stated) {
+        (Some(width), _) => (width, "assumed"),
+        (None, Some(width)) => (width, "stated by the file"),
+        (None, None) => return Err("the file states no one vertical beam width for its sweeps: name one in degrees to assume it".into()),
+    };
+    if !beamwidth.is_finite() || beamwidth <= 0.0 || beamwidth > 10.0 {
+        return Err("beam width must be in (0, 10] degrees".into());
+    }
     let samples = requested
         .iter()
         .try_fold(0usize, |n, (s, _)| {
@@ -134,7 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         native.len(),
         samples
     );
-    println!("reference=constant-value beam support; assumed full beam width={beamwidth}deg; heights above antenna; no quantity fallback; first requested-quantity sweep per repeated tilt; no integration across beam gaps");
+    println!("reference=constant-value beam support; full beam width={beamwidth}deg, {width_source}; heights above antenna; no quantity fallback; first requested-quantity sweep per repeated tilt; no integration across beam gaps");
     println!("dims,range_km,native_gates,native_peak_dbz,first_tilt_peak_dbz,voxel_peak_dbz,native_top18_m,voxel_top18_m,native_top45_m,voxel_top45_m,native_top50_m,voxel_top50_m,finite_voxels,finite_without_beam_support,columns,max_ref_integral_kg_m2,max_voxel_integral_kg_m2,max_member35_integral_kg_m2,max_paired_integral_error_kg_m2");
     for dims in dims {
         let grid = view.read_voxel_grid(Some(&quantity), Some(volume.time), Some(dims), None)?;

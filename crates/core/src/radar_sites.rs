@@ -36,6 +36,11 @@ pub struct RadarSiteInfo {
     /// Lowest sweep elevation angle, degrees above horizontal. `None` when
     /// the source has not advertised its sweep angles.
     pub lowest_elevation_deg: Option<f64>,
+    /// Vertical half-power beam width of the lowest sweep, degrees, as the
+    /// source states it. `None` when it does not: a consumer that needs a
+    /// width then has none to use, and must not read a typical one as this
+    /// radar's.
+    pub lowest_beamwidth_v_deg: Option<f64>,
 }
 
 /// A collection that can list its radar sites from a snapshot.

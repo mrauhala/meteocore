@@ -39,7 +39,8 @@
 //! - Five raw pixel types: u8, u16, i16 (SMHI's signed scaled-integer
 //!   PVOL), and f32/f64 pre-decoded floats — float storage is downcast
 //!   to `f32` in memory (#464)
-//! - No quality layers, no `how/*` attributes, no PVOL volume data
+//! - No quality layers and no `how/*` attributes of a composite. A polar
+//!   volume's are read by [`crate::pvol`] (#653)
 //!
 //! See [[project_odim_engine_plan]] for the full multi-phase plan.
 

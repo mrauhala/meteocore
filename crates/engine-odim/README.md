@@ -177,12 +177,26 @@ available.
   the base id `{id}`): one Point feature per radar at its antenna, id =
   `NOD`, with `nod`, `name`, `wmo`, `longitude`, `latitude`,
   `antenna_height_m`, `quantities`, `elevation_angles`, `coverage_radius_m`,
-  `latest_volume_time`, `volume_count` and `collection`, and a `related`
+  `beamwidth_h_deg`, `beamwidth_v_deg`, `nyquist_velocities`,
+  `quality_tasks`, `latest_volume_time`, `volume_count` and `collection`, and a `related`
   link to the site collection when Maps, Tiles or EDR serves it. `bbox`
   matches the antenna; `datetime` keeps sites with a volume in the
   interval. The collection's temporal extent runs from the oldest to the
   newest volume of any site. The same site list feeds a nowcast
   collection's `radar_source`.
+- **Beam width, Nyquist velocity and quality processing** in the inventory
+  are what the site's latest volume states, never a typical value:
+  - `beamwidth_h_deg` and `beamwidth_v_deg`: the lowest sweep's half-power
+    widths, from `how/beamwH` and `how/beamwV`, else `how/beamwidth`. Null
+    when the file has none.
+  - `nyquist_velocities`: one `{elevation_angle, nyquist_velocity_ms}` per
+    sweep, lowest first, from `how/NI`. The velocity is null for a sweep
+    without one, as in volumes that hold only reflectivity.
+  - `quality_tasks`: the `how/task` names of the volume's quality groups,
+    such as `se.smhi.detector.beamblockage`. Empty when it has none. The
+    quality fields themselves are not served.
+
+  An attribute at a sweep (`/datasetN/how`) overrides the file's (`/how`).
 
 ## Configuration
 

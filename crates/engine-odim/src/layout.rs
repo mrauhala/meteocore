@@ -363,6 +363,8 @@ pub(crate) mod tests {
                 rscale: 1000.0,
                 rstart: 0.0,
                 a1gate: 0,
+                how: Default::default(),
+                quality: Vec::new(),
                 moments: vec![PolarMoment {
                     quantity: "DBZH".into(),
                     gain: 1.0,
@@ -372,6 +374,7 @@ pub(crate) mod tests {
                     dataset_path: path.into(),
                     cell_bytes: 1,
                     spans: None,
+                    quality: Vec::new(),
                 }],
             }],
             file_len: bytes.len() as u64,
