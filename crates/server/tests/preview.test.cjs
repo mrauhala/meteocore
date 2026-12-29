@@ -24,6 +24,28 @@ test('samePageOriginPath keeps paths and refuses what a browser reads as another
   }
 });
 
+// #567: a style with `parameters` is offered while one of them is selected.
+test('a parameter gets the styles its layer offers', () => {
+  const helpers = ['stylesFor', 'styleFor'].map(functionSource).join('');
+  const { stylesFor, styleFor } = vm.runInNewContext(`(() => {${helpers}; return { stylesFor, styleFor }; })()`);
+  const collection = { styles: [
+    { id: 'default' }, { id: 'grey' }, { id: 'contours', parameters: ['msl', 't'] },
+  ] };
+  const ids = (parameter) => Array.from(stylesFor(collection, parameter), (s) => s.id);
+  assert.deepEqual(ids('msl'), ['default', 'grey', 'contours']);
+  assert.deepEqual(ids('rh'), ['default', 'grey']);
+  assert.deepEqual(ids(null), ['default', 'grey']);
+  // A switch keeps the style while the new parameter offers it.
+  assert.equal(styleFor(collection, 't', 'contours'), 'contours');
+  assert.equal(styleFor(collection, 'rh', 'contours'), 'default');
+  assert.equal(styleFor(collection, 'rh', 'grey'), 'grey');
+  assert.equal(styleFor(collection, 't', null), 'default');
+  assert.equal(styleFor({ styles: [] }, 't', null), 'default');
+  assert.equal(styleFor({}, null, null), 'default');
+  // Only another parameter's style exists: the unstyled route.
+  assert.equal(styleFor({ styles: [collection.styles[2]] }, 'rh', 'contours'), 'default');
+});
+
 // #577: an empty map says why it is empty.
 test('emptyMapText explains a map nothing can be drawn on', () => {
   const sources = ['emptyMapText', 'hasMapLayer', 'positionQueryPath', 'samePageOriginPath'].map(functionSource).join('');

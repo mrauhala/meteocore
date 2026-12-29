@@ -470,18 +470,18 @@ fn build_entry(
         entry["temporal_extent"] = temporal;
     }
 
-    // Style source precedence is shared between the top-level `styles[]`
-    // list and the `default_style` inside the raster tile descriptor —
-    // otherwise a `default_style` could reference a style absent from
-    // `styles[]`, and a UI client would build a 404-producing styled-tile
-    // URL. `maps` first (it owns the canonical Maps styles), `tiles`
-    // second (independent style set when only Tiles is wired), `wms`
-    // third (WMS-only collections still expose colormaps via `[wms]`).
-    let effective_styles = maps
-        .styles
-        .get(id)
-        .or_else(|| tiles.styles.get(id))
-        .or_else(|| wms.styles.get(id));
+    // One style list for the entry's `styles[]` and the raster tile
+    // descriptor's `default_style`, so the default is always listed. `maps`
+    // first (it owns the canonical Maps styles), `tiles` second (independent
+    // style set when only Tiles is wired), `wms` third (WMS-only collections
+    // still expose colormaps via `[wms]`). As in the Maps and Tiles lists, a
+    // style only some parameter layers offer names those parameters (#567).
+    let info = map_engine(id, maps, tiles, wms).map(|engine| engine.raster_info_shared());
+    let styles = [&maps.styles, &tiles.styles, &wms.styles]
+        .into_iter()
+        .map(|styles| ds_render::collection_style_offers(styles, id, info.as_deref()))
+        .find(|offers| !offers.is_empty())
+        .unwrap_or_default();
 
     // Tile representations — emit only what's actually wired up so the UI
     // doesn't render a layer toggle for a dead endpoint.
@@ -492,7 +492,7 @@ fn build_entry(
     if tiles.map_engines.contains_key(id) {
         tile_block.insert(
             "raster".into(),
-            raster_tile_descriptor(id, base_url, effective_styles),
+            raster_tile_descriptor(id, base_url, &styles),
         );
     }
     let has_raster_tiles = tile_block.contains_key("raster");
@@ -501,8 +501,8 @@ fn build_entry(
         entry["tiles"] = Value::Object(tile_block);
     }
 
-    if let Some(styles) = effective_styles {
-        entry["styles"] = json!(style_list(styles));
+    if !styles.is_empty() {
+        entry["styles"] = json!(style_list(&styles));
     }
 
     // Parameter list for the per-collection dropdown in /preview. A
@@ -672,11 +672,7 @@ fn collection_parameters(
     tiles: &api_tiles::handlers::TilesState,
     wms: &api_wms::handlers::WmsState,
 ) -> Option<Vec<Value>> {
-    let engine = maps
-        .engines
-        .get(id)
-        .or_else(|| tiles.map_engines.get(id))
-        .or_else(|| wms.engines.get(id))?;
+    let engine = map_engine(id, maps, tiles, wms)?;
     // The engine's snapshot (#1485): borrowed, never a deep copy per request.
     let info = engine.raster_info_shared();
     let default_parameter = default_parameter_name(&info);
@@ -733,6 +729,19 @@ fn collection_parameters(
             .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
     });
     Some(out)
+}
+
+/// The map engine that describes `id`: Maps', else Tiles', else WMS'.
+fn map_engine<'a>(
+    id: &str,
+    maps: &'a api_maps::handlers::MapsState,
+    tiles: &'a api_tiles::handlers::TilesState,
+    wms: &'a api_wms::handlers::WmsState,
+) -> Option<&'a std::sync::Arc<dyn ds_core::map_engine::MapEngine>> {
+    maps.engines
+        .get(id)
+        .or_else(|| tiles.map_engines.get(id))
+        .or_else(|| wms.engines.get(id))
 }
 
 /// The `parameters[]` name of the engine's default, `info.parameter`, when
@@ -988,11 +997,7 @@ fn vector_tile_descriptor(id: &str, base_url: &str) -> Value {
     })
 }
 
-fn raster_tile_descriptor(
-    id: &str,
-    base_url: &str,
-    styles: Option<&std::collections::HashMap<String, ds_render::StyleInfo>>,
-) -> Value {
+fn raster_tile_descriptor(id: &str, base_url: &str, styles: &[ds_render::StyleOffer]) -> Value {
     let collection = collection_url(base_url, id);
     let mut desc = json!({
         "tile_matrix_sets": ["WebMercatorQuad", "WorldCRS84Quad"],
@@ -1004,61 +1009,31 @@ fn raster_tile_descriptor(
 
     // Only advertise the styled-tile URL when the collection actually has
     // styles registered — otherwise a SPA following `styled_url_template`
-    // with `default_style` would hit a 404. Default-style preference: a
-    // style literally named "default", else the first style by sorted name.
-    //
-    // Source-of-truth: the API resolves `{styleId}` via
-    // `layer_styles.get(style_name)` — a HashMap lookup *by key*. So
-    // `default_style` must name a key, not a `StyleInfo.name`. The two
-    // strings match in every config today, but using the key here
-    // removes the implicit "name field equals map key" invariant —
-    // matches the same fix in `style_list`.
-    if let Some(styles) = styles {
-        if let Some(default_style) = styles
-            .get_key_value("default")
-            .map(|(k, _)| k.as_str())
-            .or_else(|| {
-                let mut names: Vec<&String> = styles.keys().collect();
-                names.sort();
-                names.first().map(|n| n.as_str())
-            })
-        {
-            desc["default_style"] = json!(default_style);
-            desc["styled_url_template"] = json!(format!(
-                "{collection}/styles/{{styleId}}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
-            ));
-        }
+    // with `default_style` would hit a 404. The default is the first style
+    // every parameter has: `default`, else the first by name.
+    if !styles.is_empty() {
+        desc["styled_url_template"] = json!(format!(
+            "{collection}/styles/{{styleId}}/map/tiles/{{tileMatrixSetId}}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
+        ));
+    }
+    if let Some(offer) = styles.iter().find(|offer| offer.parameters.is_empty()) {
+        desc["default_style"] = json!(offer.style.name);
     }
     desc
 }
 
-fn style_list(styles: &std::collections::HashMap<String, ds_render::StyleInfo>) -> Vec<Value> {
-    let mut names: Vec<&String> = styles.keys().collect();
-    names.sort_by(|a, b| {
-        if a.as_str() == "default" {
-            std::cmp::Ordering::Less
-        } else if b.as_str() == "default" {
-            std::cmp::Ordering::Greater
-        } else {
-            a.cmp(b)
-        }
-    });
-    names
-        .into_iter()
-        .filter_map(|name| {
-            styles.get(name).map(|s| {
-                // `id` is the HashMap key (`name`), not `s.name`. The client
-                // round-trips this back as `{styleId}` and the API resolves
-                // it via `layer_styles.get(...)` — i.e. by key. These two
-                // strings happen to be identical in every config today, but
-                // using the iterated key here removes the implicit
-                // "name field must equal map key" invariant: a future
-                // refactor where they diverge would otherwise 404 silently.
-                json!({
-                    "id": name,
-                    "title": s.title,
-                })
-            })
+/// The entry's `styles[]`, in the offers' order. `parameters` is there only
+/// on a style some of the collection's parameters offer: the SPA lists it
+/// while one of them is selected.
+fn style_list(styles: &[ds_render::StyleOffer]) -> Vec<Value> {
+    styles
+        .iter()
+        .map(|offer| {
+            let mut entry = json!({ "id": offer.style.name, "title": offer.title });
+            if !offer.parameters.is_empty() {
+                entry["parameters"] = json!(offer.parameters);
+            }
+            entry
         })
         .collect()
 }
@@ -1982,6 +1957,72 @@ mod tests {
         // route exists). Worth asserting because a future refactor might
         // accidentally synthesise one.
         assert!(c.get("tiles").is_none());
+    }
+
+    /// #567: a style only some parameter layers offer is listed with those
+    /// parameters, whose tiles it draws, and is never the default style.
+    #[test]
+    fn styles_of_some_parameters_name_them() {
+        let style = |name: &str| ds_render::StyleInfo {
+            name: name.to_string(),
+            title: name.to_uppercase(),
+            palette: ds_render::builtin_palette_arc("viridis").unwrap(),
+            colormap: Arc::new(ds_render::LutColorMap::from_builtin(
+                ds_render::BuiltinColormap::Viridis,
+                0.0,
+                1.0,
+            )),
+            min: 0.0,
+            max: 1.0,
+            parameter: None,
+            contour: None,
+        };
+        let layer = |names: &[&str]| -> HashMap<String, ds_render::StyleInfo> {
+            names.iter().map(|n| (n.to_string(), style(n))).collect()
+        };
+        let parameter = |name: &str| ds_core::map_engine::ParameterInfo {
+            name: name.into(),
+            title: name.into(),
+            unit: String::new(),
+        };
+        let mut tiles = empty_tiles();
+        tiles.map_engines.insert(
+            "nwp".into(),
+            Arc::new(RasterMock {
+                parameter: "t".into(),
+                parameters: ["msl", "rh", "t"].map(parameter).into(),
+                ..RasterMock::default()
+            }),
+        );
+        tiles
+            .collections
+            .insert("nwp".into(), config("nwp", &["tiles"]));
+        for (key, names) in [
+            ("nwp", &["default", "grey"][..]),
+            ("nwp/msl", &["default", "grey", "contours"]),
+            ("nwp/rh", &["default", "grey"]),
+            ("nwp/t", &["default", "grey", "contours"]),
+        ] {
+            tiles.styles.insert(key.into(), layer(names));
+        }
+        let state = make_state(
+            empty_edr(),
+            empty_features(),
+            empty_maps(),
+            tiles,
+            empty_wms(),
+        );
+        let m = build_manifest(&state, 0, 100);
+        let c = &m["collections"][0];
+        assert_eq!(
+            c["styles"],
+            json!([
+                {"id": "default", "title": "DEFAULT"},
+                {"id": "grey", "title": "GREY"},
+                {"id": "contours", "title": "CONTOURS", "parameters": ["msl", "t"]},
+            ])
+        );
+        assert_eq!(c["tiles"]["raster"]["default_style"], "default");
     }
 
     #[test]
@@ -3308,7 +3349,9 @@ mod tests {
         let (id, base) = ("50% {z}", "http://localhost:8000");
         let collection = "http://localhost:8000/collections/50%25%20%7Bz%7D";
         let variables = "{tileMatrixSetId}/{tileMatrix}/{tileRow}/{tileCol}";
-        let raster = raster_tile_descriptor(id, base, Some(&styles));
+        let styles = HashMap::from([(id.to_string(), styles)]);
+        let offers = ds_render::collection_style_offers(&styles, id, None);
+        let raster = raster_tile_descriptor(id, base, &offers);
         assert_eq!(
             raster["url_template"],
             format!("{collection}/map/tiles/{variables}")
@@ -3478,7 +3521,9 @@ mod tests {
                 contour: None,
             },
         );
-        let desc = raster_tile_descriptor("radar", "http://localhost:8000", Some(&styles));
+        let styles = HashMap::from([("radar".to_string(), styles)]);
+        let offers = ds_render::collection_style_offers(&styles, "radar", None);
+        let desc = raster_tile_descriptor("radar", "http://localhost:8000", &offers);
 
         let raster_url = desc["url_template"].as_str().expect("url_template");
         for needle in [
