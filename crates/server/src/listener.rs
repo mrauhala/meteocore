@@ -134,6 +134,11 @@ pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// a flood or a client that leaks connections, not by real use.
 pub(crate) const MAX_CONNECTIONS: usize = (crate::fd_limit::MIN_OPEN_FILES / 2) as usize;
 
+/// [`MAX_CONNECTIONS`] of the operations listener (`[server] ops_listen`):
+/// scrapers and probes hold a few connections, and the public listener's cap
+/// already takes half the open-file floor.
+pub(crate) const OPS_MAX_CONNECTIONS: usize = 64;
+
 /// How often, at most, the listener warns that it has reached
 /// [`MAX_CONNECTIONS`] while it stays there.
 const CONNECTION_CAP_WARNING_INTERVAL: Duration = Duration::from_secs(60);

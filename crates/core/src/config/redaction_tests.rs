@@ -211,6 +211,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "server.collections_dir",
     "server.colormaps_dir",
     "server.host",
+    "server.ops_listen",
     "server.state_dir",
     "style_bundles.id",
 ];

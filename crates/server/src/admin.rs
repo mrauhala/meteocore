@@ -3905,6 +3905,31 @@ fn render_concurrency_reload_warning(configured: Option<usize>) -> Option<String
     })
 }
 
+/// `[server] ops_listen` as the config file had it at boot (#586), unless
+/// `--ops-listen` overrode it: a reload then changes nothing a restart would.
+static BOOT_OPS_LISTEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Record the config file's `[server] ops_listen` the listener was bound
+/// from, for [`ops_listen_reload_warning`].
+pub fn init_ops_listen(configured: Option<String>) {
+    let _ = BOOT_OPS_LISTEN.set(configured);
+}
+
+/// A reload re-reads `[server] ops_listen` but cannot move the listener: the
+/// restart warning to log when the reloaded value differs from the one at
+/// boot.
+fn ops_listen_reload_warning(live: Option<&str>, wanted: Option<&str>) -> Option<String> {
+    (live != wanted).then(|| {
+        let show = |a: Option<&str>| a.map_or_else(|| "unset".to_string(), |a| format!("'{a}'"));
+        format!(
+            "[server] ops_listen is now {}, but a reload cannot move the live listener ({}); \
+             restart to apply",
+            show(wanted),
+            show(live)
+        )
+    })
+}
+
 /// The engine state store (#1000), fixed at boot by [`init_state_store`]:
 /// the `[server] state_dir` it was built from and the store itself. Unset
 /// (tests, a config without it) means no engine persistence.
@@ -8408,6 +8433,11 @@ pub(crate) fn do_reload(state: &AdminState) -> Result<ReloadOutcome, ReloadError
     if let Some(warning) = render_concurrency_reload_warning(config.server.render_concurrency) {
         tracing::warn!("{warning}");
     }
+    if let Some(warning) = BOOT_OPS_LISTEN.get().and_then(|live| {
+        ops_listen_reload_warning(live.as_deref(), config.server.ops_listen.as_deref())
+    }) {
+        tracing::warn!("{warning}");
+    }
     if let Some(warning) = state_dir_reload_warning(
         state_dir(),
         config
@@ -11657,6 +11687,22 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
 /// request log records, rather than a dropped connection neither sees and
 /// a proxy turns into a 502 (#1500 M5).
 pub fn with_request_layers(router: axum::Router) -> axum::Router {
+    with_logged_requests(router)
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// [`with_request_layers`] for the operations listener (`[server]
+/// ops_listen`, #586), without CORS: its address is meant to be private, and
+/// permissive CORS would let any page open in a browser that reaches it read
+/// `/metrics`.
+pub fn with_ops_request_layers(router: axum::Router) -> axum::Router {
+    with_logged_requests(router).layer(tower_http::compression::CompressionLayer::new())
+}
+
+/// The layers both listeners share: a caught panic, metrics, the request
+/// log and the correlation id.
+fn with_logged_requests(router: axum::Router) -> axum::Router {
     router
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(
             panic_response,
@@ -11664,8 +11710,6 @@ pub fn with_request_layers(router: axum::Router) -> axum::Router {
         .layer(axum::middleware::from_fn(metrics_middleware))
         .layer(axum::middleware::from_fn(request_logging_middleware))
         .layer(axum::middleware::from_fn(correlation_id_middleware))
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .layer(tower_http::compression::CompressionLayer::new())
 }
 
 /// The answer to a request whose handler panicked: the generic 500 every
@@ -18589,6 +18633,17 @@ colormap = "no_such_map"
         }
         state.bufr_engines.read().unwrap()[0].shutdown();
         old_bufr.shutdown();
+    }
+
+    #[test]
+    fn ops_listen_reload_warning_asks_for_a_restart_only_on_change() {
+        let a = Some("127.0.0.1:9000");
+        assert_eq!(super::ops_listen_reload_warning(a, a), None);
+        assert_eq!(super::ops_listen_reload_warning(None, None), None);
+        for (live, wanted) in [(a, Some("127.0.0.1:9001")), (a, None), (None, a)] {
+            let warning = super::ops_listen_reload_warning(live, wanted).unwrap();
+            assert!(warning.contains("restart to apply"), "{warning}");
+        }
     }
 
     #[test]

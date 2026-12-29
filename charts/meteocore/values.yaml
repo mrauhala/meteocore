@@ -77,6 +77,14 @@ extraArgs: []
 
 containerPort: 8000
 
+# A port of its own for /metrics, such as 9000: the server then leaves
+# /metrics out of containerPort, and with it out of the Service, the Ingress
+# and the HTTPRoute (--ops-listen 0.0.0.0:<opsPort>). The port gets a ClusterIP
+# Service, <fullname>-ops, which the ServiceMonitor scrapes. /health is on both
+# ports and the probes stay on containerPort. null keeps /metrics on
+# containerPort.
+opsPort: null
+
 # The state_dir mount, /var/lib/meteocore. Without persistence it is an
 # emptyDir, and push-fed collections (WIS2 CAP and BUFR) start empty after a
 # pod restart. With persistence the chart runs a StatefulSet with one

@@ -171,6 +171,16 @@
     "containerPort": {
       "$ref": "#/definitions/port"
     },
+    "opsPort": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/port"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "stateDir": {
       "type": "object",
       "additionalProperties": false,

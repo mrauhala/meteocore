@@ -275,7 +275,8 @@ value otherwise passes through.
 Every path is routed, `/metrics` and `/admin/*` included. The admin endpoints
 answer 403 without `ADMIN_TOKEN` and need its bearer token with it. After 60
 failed attempts in a minute they answer 429, though never to the right token.
-`/metrics` has no authentication: block it at the proxy if it should not be
+`/metrics` has no authentication: set `opsPort` to take it off this port
+([Monitoring](#monitoring)), or block it at the proxy, if it should not be
 public.
 
 ## Monitoring
@@ -283,6 +284,14 @@ public.
 - `serviceMonitor.enabled` creates a Prometheus Operator ServiceMonitor for
   `/metrics` on the Service port. Add the labels your Prometheus selects on
   in `serviceMonitor.labels`.
+- `opsPort`, such as `9000`, moves `/metrics` to a port of its own, off the
+  Service, the Ingress and the HTTPRoute. The chart passes `--ops-listen
+  0.0.0.0:<opsPort>`, adds a ClusterIP Service `<fullname>-ops`, and points
+  the ServiceMonitor at it with the same `job` as before. `/health` is on
+  both ports and the probes stay on `containerPort`. Anything else that
+  scrapes the pods needs the new port. Use this value rather than `[server]
+  ops_listen` in `config.toml`, which the chart cannot see. Any pod in the
+  cluster can still reach the port: restrict it with a NetworkPolicy.
 - `prometheusRule.enabled` creates a PrometheusRule with the repository's
   alert rules, `docker/prometheus/rules/meteocore.yml`: a stale, empty or
   failed collection, 5xx and WMS error-tile rates, shed requests, upstream
@@ -348,6 +357,7 @@ against that.
 | `envFrom` | `[]` | |
 | `extraArgs` | `[]` | Server arguments after the chart's own |
 | `containerPort` | `8000` | The port the server listens on |
+| `opsPort` | `null` | A port of its own for `/metrics`, taken off `containerPort`; see [Monitoring](#monitoring) |
 | `stateDir.persistence.enabled` | `false` | A StatefulSet with a PersistentVolumeClaim per pod |
 | `stateDir.persistence.storageClassName` | `""` | The cluster's default when empty |
 | `stateDir.persistence.accessModes` | `[ReadWriteOnce]` | |

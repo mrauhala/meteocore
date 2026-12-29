@@ -330,6 +330,20 @@ pub struct ServerSettings {
     /// reload that changes it logs a warning; restart to apply.
     #[serde(default, deserialize_with = "de_trimmed_opt_string")]
     pub state_dir: Option<String>,
+    /// An IP address and port of its own for `/metrics` and `/health`, such
+    /// as `127.0.0.1:9000` (#586). Set, `/metrics` is served there only and
+    /// `/health` on both ports; unset (default), both are on the public
+    /// port. [`parse_ops_listen`] reads it. Fixed at boot: a reload that
+    /// changes it logs a warning; restart to apply.
+    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
+    pub ops_listen: Option<String>,
+}
+
+/// The address of `[server] ops_listen` or `--ops-listen`.
+pub fn parse_ops_listen(value: &str) -> Result<std::net::SocketAddr, String> {
+    value.trim().parse().map_err(|_| {
+        format!("must be an IP address and a port, such as 127.0.0.1:9000 (got '{value}')")
+    })
 }
 
 /// Prints no admin token, nor a credential in `base_url` (#1609).
@@ -352,6 +366,7 @@ impl std::fmt::Debug for ServerSettings {
             startup_concurrency,
             startup_readiness_grace_secs,
             state_dir,
+            ops_listen,
         } = self;
         f.debug_struct("ServerSettings")
             .field("host", host)
@@ -369,6 +384,7 @@ impl std::fmt::Debug for ServerSettings {
             .field("startup_concurrency", startup_concurrency)
             .field("startup_readiness_grace_secs", startup_readiness_grace_secs)
             .field("state_dir", state_dir)
+            .field("ops_listen", ops_listen)
             .finish()
     }
 }
@@ -437,6 +453,7 @@ impl ServerConfig {
                 startup_concurrency: default_startup_concurrency(),
                 startup_readiness_grace_secs: default_startup_readiness_grace_secs(),
                 state_dir: None,
+                ops_listen: None,
             },
             collections: Vec::new(),
             style_bundles: Vec::new(),
@@ -5779,6 +5796,11 @@ impl ServerConfig {
                 "[server] state_dir must not be empty; omit it to disable state snapshots".into(),
             ));
         }
+        if let Some(Err(e)) = self.server.ops_listen.as_deref().map(parse_ops_listen) {
+            return Err(crate::error::DataServerError::Config(format!(
+                "[server] ops_listen {e}; omit it to serve /metrics on the public port"
+            )));
+        }
         // Zero would load nothing.
         let n = self.server.startup_concurrency;
         if !(1..=MAX_STARTUP_CONCURRENCY).contains(&n) {
@@ -8664,6 +8686,29 @@ description = "A test"
             load_render_concurrency("render_concurrency = 512"),
             Ok(Some(MAX_RENDER_CONCURRENCY))
         );
+    }
+
+    /// #586: a separate address for `/metrics`, off unless set; a value
+    /// that is no address fails the load.
+    #[test]
+    fn ops_listen_is_optional_and_must_be_an_address() {
+        let load = |line: &str| {
+            let tmp = TempDir::new().unwrap();
+            let toml = format!("[server]\nhost = \"127.0.0.1\"\nport = 8000\n{line}\n");
+            let path = write_config(tmp.path(), "config.toml", &toml);
+            ServerConfig::from_file(path.to_str().unwrap())
+                .map(|(config, _)| config.server.ops_listen)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(load(""), Ok(None));
+        for address in ["127.0.0.1:9000", "0.0.0.0:9000", "[::1]:9000"] {
+            let line = format!("ops_listen = \" {address} \"");
+            assert_eq!(load(&line), Ok(Some(address.to_string())));
+        }
+        for wrong in ["", "9000", "127.0.0.1", "localhost:9000", ":9000"] {
+            let error = load(&format!("ops_listen = \"{wrong}\"")).unwrap_err();
+            assert!(error.contains("[server] ops_listen must be"), "{error}");
+        }
     }
 
     #[test]
