@@ -25,7 +25,7 @@
 //!   happen only there, never on a request worker.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arc_swap::ArcSwap;
@@ -71,6 +71,13 @@ use crate::Grid;
 
 /// Trajectory integration substeps per frame interval.
 const SUBSTEPS: usize = 4;
+/// Most integration steps one lead may cost per pixel. An explicit `step`
+/// over a source interval `n` times shorter costs `n × SUBSTEPS`, so
+/// [`motion_history`] leaves out frames too close together for it (#1616).
+const MAX_STEPS_PER_LEAD: usize = 64;
+/// Generations that must fail in a row before `/health` says so: a single
+/// failed source read is retried at the next poll.
+const DEGRADED_AFTER_FAILURES: u32 = 3;
 /// Hard cap on extrapolated frames per generation.
 const MAX_LEADS: usize = 96;
 /// Row cap on the per-generation lightning fetch (#549) — a safety valve
@@ -118,6 +125,32 @@ const SORTABLES_LIGHTNING_EXTRAS: &[&str] = &[
 /// Extras that exist only with `impact_source` wired.
 const SORTABLES_IMPACT_EXTRAS: &[&str] = &["impact_eta_minutes"];
 
+/// Why [`NowcastEngine::generate`] returned no generation.
+enum NoGeneration {
+    /// The engine was shut down meanwhile: no failure, nothing to report.
+    Shutdown,
+    Failed(DataServerError),
+}
+
+impl From<DataServerError> for NoGeneration {
+    fn from(e: DataServerError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Counts a poll that panics as a failed generation. The panic itself is
+/// [`ds_poll::supervise`]'s: it logs it, degrades `/health` and starts the
+/// loop again.
+struct CountPanic<'a>(&'a NowcastEngine);
+
+impl Drop for CountPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.count_failure();
+        }
+    }
+}
+
 /// Parsed, validated engine configuration.
 struct EngineCfg {
     horizon: Duration,
@@ -143,6 +176,44 @@ struct GridGeom {
 }
 
 impl GridGeom {
+    /// The working grid over a source's extent and native cell counts (the
+    /// counts halved until `max_pixels` fits). An extent without a width or
+    /// a height, or no cells, is an error: the pixel scale over it would be
+    /// zero, and every distance and motion measured with it meaningless.
+    fn working(
+        extent: [f64; 4],
+        grid_size: [u32; 2],
+        max_pixels: usize,
+    ) -> Result<Self, DataServerError> {
+        let [west, south, east, north] = extent;
+        if !extent.iter().all(|v| v.is_finite()) || west == east || north <= south {
+            return Err(DataServerError::Engine(format!(
+                "nowcast source extent {extent:?} covers no area"
+            )));
+        }
+        if west > east {
+            return Err(DataServerError::Engine(format!(
+                "nowcast source extent {extent:?} crosses the antimeridian, which the nowcast \
+                 grid does not support"
+            )));
+        }
+        if grid_size.contains(&0) {
+            return Err(DataServerError::Engine(format!(
+                "nowcast source reports an empty {}x{} grid",
+                grid_size[0], grid_size[1]
+            )));
+        }
+        let [width, height] = working_grid_size(grid_size, max_pixels);
+        Ok(Self {
+            west,
+            south,
+            east,
+            north,
+            width,
+            height,
+        })
+    }
+
     /// Unclamped fractional source pixel for a WGS84 position — may fall
     /// outside `[0,w)×[0,h)` or be non-finite; callers bounds-check at sample
     /// time (the `ProjectionGrid` contract). Affine — the grid is linear in
@@ -329,6 +400,12 @@ pub struct NowcastEngine {
     // Metrics (read by the server's /metrics handler).
     generations_total: AtomicU64,
     generation_failures_total: AtomicU64,
+    /// Generations failed since the last good one
+    /// ([`Self::degraded_reason`]).
+    failures_in_a_row: AtomicU32,
+    /// One-shot latch for the warning that source frames too close together
+    /// for the configured `step` were left out of the motion estimate.
+    short_interval_warned: AtomicBool,
     last_generation_ms: AtomicU64,
     /// Seconds between the source anchor frame and the wall clock at the end
     /// of the last generation (how far the nowcast lags reality).
@@ -491,6 +568,8 @@ impl NowcastEngine {
             shutdown: Shutdown::new(),
             generations_total: AtomicU64::new(0),
             generation_failures_total: AtomicU64::new(0),
+            failures_in_a_row: AtomicU32::new(0),
+            short_interval_warned: AtomicBool::new(false),
             last_generation_ms: AtomicU64::new(0),
             source_lag_secs: AtomicU64::new(0),
             frame_bytes: AtomicU64::new(0),
@@ -607,6 +686,35 @@ impl NowcastEngine {
     /// per threshold. A snapshot published by the poll loop — O(1).
     pub fn lead_skill(&self) -> Arc<LeadSkills> {
         self.lead_skill.load_full()
+    }
+
+    /// Why `/health` lists the collection `degraded` although it may serve
+    /// earlier generations: the last [`DEGRADED_AFTER_FAILURES`] or more all
+    /// failed. The endpoint is public, so the error itself stays in the log.
+    pub fn degraded_reason(&self) -> Option<String> {
+        let failures = self.failures_in_a_row.load(Ordering::Relaxed);
+        (failures >= DEGRADED_AFTER_FAILURES).then(|| {
+            format!(
+                "the last {failures} nowcast generations failed; serving earlier ones, if any \
+                 (the server log has the reason)"
+            )
+        })
+    }
+
+    fn count_failure(&self) {
+        self.generation_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.failures_in_a_row.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `Err` once the engine is shut down. [`Self::generate`] asks between
+    /// its expensive stages, so that a replaced engine frees its poll worker
+    /// within one of them.
+    fn check_running(&self) -> Result<(), NoGeneration> {
+        if self.shutdown.is_shutdown() {
+            return Err(NoGeneration::Shutdown);
+        }
+        Ok(())
     }
 
     /// Signal the poll loop to exit (server reload/shutdown).
@@ -777,6 +885,7 @@ impl NowcastEngine {
     /// Public so tests (and pre-warm paths) can drive generations without the
     /// loop.
     pub fn poll_once(&self) {
+        let _count_panic = CountPanic(self);
         let sources = self.auxiliary.load_full();
         let source_info = self.source.raster_info();
         let Some(&anchor) = source_info.times.last() else {
@@ -785,6 +894,8 @@ impl NowcastEngine {
         {
             let state = self.state.load();
             if state.generations.contains_key(&anchor) {
+                // The source may have dropped a frame that failed.
+                self.failures_in_a_row.store(0, Ordering::Relaxed);
                 return; // already generated for this source frame
             }
         }
@@ -904,6 +1015,7 @@ impl NowcastEngine {
                 }));
                 self.frame_bytes.store(frame_bytes, Ordering::Relaxed);
                 self.generations_total.fetch_add(1, Ordering::Relaxed);
+                self.failures_in_a_row.store(0, Ordering::Relaxed);
                 self.last_generation_ms.store(elapsed_ms, Ordering::Relaxed);
                 let lag = (Utc::now() - anchor).num_seconds().max(0) as u64;
                 self.source_lag_secs.store(lag, Ordering::Relaxed);
@@ -914,9 +1026,12 @@ impl NowcastEngine {
                     elapsed_ms
                 );
             }
-            Err(e) => {
-                self.generation_failures_total
-                    .fetch_add(1, Ordering::Relaxed);
+            Err(NoGeneration::Shutdown) => tracing::debug!(
+                collection = %self.collection_id,
+                "nowcast generation for {anchor} abandoned: shutting down"
+            ),
+            Err(NoGeneration::Failed(e)) => {
+                self.count_failure();
                 tracing::warn!(
                     "[{}] nowcast generation for {} failed: {}",
                     self.collection_id,
@@ -1049,24 +1164,46 @@ impl NowcastEngine {
     }
 
     /// Produce one generation anchored on `anchor` (the source's latest
-    /// frame). Runs on the background runtime.
+    /// frame). Runs on the background runtime. Ends early, publishing
+    /// nothing, when the engine is shut down ([`Self::check_running`]).
     fn generate(
         &self,
         source_info: &RasterInfo,
         anchor: DateTime<Utc>,
         sources: &AuxiliarySources,
-    ) -> Result<Generation, DataServerError> {
+    ) -> Result<Generation, NoGeneration> {
         let extent = source_info.spatial_extent.ok_or_else(|| {
             DataServerError::Engine("nowcast source reports no spatial extent".into())
         })?;
-        let n = source_info.times.len();
-        if n < 2 {
+        let geom = GridGeom::working(
+            extent,
+            source_info.grid_size.unwrap_or([1024, 1024]),
+            self.cfg.max_pixels,
+        )?;
+        let (w, h) = (geom.width, geom.height);
+        if source_info.times.len() < 2 {
             return Err(DataServerError::Engine(
                 "nowcast needs at least 2 source frames for motion".into(),
-            ));
+            )
+            .into());
         }
-        let history: Vec<DateTime<Utc>> =
-            source_info.times[n.saturating_sub(self.cfg.history_frames)..].to_vec();
+        let (history, left_out) =
+            motion_history(&source_info.times, self.cfg.history_frames, self.cfg.step);
+        if left_out > 0 && !self.short_interval_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                collection = %self.collection_id,
+                left_out,
+                "source frames are stamped too close together for the configured step: leaving \
+                 them out of the motion estimate; logged once"
+            );
+        }
+        if history.len() < 2 {
+            return Err(DataServerError::Engine(format!(
+                "nowcast source has no frame far enough before {anchor} to measure motion for \
+                 the configured step"
+            ))
+            .into());
+        }
         let prev_time = history[history.len() - 2];
         let interval = anchor - prev_time;
         // Reject sub-second cadence too, not just non-ascending times:
@@ -1078,23 +1215,9 @@ impl NowcastEngine {
                 "nowcast source cadence must be at least 1 second and ascending \
                  (got {} ms between {prev_time} and {anchor})",
                 interval.num_milliseconds()
-            )));
+            ))
+            .into());
         }
-
-        // Working grid: the source's native cell counts, halved until the
-        // pixel budget fits (FMI's 250 m composite lands at ~1 km here).
-        let [w, h] = working_grid_size(
-            source_info.grid_size.unwrap_or([1024, 1024]),
-            self.cfg.max_pixels,
-        );
-        let geom = GridGeom {
-            west: extent[0],
-            south: extent[1],
-            east: extent[2],
-            north: extent[3],
-            width: w,
-            height: h,
-        };
 
         // Fetch the motion history + anchor frame on the working grid,
         // every fetch pinned to ONE resolved source run (see fetch_frame).
@@ -1104,6 +1227,7 @@ impl NowcastEngine {
         let source_run = self.source.resolve_reference_time(Some(anchor), None);
         let mut motion_frames: Vec<(DateTime<Utc>, Grid)> = Vec::with_capacity(history.len());
         for &t in history.iter().rev().skip(1).rev() {
+            self.check_running()?;
             // All but the anchor (fetched below as the stored analysis frame).
             match self.fetch_frame(&geom, t, source_run) {
                 Ok(f) => motion_frames.push((t, frame_to_grid(&f, w as usize, h as usize))),
@@ -1114,14 +1238,16 @@ impl NowcastEngine {
                         self.collection_id
                     );
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
+        self.check_running()?;
         let analysis = self.fetch_frame(&geom, anchor, source_run)?;
         let analysis_f32 = frame_to_grid(&analysis, w as usize, h as usize);
         motion_frames.push((anchor, analysis_f32));
         let analysis_f32 = &motion_frames.last().expect("anchor pushed").1;
 
+        self.check_running()?;
         // The harness uses this exact production pipeline, including cadence
         // scaling and the previous generation's EMA field (#640).
         let (px_km_x, _) =
@@ -1148,6 +1274,7 @@ impl NowcastEngine {
             .field
         };
 
+        self.check_running()?;
         // Cell tracking (#544) — now inside generate() so the growth/decay
         // measurement (#546 iteration 1) can condition on per-cell classes.
         let scale = PixelScale::lonlat(
@@ -1191,6 +1318,7 @@ impl NowcastEngine {
                 )
             }
         };
+        self.check_running()?;
         let displacement_secs = (anchor - previous_at).num_seconds().max(1) as f32;
         let (mut cells, mut coasting, track_stats) = advance_tracks_coasting(
             previous_cells,
@@ -1227,6 +1355,7 @@ impl NowcastEngine {
         // bridge is legal here, root rule 7), binned onto cells via the
         // label map. A source error degrades to "no flash data this
         // generation" (fields stay None), never a failed generation.
+        self.check_running()?;
         if let Some(source) = &sources.lightning {
             let mut bounds: Vec<_> = cells
                 .iter()
@@ -1353,10 +1482,12 @@ impl NowcastEngine {
         // integrates at least as finely (see `TrajectoryIntegrator` docs).
         //
         // `interval` ≥ 1 s is guaranteed by the cadence guard above;
-        // `.max(1)` keeps the division safe against future edits.
+        // `.max(1)` keeps the division safe against future edits. And
+        // `motion_history` keeps `delta` within `MAX_STEPS_PER_LEAD`.
         let delta = (step.num_seconds() as f64 / interval.num_seconds().max(1) as f64) as f32;
         let mut trajectories = TrajectoryIntegrator::new(w as usize, h as usize, &field);
         for i in 1..=k {
+            self.check_running()?;
             let lead_time = anchor + step * (i as i32);
             trajectories.advance(delta, SUBSTEPS);
             let lead_intervals = delta * i as f32;
@@ -1420,6 +1551,7 @@ impl NowcastEngine {
             frames.push(frame);
         }
         drop(trajectories); // release the borrow of `field` before moving it
+        self.check_running()?;
 
         Ok(Generation {
             lightning_epoch: sources.lightning_epoch,
@@ -1438,6 +1570,7 @@ impl NowcastEngine {
     /// Boot replay uses the same eight-fetch ceiling as motion history.
     /// Retain only cells and one frame at a time.
     /// Gaps/unreadable frames break continuity; no invented observations.
+    /// A shutdown ends it between two frames; the caller checks for it.
     fn replay_tracks(
         &self,
         info: &RasterInfo,
@@ -1466,6 +1599,9 @@ impl NowcastEngine {
             .take(MAX_HISTORY_FRAMES)
             .collect();
         for time in times.into_iter().rev() {
+            if self.shutdown.is_shutdown() {
+                break;
+            }
             let run = self.source.resolve_reference_time(Some(time), None);
             let frame = match self.fetch_frame(&geom, time, run) {
                 Ok(frame) => frame,
@@ -1533,6 +1669,15 @@ impl NowcastEngine {
             return Err(DataServerError::Engine(format!(
                 "nowcast source returned {}x{}, requested {}x{}",
                 tile.width, tile.height, geom.width, geom.height
+            )));
+        }
+        let pixels = geom.width as usize * geom.height as usize;
+        if tile.values.len() != pixels {
+            return Err(DataServerError::Engine(format!(
+                "nowcast source returned {} values for a {}x{} tile",
+                tile.values.len(),
+                geom.width,
+                geom.height
             )));
         }
         Ok(match tile.values {
@@ -1619,6 +1764,45 @@ impl ds_poll::PollLoop for NowcastEngine {
     async fn run_poll_loop(&self) {
         self.poll_loop().await;
     }
+}
+
+/// The frames motion is estimated over, oldest first, ending at the newest
+/// of `times` (ascending): at most `count`. Also how many newer frames than
+/// the oldest one were left out.
+///
+/// Under an explicit `step` a frame is left out when the interval to the
+/// next one is so short that advecting a step over it would take more than
+/// [`MAX_STEPS_PER_LEAD`] integration steps. Motion over it is seldom
+/// a pixel, scaled up by the same factor, so it is no measurement either.
+/// Without one the step is the interval itself and every frame counts.
+fn motion_history(
+    times: &[DateTime<Utc>],
+    count: usize,
+    step: Option<Duration>,
+) -> (Vec<DateTime<Utc>>, usize) {
+    let most_intervals = (MAX_STEPS_PER_LEAD / SUBSTEPS) as i64;
+    let mut history: Vec<DateTime<Utc>> = Vec::with_capacity(count);
+    let mut skipped = 0;
+    let mut left_out = 0;
+    for &t in times.iter().rev() {
+        if history.len() == count {
+            break;
+        }
+        if let (Some(&next), Some(step)) = (history.last(), step) {
+            if (next - t).num_seconds().saturating_mul(most_intervals) < step.num_seconds() {
+                skipped += 1;
+                continue;
+            }
+        }
+        left_out = skipped;
+        history.push(t);
+    }
+    // Only the newest frame is left: every other one was too close to it.
+    if history.len() < 2 {
+        left_out = skipped;
+    }
+    history.reverse();
+    (history, left_out)
 }
 
 /// `RasterInfo` before the first generation: source geometry, no times.
@@ -2995,6 +3179,47 @@ impl FeatureEngine for NowcastEngine {
 mod tests {
     use super::*;
     use ds_core::cell_facts::{ImpactFacts, Severity};
+
+    /// Whatever the spacing of the source's frames, a lead costs at most
+    /// [`MAX_STEPS_PER_LEAD`] integration steps per pixel.
+    #[test]
+    fn motion_history_bounds_the_cost_of_a_lead() {
+        let anchor: DateTime<Utc> = "2026-09-28T12:00:00Z".parse().unwrap();
+        let step = Duration::minutes(5);
+        for spacing in 1..=400 {
+            let times: Vec<_> = (0..600)
+                .rev()
+                .map(|i| anchor - Duration::seconds(i * spacing))
+                .collect();
+            let (history, _) = motion_history(&times, 4, Some(step));
+            assert_eq!(history.len(), 4, "every {spacing} s");
+            assert_eq!(history[3], anchor);
+            for pair in history.windows(2) {
+                let interval = (pair[1] - pair[0]).num_seconds();
+                let delta = (step.num_seconds() as f64 / interval as f64) as f32;
+                let steps = (delta * SUBSTEPS as f32).ceil() as usize;
+                assert!(steps <= MAX_STEPS_PER_LEAD, "{steps} every {spacing} s");
+            }
+            // Without a step the newest frames are taken as they are.
+            assert_eq!(motion_history(&times, 4, None), (times[596..].to_vec(), 0));
+        }
+
+        let at = |secs: i64| anchor - Duration::seconds(secs);
+        // A one-minute source under a longer step keeps every frame.
+        let minutes = [at(180), at(120), at(60), anchor];
+        assert_eq!(
+            motion_history(&minutes, 4, Some(Duration::minutes(15))),
+            (minutes.to_vec(), 0)
+        );
+        assert_eq!(
+            motion_history(&[at(300), at(1), anchor], 4, Some(step)),
+            (vec![at(300), anchor], 1)
+        );
+        assert_eq!(
+            motion_history(&[at(1), anchor], 4, Some(step)),
+            (vec![anchor], 1)
+        );
+    }
 
     fn facts() -> CellFactSheet {
         CellFactSheet {

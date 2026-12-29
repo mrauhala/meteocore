@@ -18,7 +18,7 @@
 # `prefix_pattern` covers the whole date partition (`%Y/%m/%d/`), so the
 # scan picks up every FMI radar site, not just one — i.e. every site
 # becomes its own collection. The set of collections is discovered from
-# the scan; a new site appears after the next admin reload. `time_window`
+# the scan; a site a later poll finds is added without a reload. `time_window`
 # bounds both the date-partitioned prefixes listed and the volume
 # timestamps kept — with ~12 sites at 5-min cadence a wide window pulls
 # a lot of multi-MB volumes, so it is deliberately short.
@@ -35,6 +35,11 @@ bucket = "fmi-opendata-radar-volume-hdf5"
 prefix_pattern = "%Y/%m/%d/"
 time_window = "-PT1H"
 poll_interval_secs = 300
+# Most radar sites registered, each a collection (default 256).
+# max_sites = 256
+# Skip a volume whose NOD is not the radar its key names, here the folder it
+# is in. For sources spanning several producers; off by default.
+# nod_key_pattern = "{nod}/*"
 
 [wms]
 # Collection-level fallback; per-quantity colormaps follow (the bare

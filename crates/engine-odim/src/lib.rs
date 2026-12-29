@@ -31,6 +31,7 @@ pub mod quantities;
 pub mod read_budget;
 pub mod reader;
 mod scan_metrics;
+mod sites;
 pub mod volume_engine;
 pub mod voxel_diagnostics;
 

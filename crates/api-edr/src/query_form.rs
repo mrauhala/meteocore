@@ -999,7 +999,7 @@ pub(crate) async fn bare_query_form(
             },
             None => None,
         };
-        let mut action = format!("{base}/edr/collections/{}", config.id);
+        let mut action = crate::handlers::edr_collection_url(&base, &config.id);
         if let Some(run) = &run {
             let _ = write!(action, "/instances/{}", run.instance_id());
         }

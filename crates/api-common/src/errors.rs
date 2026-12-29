@@ -329,11 +329,7 @@ impl ErrorPage<'_> {
             .map(|id| {
                 (
                     id.clone(),
-                    format!(
-                        "{}/collections/{}?f=html",
-                        surface.root,
-                        workbench::path_segment(&id)
-                    ),
+                    format!("{}?f=html", crate::collection_url(surface.root, &id)),
                 )
             });
         workbench::error_html(
