@@ -860,7 +860,10 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   radar fixtures are large and intentionally NOT committed — tests skip with
   an eprintln when a fixture is absent. The committed polar volume is
   `testdata/pvol-cold-batch.h5` (contiguous, so it has no byte-range plan),
-  pinned end to end by `reads_the_committed_pvol_fixture`.
+  pinned end to end by `reads_the_committed_pvol_fixture`. The committed
+  float32 composite is `testdata/odim-f32-composite.h5` (#393,
+  `make_odim_f32_composite.py`; no producer we read ships float32), pinned by
+  `a_float32_composite_decodes_as_stored`.
 
 ## Startup errors (#190)
 
