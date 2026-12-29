@@ -510,6 +510,7 @@ fn layer_hint(state: &WmsState, layer: &str) -> Option<String> {
 struct ServedLayer<'a> {
     collection_id: &'a str,
     /// The `/param` of `collection/param`: a parameter or a composite.
+    /// `None` for an engine that draws one quantity whatever the name.
     parameter: Option<&'a str>,
     engine: Arc<dyn MapEngine>,
     /// The RGB composite the layer is (#819). It has no style map: its
@@ -528,7 +529,9 @@ struct ServedLayer<'a> {
 /// default parameter (#1133). `{collection}/{name}` names one of the
 /// engine's parameters or RGB composites. An engine that lists no
 /// parameters takes any `{name}` and draws its one quantity, as Maps and
-/// Tiles take any `parameter-name` for it.
+/// Tiles take any `parameter-name` for it. GetCapabilities lists none of
+/// those names (#1479), so each is the collection's layer here, `parameter`
+/// `None`: it shares that layer's cached images, value and legend.
 fn served_layer<'a>(state: &WmsState, layer: &'a str) -> Result<ServedLayer<'a>, WmsError> {
     let (collection_id, parameter) = match layer.split_once('/') {
         Some((collection_id, parameter)) => (collection_id, Some(parameter)),
@@ -554,6 +557,14 @@ fn served_layer<'a>(state: &WmsState, layer: &'a str) -> Result<ServedLayer<'a>,
             return Err(layer_not_defined(state, layer));
         }
     }
+    // An engine holding no data yet (no extent, or no parameter named) may
+    // list its parameters a moment later: the name is kept, so a request
+    // racing that load never draws the default parameter for another.
+    let one_quantity = composite.is_none()
+        && info.parameters.is_empty()
+        && !info.parameter.is_empty()
+        && info.spatial_extent.is_some();
+    let parameter = parameter.filter(|_| !one_quantity);
     Ok(ServedLayer {
         collection_id,
         parameter,

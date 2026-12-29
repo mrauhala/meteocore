@@ -37,7 +37,7 @@ use ds_storage::DataStore;
 use crate::decoded::ColdRange;
 use crate::read_budget::Budget;
 
-use zarrs::storage::byte_range::ByteRangeIterator;
+use zarrs::storage::byte_range::{ByteRange, ByteRangeIterator};
 use zarrs::storage::{
     ListableStorageTraits, MaybeBytes, MaybeBytesIterator, ReadableStorageTraits, StorageError,
     StoreKey, StoreKeys, StoreKeysPrefixes, StorePrefix,
@@ -282,6 +282,19 @@ pub(crate) fn io_err(e: ds_core::error::DataServerError) -> StorageError {
     StorageError::from(Arc::new(std::io::Error::other(e)))
 }
 
+/// The start and end `range` covers in `size` bytes; `None` when it
+/// overflows or reaches outside them, which only an inconsistent index or
+/// header asks for. zarrs' own `ByteRange::end`, and so its `Display`, add
+/// unchecked.
+pub(crate) fn range_within(range: ByteRange, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = match range {
+        ByteRange::FromStart(start, Some(length)) => (start, start.checked_add(length)?),
+        ByteRange::FromStart(start, None) => (start, size),
+        ByteRange::Suffix(length) => (size.checked_sub(length)?, size),
+    };
+    (start <= end && end <= size).then_some((start, end))
+}
+
 impl ReadableStorageTraits for DsStore {
     fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
         self.get_full(key)
@@ -300,16 +313,11 @@ impl ReadableStorageTraits for DsStore {
         // (cheap refcounted `Bytes::slice`). Collected eagerly so the returned
         // iterator borrows nothing from `self`.
         let slices: Vec<Result<Bytes, StorageError>> = byte_ranges
-            .map(|br| {
-                let start = br.start(size);
-                let end = br.end(size).min(size);
-                if start > end {
-                    Err(io_err(ds_core::error::DataServerError::Storage(format!(
-                        "invalid byte range {start}..{end} for {size}-byte object"
-                    ))))
-                } else {
-                    Ok(full.slice(start as usize..end as usize))
-                }
+            .map(|range| match range_within(range, size) {
+                Some((start, end)) => Ok(full.slice(start as usize..end as usize)),
+                None => Err(io_err(ds_core::error::DataServerError::Storage(format!(
+                    "invalid byte range {range:?} for {size}-byte object"
+                )))),
             })
             .collect();
         Ok(Some(Box::new(slices.into_iter())))

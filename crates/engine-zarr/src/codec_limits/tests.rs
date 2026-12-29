@@ -411,3 +411,87 @@ fn stacked_compression_in_nested_shards_remains_bounded() {
         }
     }
 }
+
+/// A shard index is the store's word: an entry that overflows, or reaches
+/// past its shard, is an error of that read, never a panic (#1615).
+#[test]
+fn shard_index_entries_outside_their_shard_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = crate::catalog::single_threaded_opts();
+    for (name, inner) in [
+        ("raw", vec![]),
+        ("gzip", vec![codecs()[0].inner.clone()]),
+        ("blosc", vec![super::blosc_tests::codec().inner.clone()]),
+    ] {
+        // The index: two little-endian u64 pairs at the shard's end.
+        let shard = ShardingCodecBuilder::new(vec![2.try_into().unwrap()], &data_type::float32())
+            .bytes_to_bytes_codecs(inner)
+            .index_bytes_to_bytes_codecs(vec![])
+            .build();
+        let path = format!("/{name}");
+        let writer = ArrayBuilder::new(vec![4], vec![4], data_type::float32(), f32::NAN)
+            .array_to_bytes_codec(Arc::new(shard))
+            .build(Arc::new(FilesystemStore::new(dir.path()).unwrap()), &path)
+            .unwrap();
+        writer.store_metadata().unwrap();
+        writer
+            .store_chunk_opt(&[0], vec![1.0f32, 2.0, 3.0, 4.0], &options)
+            .unwrap();
+        let file = dir.path().join(writer.chunk_key(&[0]).as_str());
+        let good = std::fs::read(&file).unwrap();
+        let entry = good.len() - 16;
+        let length = u64::from_le_bytes(good[entry + 8..].try_into().unwrap());
+
+        let read = |subset: std::ops::Range<u64>| {
+            // A new store each time: it caches the objects it has read.
+            let config =
+                ds_core::config::ZarrConfig::auto_local(dir.path().to_string_lossy().into_owned());
+            let store = Arc::new(EngineStore::plain(
+                crate::build_store("index", &config).unwrap(),
+            ));
+            let array = bounded_array(Array::open(store, &path).unwrap()).unwrap();
+            crate::catalog::retrieve_raw_f64(
+                &array,
+                &ArraySubset::new_with_ranges(&[subset]),
+                None,
+                1,
+            )
+        };
+        assert_eq!(read(0..4).unwrap(), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(read(3..4).unwrap(), [4.0]);
+
+        let size = good.len() as u64;
+        for (offset, length) in [
+            (size, length),
+            (size - length + 1, length),
+            (0, size + 1),
+            (u64::MAX - 1, length),
+            (1, u64::MAX - 1),
+            (1, u64::MAX),
+            (u64::MAX, 1),
+            (u64::MAX, length),
+        ] {
+            let mut bad = good.clone();
+            bad[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
+            bad[entry + 8..].copy_from_slice(&length.to_le_bytes());
+            std::fs::write(&file, bad).unwrap();
+            // The whole shard, one inner chunk of it, and part of that.
+            for subset in [0..4, 2..4, 3..4] {
+                // Part of an uncompressed inner chunk is read alone: where
+                // those bytes lie in the shard, only the whole read sees that
+                // the entry's length does not.
+                let alone = name == "raw" && subset != (0..4);
+                if alone && offset.saturating_add(8) <= size && offset.checked_add(length).is_some()
+                {
+                    assert_eq!(read(subset.clone()).unwrap().len(), subset.count());
+                    continue;
+                }
+                let error = read(subset.clone()).unwrap_err();
+                assert!(
+                    matches!(error, DataServerError::Engine(_)),
+                    "{name} {offset}+{length} {subset:?}: {error:?}"
+                );
+            }
+        }
+    }
+}

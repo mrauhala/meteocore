@@ -13,7 +13,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, TryStreamExt};
+use icechunk::config::{
+    CachingConfig, ManifestConfig, ManifestPreloadConfig, RepoUpdateRetryConfig,
+};
 use icechunk::repository::VersionInfo;
+use icechunk::storage::{ConcurrencySettings, RetriesSettings, Settings};
 use icechunk::{Repository, RepositoryConfig, Storage};
 use zarrs::storage::{
     byte_range::{ByteRange, ByteRangeIterator},
@@ -74,20 +78,12 @@ impl Source {
         let repo = runtime::run(async {
             let backend = wrap(build_storage(collection_id, config).await?);
             let storage = Arc::new(MeteredStorage::new(backend, meter.clone()));
-            // Repository::open merges overrides into the persisted config,
-            // including a field-by-field CachingConfig::merge. These derived
-            // Defaults leave fields as None (unset), so only num_bytes_chunks
-            // changes; metadata caches, compression, storage and virtual chunk
-            // containers survive. Covered with non-default V1/V2 repositories.
-            // The payload cache is the meter's (`cache_mb`), so Icechunk's own
-            // keeps nothing: it has no counters to report.
-            let options = RepositoryConfig {
-                caching: Some(icechunk::config::CachingConfig {
-                    num_bytes_chunks: Some(0),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let options = limits(&storage.default_settings().await.map_err(|e| {
+                cfg_err(format!(
+                    "failed to read Icechunk storage settings: {}",
+                    redact::text(&e.to_string())
+                ))
+            })?);
             // An empty credential map authorizes no virtual chunk container,
             // so chunks a repo references in other buckets stay unreadable.
             // It is also the builder's default; spelled out so a changed
@@ -104,6 +100,7 @@ impl Source {
                     ))
                 })
         })?;
+        meter.bound_held_metadata(repo.asset_manager());
         Ok(Self {
             repo,
             version,
@@ -151,6 +148,72 @@ impl Source {
                 revision,
             ))))
         })
+    }
+}
+
+/// What the engine sets of a repository's configuration, whatever the
+/// repository persists: every concurrency, retry and cache-count field, so a
+/// store cannot choose how many requests, decodes or cached objects this
+/// server runs for it (#1615). They are the values Icechunk itself uses for a
+/// repository that persists none; `backend` holds its storage defaults for
+/// this kind of store.
+///
+/// `Repository::open` merges this field by field over the persisted config:
+/// what is `None` here (compression, inline threshold, manifest splitting,
+/// virtual chunk containers, storage timeouts and classes) keeps the
+/// repository's own value. A timeout it states can only shorten a read, which
+/// the engine's own deadline bounds.
+fn limits(backend: &Settings) -> RepositoryConfig {
+    let defaults = RepositoryConfig::default();
+    let (concurrency, retries) = (backend.concurrency(), backend.retries());
+    RepositoryConfig {
+        get_partial_values_concurrency: Some(defaults.get_partial_values_concurrency()),
+        max_concurrent_requests: Some(defaults.max_concurrent_requests()),
+        max_concurrent_decodes: Some(defaults.max_concurrent_decodes()),
+        caching: Some(CachingConfig {
+            // Counts of nodes and chunk references, however many bytes each
+            // takes: what they hold is bounded in bytes by the meter
+            // (`metered::MAX_HELD_METADATA_BYTES`).
+            num_snapshot_nodes: Some(500_000),
+            num_chunk_refs: Some(15_000_000),
+            // The engine reads neither.
+            num_transaction_changes: Some(0),
+            num_bytes_attributes: Some(0),
+            // The payload cache is the meter's (`cache_mb`), so Icechunk's
+            // own keeps nothing: it has no counters to report.
+            num_bytes_chunks: Some(0),
+        }),
+        storage: Some(Settings {
+            concurrency: Some(ConcurrencySettings {
+                max_concurrent_requests_for_object: Some(
+                    concurrency.max_concurrent_requests_for_object(),
+                ),
+                ideal_concurrent_request_size: Some(concurrency.ideal_concurrent_request_size()),
+            }),
+            retries: Some(RetriesSettings {
+                max_tries: Some(retries.max_tries()),
+                initial_backoff_ms: Some(retries.initial_backoff_ms()),
+                max_backoff_ms: Some(retries.max_backoff_ms()),
+            }),
+            ..Default::default()
+        }),
+        // Opening a session loads manifests in the background: how many is
+        // the engine's too. `preload_if: None` is Icechunk's own choice,
+        // small coordinate variables.
+        manifest: Some(ManifestConfig {
+            preload: Some(ManifestPreloadConfig {
+                max_total_refs: Some(defaults.manifest().preload().max_total_refs()),
+                max_arrays_to_scan: Some(defaults.manifest().preload().max_arrays_to_scan()),
+                preload_if: None,
+            }),
+            max_concurrent_manifest_fetches_during_commit: Some(1),
+            ..Default::default()
+        }),
+        // The engine never writes; set so that no retry field is the store's.
+        repo_update_retries: Some(RepoUpdateRetryConfig {
+            default: Some(defaults.repo_update_retries().retries()),
+        }),
+        ..Default::default()
     }
 }
 

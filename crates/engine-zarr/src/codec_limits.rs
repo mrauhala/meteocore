@@ -182,16 +182,14 @@ impl BytesToBytesCodecTraits for BoundedCodec {
         bounded(bytes, representation, |bytes, limit, intermediate| {
             match self.kind {
                 Kind::Blosc => {
-                    let _frame = blosc::validate_and_admit(
+                    let frame = blosc::validate_and_admit(
                         &bytes,
                         representation,
                         false,
                         crate::encoded::current().as_ref(),
                     )?;
-                    Ok(self
-                        .inner
-                        .decode(bytes, representation, options)?
-                        .into_owned())
+                    let output = self.inner.decode(bytes, representation, options)?;
+                    frame.exactly(output.into_owned())
                 }
                 Kind::Gzip => {
                     // Keep the upstream single-member gzip semantics. Probe EOF

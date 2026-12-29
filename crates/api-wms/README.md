@@ -96,6 +96,11 @@ a time axis of its own declares its own `time`. `LAYERS={collection}` of a
 multi-parameter collection is accepted too and draws its default parameter
 with that parameter's style. An unknown parameter is `LayerNotDefined`.
 
+A collection whose engine lists no parameters (GeoTIFF, an ODIM composite,
+CAP alerts, lightning strikes, a nowcast) also takes `{collection}/{name}`
+with any name, which GetCapabilities does not list: it is the collection's
+layer, with the same cached images, value and legend. Use the listed name.
+
 ### Dimensions
 
 | Dimension | Parameter | Advertised |
