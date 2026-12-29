@@ -263,6 +263,8 @@ struct Raster {
     field: Field,
     /// Off: a remote collection still polling — no metadata, no data.
     ready: AtomicBool,
+    /// Fail every read, as a source that cannot be reached does.
+    failing: AtomicBool,
     /// Every request: (bbox, width, height, parameter).
     requests: Mutex<Vec<Request>>,
 }
@@ -276,6 +278,7 @@ impl Raster {
             parameters: parameters.to_vec(),
             field: Box::new(field),
             ready: AtomicBool::new(true),
+            failing: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
         })
     }
@@ -299,6 +302,9 @@ impl MapEngine for Raster {
             return Err(DataServerError::LocationNotFound(
                 "No data available for this collection".into(),
             ));
+        }
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(DataServerError::Storage("GET dem.internal: refused".into()));
         }
         self.requests
             .lock()
@@ -850,6 +856,26 @@ fn nothing_is_served_before_the_terrain_is_sampled() {
     assert_eq!(engine.resolve_time(None, None), Some(t0()));
     let (lon, lat, want, _) = VALLEY[3];
     assert!((at(&engine, "t2m", lon, lat).unwrap() - want).abs() < 1e-4);
+}
+
+/// The reason is shown in the public `/health`: a terrain whose read fails
+/// is named there, its error is not (#586).
+#[test]
+fn a_failed_terrain_read_is_named_without_its_error() {
+    let source = Source::new(valley_stations());
+    let terrain = terrain_engine();
+    terrain.failing.store(true, Ordering::SeqCst);
+    let mut cfg = config(vec!["t2m".into()]);
+    cfg.elevation_source = Some("dem".into());
+    let engine = build("failing", &source, &cfg, Some(terrain.clone()), None).unwrap();
+    engine.poll_once();
+    assert_eq!(
+        engine.waiting_for().as_deref(),
+        Some("elevation_source 'dem' could not be read (the server log has the reason)")
+    );
+    terrain.failing.store(false, Ordering::SeqCst);
+    engine.poll_once();
+    assert_eq!(engine.waiting_for(), None);
 }
 
 /// A raster once sampled is kept: while the mask is still missing, each
