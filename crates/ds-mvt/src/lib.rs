@@ -14,6 +14,8 @@
 //!   value mvt's own tag calls make. The bytes are the ones those calls
 //!   produce.
 //! * A small per-collection [`VectorTileCache`] keyed by the encoded inputs.
+//! * What a set of features costs to encode ([`encode_memory`]) and which set
+//!   it is ([`selection_hash`]), for admission and the cache key.
 //!
 //! Polygon clipping at tile edges is implemented via Sutherland-Hodgman with a
 //! 1/16-extent buffer (see `encode.rs`). Simplification and feature-level
@@ -22,9 +24,11 @@
 mod cache;
 mod encode;
 mod hash;
+mod selection;
 mod simplify;
 
-pub use cache::{CachedTile, VectorTileCache, VectorTileKey};
+pub use cache::{CachedTile, TileSelection, VectorTileCache, VectorTileKey};
 pub use encode::{
     encode_tile, properties_hash, EncodeError, PropertyAllowlist, TileEncodeOptions, TmsKind,
 };
+pub use selection::{encode_memory, selection_hash};
