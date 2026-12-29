@@ -263,14 +263,18 @@ fn an_area_answers_the_columns_east_of_the_antimeridian() {
             assert_eq!(assert_cells(&result).1, degrees(62..=64), "{coords}");
         }
     }
-    // Off the grid on either side, and a box that itself crosses 180°
-    // (#667): the 400 it always was.
-    for coords in ["-150,62,-140,64", "150,62,158,64", "170,62,-170,64"] {
+    // Off the grid on either side: a 404 (#809). A box that itself crosses
+    // 180° is not supported (#667): a 400.
+    for coords in ["-150,62,-140,64", "150,62,158,64"] {
         assert!(
-            matches!(area(coords), Err(DataServerError::InvalidParameter(_))),
+            matches!(area(coords), Err(DataServerError::LocationNotFound(_))),
             "{coords}"
         );
     }
+    assert!(matches!(
+        area("170,62,-170,64"),
+        Err(DataServerError::InvalidParameter(_))
+    ));
 }
 
 #[test]

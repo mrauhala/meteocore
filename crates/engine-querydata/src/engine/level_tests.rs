@@ -137,6 +137,69 @@ fn a_collection_serves_its_configured_level_everywhere() {
     }
 }
 
+/// #809: the rule for a query off the grid holds at a configured level, and
+/// what a query partly on the grid answers inside is that level's.
+#[test]
+fn a_query_off_the_grid_is_not_found_at_a_configured_level() {
+    let dir = two_levels();
+    let engine = engine(dir.path(), Some(500.0)).unwrap();
+    let names = [T2M.to_string()];
+    let position = |point: &str| engine.query_position(point, None, Some(&names), None, None);
+    let area = |coords: &str| engine.query_area(coords, None, Some(&names), None, None);
+    let path = |coords: &str| engine.query_trajectory(coords, None, Some(&names), None, None);
+    let inside = "POINT(36.8 -1.3)";
+    let off = "POINT(120 -30)";
+    // The grid ends half a 1° cell south of its last row at 5.25°S.
+    assert!(position("POINT(37 -5.74)").is_ok());
+    for answer in [
+        position(off),
+        position("POINT(37 -5.76)"),
+        area("119,-31,121,-29"),
+        path("LINESTRING(120 -30,121 -29)"),
+    ] {
+        assert!(
+            matches!(answer, Err(DataServerError::LocationNotFound(_))),
+            "{answer:?}"
+        );
+    }
+
+    let mut series = Vec::new();
+    engine
+        .query_positions(
+            &[off.to_string(), inside.to_string()],
+            None,
+            Some(&names),
+            None,
+            None,
+            &mut |response| {
+                let CoverageResponse::Single(coverage) = response else {
+                    panic!("one series per point");
+                };
+                series.push(coverage.ranges[T2M].values.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+    let CoverageResponse::Single(alone) = position(inside).unwrap() else {
+        panic!("one series");
+    };
+    assert!(series[0].iter().all(Option::is_none));
+    assert_eq!(series[1], alone.ranges[T2M].values);
+    // The 500 hPa copy is the 2 m field in °C plus 100.
+    assert!(series[1].iter().all(|v| v.is_some_and(|v| v > 100.0)));
+
+    let CoverageResponse::Single(partly) = area("36,-8,38,-4").unwrap() else {
+        panic!("one grid");
+    };
+    let values = &partly.ranges[T2M].values;
+    assert!(
+        values.iter().any(Option::is_none),
+        "cells south of the grid"
+    );
+    assert!(values.iter().flatten().all(|&v| v > 100.0));
+    assert!(values.iter().any(Option::is_some));
+}
+
 /// A level the files lack fails the collection, naming those they have.
 #[test]
 fn a_missing_level_names_the_available_ones() {

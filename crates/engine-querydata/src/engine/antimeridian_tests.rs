@@ -81,12 +81,13 @@ fn positions_answer_on_both_sides() {
             (160.0, 15.0, None),
             (0.0, 15.0, None),
         ] {
-            let result = single(
-                engine
-                    .query_position(&format!("POINT({lon} {lat})"), None, None, None, None)
-                    .unwrap(),
-            );
-            let got = result.ranges[PARAM].values[0];
+            let point = format!("POINT({lon} {lat})");
+            // Off the grid is the 404 (#809).
+            let got = match engine.query_position(&point, None, None, None, None) {
+                Ok(response) => single(response).ranges[PARAM].values[0],
+                Err(DataServerError::LocationNotFound(_)) => None,
+                Err(e) => panic!("{point}: {e}"),
+            };
             assert!(
                 match (got, want) {
                     (Some(g), Some(w)) => (g - w).abs() < 1e-3,

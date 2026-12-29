@@ -348,7 +348,14 @@ pub trait EdrEngine: Send + Sync {
     /// to sample all coordinates from each field before releasing it. Emit one
     /// response per point; stop immediately when the consumer rejects a result
     /// (for example, because the combined response exceeds its value budget).
-    /// The default preserves sequential behavior for existing engines.
+    ///
+    /// A point outside the collection's area answers null, and all of them
+    /// outside is the 404 of one ([`crate::footprint`], #809). The default
+    /// asks [`Self::query_position`] for each: one that is `LocationNotFound`
+    /// takes the coverages of a point that answered, at its own coordinates,
+    /// every value null. A station collection
+    /// ([`Self::serves_station_series`]) leaves such a point out instead: its
+    /// coverages are its stations', and the point has none.
     fn query_positions(
         &self,
         points: &[String],
@@ -358,11 +365,43 @@ pub trait EdrEngine: Send + Sync {
         reference_time: Option<DateTime<Utc>>,
         emit: &mut dyn FnMut(CoverageResponse) -> Result<(), DataServerError>,
     ) -> Result<(), DataServerError> {
+        let fill = !self.serves_station_series();
+        // The points without data ahead of the first that answers wait for
+        // its coverages to take their shape.
+        let mut waiting: Vec<(f64, f64)> = Vec::new();
+        let mut shape: Option<CoverageResponse> = None;
+        let mut answered = false;
+        let mut no_data = None;
         for point in points {
             crate::deadline::check()?;
-            emit(self.query_position(point, datetime, parameters, z, reference_time)?)?;
+            match self.query_position(point, datetime, parameters, z, reference_time) {
+                Ok(response) => {
+                    answered = true;
+                    for (lon, lat) in waiting.drain(..) {
+                        emit(response.nulls_at(lon, lat))?;
+                    }
+                    if fill && shape.is_none() && points.len() > 1 {
+                        shape = Some(response.nulls_at(0.0, 0.0));
+                    }
+                    emit(response)?;
+                }
+                Err(error @ DataServerError::LocationNotFound(_)) => {
+                    no_data.get_or_insert(error);
+                    if fill {
+                        let (lat, lon) = crate::feature::parse_point_coords(point)?;
+                        match &shape {
+                            Some(shape) => emit(shape.nulls_at(lon, lat))?,
+                            None => waiting.push((lon, lat)),
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(())
+        match no_data {
+            Some(error) if !answered => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Execute a cube query (OGC API - EDR `cube`, #925): every selected
@@ -528,6 +567,140 @@ pub fn relist_parameters(message: &str, more: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{relist_parameters, select_parameters};
+    use super::{DateTime, EdrEngine, Utc};
+    use crate::error::DataServerError;
+    use crate::model::{
+        CoverageResponse, DomainDescription, LocationSnapshot, NdArray, ParameterDescription,
+        QueryResult, ValuePrecision, VerticalCoord,
+    };
+    use crate::vertical::VerticalKind;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// Answers a profile of two levels east of 0°, `LocationNotFound` west
+    /// of it, and fails at 90°E.
+    struct East {
+        stations: bool,
+    }
+
+    impl EdrEngine for East {
+        fn get_locations(&self) -> Result<Arc<LocationSnapshot>, DataServerError> {
+            Ok(LocationSnapshot::empty())
+        }
+        fn query_location(
+            &self,
+            _: &str,
+            _: Option<(DateTime<Utc>, DateTime<Utc>)>,
+            _: Option<&[String]>,
+            _: Option<&[f64]>,
+            _: Option<DateTime<Utc>>,
+        ) -> Result<CoverageResponse, DataServerError> {
+            unreachable!()
+        }
+        fn get_parameters(&self) -> Vec<String> {
+            vec!["t".into()]
+        }
+        fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+            None
+        }
+        fn get_spatial_extent(&self) -> Option<[f64; 4]> {
+            None
+        }
+        fn supported_query_types(&self) -> Vec<String> {
+            vec!["position".into()]
+        }
+        fn serves_station_series(&self) -> bool {
+            self.stations
+        }
+        fn query_position(
+            &self,
+            coords: &str,
+            _: Option<(DateTime<Utc>, DateTime<Utc>)>,
+            _: Option<&[String]>,
+            _: Option<&[f64]>,
+            _: Option<DateTime<Utc>>,
+        ) -> Result<CoverageResponse, DataServerError> {
+            let (y, x) = crate::feature::parse_point_coords(coords)?;
+            if x < 0.0 {
+                return Err(DataServerError::LocationNotFound(coords.into()));
+            }
+            if x == 90.0 {
+                return Err(DataServerError::ResourceExhausted);
+            }
+            Ok(CoverageResponse::Single(QueryResult {
+                domain: DomainDescription::VerticalProfile {
+                    x,
+                    y,
+                    t: None,
+                    z: VerticalCoord {
+                        kind: VerticalKind::Pressure,
+                        values: vec![1.0, 2.0],
+                    },
+                },
+                parameters: HashMap::from([(
+                    "t".to_string(),
+                    ParameterDescription {
+                        label: "T".into(),
+                        unit: "K".into(),
+                        observed_property: "t".into(),
+                        standard_name: None,
+                    },
+                )]),
+                ranges: HashMap::from([(
+                    "t".to_string(),
+                    NdArray {
+                        shape: vec![2],
+                        axis_names: vec!["z".into()],
+                        values: vec![Some(x), Some(y)],
+                        precision: ValuePrecision::F64,
+                    },
+                )]),
+            }))
+        }
+    }
+
+    /// A MULTIPOINT answers null for its points without data, in order and
+    /// in the shape of the ones that answer; every one without is the 404
+    /// (#809). Station coverages are their stations': no null is invented.
+    #[test]
+    fn a_multipoint_is_null_where_a_point_has_no_data() {
+        let ask = |stations: bool, lons: &[f64]| {
+            let points: Vec<String> = lons.iter().map(|x| format!("POINT({x} 5)")).collect();
+            let mut answers = Vec::new();
+            East { stations }
+                .query_positions(&points, None, None, None, None, &mut |response| {
+                    let CoverageResponse::Single(q) = response else {
+                        panic!("one coverage per point");
+                    };
+                    let DomainDescription::VerticalProfile { x, y, z, .. } = q.domain else {
+                        panic!("a profile");
+                    };
+                    assert_eq!((y, z.values.len()), (5.0, 2));
+                    assert_eq!(q.parameters["t"].unit, "K");
+                    answers.push((x, q.ranges["t"].values.clone()));
+                    Ok(())
+                })
+                .map(|()| answers)
+        };
+        let value = |x: f64| (x, vec![Some(x), Some(5.0)]);
+        let null = |x: f64| (x, vec![None, None]);
+        assert_eq!(
+            ask(false, &[-1.0, -2.0, 3.0, -4.0, 5.0]).unwrap(),
+            [null(-1.0), null(-2.0), value(3.0), null(-4.0), value(5.0)]
+        );
+        assert_eq!(ask(true, &[-1.0, 3.0, -4.0]).unwrap(), [value(3.0)]);
+        for stations in [false, true] {
+            assert!(matches!(
+                ask(stations, &[-1.0, -2.0]),
+                Err(DataServerError::LocationNotFound(point)) if point == "POINT(-1 5)"
+            ));
+            // Any other failure is the query's, never a null.
+            assert!(matches!(
+                ask(stations, &[-1.0, 3.0, 90.0]),
+                Err(DataServerError::ResourceExhausted)
+            ));
+        }
+    }
 
     /// The shared rule's refusals list the more names after their own, as
     /// a refusal over every name would; a list over other names than the

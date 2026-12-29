@@ -1954,7 +1954,7 @@ pub async fn api_definition(
                     "in": "query",
                     "required": true,
                     "schema": {"type": "string"},
-                    "description": "WKT POINT or MULTIPOINT geometry; at most 64 points and 16384 decoded bytes, finite CRS84 coordinates only. Combined response budget: 1000000 values; query deadline: 30 seconds. Examples: POINT(24.94 60.17), MULTIPOINT((24.94 60.17),(23.76 61.5)). Note: for a MULTIPOINT against a collection with a vertical extent, every point's coverages are flattened into one CoverageCollection — per-point grouping is not preserved."
+                    "description": "WKT POINT or MULTIPOINT geometry; at most 64 points and 16384 decoded bytes, finite CRS84 coordinates only. Combined response budget: 1000000 values; query deadline: 30 seconds. Examples: POINT(24.94 60.17), MULTIPOINT((24.94 60.17),(23.76 61.5)). Note: for a MULTIPOINT against a collection with a vertical extent, every point's coverages are flattened into one CoverageCollection — per-point grouping is not preserved. A point outside the collection's area is a 404; in a MULTIPOINT the points outside have null values (a station collection leaves them out), and it is a 404 only when every point is outside."
                 },
                 "coords-polygon": {
                     "name": "coords",
@@ -2082,7 +2082,7 @@ pub async fn api_definition(
                     "schema": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT},
                     "style": "form",
                     "explode": false,
-                    "description": format!("Maximum number of top-level coverages in a CoverageCollection response. Applies to CoverageJSON and GeoJSON only. A single Coverage is one object and is returned unchanged, which is what a trajectory or cube answer usually is; a PNG image is one image and an HTML page shows the whole result, so for f=PNG and f=HTML limit is ignored, never an error (EDR 1.2 /req/edr/rc-core-query-parameters L), and every point and coverage is rendered. A MULTIPOINT position keeps the first coverages in point order, then each point's own coverage order, and skips querying points past the limit. Values above {MAX_LIMIT} are clamped to {MAX_LIMIT}; zero, negative and non-integer values are 400. Absent: no limit, every other response budget still applies. CoverageJSON has no paging links: the remaining coverages are not returned.")
+                    "description": format!("Maximum number of top-level coverages in a CoverageCollection response. Applies to CoverageJSON and GeoJSON only. A single Coverage is one object and is returned unchanged, which is what a trajectory or cube answer usually is; a PNG image is one image and an HTML page shows the whole result, so for f=PNG and f=HTML limit is ignored, never an error (EDR 1.2 /req/edr/rc-core-query-parameters L), and every point and coverage is rendered. A MULTIPOINT position keeps the first coverages in point order, then each point's own coverage order, and skips querying points past the limit unless the first ones hold no data. Values above {MAX_LIMIT} are clamped to {MAX_LIMIT}; zero, negative and non-integer values are 400. Absent: no limit, every other response budget still applies. CoverageJSON has no paging links: the remaining coverages are not returned.")
                 },
                 "limit-locations": {
                     "name": "limit",
@@ -3429,7 +3429,7 @@ async fn run_position_query(
     // Split coords into one or more POINT(lon lat) strings. A single POINT is
     // passed through as one point. Engines can share field reads across the
     // batch; the default implementation still queries each point in turn.
-    let mut points = split_position_coords(&params.coords).map_err(|e| {
+    let points = split_position_coords(&params.coords).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "code": "BadRequest", "description": e.to_string() })),
@@ -3463,12 +3463,14 @@ async fn run_position_query(
     // PNG and HTML show every point: there `limit` is `None`.
     let limit = request_limit(params.limit.as_deref(), format.format)?.unwrap_or(usize::MAX);
     let single = points.len() == 1;
-    // A point the engine answers yields at least one coverage (none is a
-    // 404), so the points past the first `limit` cannot reach the response:
-    // never query them. Their coverages are then uncounted, so a GeoJSON
-    // response omits `numberMatched`.
+    // A point the engine answers yields at least one coverage, so the points
+    // past the first `limit` cannot reach the response: never query them.
+    // Their coverages are then uncounted, so a GeoJSON response omits
+    // `numberMatched`. Points without data still can make the first `limit`
+    // a 404, or fewer coverages of a station collection: then every point is
+    // asked (#809), up to `limit` coverages.
     let skipped_points = points.len() > limit;
-    points.truncate(limit);
+    let first_points = points.len().min(limit);
     let geojson = request.geojson(&state, engine, config, "position");
     let plot = PlotRequest {
         state: state.clone(),
@@ -3495,43 +3497,57 @@ async fn run_position_query(
         let query = {
             let (dropped, expiry) = (dropped.clone(), budget.expiry());
             move |datetime| -> Result<CoverageResponse, DataServerError> {
-                let mut values = 0usize;
-                let mut coverages = Vec::with_capacity(points.len());
-                let mut collection_response = !single;
-                let mut emit = |response| {
-                    if expiry.expired() {
-                        return Err(DataServerError::DeadlineExceeded);
-                    }
-                    collection_response |= matches!(&response, CoverageResponse::Collection(_));
-                    let mut batch = match response {
-                        CoverageResponse::Single(q) => vec![q],
-                        CoverageResponse::Collection(v) => v,
-                    };
-                    // Drop what `limit` excludes before it counts against the budget.
-                    let produced = batch.len();
-                    batch.truncate(limit.saturating_sub(coverages.len()));
-                    if batch.len() < produced {
-                        dropped.store(true, Ordering::Relaxed);
-                    }
-                    for q in &batch {
-                        for range in q.ranges.values() {
-                            values = values.saturating_add(range.values.len());
+                let ask = |points: &[String]| {
+                    let mut values = 0usize;
+                    let mut coverages = Vec::with_capacity(points.len());
+                    let mut collection_response = !single;
+                    let mut emit = |response| {
+                        if expiry.expired() {
+                            return Err(DataServerError::DeadlineExceeded);
                         }
-                    }
-                    if values > POSITION_BUDGET.max {
-                        return Err((POSITION_BUDGET.refuse)());
-                    }
-                    coverages.extend(batch);
-                    Ok(())
+                        collection_response |= matches!(&response, CoverageResponse::Collection(_));
+                        let mut batch = match response {
+                            CoverageResponse::Single(q) => vec![q],
+                            CoverageResponse::Collection(v) => v,
+                        };
+                        // Drop what `limit` excludes before it counts against the budget.
+                        let produced = batch.len();
+                        batch.truncate(limit.saturating_sub(coverages.len()));
+                        if batch.len() < produced {
+                            dropped.store(true, Ordering::Relaxed);
+                        }
+                        for q in &batch {
+                            for range in q.ranges.values() {
+                                values = values.saturating_add(range.values.len());
+                            }
+                        }
+                        if values > POSITION_BUDGET.max {
+                            return Err((POSITION_BUDGET.refuse)());
+                        }
+                        coverages.extend(batch);
+                        Ok(())
+                    };
+                    engine.query_positions(
+                        points,
+                        datetime,
+                        param_names.as_deref(),
+                        z.as_deref(),
+                        reference_time,
+                        &mut emit,
+                    )?;
+                    Ok((coverages, collection_response))
                 };
-                engine.query_positions(
-                    &points,
-                    datetime,
-                    param_names.as_deref(),
-                    z.as_deref(),
-                    reference_time,
-                    &mut emit,
-                )?;
+                let first = ask(&points[..first_points]);
+                let short = match &first {
+                    Ok((coverages, _)) => coverages.len() < limit,
+                    Err(DataServerError::LocationNotFound(_)) => true,
+                    Err(_) => false,
+                };
+                let (mut coverages, collection_response) = if short && first_points < points.len() {
+                    ask(&points)?
+                } else {
+                    first?
+                };
                 Ok(if !collection_response && coverages.len() == 1 {
                     CoverageResponse::Single(coverages.remove(0))
                 } else {

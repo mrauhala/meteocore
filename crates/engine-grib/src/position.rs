@@ -51,6 +51,7 @@ impl GribEngine {
         // Reject the complete batch before allocating samples or fetching any
         // field. The API also enforces the budget for other engines via emit.
         ds_core::feature::check_area_budget(steps.len(), levels.len(), coords.len(), params.len())?;
+        self.require_position(&coords)?;
         let level_keys: Vec<_> = levels
             .iter()
             .map(|&z| Arc::new(Self::keys_at_level(&keys, z)))
@@ -68,6 +69,8 @@ impl GribEngine {
                 point.insert(name.clone(), samples);
             }
         }
+        // A geometry unknown before the fields were read is known now.
+        self.require_position(&coords)?;
         let descriptions: HashMap<_, _> = self
             .position_descriptions(&params, &keys)
             .into_iter()
@@ -137,6 +140,40 @@ impl GribEngine {
             emit(response)?;
         }
         Ok(())
+    }
+
+    /// The 404 of a position query whose points all lie off the grid
+    /// (#809). A MULTIPOINT with one on it answers null for the others.
+    fn require_position(&self, coords: &[(f64, f64)]) -> Result<(), DataServerError> {
+        let info = self.raster_info_shared();
+        ds_core::footprint::require_any(
+            coords
+                .iter()
+                .map(|&(lon, lat)| Self::in_area(&info, lon, lat)),
+            "position",
+        )
+    }
+
+    /// Whether the collection's grid answers a value at `(lon, lat)`: its
+    /// nodes' box, and as [`crate::cache::Lattice::bilinear`] samples it the
+    /// cell past its last column and row. Before a header states the
+    /// geometry every point counts as inside.
+    pub(crate) fn in_area(info: &RasterInfo, lon: f64, lat: f64) -> bool {
+        let (Some([west, south, east, north]), Some([nx, ny])) =
+            (info.spatial_extent, info.grid_size)
+        else {
+            return true;
+        };
+        let (lon_span, lat_span) = ds_core::geo::crs84_bbox_spans([west, south, east, north]);
+        // A single column or row states no spacing.
+        if nx == 0 || ny == 0 {
+            return true;
+        }
+        const ROUNDING_DEG: f64 = 1e-6;
+        let reach = lon_span * (1.0 + 1.0 / f64::from(nx)) + ROUNDING_DEG;
+        let offset = (lon - west + ROUNDING_DEG).rem_euclid(360.0);
+        let floor = south - lat_span / f64::from(ny) - ROUNDING_DEG;
+        offset <= reach + ROUNDING_DEG && (floor..=north + ROUNDING_DEG).contains(&lat)
     }
 
     /// The parameters a query without `parameter-name` returns: every
@@ -371,6 +408,63 @@ mod tests {
             })
             .unwrap();
         output
+    }
+
+    /// #809 on a grid of nodes over lon 0..1, lat 0..1: sampled to one cell
+    /// past its last column and row, as the maps draw it, and a 404 beyond.
+    #[test]
+    fn a_position_off_the_grid_is_not_found_and_reads_nothing() {
+        let source = source_with_steps(1, "2 m above ground", 103, 2);
+        let engine = GribEngine::new("off-grid", &config(&source, None)).unwrap();
+        let value = |lon: f64, lat: f64| {
+            let point = format!("POINT({lon} {lat})");
+            match engine.query_position(&point, None, None, None, None) {
+                Ok(CoverageResponse::Single(q)) => Some(q.ranges["TMP"].values[0]),
+                Err(DataServerError::LocationNotFound(_)) => None,
+                other => panic!("{point}: {other:?}"),
+            }
+        };
+        assert!(value(0.5, 0.5).unwrap().is_some());
+        assert!(value(0.0, 1.0).unwrap().is_some(), "a corner node");
+        let before = engine.storage_bytes_read();
+        for (lon, lat) in [(-0.01, 0.5), (0.5, 1.01), (50.0, 0.5), (0.5, -60.0)] {
+            assert_eq!(value(lon, lat), None, "({lon}, {lat})");
+        }
+        assert_eq!(engine.storage_bytes_read(), before, "nothing read");
+        // On the grid is where the sampler has a value, and only there.
+        for i in -30..60 {
+            if i == 40 || i == -20 {
+                continue; // the far edge itself
+            }
+            let at = f64::from(i) / 20.0;
+            assert_ne!(value(at, 0.5), Some(None), "lon {at}");
+            assert_ne!(value(0.5, at), Some(None), "lat {at}");
+        }
+
+        let points = |points: &[&str]| -> Vec<String> {
+            points.iter().map(|p| format!("POINT({p})")).collect()
+        };
+        let mixed = collect(&engine, &points(&["50 0.5", "0.5 0.5"]), None);
+        let nulls: Vec<bool> = mixed
+            .iter()
+            .map(|r| match r {
+                CoverageResponse::Single(q) => q.ranges["TMP"].values[0].is_none(),
+                CoverageResponse::Collection(_) => panic!("one series per point"),
+            })
+            .collect();
+        assert_eq!(nulls, [true, false]);
+        let off = points(&["50 0.5", "60 0.5"]);
+        assert!(matches!(
+            engine.query_positions(&off, None, None, None, None, &mut |_| Ok(())),
+            Err(DataServerError::LocationNotFound(_))
+        ));
+
+        let area = |coords: &str| engine.query_area(coords, None, None, None, None);
+        assert!(area("-5,-5,0.5,0.5").is_ok(), "partly on the grid");
+        assert!(matches!(
+            area("50,0,51,1"),
+            Err(DataServerError::LocationNotFound(_))
+        ));
     }
 
     fn throttle(engine: &mut GribEngine, delay: Duration) {

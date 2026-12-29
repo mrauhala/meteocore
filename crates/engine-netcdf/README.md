@@ -209,8 +209,8 @@ apart from its surface family (MEPS `sfc`).
   the newest run with a step in the window, preferring one that also
   spans the window's start; a window without a step is a 404.
 - Points and area cells are projected onto the grid once, and sampled and
-  converted as the map draws them. A point off the grid is null; a polygon
-  outside the grid's extent is a 404.
+  converted as the map draws them. A query wholly off the grid is a 404; in
+  one partly on it, the points and cells off the grid are null.
 - An area is a CRS84 grid over the polygon's bounding box at the source's
   mean cell size while the answer fits the 1 M-value budget, evenly coarser past it (the domain's `meteocore:resolution` member then gives the native and served cell size); cells outside the polygon
   are null. `radius` is answered as an area.

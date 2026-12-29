@@ -928,15 +928,15 @@ cube is an area's steps and cells, never coarsened, sampled bilinearly,
   position instead (#1436). `value_at` samples it as
   the map does (bilinear in x/y, nearest at a nodata neighbour, the half
   cell past the edges), and `Layout::to_display` converts it as the map
-  converts a pixel (#1209). A point off the grid is null, not an error. An
+  converts a pixel (#1209). An
   area is a CRS84 grid over the polygon's bbox at the extent's mean degree
   size per cell (`crs84_bbox_spans` ÷ cells) while the answer fits
   `MAX_AREA_VALUES`, evenly coarser past it (`QueryPolygon::fit_grid`,
-  #1436), masked by `cell_mask`, as engine-querydata's; a polygon missing
-  the extent is 404.
+  #1436), masked by `cell_mask`, as engine-querydata's.
   A point or cell off the grid (`SourceGrid::covers`, the rule `value_at`
-  applies) is dropped before sampling, and a query with none on the grid
-  reads no field: `POINT(-100 10)` on remote MEPS costs no fetch.
+  applies) is dropped before sampling and is null; a query with none on the
+  grid is a 404 (`ds_core::footprint`, #809) that reads no field:
+  `POINT(-100 10)` on remote MEPS costs no fetch.
 - **Field jobs:** `NetcdfEngine::plan_reads` plans every read before any
   (`edr::Plan`): each (variable, step, level) field `sample_fields` needs,
   read once however many parameters and `Sampling`s need it (a

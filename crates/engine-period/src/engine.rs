@@ -1340,12 +1340,6 @@ impl EdrEngine for PeriodEngine {
         let polygon = parse_area_coords(coords)?;
         let params = self.selected(parameters)?;
         let geom = self.geom()?;
-        if !polygon.bbox.intersects_bbox(&geom.extent()) {
-            return Err(DataServerError::LocationNotFound(format!(
-                "The polygon lies outside the grid of '{}'",
-                self.collection_id
-            )));
-        }
         let times = self.query_times(&params, datetime)?;
         let axes = polygon.fit_grid(geom.dx(), geom.dy(), times.len(), params.len())?;
         let mask = polygon.cell_mask(&axes);
@@ -1356,12 +1350,12 @@ impl EdrEngine for PeriodEngine {
             .zip(&mask)
             .map(|((x, y), &inside)| if inside { geom.cell(x, y) } else { None })
             .collect();
-        if cells.iter().all(Option::is_none) {
-            return Err(DataServerError::LocationNotFound(format!(
-                "No cell of the area lies on the grid of '{}'",
-                self.collection_id
-            )));
-        }
+        ds_core::footprint::require_polygon(
+            &polygon,
+            Some(geom.extent()),
+            cells.iter().map(Option::is_some),
+            |lon, lat| geom.cell(lon, lat).is_some(),
+        )?;
         let shape = vec![times.len(), axes.y.len(), axes.x.len()];
         let ranges = self.ranges(&params, &times, &cells, shape, &["t", "y", "x"]);
         Ok(CoverageResponse::Single(QueryResult {

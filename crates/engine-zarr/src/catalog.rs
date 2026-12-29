@@ -549,6 +549,14 @@ impl Catalog {
         }))
     }
 
+    /// Whether the store's cells hold `(lon, lat)`: within half a cell of
+    /// its axes, at every longitude when they go round the Earth.
+    pub(crate) fn covers(&self, lon: f64, lat: f64) -> bool {
+        let [west, south, east, north] = self.extent;
+        let turn = east - west >= 360.0 - 1e-6;
+        (turn || (west..=east).contains(&lon)) && (south..=north).contains(&lat)
+    }
+
     /// What [`Self::read_window_span`] reads of `var` over `bbox`: the
     /// native cells covering it, the `time_span` steps (at least one), other
     /// dims pinned to index 0. `None` when `bbox` lies entirely off the

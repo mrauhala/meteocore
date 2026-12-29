@@ -447,6 +447,14 @@ impl DecodedGrid {
             .interpolate(|node| f64::from(self.values[node]))
     }
 
+    /// Whether `(lon, lat)`, `lon` in any turn, is in the native cell of a
+    /// node: within half a spacing of it, as an area masks its nodes.
+    pub(crate) fn holds_cell(&self, lon: f64, lat: f64) -> bool {
+        let column = (lon - self.lon_first + self.lon_inc / 2.0).rem_euclid(360.0) / self.lon_inc;
+        let row = (lat - self.lat_first) / self.lat_inc + 0.5;
+        column <= self.ni as f64 && (0.0..=self.nj as f64).contains(&row)
+    }
+
     /// Extract a grid subset for the given bbox [west, south, east, north].
     /// Returns (x_coords, y_coords, values) for a Grid domain.
     #[allow(clippy::type_complexity)]

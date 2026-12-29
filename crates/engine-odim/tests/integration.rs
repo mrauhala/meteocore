@@ -266,21 +266,82 @@ fn edr_query_position_returns_point_series() {
     assert_eq!(range.precision, ValuePrecision::F32);
 }
 
-/// A position query for a point far outside the composite still
-/// returns a well-formed coverage — the single value is simply
-/// `None` (off-grid), not an error.
+/// #809: a query wholly off the composite's grid is a 404, one partly on
+/// it a 200 with nulls outside. The projected grid leaves the corners of
+/// its bbox empty, and those are outside too.
 #[test]
-fn edr_query_position_off_grid_is_none() {
+fn edr_queries_off_the_grid_are_not_found() {
+    use ds_core::error::DataServerError;
     let (engine, _guard) = dmi_engine();
-    let response = engine
-        .query_position("POINT(-140.0 12.0)", None, None, None, None)
-        .expect("off-grid position query still succeeds");
-    let result = match response {
-        CoverageResponse::Single(qr) => qr,
-        CoverageResponse::Collection(_) => panic!("expected Single"),
+    let position = |lon: f64, lat: f64| {
+        engine.query_position(&format!("POINT({lon} {lat})"), None, None, None, None)
     };
-    let range = &result.ranges["reflectivity"];
-    assert_eq!(range.values, vec![None]);
+    let area = |coords: &str| engine.query_area(coords, None, None, None, None);
+    let missing = |answer: Result<CoverageResponse, DataServerError>| {
+        matches!(answer, Err(DataServerError::LocationNotFound(_)))
+    };
+    let [west, south, east, north] = engine.get_spatial_extent().unwrap();
+    let middle = (west + east) / 2.0;
+
+    assert!(missing(position(-140.0, 12.0)));
+    // Along the central column: just inside and just outside the grid.
+    let edge = (0..=1000)
+        .map(|i| south + (north - south) * f64::from(i) / 1000.0)
+        .find(|&lat| position(middle, lat).is_ok())
+        .expect("the column crosses the grid");
+    let step = (north - south) / 1000.0;
+    assert!(missing(position(middle, edge - step)));
+    assert!(position(middle, edge + step).is_ok());
+
+    // The bbox's north-west corner is off the grid.
+    assert!(missing(position(west + 0.01, north - 0.01)));
+    let corner = format!(
+        "{},{},{},{}",
+        west + 0.01,
+        north - 0.02,
+        west + 0.02,
+        north - 0.01
+    );
+    assert!(missing(area(&corner)));
+    assert!(missing(area("-140,12,-139,13")));
+    assert!(area(&format!(
+        "{},{},{},{}",
+        middle - 0.5,
+        south - 1.0,
+        middle + 0.5,
+        edge + 1.0
+    ))
+    .is_ok());
+
+    // MULTIPOINT: nulls for the outside point, in input order.
+    let points = |points: &[(f64, f64)]| {
+        let points: Vec<String> = points
+            .iter()
+            .map(|(lon, lat)| format!("POINT({lon} {lat})"))
+            .collect();
+        let mut answers = Vec::new();
+        engine
+            .query_positions(&points, None, None, None, None, &mut |response| {
+                let CoverageResponse::Single(coverage) = response else {
+                    panic!("one series per point");
+                };
+                let DomainDescription::PointSeries { x, .. } = coverage.domain else {
+                    panic!("a PointSeries");
+                };
+                answers.push((x, coverage.ranges["reflectivity"].values.clone()));
+                Ok(())
+            })
+            .map(|()| answers)
+    };
+    let mixed = points(&[(-140.0, 12.0), (10.5, 56.0), (-141.0, 12.0)]).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[0], (-140.0, vec![None]));
+    assert_eq!(mixed[1].0, 10.5);
+    assert_eq!(mixed[2], (-141.0, vec![None]));
+    assert!(matches!(
+        points(&[(-140.0, 12.0), (-141.0, 12.0)]),
+        Err(DataServerError::LocationNotFound(_))
+    ));
 }
 
 /// An unknown `parameters` filter is rejected.

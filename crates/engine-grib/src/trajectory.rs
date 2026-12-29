@@ -93,7 +93,7 @@ impl GribEngine {
             },
             params.len(),
         )?;
-        plan.require_extent(info.spatial_extent)?;
+        plan.require_inside(|lon, lat| Self::in_area(&info, lon, lat))?;
         let values = self.sample_trajectory(&plan, &params, &steps, &keys)?;
         plan.into_response(
             &self.position_descriptions(&params, &keys),

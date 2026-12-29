@@ -54,6 +54,7 @@ use ds_core::error::DataServerError;
 use ds_core::feature::{
     check_area_budget, parse_area_coords, parse_point_coords, Bbox, MAX_EXACT_AREA_CELLS,
 };
+use ds_core::footprint;
 use ds_core::geo::crs84_lon;
 use ds_core::instances::RunInfo;
 use ds_core::map_engine::OutputCrs;
@@ -1063,6 +1064,7 @@ impl NetcdfEngine {
                 .map(|&(lon, lat)| on_grid(source, lon, lat))
                 .collect(),
         );
+        footprint::require_any(positions.iter().map(Option::is_some), "position")?;
         let sampled = self.sample(&reads, &positions, limits)?;
         let times: Vec<DateTime<Utc>> = reads.steps.iter().map(|(t, _)| *t).collect();
         let descriptions = Self::descriptions(&catalog, reads.layout, &reads.params);
@@ -1219,6 +1221,13 @@ impl NetcdfEngine {
                 })
                 .collect()
         });
+        // The collection's area is its grid, not the bbox around it (#809).
+        footprint::require_polygon(
+            &polygon,
+            Some(extent),
+            positions.iter().map(Option::is_some),
+            |lon, lat| on_grid(source, lon, lat).is_some(),
+        )?;
         let sampled = self.sample(&reads, &positions, limits)?;
         // The steps read are always on a `t` axis, one included (#1412), as
         // a cube's are.

@@ -1222,6 +1222,12 @@ one never implies the other.
   (`geo::{slant_to_ground_height, beam_height_at_ground,
   FOUR_THIRDS_EARTH_M}`) and `geo::great_circle_distance_m` live in
   `ds_core::geo` — one home; engine-odim re-exports them.
+- **`ds_core::footprint`** — the one rule for an EDR query off a
+  collection's area (#809): 404 only when the whole geometry lies outside,
+  else 200 with nulls outside. An engine passes its own test of a point
+  (`SourceGrid::covers`, a pixel lookup), never the CRS84 bbox, before any
+  read. Exceptions and the per-engine areas: `crates/api-edr/README.md`
+  "Outside the area"; add a new engine to `server/tests/edr_off_area.rs`.
 - **`ds_core::trajectory`** — the EDR along-path trajectory (#926): WKT
   `LINESTRING` / `Z` / `M` / `ZM` parsing, great-circle densification at the
   source grid spacing (≤ 2000 samples), the M-time and Z-level snapping and

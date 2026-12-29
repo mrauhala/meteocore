@@ -1039,7 +1039,7 @@ fn failure<T>(result: Result<T, DataServerError>) -> DataServerError {
 /// #889: a query over cold STAC items loads their metadata concurrently,
 /// at most `STAC_PRELOAD_CONCURRENCY` in flight, never one item after
 /// another on the request worker. The point is off the raster, so the
-/// query reads no tile: the frames it reads by range run eight at a time
+/// query is a 404 and reads no tile: the frames it reads by range run eight at a time
 /// (#1495), and the asset host would count their reads with the loads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn query_loads_cold_stac_items_concurrently() {
@@ -1058,9 +1058,12 @@ async fn query_loads_cold_stac_items_concurrently() {
             async move { query.query_position("POINT(-150 -60)", window, None, None, None) },
         )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(series_times(response), times);
+    // A 404 (#809), once the loaded metadata says where the rasters are.
+    assert!(matches!(
+        response,
+        Err(DataServerError::LocationNotFound(_))
+    ));
     assert_eq!(loaded_times(&engine), times);
     let most = mock.assets.max_in_flight.load(Ordering::SeqCst);
     assert!(

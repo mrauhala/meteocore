@@ -2388,6 +2388,24 @@ pub(crate) struct SiteMeta {
     location: Arc<LocationSnapshot>,
 }
 
+impl SiteMeta {
+    /// The 404 of a point or path wholly outside this radar's coverage
+    /// circle, its collection's area (#809; `what` names the geometry):
+    /// nulls would read as "in range, clear sky". A site without a usable
+    /// range geometry can only answer nulls, so every place is outside it.
+    fn require_covered(&self, places: &[(f64, f64)], what: &str) -> Result<(), DataServerError> {
+        let radius_m = self.coverage_radius_m.ok_or_else(|| {
+            DataServerError::LocationNotFound("this radar site has no usable range geometry".into())
+        })?;
+        ds_core::footprint::require_any(
+            places.iter().map(|&(lon, lat)| {
+                ground_distance_bearing(self.lon, self.lat, lon, lat).0 <= radius_m
+            }),
+            what,
+        )
+    }
+}
+
 /// The engine's catalog: per-site time-sorted volume lists, plus the
 /// per-site derived metadata each [`PolarVolumeSiteView`] answers from.
 ///
@@ -7839,15 +7857,7 @@ impl EdrEngine for PolarVolumeSiteView {
         // usable range geometry (`coverage_radius_m == None`, every sweep
         // has a malformed `rscale`) can only ever produce all-null samples,
         // so a position query there is a 404, not a misleading 200.
-        let radius_m = meta.coverage_radius_m.ok_or_else(|| {
-            DataServerError::LocationNotFound("this radar site has no usable range geometry".into())
-        })?;
-        let (dist, _) = ground_distance_bearing(meta.lon, meta.lat, lon, lat);
-        if dist > radius_m {
-            return Err(DataServerError::LocationNotFound(
-                "requested point is outside this radar's coverage area".into(),
-            ));
-        }
+        meta.require_covered(&[(lon, lat)], "position")?;
         let volumes = catalog.by_site.get(&self.nod).ok_or_else(|| {
             DataServerError::LocationNotFound(format!(
                 "[{}] radar site `{}` has no current volumes",
@@ -7950,12 +7960,15 @@ impl EdrEngine for PolarVolumeSiteView {
         // `query_area`: a site absent from `by_site_meta` (sweeps with no
         // moment datasets) is a 404, not a 400 fall-through via
         // `resolve_quantities`.
-        if !catalog.by_site_meta.contains_key(&self.nod) {
-            return Err(DataServerError::LocationNotFound(format!(
+        let meta = catalog.by_site_meta.get(&self.nod).ok_or_else(|| {
+            DataServerError::LocationNotFound(format!(
                 "[{}] radar site `{}` has no current volumes",
                 self.collection_id, self.nod
-            )));
-        }
+            ))
+        })?;
+        // A path that never enters the coverage circle has no data under it
+        // (#809); one partly inside is a section, null outside.
+        meta.require_covered(&path, "trajectory")?;
         let volumes = catalog.by_site.get(&self.nod).ok_or_else(|| {
             DataServerError::LocationNotFound(format!(
                 "[{}] radar site `{}` has no current volumes",
@@ -7972,11 +7985,7 @@ impl EdrEngine for PolarVolumeSiteView {
             source: &self.source,
             handle: handle.as_ref(),
         };
-        let canonical = catalog
-            .by_site_meta
-            .get(&self.nod)
-            .and_then(|meta| meta.vertical.as_ref())
-            .map(|v| v.levels.as_slice());
+        let canonical = meta.vertical.as_ref().map(|v| v.levels.as_slice());
         site_trajectory(volumes, pix, &path, datetime, parameters, z, canonical)
     }
 }

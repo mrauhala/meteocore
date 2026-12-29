@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::error::DataServerError;
-use crate::feature::{Bbox, MAX_AREA_VALUES, MAX_WKT_LENGTH};
+use crate::feature::{MAX_AREA_VALUES, MAX_WKT_LENGTH};
 use crate::geo::{intermediate_point, wrap_lon};
 use crate::model::{
     CoverageResponse, DomainDescription, NdArray, ParameterDescription, QueryResult,
@@ -635,20 +635,14 @@ impl TrajectoryPlan {
         &self.fields
     }
 
-    /// 404 when every sample lies outside the collection's CRS84 `extent`
-    /// (`west > east` crosses the antimeridian): no part of the path is
-    /// representative of the collection, like an area query outside it.
-    /// An unknown or malformed extent passes.
-    pub fn require_extent(&self, extent: Option<[f64; 4]>) -> Result<(), DataServerError> {
-        let Some(bbox) = extent.and_then(|[w, s, e, n]| Bbox::new(w, s, e, n).ok()) else {
-            return Ok(());
-        };
-        if self.points.iter().any(|&(x, y)| bbox.contains(x, y)) {
-            return Ok(());
-        }
-        Err(DataServerError::LocationNotFound(
-            "The trajectory lies outside the collection's spatial extent".into(),
-        ))
+    /// 404 when every sample lies outside the collection's area
+    /// ([`crate::footprint`], #809): `inside` is the engine's own test of a
+    /// longitude and latitude, not one of the bbox around its grid.
+    pub fn require_inside(&self, inside: impl Fn(f64, f64) -> bool) -> Result<(), DataServerError> {
+        crate::footprint::require_any(
+            self.points.iter().map(|&(lon, lat)| inside(lon, lat)),
+            "trajectory",
+        )
     }
 
     /// Assemble the response: one `Trajectory` coverage per timestep (2-D
@@ -1256,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn extent_and_shape_checks() {
+    fn area_and_shape_checks() {
         let path = TrajectoryPath::parse("LINESTRING(0 0, 1 0)").unwrap();
         let times = [hour(0)];
         let axes = TrajectoryAxes {
@@ -1265,18 +1259,11 @@ mod tests {
             z: None,
         };
         let plan = TrajectoryPlan::new(&path, deg(1.0), axes, 1).unwrap();
-        assert!(plan.require_extent(Some([0.5, -1.0, 5.0, 1.0])).is_ok());
-        assert!(plan.require_extent(None).is_ok());
+        assert!(plan.require_inside(|lon, _| lon >= 0.5).is_ok());
         assert!(matches!(
-            plan.require_extent(Some([10.0, 10.0, 20.0, 20.0])),
+            plan.require_inside(|lon, _| lon >= 10.0),
             Err(DataServerError::LocationNotFound(_))
         ));
-        // Across the seam: an extent 170..−170 holds a path at 179.5.
-        let seam = TrajectoryPath::parse("LINESTRING(179 0, -179 0)").unwrap();
-        let plan = TrajectoryPlan::new(&seam, deg(1.0), axes, 1).unwrap();
-        assert!(plan
-            .require_extent(Some([170.0, -5.0, -170.0, 5.0]))
-            .is_ok());
         // A sampler that returns the wrong shape is an engine error.
         let err = plan
             .clone()

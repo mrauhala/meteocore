@@ -1258,15 +1258,9 @@ impl EdrEngine for SatelliteEngine {
         let polygon = parse_area_coords(coords)?;
         let catalog = self.catalog.load();
         let (plan, times) = self.query_plan(&catalog, parameters, datetime)?;
-        let seen = catalog
-            .info
-            .spatial_extent
-            .is_some_and(|extent| polygon.bbox.intersects_bbox(&extent));
-        if !seen {
-            return Err(DataServerError::LocationNotFound(format!(
-                "The polygon lies outside the imagery '{}' covers",
-                self.collection_id
-            )));
+        let extent = catalog.info.spatial_extent;
+        if !extent.is_some_and(|extent| polygon.bbox.intersects_bbox(&extent)) {
+            return Err(ds_core::footprint::outside("polygon"));
         }
 
         self.check_fetch_budget(&plan)?;
@@ -1278,6 +1272,7 @@ impl EdrEngine for SatelliteEngine {
         let b = &polygon.bbox;
         let resolution = area_resolution(&catalog.grids, plan.iter().map(|(index, _)| *index));
         let mut pixels = 0u64;
+        let mut probes = Vec::with_capacity(plan.len());
         for (index, own) in &plan {
             let Some(&first) = own.first() else {
                 continue;
@@ -1290,7 +1285,17 @@ impl EdrEngine for SatelliteEngine {
                 .sum();
             let per_scan = blocks.saturating_mul(probe.block_pixels());
             pixels = pixels.saturating_add(per_scan.saturating_mul(own.len() as u64));
+            probes.push(probe);
         }
+        // The imagery's area is the disk (or the mosaic), not the bbox
+        // around it (#809).
+        ds_core::footprint::require_polygon(&polygon, extent, std::iter::empty(), |lon, lat| {
+            probes.iter().any(|frame| {
+                let (c, r) = frame.gt.world_to_pixel_f64(lon, lat);
+                frame.pixel(false, c, r).is_some()
+            })
+        })?;
+        drop(probes);
         Self::check_decode_budget(pixels)?;
         // Native resolution while the answer fits the budget, evenly
         // coarser past it (#1436). Only the output grid grows: the blocks

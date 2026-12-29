@@ -99,7 +99,7 @@ pub(crate) enum AreaRead {
 
 impl AreaGrid {
     /// The answer to an area query over `bbox` on `geo_transform`; a bbox
-    /// that misses the raster is the 400 it always was.
+    /// that misses the raster is the 404.
     pub(crate) fn new(geo_transform: &GeoTransform, bbox: &Bbox) -> Result<Self, DataServerError> {
         let kind = if matches!(geo_transform.crs, Crs::Wgs84) {
             Kind::Native {
@@ -136,6 +136,17 @@ impl AreaGrid {
         timesteps: usize,
         collection: &str,
     ) -> Result<AreaPlan, DataServerError> {
+        // The raster is the collection's area, not the envelope around it: a
+        // polygon in a corner a rotated raster leaves empty is the 404, and
+        // on a STAC source no cold item loads for it.
+        if let Some(polygon) = polygon {
+            ds_core::footprint::require_polygon(
+                polygon,
+                Some(self.geo_transform.bbox_with_poles()),
+                std::iter::empty(),
+                |lon, lat| on_raster(&self.geo_transform, lon, lat),
+            )?;
+        }
         let (nx, ny) = self.dims();
         if let Some(polygon) = polygon {
             check_mask_budget(nx.saturating_mul(ny), polygon)?;
@@ -177,12 +188,15 @@ impl AreaGrid {
                 };
                 let axes = cells.grid_axes(nx, ny);
                 let projection = regular.projection(&geo_transform, axes.dims(), collection);
-                // No cell on the raster: a bbox in a corner of the envelope
-                // a rotated raster leaves empty misses the raster, the 400 it
-                // always was, never a grid of nulls (and on a STAC source no
-                // cold item loads for it).
-                let window = source_window(&projection, axes.dims(), &geo_transform)
-                    .ok_or_else(misses_raster)?;
+                // No cell's centre on the raster: without a polygon the bbox
+                // misses it. A polygon reaches it, checked above, between the
+                // centres, and answers nulls: one pixel is read that no cell
+                // takes.
+                let window = match source_window(&projection, axes.dims(), &geo_transform) {
+                    Some(window) => window,
+                    None if polygon.is_some() => (0, 0, 1, 1),
+                    None => return Err(misses_raster()),
+                };
                 let (window_nx, window_ny) = windows_dims(&[window]);
                 let pixels = window_nx * window_ny;
                 if pixels > MAX_AREA_VALUES {
@@ -263,9 +277,16 @@ impl AreaPlan {
     }
 }
 
-/// The 400 of an area query whose bbox misses the raster.
+/// The 404 of an area query that misses the raster (#809).
 fn misses_raster() -> DataServerError {
-    DataServerError::InvalidParameter("Requested bbox does not intersect the raster".into())
+    ds_core::footprint::outside("polygon")
+}
+
+/// Whether the raster holds `(lon, lat)`, as a position query places it.
+pub(crate) fn on_raster(geo_transform: &GeoTransform, lon: f64, lat: f64) -> bool {
+    geo_transform
+        .world_to_pixel(source_longitude(geo_transform, lon), lat)
+        .is_some()
 }
 
 /// The `(nx, ny)` pixels of windows on the same rows, side by side.
@@ -299,7 +320,7 @@ fn windows_dims(windows: &[Window]) -> (usize, usize) {
 /// pixel off ±180° (edges at -180.5° and 179.5°), the pixel centred on
 /// ±180° meets both ends of a whole-world arc, and is read once, at its
 /// west end. The cells and budgets count those pixels alone. A bbox off
-/// the raster is the 400. A map render reads the same windows of the level
+/// the raster is the 404. A map render reads the same windows of the level
 /// it draws (`map_read::MapRead`, #1540).
 pub(crate) fn native_windows(
     geo_transform: &GeoTransform,
@@ -381,7 +402,7 @@ impl RegularGrid {
     ///
     /// Extent: the bbox where the raster's CRS84 envelope covers it, so a
     /// bbox reaching past the raster answers the raster's part, and one
-    /// missing the envelope is the 400. The envelope comes from the grid's
+    /// missing the envelope is the 404. The envelope comes from the grid's
     /// edges (`footprint_envelope`, poles and the antimeridian included),
     /// not from points sampled along the bbox's edges: a wide bbox's
     /// sampled edges miss the projected bulge of a parallel between
