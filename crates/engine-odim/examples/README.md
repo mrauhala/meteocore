@@ -26,7 +26,7 @@ Output (default `target/3dtiles-fivih/`):
 |------|------|
 | `content.pnts` | the point cloud (3D Tiles 1.0 Point Cloud format) |
 | `tileset.json` | the tileset (single tile, `region` bounding volume) |
-| `index.html`   | a self-contained CesiumJS viewer (CARTO Dark Matter basemap) |
+| `index.html`   | a self-contained CesiumJS viewer (Esri dark gray canvas basemap) |
 
 ### Viewing
 
@@ -61,9 +61,9 @@ cargo run --offline --release -p engine-odim --example voxel_validation -- \
 ```
 
 Reports range-banded native/voxel peaks, 18/45/50 dBZ centre-height tops,
-beam-support counts, and vertical integration proxies. Beam width is an
-explicit assumption in degrees, not retrieved metadata; the reference is not
-measured VIL. Missing files or quantities fail rather than skip or fall back.
+beam-support counts, and vertical integration proxies. The third
+argument is a beam width in degrees to assume, or `file` (the default) for the
+vertical width the file states; the reference is not measured VIL. Missing files or quantities fail rather than skip or fall back.
 See [method, fixture hashes and measured results](../../../docs/odim-voxel-validation.md).
 
 ## Why `.pnts` and not `.glb` (and other gotchas)
@@ -84,7 +84,7 @@ Hard-won while building the PoC — these inform how `ds-3dtiles` should encode:
 - **`region` bounding volume** is geodetic (EPSG:4979) and ignores the tile
   transform, sidestepping local-frame confusion.
 - The Cesium Ion default imagery needs a token → black globe; the viewer uses
-  CARTO Dark Matter via `UrlTemplateImageryProvider` (token-free).
+  Esri's dark gray canvas via `UrlTemplateImageryProvider` (token-free).
 
 ## Fixture
 

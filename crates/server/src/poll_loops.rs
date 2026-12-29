@@ -202,6 +202,7 @@ mod tests {
         let site = crate::admin::RegisteredSite {
             label: "Radar".into(),
             parameters: Vec::new(),
+            slot: Default::default(),
         };
         state
             .pvol_sites

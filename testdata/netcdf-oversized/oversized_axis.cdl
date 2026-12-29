@@ -1,0 +1,30 @@
+netcdf oversized_axis {
+// A time and an x coordinate of 24 MB each as `double`, past the 16 MiB a
+// whole coordinate read may take. No value of either was written, so the
+// file holds neither: only its metadata states their size (#1614).
+dimensions:
+	time = 3000000 ;
+	y = 2 ;
+	x = 3000000 ;
+variables:
+	double time(time) ;
+		time:standard_name = "time" ;
+		time:units = "seconds since 1970-01-01 00:00:00 +00:00" ;
+		time:_Storage = "chunked" ;
+		time:_ChunkSizes = 1000 ;
+	double y(y) ;
+		y:standard_name = "latitude" ;
+		y:units = "degrees_north" ;
+	double x(x) ;
+		x:standard_name = "longitude" ;
+		x:units = "degrees_east" ;
+		x:_Storage = "chunked" ;
+		x:_ChunkSizes = 1000 ;
+	float t2m(time, y, x) ;
+		t2m:standard_name = "air_temperature" ;
+		t2m:units = "K" ;
+		t2m:_Storage = "chunked" ;
+		t2m:_ChunkSizes = 1, 1, 1000 ;
+data:
+	y = 60, 61 ;
+}

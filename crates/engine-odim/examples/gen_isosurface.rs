@@ -86,6 +86,9 @@ fn main() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = PolarVolumeEngine::new("iso-demo", Some(data_dir), &config)
         .expect("build PolarVolumeEngine over the directory");
@@ -192,9 +195,9 @@ fn main() {
     );
 }
 
-/// Write a self-contained, token-free CesiumJS viewer (CARTO Dark Matter
-/// basemap) for the glTF isosurface tileset. The camera auto-frames the tileset
-/// (`zoomTo`) so it works regardless of where the echoes sit — no hard-coded
+/// Write a self-contained, token-free CesiumJS viewer (Esri dark gray
+/// canvas basemap) for the glTF isosurface tileset. The camera auto-frames the
+/// tileset (`zoomTo`) so it works regardless of where the echoes sit — no hard-coded
 /// position to land on empty sky.
 fn write_viewer(out_dir: &Path, hud: &str) {
     fn html_escape(s: &str) -> String {
@@ -212,17 +215,18 @@ fn write_viewer(out_dir: &Path, hud: &str) {
 <style>html,body,#c{{width:100%;height:100%;margin:0;overflow:hidden}}
 #hud{{position:absolute;top:8px;left:8px;z-index:9;font:13px sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 9px;border-radius:5px}}</style></head>
 <body><div id="c"></div><div id="hud">{hud}</div><script>
-// Token-free: CARTO Dark Matter basemap, no Cesium Ion terrain/imagery.
+// Token-free: Esri dark gray canvas basemap, no Cesium Ion terrain/imagery.
+const basemapLayer = service => new Cesium.ImageryLayer(
+  new Cesium.UrlTemplateImageryProvider({{
+    url: `https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/${{service}}/MapServer/tile/{{z}}/{{y}}/{{x}}`,
+    maximumLevel: 16,
+    credit: new Cesium.Credit("Powered by Esri | Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community", true),
+  }}));
 const viewer = new Cesium.Viewer("c", {{
-  baseLayer: new Cesium.ImageryLayer(
-    new Cesium.UrlTemplateImageryProvider({{
-      url: "https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png",
-      subdomains: "abcd",
-      maximumLevel: 19,
-      credit: "© OpenStreetMap contributors © CARTO",
-    }})),
+  baseLayer: basemapLayer("World_Dark_Gray_Base"),
   baseLayerPicker: false, timeline: false, animation: false, geocoder: false,
 }});
+viewer.imageryLayers.add(basemapLayer("World_Dark_Gray_Reference"));
 viewer.scene.backgroundColor = Cesium.Color.BLACK;
 viewer.scene.globe.depthTestAgainstTerrain = false;
 // Lift the dark basemap a touch so the shell sits on a visible map.

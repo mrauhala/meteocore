@@ -7,6 +7,7 @@
 //! bytes/output pixel), rather than counting only the final four-byte RGBA
 //! buffer. [`ByteBudget`] admits an engine's transient source buffers and
 //! never waits.
+use bytes::Bytes;
 use ds_cache::plan;
 use ds_core::error::DataServerError;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -405,6 +406,40 @@ impl BytePermit {
             budget: self.budget.clone(),
             bytes,
         }
+    }
+
+    /// `data`, a response body built under this permit, shrunk to its
+    /// length and charged its capacity until its last clone drops; the rest
+    /// of the permit is released now (#1500). A permit reserved from an
+    /// estimate then holds the body, not the estimate, until delivery.
+    /// Shrinking first keeps the budget counting what stays allocated. A
+    /// buffer that outgrew the permit is charged its whole capacity instead,
+    /// or fails as [`ByteBudget::reserve`].
+    pub fn into_body(mut self, mut data: Vec<u8>) -> Result<Bytes, DataServerError> {
+        data.shrink_to_fit();
+        let capacity = data.capacity() as u64;
+        let permit = if capacity <= self.bytes {
+            drop(self.split(self.bytes - capacity));
+            self
+        } else {
+            self.budget.reserve(capacity)?
+        };
+        Ok(Bytes::from_owner(ChargedBody {
+            data,
+            _permit: permit,
+        }))
+    }
+}
+
+/// A body and the permit charged for it ([`BytePermit::into_body`]).
+struct ChargedBody {
+    data: Vec<u8>,
+    _permit: BytePermit,
+}
+
+impl AsRef<[u8]> for ChargedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
 }
 

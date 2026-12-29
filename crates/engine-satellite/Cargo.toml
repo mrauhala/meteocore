@@ -8,6 +8,7 @@ description = "Geostationary satellite imagery engine (GOES-R ABI, Himawari ISat
 [dependencies]
 ds-core = { path = "../core" }
 ds-cache = { path = "../ds-cache" }
+ds-executor = { path = "../ds-executor" }
 ds-poll = { path = "../ds-poll" }
 ds-storage = { path = "../storage" }
 arc-swap = "1"

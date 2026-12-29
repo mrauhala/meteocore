@@ -90,6 +90,11 @@ Opened from disk, the viewer targets the public instance.
   `CESIUM_STYLE`), the SRI hashes beside them
   (`scripts/check-cesium-sri.sh` reads them there) and the CSP prefix
   (`viewer_page_runs_under_a_csp_matching_its_cdn` pins the last).
+- **Basemap:** Esri's dark gray canvas, its place names a second imagery
+  layer, both to level 16 (`basemapLayer`; tile path z/y/x, no key). The host
+  is in `VIEWER_CSP`'s `img-src` and `connect-src`, pinned by the same test.
+  Esri requires "Powered by Esri" and the service's `copyrightText` on the map
+  itself, so the credit is an on-screen one and the time bar stays above it.
 - **Guarded startup** (#1137): the page has no CDN tag. `viewer.js` inserts
   CesiumJS and `widgets.css` (with SRI), so a host that silently drops
   packets cannot hold the page blank, and gives it `CESIUM_TIMEOUT_MS`
@@ -97,8 +102,10 @@ Opened from disk, the viewer targets the public instance.
   view it still fills the selects and shows a panel linking each
   collection's 3D Tiles JSON and its HTML page (`rel=related`) — never a
   blank page; a CesiumJS that arrives after the timeout still starts the
-  view. Self-hosting CesiumJS under `/3dtiles/vendor/` is the remaining fix
-  for blocked CDNs.
+  view. A `/collections` answer that is not 2xx is an error in the status line,
+  never "no collections", and the panel promises volumes only above a list.
+  Self-hosting CesiumJS under `/3dtiles/vendor/` is the remaining fix for
+  blocked CDNs.
 - **Collection page link**: `TilesState3d.collection_pages`, resolved by the
   server from the registries a site entered (shared root for Maps/Tiles,
   else EDR's mount). Never derive it from `apis`: `"features"` registers the
@@ -179,8 +186,9 @@ These run in CI; WebGL/render verification remains a separate check.
 
 Point, mesh and voxel computations all use `ds-executor` admission
 (`RenderJob::acquire_volume`, run with `RenderJob::run`) over the content
-pool: slots come from that pool, waiters count against the process-wide
-bounded render queue (a full queue sheds at once), and a 30 s deadline covers
+pool: slots come from that pool, waiters count against the 3D content
+queue, bounded and apart from the raster render queue (#1610; a full queue
+sheds at once), and a 30 s deadline covers
 the queue wait, the engine read (entered as the `ds_core::deadline` the
 voxel-grid cache fill waits under) and the encode. The raster 3 s default does
 not apply to these larger products. Never take a bare content-pool permit:

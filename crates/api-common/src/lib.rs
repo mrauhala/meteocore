@@ -92,6 +92,7 @@ pub mod rel {
     pub const TILESETS_VECTOR: &str = "http://www.opengis.net/def/rel/ogc/1.0/tilesets-vector";
     pub const TILING_SCHEME: &str = "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme";
     pub const TILING_SCHEMES: &str = "http://www.opengis.net/def/rel/ogc/1.0/tiling-schemes";
+    pub const SORTABLES: &str = "http://www.opengis.net/def/rel/ogc/1.0/sortables";
     pub const GEODATA: &str = "http://www.opengis.net/def/rel/ogc/1.0/geodata";
 }
 

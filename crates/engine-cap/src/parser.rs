@@ -45,6 +45,11 @@ const MAX_SHAPES_PER_DOC: usize = 10_000;
 /// at the precision producers write. A circle counts as
 /// [`CIRCLE_RING_VERTICES`].
 const MAX_VERTICES_PER_DOC: usize = 1_000_000;
+/// Deepest element nesting read. CAP needs five levels
+/// (`alert/info/area/geocode/value`), an envelope around the alerts a few
+/// more. The parser holds one name per open element, so a document of
+/// nothing but start tags would otherwise cost many times its size (#1614).
+const MAX_DEPTH: usize = 64;
 /// The ring the catalog draws a `<circle>` as at the default
 /// `circle_segments` (64 + the closing vertex).
 const CIRCLE_RING_VERTICES: usize = 65;
@@ -234,8 +239,8 @@ pub struct CapCircle {
 ///
 /// Returns an empty vector for a document with no `<alert>` (e.g. an Atom feed
 /// fed here by mistake) rather than erroring, so one malformed file can't sink a
-/// whole directory scan. A hard XML error (truncated/invalid markup) is returned
-/// as `Err`.
+/// whole directory scan. A hard XML error (truncated/invalid markup), or a
+/// document past its caps, is returned as `Err`.
 pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
     let mut reader = Reader::from_str(xml);
     // Deliberately NOT `trim_text(true)`: since quick-xml 0.38 an entity
@@ -262,6 +267,11 @@ pub fn parse_document(xml: &str) -> Result<Vec<CapAlert>, DataServerError> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if path.len() >= MAX_DEPTH {
+                    return Err(DataServerError::Engine(format!(
+                        "CAP document nests elements deeper than {MAX_DEPTH} levels"
+                    )));
+                }
                 let name = decode_name(e.local_name().as_ref());
                 match name.as_str() {
                     "alert" => alert = Some(CapAlert::default()),
@@ -1067,6 +1077,27 @@ mod tests {
         let half = doc("A1", "s@x", "", "<area></area>", MAX_AREAS_PER_DOC / 2 + 1);
         let err = rejected(&format!("<feed>{half}{}</feed>", half.replace("A1", "A2")));
         assert!(err.contains("<area>"), "{err}");
+    }
+
+    /// A document nested past `MAX_DEPTH` is refused at the element that
+    /// passes it, whatever its size; one at the limit still parses (#1614).
+    #[test]
+    fn nesting_is_capped() {
+        // The alert is the last level but one, its identifier the last.
+        let nested = |depth: usize| {
+            let around = depth - 2;
+            format!(
+                "{}<alert><identifier>A1</identifier></alert>{}",
+                "<x>".repeat(around),
+                "</x>".repeat(around)
+            )
+        };
+        assert_eq!(parse_document(&nested(MAX_DEPTH)).unwrap().len(), 1);
+        let refused = parse_document(&nested(MAX_DEPTH + 1)).unwrap_err();
+        assert!(refused.to_string().contains("deeper than 64"), "{refused}");
+        // Only start tags: refused for its depth, not at its end.
+        let refused = parse_document(&"<x>".repeat(1_000_000)).unwrap_err();
+        assert!(refused.to_string().contains("deeper than 64"), "{refused}");
     }
 
     #[test]

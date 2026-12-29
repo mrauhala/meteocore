@@ -136,7 +136,9 @@ skipped with a warning in the log.
   past the end of the double parameters. EPSG:3067 and EPSG:3035 are also
   recognised by code alone.
 - **Samples:** UInt8, UInt16, Int16, Float32, Float64; other types fail
-  when read. A multi-band file serves one band (`band`). Value = raw ×
+  when read. A multi-band file serves one band (`band`), whether the file
+  interleaves its bands by pixel or keeps each in a plane of its own (GDAL
+  `INTERLEAVE=BAND`), of which only that band's tiles are read. Value = raw ×
   scale + offset; nodata is null. Float32 samples are compared with the
   nodata value rounded to Float32, so a shortened `-3.4028235e+38` matches.
 - **No echo:** radar composites often write "measured, nothing found" as a
@@ -226,9 +228,6 @@ All are in [`collections.d/`](../../collections.d/).
 - Other projections, including Stereographic, are not read.
 - A file over 100 000 pixels per side, or with a decoded tile over 64 MiB,
   is rejected. Remote objects over 50 MiB are skipped.
-- Remote range reads take samples as little-endian and undo the
-  horizontal predictor (2) byte by byte, which is exact only for
-  single-band 8-bit data. Local files have neither restriction.
 - A full-resolution map read over 64 M source pixels is refused (400 in
   Maps and Tiles, an error tile in WMS); overviews avoid it. A COG that
   loses its overviews is refused in every zoomed-out view, which the
@@ -274,6 +273,9 @@ Pole on the EASE-Grid sphere), `tests/fixtures/tm_airy.tif` (a TM grid on
 Airy 1830 by its axes), `tests/fixtures/laea_bessel_code.tif` (a LAEA
 grid on Bessel 1841 by its EPSG ellipsoid code alone) and
 `tests/fixtures/mask-cog/` (a COG with an internal mask and overviews).
+`tests/fixtures/bands/` holds small files in the layouts GDAL writes,
+bands by pixel or by plane, the horizontal predictor and either byte order,
+with their generator, `generate.sh`.
 `tests/fixtures/pixel_is_point.tif` and `pixel_is_point_matrix.tif` hold one
 point-registered grid by its tiepoint and by its matrix.
 Remote and STAC paths run against in-memory object stores and

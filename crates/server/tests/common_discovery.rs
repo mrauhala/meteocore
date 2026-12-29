@@ -1420,7 +1420,20 @@ async fn openapi_and_conformance_are_consistent_across_surfaces() {
                 .map(str::to_owned)
                 .collect()
         };
-        let shared = common("http");
+        // Common Part 3 is about a collection's own schemas: `/features`
+        // alone has one for every collection, its sortables (#683).
+        let (schemas, shared): (Vec<String>, Vec<String>) = common("http")
+            .into_iter()
+            .partition(|class| class.contains("ogcapi-common-3/"));
+        let part_3: &[&str] = if *surface == "features" {
+            &[
+                "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
+                "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(schemas, part_3, "{surface}");
         assert_eq!(shared.len(), 6);
         assert!(!shared.iter().any(|c| c.contains("common-4")));
         if let Some(ref baseline) = classes_baseline {
@@ -1537,10 +1550,14 @@ async fn landing_pages_advertise_short_and_registered_relations() {
 
 /// Tiles Req 13: each registered `tilesets-*` relation must lead to tilesets
 /// of the kind it names. A collection serving map and vector tiles lists one
-/// tileset per tiling scheme and kind, each linking only tiles of its kind.
+/// tileset per tiling scheme and kind, each linking only tiles of its kind
+/// and, as `self`, a resource of its own with that tileset's metadata
+/// (Tiles Req 10 B, abstract test A.9; #793).
 #[tokio::test]
 async fn mixed_tile_collections_list_a_tileset_per_kind() {
     let (app, prefix) = app("tiles");
+    let api = get_json(&app, &format!("{prefix}/api")).await;
+    let mut resources = std::collections::HashSet::new();
     let doc = get_json(&app, &format!("{prefix}/collections/c-match")).await;
     for (relation, data_type, media_type) in [
         (api_common::rel::TILESETS_MAP, "map", "image/png"),
@@ -1567,8 +1584,21 @@ async fn mixed_tile_collections_list_a_tileset_per_kind() {
                 .collect();
             assert!(!items.is_empty());
             assert!(items.iter().all(|l| l["type"] == media_type), "{tileset}");
+            let own = link(tileset, "self");
+            assert!(resources.insert(own.to_owned()), "{own} names two tilesets");
+            assert_eq!(&get_json(&app, own).await, tileset, "{own}");
+            let (resource, scheme) = own.rsplit_once('/').unwrap();
+            assert!(resource.ends_with("/tiles"), "{own}");
+            let path = resource.strip_prefix(BASE).unwrap();
+            assert!(
+                api["paths"][format!("{path}/{{tileMatrixSetId}}")].is_object(),
+                "{path} is not in /api"
+            );
+            let (status, _, _) = get(&app, &format!("{resource}/no{scheme}"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
+    assert_eq!(resources.len(), 4);
 }
 
 /// Every advertised JSON link below `BASE` that is not a URI template.
@@ -1952,6 +1982,7 @@ async fn shared_openapi_is_valid_and_blocks_agree_on_shared_components() {
     for path in [
         "/collections/c-match/items",
         "/collections/c-match/items/{featureId}",
+        "/collections/c-match/sortables",
         "/collections/c-match/map",
         "/collections/c-match/map/tiles/{tileMatrixSetId}/{tileMatrix}/{tileRow}/{tileCol}",
         "/collections/c-match/styles/{styleId}/map/tiles",
@@ -2012,6 +2043,27 @@ async fn shared_root_serves_items_only_for_feature_collections() {
         .any(|l| l["rel"] == "items"));
     let (status, _, _) = get(&app, "/base/collections/a-outside/items", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // Likewise the Sortables resource (#683), which is why this root does not
+    // declare its class: that one wants the link on all collections.
+    let sortables = "http://www.opengis.net/def/rel/ogc/1.0/sortables";
+    let has_link = |c: &Value| {
+        let mut links = c["links"].as_array().unwrap().iter();
+        links.any(|l| l["rel"] == sortables)
+    };
+    assert!(!has_link(&maps_only));
+    let (status, _, _) = get(&app, "/base/collections/a-outside/sortables", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(has_link(&get_json(&app, "/base/collections/c-match").await));
+    let (status, headers, body) = get(&app, "/base/collections/c-match/sortables", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/schema+json");
+    let schema: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        schema["$id"],
+        format!("{BASE}/collections/c-match/sortables")
+    );
+    let conformance = get_json(&app, "/base/conformance").await;
+    assert!(!conformance.to_string().contains("/conf/sortables"));
     let listed = get_json(&app, "/base/collections").await;
     let feature_collections = listed["collections"]
         .as_array()

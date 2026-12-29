@@ -3876,6 +3876,10 @@ async fn tileset_list_entries_link_to_resolvable_tileset_resources() {
             "/collections/radar/tiles/{tms_id}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"
         )));
     }
+    // One kind of tiles, one path: the vector path of a collection serving
+    // both kinds (#793) is not a second address here.
+    let (status, _) = get("/collections/radar/vector/tiles/WebMercatorQuad").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = get("/collections/radar/tiles/NotATileMatrixSet").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = get("/collections/nonexistent/tiles/WebMercatorQuad").await;
@@ -5732,6 +5736,43 @@ mod vector_tile_time {
         assert_eq!(engine.queries().len(), 3);
     }
 
+    /// #1611: times that select the same features are encoded once and share
+    /// the tile, whichever way they are written; the engine is still asked
+    /// what each new time selects.
+    #[tokio::test]
+    async fn times_selecting_the_same_features_share_one_tile() {
+        let engine = Arc::new(Alerts::new(true));
+        let state = state(engine.clone());
+        let cache = state.load().vector_tile_cache.clone();
+        let app = api_tiles::router(state);
+        let uri = |time: &str| {
+            format!("/collections/alerts/tiles/WebMercatorQuad/0/0/0?f=mvt&datetime={time}")
+        };
+        let times = [
+            T0,
+            "2026-10-01T00:00:01Z",
+            "2026-10-01T00:00:00Z/2026-10-01T05:00:00Z",
+        ];
+        let mut bodies = Vec::new();
+        for time in times {
+            let (status, headers, body) = fetch(&app, &uri(time)).await;
+            assert_eq!(status, StatusCode::OK, "{time}");
+            assert_eq!(headers["x-cache"], "MISS", "{time}");
+            assert_eq!(names(&body), ["early-alert", "always-alert"], "{time}");
+            bodies.push(body);
+        }
+        bodies.dedup();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(cache.metrics().churn.fills, 1, "one encode");
+        for time in times {
+            let (_, headers, _) = fetch(&app, &uri(time)).await;
+            assert_eq!(headers["x-cache"], "HIT", "{time}");
+        }
+        assert_eq!(engine.queries().len(), times.len());
+        let (_, _, late) = fetch(&app, &uri(T3)).await;
+        assert_eq!(names(&late), ["late-alert", "always-alert"]);
+    }
+
     /// A time subset entirely outside the collection's temporal extent is a
     /// 204 without a query (`/req/collections/rc-subset-definition` C); a
     /// `datetime` outside it filters as usual, leaving the timeless feature
@@ -5802,5 +5843,183 @@ mod vector_tile_time {
             }
         }
         assert!(engine.queries().is_empty());
+    }
+}
+
+/// How a missed vector tile is filled (#1611).
+mod vector_tile_fill {
+    use super::*;
+    use ds_core::feature::{Feature, FeaturePage, FeatureQuery, Geometry, PropertyValue};
+    use ds_core::feature_engine::FeatureEngine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const TILE: &str = "/collections/places/tiles/WebMercatorQuad/0/0/0?f=mvt";
+
+    /// One point carrying `text` bytes, which counts its queries and records
+    /// the thread they run on.
+    #[derive(Default)]
+    struct Places {
+        reads_on_request: bool,
+        text: usize,
+        /// Hold a query until this cache has counted that many hits.
+        until_hits: Option<(Arc<VectorTileCache>, u64)>,
+        queries: AtomicUsize,
+        thread: std::sync::Mutex<Option<(std::thread::ThreadId, Option<String>)>>,
+    }
+
+    impl FeatureEngine for Places {
+        fn get_features(&self, _: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let thread = std::thread::current();
+            *self.thread.lock().unwrap() = Some((thread.id(), thread.name().map(str::to_owned)));
+            if let Some((cache, hits)) = &self.until_hits {
+                let give_up = Instant::now() + Duration::from_secs(1);
+                while cache.hits() < *hits && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(FeaturePage {
+                features: vec![Feature {
+                    id: "1".into(),
+                    geometry: Arc::new(Geometry::Point { x: 10.0, y: 10.0 }),
+                    properties: Arc::new(HashMap::from([(
+                        "text".to_string(),
+                        PropertyValue::String("x".repeat(self.text)),
+                    )])),
+                    related: Vec::new(),
+                }],
+                number_matched: Some(1),
+                number_returned: 1,
+                next_offset: None,
+                next_cursor: None,
+            })
+        }
+
+        fn get_feature(&self, id: &str) -> Result<Feature, DataServerError> {
+            Err(DataServerError::FeatureNotFound(id.to_string()))
+        }
+
+        fn reads_on_request(&self) -> bool {
+            self.reads_on_request
+        }
+    }
+
+    fn app(engine: Arc<Places>, cache: Arc<VectorTileCache>) -> axum::Router {
+        let config: CollectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "places", "title": "Places", "description": "Places",
+            "apis": ["tiles"], "engine_type": "geojson"
+        }))
+        .unwrap();
+        api_tiles::router(Arc::new(ArcSwap::from_pointee(TilesState {
+            map_engines: HashMap::new(),
+            collections: HashMap::new(),
+            discovery: Default::default(),
+            styles: HashMap::new(),
+            feature_engines: HashMap::from([(
+                "places".to_string(),
+                engine as Arc<dyn FeatureEngine>,
+            )]),
+            feature_collections: HashMap::from([("places".to_string(), config)]),
+            render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            rendered_cache: Arc::new(RenderedCache::new(1)),
+            vector_tile_cache: cache,
+            base_url: String::new(),
+            trust_proxy_headers: Default::default(),
+        })))
+    }
+
+    /// The query never runs on the worker serving the request (this test's
+    /// thread, the only one of its runtime): on a blocking worker for an
+    /// engine answering from memory, on the query runtime for one that reads
+    /// a source per call.
+    #[tokio::test]
+    async fn the_query_runs_off_the_request_worker() {
+        for reads_on_request in [false, true] {
+            let engine = Arc::new(Places {
+                reads_on_request,
+                ..Default::default()
+            });
+            let app = app(engine.clone(), Arc::new(VectorTileCache::new(1)));
+            assert_eq!(get_raw_on(app, TILE).await.0, StatusCode::OK);
+            let (id, name) = engine.thread.lock().unwrap().clone().unwrap();
+            assert_ne!(id, std::thread::current().id());
+            assert_eq!(
+                name.is_some_and(|name| name.starts_with(ds_executor::QUERY_THREAD_NAME)),
+                reads_on_request
+            );
+        }
+    }
+
+    /// Requests that miss one tile together share one query and one encode.
+    #[tokio::test]
+    async fn concurrent_misses_share_one_fill() {
+        const REQUESTS: usize = 8;
+        let cache = Arc::new(VectorTileCache::new(1));
+        let engine = Arc::new(Places {
+            until_hits: Some((cache.clone(), REQUESTS as u64 - 1)),
+            ..Default::default()
+        });
+        let app = app(engine.clone(), cache.clone());
+        let requests: Vec<_> = (0..REQUESTS)
+            .map(|_| tokio::spawn(get_raw_on(app.clone(), TILE)))
+            .collect();
+        let mut bodies = Vec::new();
+        for request in requests {
+            let (status, _, body) = request.await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(body);
+        }
+        bodies.dedup();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(engine.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.metrics().churn.fills, 1);
+        assert_eq!((cache.hits(), cache.misses()), (REQUESTS as u64 - 1, 1));
+    }
+
+    /// An encode reserves its estimate from the render memory and gives it
+    /// back; one estimated over the whole budget takes the whole budget and
+    /// is served, not refused. In a process of its own, as
+    /// `exhausted_memory_budget_rejects_uncached_tile`.
+    #[tokio::test]
+    async fn the_encode_reserves_render_memory() {
+        const CHILD: &str = "MC_VECTOR_TILE_MEMORY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vector_tile_fill::the_encode_reserves_render_memory",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("MC_RENDER_MEMORY_MB", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let memory = &ds_executor::budget::RENDER_MEMORY;
+        const BUDGET: u64 = 1024 * 1024;
+        for (text, whole) in [(10_000, false), (2_000_000, true)] {
+            let engine = Arc::new(Places {
+                text,
+                ..Default::default()
+            });
+            let app = app(engine, Arc::new(VectorTileCache::new(0)));
+            memory.take_peak();
+            let (status, _, body) = get_raw_on(app, TILE).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.len() > text);
+            let peak = memory.take_peak();
+            assert!(peak >= body.len() as u64 || whole, "{peak}");
+            assert_eq!(peak == BUDGET, whole, "{peak}");
+            assert_eq!(memory.available(), BUDGET);
+        }
+        assert_eq!(memory.rejected(), 0);
     }
 }

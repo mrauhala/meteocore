@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use ds_core::geo::{Crs, Ellipsoid, GeoTransform};
+use ds_core::geo::{grid_extent, wrap_lon, Crs, Ellipsoid, GeoTransform};
 use ds_core::native_grid::NativeGrid;
 use ds_core::resample::SourceGrid;
 use memmap2::Mmap;
@@ -174,16 +174,24 @@ impl GridInfo {
     /// its land/sea temperature contrast. So the projected rectangle is
     /// normalised.
     ///
+    /// Longitude always runs east from the first corner. A lat/lon area
+    /// across the antimeridian is one with its east corner past 180°
+    /// (`170 …`, `190 …`), as newbase reads it; a corner wrapped into
+    /// ±180° (`-170`) lies west of the first one as stored and is moved a
+    /// turn east, or the cells would have a negative width (#882).
+    ///
     /// QueryData grids have bottom-left origin (row 0 = south edge), but
     /// GeoTransform expects top-left origin (row 0 = north edge), so
     /// `origin_y` is on the top-right corner's side.
     pub fn new(nx: u32, ny: u32, area: GridArea) -> Self {
         let (bl, tr) = (area.bottom_left, area.top_right);
         let (x0, y0, x1, y1) = match area.crs {
+            Crs::Wgs84 if tr.0 < bl.0 => (bl.0, bl.1, tr.0 + 360.0, tr.1),
             Crs::Wgs84 | Crs::RotatedLatLon { .. } => (bl.0, bl.1, tr.0, tr.1),
             _ => {
-                let (xa, ya) = area.crs.forward(bl.0, bl.1);
-                let (xb, yb) = area.crs.forward(tr.0, tr.1);
+                let near = |lon| near_central_meridian(&area.crs, lon);
+                let (xa, ya) = area.crs.forward(near(bl.0), bl.1);
+                let (xb, yb) = area.crs.forward(near(tr.0), tr.1);
                 (xa.min(xb), ya.min(yb), xa.max(xb), ya.max(yb))
             }
         };
@@ -199,16 +207,18 @@ impl GridInfo {
             crs: area.crs.clone(),
         };
         let bbox = transform.bbox_with_poles();
+        let source = SourceGrid::new(transform.clone());
         let lonlat_extent = match area.crs {
-            Crs::Wgs84 => [
-                bl.0.min(tr.0),
-                bl.1.min(tr.1),
-                bl.0.max(tr.0),
-                bl.1.max(tr.1),
-            ],
+            Crs::Wgs84 => {
+                let (south, north) = (y0.min(y1), y0.max(y1));
+                if source.global_period().is_some() {
+                    [-180.0, south, 180.0, north]
+                } else {
+                    grid_extent(&area.crs, [x0, south, x1, north])
+                }
+            }
             _ => bbox,
         };
-        let source = SourceGrid::new(transform.clone());
         // QueryData states no EPSG code: the CRS is its area's parameters.
         let native = NativeGrid::from_geo_transform(&transform, None);
         Self {
@@ -235,9 +245,12 @@ impl GridInfo {
     /// The grid's WGS84 extent `[west, south, east, north]`, computed once
     /// by [`Self::new`].
     ///
-    /// A lat/lon grid's is its corner points, normalised: `bottom_left` /
-    /// `top_right` are the corners as stored, and a north-to-south (or
-    /// cropped) grid stores the north one first. Any other grid's is its
+    /// A lat/lon grid's is its corner points in the CRS84 domain
+    /// ([`grid_extent`]): `bottom_left` / `top_right` are the corners as
+    /// stored, and a north-to-south (or cropped) grid stores the north one
+    /// first. Across the antimeridian it is `west > east` (#882), and a
+    /// global grid's is every longitude, the cell between its last column
+    /// and its first included. Any other grid's is its
     /// projected rectangle's edges, which reach past the corners' lon/lat
     /// box (an LCC rectangle's northern edge is wider than its corners):
     /// [`Self::bbox`], `west > east` across the antimeridian and reaching a
@@ -272,6 +285,20 @@ impl GridInfo {
     /// outside the corner points.
     pub fn native_grid(&self) -> Option<&NativeGrid> {
         self.native.as_ref()
+    }
+}
+
+/// A stored corner longitude as a Lambert area's forward transform takes it:
+/// within half a turn of the central meridian, since the cone's angle
+/// `n·Δλ` does not repeat every turn. A corner across the antimeridian from
+/// the meridian (175°W of 180°E) otherwise lands across the cone. Any other
+/// projection's forward repeats, and takes the longitude as stored.
+fn near_central_meridian(crs: &Crs, lon: f64) -> f64 {
+    match *crs {
+        Crs::LambertConformalConic { lon0, .. } if (lon - lon0.to_degrees()).abs() > 180.0 => {
+            lon0.to_degrees() + wrap_lon(lon - lon0.to_degrees())
+        }
+        _ => lon,
     }
 }
 

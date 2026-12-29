@@ -1,6 +1,8 @@
 mod area;
 #[cfg(test)]
 mod area_tests;
+#[cfg(test)]
+mod band_tests;
 mod cache;
 mod catalog;
 pub mod decode_budget;
@@ -514,10 +516,14 @@ struct PollScan {
     /// out because its metadata read failed, ran out of time or did not
     /// parse ([`catalog::RemoteCatalogScan`]). A scan that then catalogued
     /// nothing where the catalog held files failed, rather than found the
-    /// source empty (#1584). A local directory's scan fails when the
-    /// directory cannot be read and is never faulted, nor is a STAC poll,
-    /// which only adds to the catalog.
+    /// source empty (#1584). So does a file without the configured band. A
+    /// local directory's scan fails when the directory cannot be read and is
+    /// faulted by such a file only; a STAC poll, which only adds to the
+    /// catalog, never is.
     faulted: bool,
+    /// Why the scan left files out for want of the configured band (#34),
+    /// naming the newest.
+    without_band: Option<String>,
 }
 
 /// Circuit breaker threshold: number of consecutive failures before opening.
@@ -765,7 +771,8 @@ impl GeoTiffEngine {
         let entry = catalog
             .select_timestamp(None)
             .and_then(|time| catalog.entries.get(&time))?;
-        let (frame, coarsest) = prewarm::frame_keep(entry.metadata()?, entry.source()?, cap)?;
+        let (frame, coarsest) =
+            prewarm::frame_keep(entry.metadata()?, entry.source()?, self.band_index, cap)?;
         let keep = frame.min(prewarm::KEEP_MAX_BYTES);
         (keep > 0).then(|| {
             CacheDemand::keep(keep, TILE_KEEP_RULE)
@@ -1252,7 +1259,14 @@ impl GeoTiffEngine {
             }
         } else {
             let empty = Catalog::empty();
-            let initial_catalog = engine.do_scan(&empty)?.catalog;
+            let scan = engine.do_scan(&empty)?;
+            // No file the scan read has the configured band (#34).
+            if let (true, Some(reason)) = (scan.catalog.entries.is_empty(), scan.without_band) {
+                return Err(DataServerError::Engine(format!(
+                    "[{collection_id}] {reason}"
+                )));
+            }
+            let initial_catalog = scan.catalog;
             let file_count = initial_catalog.entries.len();
             let total_bytes: u64 = initial_catalog.entries.values().map(|e| e.file_size).sum();
             engine.catalog.store(Arc::new(initial_catalog));
@@ -1453,6 +1467,26 @@ impl GeoTiffEngine {
             }
         };
 
+        // A file without the configured band has no data for this collection
+        // (#34). A STAC item stays: its header is read after it is listed
+        // (`install_stac_metadata`).
+        let is_stac = matches!(self.store_mode, StoreMode::RemoteStac { .. });
+        let without_band = (!is_stac)
+            .then(|| catalog.drop_without_band(self.band_index))
+            .flatten()
+            .map(|(count, path, bands)| {
+                let reason = format!(
+                    "band = {}, but {path} has {bands} band(s)",
+                    self.band_index + 1
+                );
+                tracing::warn!(
+                    "[{}] Skipping {count} file(s) without the configured band: {reason}",
+                    self.collection_id
+                );
+                reason
+            });
+        faulted |= without_band.is_some();
+
         // Apply config overrides for nodata/scale/offset
         if self.override_nodata.is_some()
             || self.override_scale.is_some()
@@ -1475,7 +1509,11 @@ impl GeoTiffEngine {
             catalog.trim_to_latest(max);
         }
 
-        Ok(PollScan { catalog, faulted })
+        Ok(PollScan {
+            catalog,
+            faulted,
+            without_band,
+        })
     }
 
     /// Fetch GeoTIFF metadata for a STAC asset: the one loader behind the
@@ -1677,6 +1715,17 @@ impl GeoTiffEngine {
         mut metadata: reader::TiffMetadata,
         source: reader::DataSource,
     ) {
+        // The item is in the catalog already and stays: its reads answer
+        // nodata, and those of the window's other items their data (#34).
+        if !metadata.has_band(self.band_index) {
+            tracing::warn!(
+                "[{}] band = {}, but the asset of {} has {} band(s): reading it as nodata",
+                self.collection_id,
+                self.band_index + 1,
+                timestamp.to_rfc3339(),
+                metadata.samples_per_pixel
+            );
+        }
         metadata.apply_overrides(
             self.override_nodata,
             self.override_scale,
@@ -2373,6 +2422,7 @@ impl GeoTiffEngine {
                         &entry.path,
                         entry.metadata()?,
                         entry.source()?,
+                        self.band_index,
                         &self.tile_cache,
                         cap,
                     )
@@ -2473,6 +2523,7 @@ impl GeoTiffEngine {
         let PollScan {
             catalog: mut new_catalog,
             faulted,
+            without_band: _,
         } = scan;
         let old_count = current.entries.len();
 
@@ -3325,6 +3376,9 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
             // `Option<f64>`. `read_bbox_u8` gates itself (local source,
             // u8 chunks, integer u8 nodata) and returns `None` to fall back;
             // both branches render pixel-identically by construction.
+            let reserve =
+                |bytes: usize| reader::reserve_map_windows(read.pixels(), total_pixels, bytes);
+            let permit = reserve(1)?;
             let mut native = Vec::with_capacity(read.windows().len());
             for &(col_start, row_start, col_end, row_end) in read.windows() {
                 match reader::read_bbox_u8(
@@ -3357,6 +3411,7 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                     &windows,
                     read.col_period(),
                     nodata,
+                    |byte| byte,
                     footprint,
                     &mut data,
                 );
@@ -3368,6 +3423,8 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                 }
             } else {
                 // Boxed fallback: read from overview or full resolution.
+                drop((native, permit));
+                let _permit = reserve(std::mem::size_of::<f64>())?;
                 let tile_cache = self.request_tile_cache();
                 let mut reads = Vec::with_capacity(read.windows().len());
                 for &(col_start, row_start, col_end, row_end) in read.windows() {
@@ -3412,6 +3469,7 @@ impl ds_core::map_engine::MapEngine for GeoTiffEngine {
                     &windows,
                     read.col_period(),
                     None,
+                    |value: f64| (!value.is_nan()).then_some(value),
                     footprint,
                     &mut values,
                 );
@@ -3483,8 +3541,8 @@ impl Drop for HealthNote<'_> {
 /// generic over the sample representation (`Option<f64>` boxed path, raw
 /// `u8` native path — #206). Byte-for-byte the same mapping in both: out-of
 /// -footprint, non-finite-grid, and out-of-window pixels get `fill` (the
-/// nodata representation of `T`), everything else copies the enclosing
-/// source sample of the window holding it. With `col_period`, a
+/// nodata representation of `U`), everything else copies the enclosing
+/// source sample of the window holding it, as `value` gives it. With `col_period`, a
 /// geographic level's columns per turn, a column no window holds as the
 /// grid gives it takes the one a whole number of turns on that a window
 /// holds (`map_read`, #1540): the raster's own frame.
@@ -3493,15 +3551,16 @@ impl Drop for HealthNote<'_> {
 /// takes the loop it took before #1540: a lookup through the windows and a
 /// turn per pixel cost the byte path 5–12 %.
 #[allow(clippy::too_many_arguments)]
-fn resample_nearest<T: Copy>(
+fn resample_nearest<T: Copy, U: Copy>(
     grid: &ds_core::resample::ProjectionGrid,
     width: u32,
     height: u32,
     windows: &[map_read::ReadWindow<'_, T>],
     col_period: Option<f64>,
-    fill: T,
+    fill: U,
+    value: impl Fn(T) -> U,
     (px_lo, px_hi, py_lo, py_hi): (u32, u32, u32, u32),
-    out: &mut Vec<T>,
+    out: &mut Vec<U>,
 ) {
     let columns = width as usize;
     // The columns of the footprint, empty when it lies off the image.
@@ -3524,7 +3583,7 @@ fn resample_nearest<T: Copy>(
                     // the floor. A non-finite position is in no window.
                     if col >= col_start && col < col_end && row >= row_start && row < row_end {
                         let idx = (row as usize - first_row) * columns + (col as usize - first_col);
-                        pixels.get(idx).copied().unwrap_or(fill)
+                        pixels.get(idx).map_or(fill, |&pixel| value(pixel))
                     } else {
                         fill
                     }
@@ -3537,14 +3596,15 @@ fn resample_nearest<T: Copy>(
                     let row = row_f.floor();
                     windows
                         .iter()
-                        .find_map(|window| window.at(col_f.floor(), row, fill))
+                        .find_map(|window| window.at(col_f.floor(), row))
                         .or_else(|| {
                             let period = col_period?;
                             windows.iter().find_map(|window| {
-                                window.at(window.turned(col_f, period).floor(), row, fill)
+                                window.at(window.turned(col_f, period).floor(), row)
                             })
                         })
-                        .unwrap_or(fill)
+                        .flatten()
+                        .map_or(fill, &value)
                 }));
             }
         }

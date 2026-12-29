@@ -125,12 +125,28 @@ async fn shared_style_legend(
     if !maps.engines.contains_key(&id) {
         if let Some(registry) = state.fallback.as_ref().map(|fallback| (fallback.0)()) {
             if let Some(engine) = registry.engine(&id) {
-                return handlers::legend(engine, registry.styles(), &id, &style_id, &legend).await;
+                return handlers::legend(
+                    engine,
+                    registry.styles(),
+                    &id,
+                    &style_id,
+                    &legend,
+                    &maps.render_semaphore,
+                )
+                .await;
             }
         }
     }
     let (engine, _config) = handlers::lookup_engine(&maps, &id)?;
-    handlers::legend(engine, &maps.styles, &id, &style_id, &legend).await
+    handlers::legend(
+        engine,
+        &maps.styles,
+        &id,
+        &style_id,
+        &legend,
+        &maps.render_semaphore,
+    )
+    .await
 }
 
 fn contribution(

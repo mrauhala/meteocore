@@ -342,6 +342,22 @@ and never under an instance.
   per panel, the `{collection}/{parameter}` layer WMS, Maps and Tiles draw
   it with, else the collection's, and `ds_render::Heatmap` carries that
   colormap. Never colour every panel with the collection's `default`.
+- A time series of vertical profiles is a time-height section in `f=png`
+  (#1568): `plot_convert::time_height_sections` answers `None` for every
+  other result, which `coverage_response_to_panels` then draws as before.
+  `MAX_OVERLAID_TIMES` (6) is the most times drawn as lines. The y axis
+  points as `VerticalKind::direction` says, never by a name or unit. Each
+  `TimeHeightColumn` keeps its profile's own levels; never resample them to
+  a common axis. Colours go through `panel_colours`, shared with the
+  cross-section. A section that does not fit the `height` falls back to the
+  lines, not to the cross-section's 400: those requests were always
+  answered.
+- Size a line chart with `params::chart_plot_dimensions`, never a fixed
+  default: a panel under `ds_render::CHART_MIN_PANEL_PX` draws nothing, and
+  ten parameters in 600 px were a blank image. Up to nine keep 600 px (their
+  bytes are unchanged); more grow it, and a misfit is the cross-section's
+  400. The HTML data page embeds its chart only when the same function says
+  it fits, by `plot_convert::panel_count`.
 - `f=png` time-series plots are why this crate (alone among API crates)
   depends on ds-render.
 - A location with no data in the requested window returns `LocationNotFound`
@@ -608,7 +624,10 @@ own cap, the 503 `ResponseLimit`. The HTML page lays out the `CoverageJson` body
 and the JSON cannot drift: change member order in `CoverageJson`
 only, where it is the order the `Value` builder it replaced wrote, byte for
 byte under the server build's serde_json `preserve_order`. Not counted:
-PNG plots, `items`, metadata and the engine result. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
+PNG plots, metadata and the engine result. `items` builds its features as
+`Value`s, so it reserves what they and their text hold first, from
+api-features' `Footprint` (#1610), and writes the page once with
+`api_features::response_budget::encode`. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
 `edr_response_rejected_total`. Pinned by `response_budget::tests`,
 `coverage_tests::the_body_streams_in_the_document_order` and
 `performance_tests`' `large_bodies_over_the_whole_response_budget_are_400` and

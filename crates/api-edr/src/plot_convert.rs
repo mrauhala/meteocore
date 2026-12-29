@@ -2,13 +2,15 @@
 //!
 //! - A `VerticalProfile` domain plots the parameter value on x against the
 //!   vertical coordinate on y (oriented per [`VerticalKind::direction`]).
+//!   Profiles of one point at more than [`MAX_OVERLAID_TIMES`] times are a
+//!   time-height section instead ([`time_height_sections`], #1568).
 //! - A `PointSeries` domain plots time on x against the value on y.
 //! - A `Grid` domain (area queries) is not plottable and is rejected.
 //!
 //! One panel is produced per parameter; each coverage in a collection becomes
 //! one overlaid series (timestep for profiles, level/station for time series).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -17,13 +19,19 @@ use ds_core::error::DataServerError;
 use ds_core::model::{
     CoverageResponse, DomainDescription, ParameterDescription, QueryResult, VerticalCoord,
 };
-use ds_render::{ColorMap, Heatmap, Panel, Series};
+use ds_render::{ColorMap, Heatmap, Panel, Series, StyleInfo, TimeHeight, TimeHeightColumn};
 
 /// Build one panel per parameter from an EDR coverage response.
 pub fn coverage_response_to_panels(resp: &CoverageResponse) -> Result<Vec<Panel>, DataServerError> {
     let coverages = plotted_coverages(resp)?;
+    parameter_order(coverages)
+        .iter()
+        .map(|p| build_panel(p, coverages))
+        .collect()
+}
 
-    // Stable, de-duplicated parameter order across every coverage.
+/// Stable, de-duplicated parameter order across every coverage.
+fn parameter_order(coverages: &[QueryResult]) -> Vec<String> {
     let mut params: Vec<String> = Vec::new();
     for q in coverages {
         let mut keys: Vec<&String> = q.ranges.keys().collect();
@@ -34,8 +42,93 @@ pub fn coverage_response_to_panels(resp: &CoverageResponse) -> Result<Vec<Panel>
             }
         }
     }
+    params
+}
 
-    params.iter().map(|p| build_panel(p, coverages)).collect()
+/// The most profile times drawn as overlaid lines; more of them are a
+/// time-height section (#1568).
+pub const MAX_OVERLAID_TIMES: usize = 6;
+
+/// One time-height section per parameter for `resp`, when it is a time
+/// series of vertical profiles: `VerticalProfile`s of one point, on one kind
+/// of vertical axis, at more than [`MAX_OVERLAID_TIMES`] times and more than
+/// one level. `None` for everything else, the profiles of several points
+/// included: [`coverage_response_to_panels`] plots those.
+///
+/// Each profile keeps its own levels. Every panel shares the time axis, so
+/// one without a parameter leaves that panel's column blank. A parameter
+/// draws with its own default style, as in [`section_response_to_heatmaps`].
+pub fn time_height_sections(
+    resp: &CoverageResponse,
+    styles: &HashMap<String, HashMap<String, StyleInfo>>,
+    collection_id: &str,
+) -> Option<Vec<TimeHeight>> {
+    let coverages = plotted_coverages(resp).ok()?;
+    let mut place = None;
+    let mut by_time: BTreeMap<DateTime<Utc>, Vec<(&VerticalCoord, &QueryResult)>> = BTreeMap::new();
+    for q in coverages {
+        let DomainDescription::VerticalProfile {
+            x,
+            y,
+            t: Some(t),
+            z,
+        } = &q.domain
+        else {
+            return None;
+        };
+        let here = (*x, *y, z.kind);
+        if *place.get_or_insert(here) != here {
+            return None;
+        }
+        by_time.entry(*t).or_default().push((z, q));
+    }
+    let (_, _, kind) = place?;
+    let mut levels = by_time.values().flatten().flat_map(|(z, _)| &z.values);
+    let first = levels.next()?;
+    if by_time.len() <= MAX_OVERLAID_TIMES || levels.all(|l| l == first) {
+        return None;
+    }
+
+    parameter_order(coverages)
+        .into_iter()
+        .map(|param| {
+            let columns = by_time
+                .iter()
+                .map(|(t, profiles)| {
+                    let mut with = profiles
+                        .iter()
+                        .filter_map(|(z, q)| Some((z, q.ranges.get(&param)?)));
+                    let (levels, values) = match (with.next(), with.next()) {
+                        (Some((z, nd)), None) => (z.values.clone(), nd.values.clone()),
+                        (None, _) => (Vec::new(), Vec::new()),
+                        // Two profiles of one parameter at one time: no
+                        // single column shows both.
+                        (Some(_), Some(_)) => return None,
+                    };
+                    Some(TimeHeightColumn {
+                        time: t.timestamp() as f64,
+                        levels,
+                        values,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let (colormap, value_min, value_max) =
+                panel_colours(styles, collection_id, &param, || {
+                    finite_range(columns.iter().flat_map(|c| &c.values))
+                });
+            let desc = param_desc(&param, coverages);
+            Some(TimeHeight {
+                title: desc.map_or_else(|| param.clone(), |d| d.label.clone()),
+                y_label: axis_caption(kind.default_label(), kind.default_unit()),
+                y_invert: kind.direction() == "down",
+                value_label: desc.map(|d| d.unit.clone()).unwrap_or_default(),
+                columns,
+                colormap,
+                value_min,
+                value_max,
+            })
+        })
+        .collect()
 }
 
 /// Whether [`coverage_response_to_panels`] plots `resp`, from the same
@@ -43,6 +136,20 @@ pub fn coverage_response_to_panels(resp: &CoverageResponse) -> Result<Vec<Panel>
 /// embeds the query's PNG (#1138).
 pub fn is_plottable(resp: &CoverageResponse) -> bool {
     plotted_coverages(resp).is_ok()
+}
+
+/// How many stacked panels `resp`'s plot has: a line chart's or time-height
+/// section's one per parameter of any coverage, a cross-section's one per
+/// parameter of the latest, the one [`section_response_to_heatmaps`] draws.
+pub fn panel_count(resp: &CoverageResponse) -> usize {
+    let coverages = match resp {
+        CoverageResponse::Single(q) => std::slice::from_ref(q),
+        CoverageResponse::Collection(v) => v.as_slice(),
+    };
+    match coverages.last() {
+        Some(q) if matches!(q.domain, DomainDescription::Section { .. }) => q.ranges.len(),
+        _ => parameter_order(coverages).len(),
+    }
 }
 
 /// The coverages of `resp` when they plot, else why not: at least one, one
@@ -339,30 +446,8 @@ pub fn section_response_to_heatmaps(
             Some(nd) => nd,
             None => continue,
         };
-        let style =
-            ds_render::resolve_layer_style(styles, collection_id, Some(p), None, "default").ok();
-        let (colormap, value_min, value_max): (Arc<dyn ColorMap>, f64, f64) = match style {
-            Some(resolved) => (
-                resolved.style.colormap.clone(),
-                resolved.style.min,
-                resolved.style.max,
-            ),
-            None => {
-                // Fallback: viridis stretched to the quantity's own finite
-                // range, so a collection with no style config still
-                // produces a readable panel.
-                let (min, max) = finite_range(&nd.values);
-                (
-                    Arc::new(ds_render::LutColorMap::from_builtin(
-                        ds_render::BuiltinColormap::Viridis,
-                        min,
-                        max,
-                    )),
-                    min,
-                    max,
-                )
-            }
-        };
+        let (colormap, value_min, value_max) =
+            panel_colours(styles, collection_id, p, || finite_range(&nd.values));
         // Section ndarray is row-major [n_nodes, n_z] — exactly the
         // order `render_heatmap` expects.
         let desc = qr.parameters.get(p);
@@ -386,11 +471,36 @@ pub fn section_response_to_heatmaps(
     Ok(heatmaps)
 }
 
+/// The colormap and colour-bar bounds of a heatmap panel of `param`: its
+/// `default` style ([`ds_render::resolve_layer_style`]), else viridis over
+/// `data_range`, the values' own, so a collection with no style config
+/// still produces a readable panel.
+fn panel_colours(
+    styles: &HashMap<String, HashMap<String, StyleInfo>>,
+    collection_id: &str,
+    param: &str,
+    data_range: impl FnOnce() -> (f64, f64),
+) -> (Arc<dyn ColorMap>, f64, f64) {
+    match ds_render::resolve_layer_style(styles, collection_id, Some(param), None, "default") {
+        Ok(resolved) => (
+            resolved.style.colormap.clone(),
+            resolved.style.min,
+            resolved.style.max,
+        ),
+        Err(_) => {
+            let (min, max) = data_range();
+            let viridis =
+                ds_render::LutColorMap::from_builtin(ds_render::BuiltinColormap::Viridis, min, max);
+            (Arc::new(viridis), min, max)
+        }
+    }
+}
+
 /// The finite `(min, max)` of `values`, or `(0, 1)` when they hold no
 /// finite range.
-fn finite_range(values: &[Option<f64>]) -> (f64, f64) {
+fn finite_range<'a>(values: impl IntoIterator<Item = &'a Option<f64>>) -> (f64, f64) {
     let (min, max) = values
-        .iter()
+        .into_iter()
         .flatten()
         .filter(|v| v.is_finite())
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &v| {
@@ -473,6 +583,112 @@ mod tests {
                 (None, Some(5.0)),
             ]
         );
+    }
+
+    /// `n` hourly profiles of one point, newest first, on 1000 and 500 hPa.
+    fn hourly_profiles(n: i64) -> Vec<QueryResult> {
+        (0..n)
+            .rev()
+            .map(|h| {
+                let mut q = profile(
+                    VerticalKind::Pressure,
+                    vec![1000.0, 500.0],
+                    vec![Some(h as f64), None],
+                );
+                if let DomainDescription::VerticalProfile { t, .. } = &mut q.domain {
+                    *t = DateTime::from_timestamp(h * 3600, 0);
+                }
+                q
+            })
+            .collect()
+    }
+
+    fn sections(coverages: Vec<QueryResult>) -> Option<Vec<TimeHeight>> {
+        time_height_sections(
+            &CoverageResponse::Collection(coverages),
+            &HashMap::new(),
+            "c",
+        )
+    }
+
+    #[test]
+    fn profiles_at_many_times_are_a_time_height_section() {
+        let found = sections(hourly_profiles(7)).expect("a section");
+        assert_eq!(found.len(), 1);
+        let s = &found[0];
+        assert_eq!(s.title, "Reflectivity");
+        assert_eq!(s.value_label, "dBZ");
+        assert_eq!(s.y_label, "Pressure (hPa)");
+        assert!(s.y_invert, "pressure grows down");
+        let times: Vec<f64> = s.columns.iter().map(|c| c.time).collect();
+        assert_eq!(
+            times,
+            (0..7).map(|h| f64::from(h) * 3600.0).collect::<Vec<_>>()
+        );
+        assert_eq!(s.columns[2].levels, [1000.0, 500.0]);
+        assert_eq!(s.columns[2].values, [Some(2.0), None]);
+        // No style: viridis over the values of every time.
+        assert_eq!((s.value_min, s.value_max), (0.0, 6.0));
+    }
+
+    /// Everything but a long series of one point's profiles keeps its lines.
+    #[test]
+    fn other_profile_results_stay_lines() {
+        assert!(
+            sections(hourly_profiles(MAX_OVERLAID_TIMES as i64)).is_none(),
+            "a handful of times"
+        );
+
+        let mut one_level = hourly_profiles(7);
+        for q in &mut one_level {
+            let DomainDescription::VerticalProfile { z, .. } = &mut q.domain else {
+                unreachable!()
+            };
+            z.values = vec![850.0];
+            q.ranges.get_mut("DBZH").unwrap().values.truncate(1);
+        }
+        assert!(sections(one_level).is_none(), "one level");
+
+        let mut two_points = hourly_profiles(8);
+        if let DomainDescription::VerticalProfile { x, .. } = &mut two_points[3].domain {
+            *x = 26.0;
+        }
+        assert!(sections(two_points).is_none(), "two points");
+
+        let mut untimed = hourly_profiles(8);
+        if let DomainDescription::VerticalProfile { t, .. } = &mut untimed[3].domain {
+            *t = None;
+        }
+        assert!(sections(untimed).is_none(), "a profile without a time");
+
+        let mut repeated = hourly_profiles(7);
+        repeated.extend(hourly_profiles(1));
+        assert!(sections(repeated).is_none(), "one time twice");
+
+        let single = CoverageResponse::Single(hourly_profiles(1).remove(0));
+        assert!(time_height_sections(&single, &HashMap::new(), "c").is_none());
+    }
+
+    /// Profiles keep their own levels, and a time without a parameter is a
+    /// blank column of that parameter's panel, so the panels share one axis.
+    #[test]
+    fn time_height_profiles_keep_their_own_levels_and_times() {
+        let mut coverages = hourly_profiles(7);
+        // Newest first: index 0 is hour 6, index 1 hour 5.
+        if let DomainDescription::VerticalProfile { z, .. } = &mut coverages[0].domain {
+            z.values = vec![925.0, 700.0];
+        }
+        let moved = coverages[1].ranges.remove("DBZH").unwrap();
+        coverages[1].ranges.insert("VRADH".into(), moved);
+        let found = sections(coverages).expect("a section");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].columns[6].levels, [925.0, 700.0]);
+        assert_eq!(found[0].columns[4].levels, [1000.0, 500.0]);
+        assert!(found[0].columns[5].levels.is_empty());
+        assert_eq!(found[1].title, "VRADH");
+        assert_eq!(found[1].columns.len(), 7);
+        assert_eq!(found[1].columns[5].values, [Some(5.0), None]);
+        assert!(found[1].columns[6].levels.is_empty());
     }
 
     #[test]

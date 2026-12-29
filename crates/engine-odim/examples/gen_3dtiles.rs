@@ -74,6 +74,9 @@ fn main() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = PolarVolumeEngine::new("3dtiles-demo", Some(data_dir), &config)
         .expect("build PolarVolumeEngine over the directory");
@@ -150,8 +153,8 @@ fn main() {
     );
 }
 
-/// Write a self-contained, token-free CesiumJS viewer (CARTO Dark Matter
-/// basemap). `hud`/`lon`/`lat`/`base_alt` describe the actual volume;
+/// Write a self-contained, token-free CesiumJS viewer (Esri dark gray
+/// canvas basemap). `hud`/`lon`/`lat`/`base_alt` describe the actual volume;
 /// `base_alt` is the site's ground elevation (metres) the camera frames above.
 fn write_viewer(out_dir: &Path, lon: f64, lat: f64, base_alt: f64, hud: &str) {
     // `hud` carries HDF5-sourced site metadata (PLC/NOD) verbatim; escape it
@@ -173,18 +176,19 @@ fn write_viewer(out_dir: &Path, lon: f64, lat: f64, base_alt: f64, hud: &str) {
 <style>html,body,#c{{width:100%;height:100%;margin:0;overflow:hidden}}
 #hud{{position:absolute;top:8px;left:8px;z-index:9;font:13px sans-serif;color:#fff;background:rgba(0,0,0,.55);padding:6px 9px;border-radius:5px}}</style></head>
 <body><div id="c"></div><div id="hud">{hud}</div><script>
-// Token-free: CARTO Dark Matter basemap (dark backdrop makes the dBZ
+// Token-free: Esri dark gray canvas basemap (dark backdrop makes the dBZ
 // colours pop), no Cesium Ion terrain/imagery.
+const basemapLayer = service => new Cesium.ImageryLayer(
+  new Cesium.UrlTemplateImageryProvider({{
+    url: `https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/${{service}}/MapServer/tile/{{z}}/{{y}}/{{x}}`,
+    maximumLevel: 16,
+    credit: new Cesium.Credit("Powered by Esri | Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community", true),
+  }}));
 const viewer = new Cesium.Viewer("c", {{
-  baseLayer: new Cesium.ImageryLayer(
-    new Cesium.UrlTemplateImageryProvider({{
-      url: "https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png",
-      subdomains: "abcd",
-      maximumLevel: 19,
-      credit: "© OpenStreetMap contributors © CARTO",
-    }})),
+  baseLayer: basemapLayer("World_Dark_Gray_Base"),
   baseLayerPicker: false, timeline: false, animation: false, geocoder: false,
 }});
+viewer.imageryLayers.add(basemapLayer("World_Dark_Gray_Reference"));
 viewer.scene.backgroundColor = Cesium.Color.BLACK;
 viewer.scene.globe.depthTestAgainstTerrain = false;
 Cesium.Cesium3DTileset.fromUrl("tileset.json", {{ maximumScreenSpaceError: 1 }}).then(ts => {{

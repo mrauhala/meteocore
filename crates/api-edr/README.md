@@ -154,6 +154,22 @@ locations (`EdrEngine::serves_station_series`: CSV, BUFR, PostGIS stations).
   A parameter without a style of its own uses the collection's default.
   A location list has no PNG.
 
+  A vertical profile has two plots. Up to six times are overlaid lines: the
+  value along x, the level along y. More times at one point, on more than
+  one level, are a time-height section: one heatmap panel per parameter,
+  time (UTC) along x, the level along y and the value as colour, in the
+  same styles as a cross-section's panels. In both, pressure and model
+  levels grow downwards and other vertical axes upwards. Each profile is
+  drawn on its own levels, never interpolated: a cell reaches midway to the
+  next level and the next time, so a missing time is covered by its
+  neighbours, and levels a profile does not reach stay white. Without
+  `height` the image grows with the parameters, as a cross-section does. A
+  section whose panels do not fit the `height`, and the profiles of several
+  points, are drawn as lines. The CoverageJSON is one `VerticalProfile`
+  per time either way; where the collection offers `cube`, a `bbox` around
+  one grid cell's centre gives the same series as one `Grid`, one array
+  `[t, z, y, x]` per parameter, with the cell's own values.
+
 ### Location lists
 
 `/locations/{locId}` takes a comma-separated list of ids; `%2C` is a comma
@@ -276,7 +292,7 @@ with a 404.
 | `f` | see [Output formats](#output-formats); metadata resources take `json` or `html` |
 | `limit` | 1 to 10 000, larger values clamped, anything else a 400. On a data query it keeps the first top-level coverages (absent keeps all); PNG and HTML ignore it. On `/locations` it pages the list; absent returns the complete inventory |
 | `offset` | pages `/locations` and `/instances` (only with `limit`) and `items` |
-| `width`, `height` | PNG size, clamped to 160–2000 × 120–2000 px |
+| `width`, `height` | PNG size, clamped to 160–2000 × 120–2000 px; 800 × 600 by default. A PNG stacks one panel per parameter. Without `height` a line chart keeps 600 px up to 9 parameters and grows by 160 px per parameter from 10; cross-sections and time-height sections grow so from 4. Past 2000 px the panels get lower instead, down to 61 px (line chart) or 64 px (section). A `height` with less for each panel, or more than 32 parameters (31 in a cross-section), is a 400 asking for a larger `height` or fewer in `parameter-name`; a time-height section that does not fit is drawn as lines where those do. The HTML page leaves out a chart that would be that 400 |
 
 `/locations` takes only `limit`, `offset`, `bbox`, `datetime` and `f`. Its
 `datetime` keeps the locations with an observation in the window, which
@@ -395,8 +411,8 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   samples the point; a larger grid over a projected or curvilinear source
   places its cells through the map's coarse coordinate map, within 0.2
   source pixels of the exact place.
-- **Response memory.** Every CoverageJSON, GeoJSON, CSV and HTML body and
-  every `/locations` list is admitted by one process-wide budget,
+- **Response memory.** Every CoverageJSON, GeoJSON, CSV and HTML body, every
+  `items` page and every `/locations` list is admitted by one process-wide budget,
   `[memory.caches] edr_response` (default 512 MiB). A body is charged for
   each buffer before it is allocated: CoverageJSON is serialised straight
   into it, CSV is counted first, and an HTML page is admitted once, before
@@ -583,7 +599,7 @@ need no engine code of their own; items serve the engine's own
 | QueryData, Zarr, ODIM composite, Satellite | grid over the bbox at the source's resolution, coarsened evenly past the value budget (see [Responses and limits](#responses-and-limits)), cells outside the polygon null. Zarr reads at most 8 variables per area query. Satellite: each product has its own time axis, an instant matches only a scan at exactly that time, RGB composites are not EDR parameters, and a query fetches at most 8 evicted scans and decodes at most 133 million pixels of image blocks (1024 GOES-R 2 km strips or 70 GK2A chunks). ODIM composite: a position or area query over a remote catalog, over a `datetime` interval or without one, reads up to 8 composites at once, a local catalog one at a time, and a `datetime` list queries up to 4 instants at once (see `datetime`), each instant a query of its own, with its own first read, in an EDR query slot of its own. Each read that fetches a composite itself, beside a query's first, holds a reservation of `[memory.caches] pvol_read` for its file and its decode, about 1.25 × the decoded grid, until its composite is cached; a composite another request is reading is waited for and reserves nothing. A read that finds no room waits for the query's first instead, never a 503, and no read starts past the deadline, which is then a 504. ODIM composite and Satellite: a query that reaches its deadline while it waits for another request's read of the same file or scan is a 504, and that read goes on and is kept for a retry; an ODIM composite file whose bytes do not decode, or that is gone since the scan, is a null timestep in an area or position answer, while a read that fails fails the query, never a null: the deadline a 504, a store that kept answering 429, 502, 503 or 504 a 503 `SourceUnavailable`, any other failure a 503 `ServerBusy` |
 | NetCDF | CRS84 grid at the source's mean cell size, coarsened evenly past the value budget, over lat/lon or CF Lambert conformal conic, geostationary, polar and oblique stereographic, Lambert azimuthal equal-area and transverse Mercator grids, each on the earth figure it states, projected x/y in metres or kilometres, and curvilinear grids of 2-D latitude/longitude, each point placed by an inverse lookup over the nodes (a polar grid's extent reaches its pole, one across the antimeridian is `west > east`); pressure levels through `z`. Trajectory and cube sample each point like position; an M path reads the run that covers its earliest time; a cube has a `t` axis and, on pressure levels, a `z` axis, and its native cells are the area's, never coarsened. Before any read, a query is held to `MC_NETCDF_EDR_QUERY_MB` (default 544 MiB) of what its reads decode, a whole field its size and a window its cells, and to `MC_NETCDF_EDR_QUERY_READS` (default 200) reads, counting only the fields it reads: a trajectory's planned (step, level) fields, a cube's steps × the levels its positions take. Through OPeNDAP a query reads only the window of each field its points or cells sample, or the whole field when the window passes half of it, the levels it asks of a variable at one step in one request over the stored levels between them, while that reads at most half of what they hold whole (a Z path's levels, sampled at different cells, often read one by one), and the windows of a step's variables in one request of up to 16 planes (variables × levels), which the read cap counts once; the values are the whole field's. A 13-level position series over a 67-lead MEPS run is 67 requests and fits both caps, as does a six-variable surface meteogram (67 requests, not 402); read whole, the 13-level series is 871 fields and past the bytes |
 | ODIM PVOL site | a station's semantics: `area` and `radius` answer only when the antenna lies inside the polygon or circle, sampled at the antenna, else a 404, as a station collection answers its stations; position samples each volume at the point, polar sampling within the radar's range; `/locations` lists the site; trajectory is a vertical cross-section. A query over several volumes reads up to four at once, each the byte ranges of the moments it samples, or the whole file when those are most of it. What a query reads and the moments it decodes are admitted by `[memory.caches] pvol_read` (default 1024 MiB); a volume that does not fit is a 503 `ServerBusy`. A read the deadline cuts off goes on in the background and caches the moments it was for, so a retry does not read them again. A volume the store refuses (401/403) is a 503 and is not read again for a minute |
-| PostGIS stations | stations inside the polygon, one series each; a polygon holding more than 100 000 stations is a 400, read no further than one station past it; `/locations` holds at most `max_locations` stations (default 200 000); a value outside its parameter's `valid_range` or equal to one of its `missing_values` is a null, its time kept; position is the nearest station within 25 km, of equally near ones the first id in byte order; see [engine-postgis](../engine-postgis/README.md) |
+| PostGIS stations | stations inside the polygon, one series each; a polygon holding more than 100 000 stations is a 400, read no further than one station past it; `/locations` holds at most `max_locations` stations (default 200 000); a list derived from the observations counts reports up to now, never rows dated in the future; a value outside its parameter's `valid_range` or equal to one of its `missing_values` is a null, its time kept; position is the nearest station within 25 km, of equally near ones the first id in byte order; see [engine-postgis](../engine-postgis/README.md) |
 | PostGIS events | events inside the polygon as `Point` coverages, newest first, with the same `valid_range` and `missing_values` nulls; at most 100 000 events an answer, and a window holding more is a 400 read no further than one event past it |
 | BUFR | stations inside the polygon over the in-memory retention window; a polygon holding more than 100 000 stations is a 400; position is the nearest station within `position_radius_km` (default 25 km) |
 | Nowcast | the motion field (`motion_u`, `motion_v` in m/s, `motion_quality`) over the polygon's bbox; generations are instances, each valid at its anchor alone: a `datetime` holding no anchor, on an instance route or not, and a polygon off the motion grid are a 404, so a `datetime` list answers the instants that hold one; items are tracked cells, at most 1024 per generation as in the Features API |

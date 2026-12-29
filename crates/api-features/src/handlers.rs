@@ -24,6 +24,7 @@ use crate::params::{
 use crate::response::{
     feature_page_to_geojson, feature_to_geojson, preserved_query, Annotations, PageLinks,
 };
+use crate::response_budget::{self, Footprint};
 
 /// Shared state for the Features API: a registry of collection engines + metadata.
 #[derive(Clone)]
@@ -61,24 +62,49 @@ pub const CONFORMANCE: &[&str] = &[
     "http://www.opengis.net/spec/ogcapi-features-2/1.0/conf/crs",
 ];
 
+/// Classes only the per-API `/features` service declares (#683): the
+/// Sortables resource, and the schema rules its documents follow (Features
+/// Part 5, which is Common Part 3). `/req/sortables/link` asks for the link
+/// on **all** Collection resources; the shared root also lists collections
+/// without features, which have nothing to sort, so it serves the resource
+/// and the link but not the claim. Part 8 Sorting is not declared: see the
+/// README's conformance table.
+const PER_API_CONFORMANCE: &[&str] = &[
+    "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
+    "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
+];
+
 /// Resolve the absolute base URL for the current request, honouring reverse-proxy
 /// forwarding headers when `trust_proxy_headers` is enabled (#12).
 pub(crate) fn request_base_url(state: &FeaturesState, headers: &HeaderMap) -> String {
     api_common::request_base_url(&state.base_url, state.trust_proxy_headers, headers)
 }
 
-/// Custom response type for GeoJSON with correct Content-Type.
-pub struct GeoJsonResponse(pub serde_json::Value);
+/// An items `body` in the representation `wanted`.
+fn items_response(wanted: ds_core::html::Wanted, body: axum::body::Bytes) -> Response {
+    let content_type = match wanted {
+        ds_core::html::Wanted::Json => "application/geo+json",
+        ds_core::html::Wanted::Html => "text/html; charset=utf-8",
+    };
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
 
-impl IntoResponse for GeoJsonResponse {
-    fn into_response(self) -> axum::response::Response {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/geo+json"),
-        );
-        (headers, Json(self.0)).into_response()
-    }
+/// GET {mount}/collections/{id}/sortables — the properties `sortby` takes on
+/// the collection's `/items`, as a JSON Schema (Features Part 5 §12, #683).
+/// A collection that cannot be sorted has an empty one: the standard asks
+/// for the resource on every collection.
+pub async fn sortables(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Extension(mount): Extension<Mount>,
+    headers: HeaderMap,
+) -> Result<Response, HandlerError> {
+    let state = state.load_full();
+    let (engine, config) = lookup_items_collection(&state, &id)?;
+    let root = &mount.root(&request_base_url(&state, &headers));
+    let schema = sortables_schema(engine.as_ref(), config, root);
+    let media_type = [(header::CONTENT_TYPE, SCHEMA_MEDIA_TYPE)];
+    Ok((media_type, Json(schema)).into_response())
 }
 
 /// [`lookup_collection`] for the `/items` resources. At the shared OGC
@@ -371,7 +397,7 @@ pub async fn conformance(
     let state = state.load_full();
     let base = &request_base_url(&state, &headers);
     let root = &mount.root(base);
-    let classes = api_common::conformance_classes(CONFORMANCE);
+    let classes = api_common::conformance_classes(&[CONFORMANCE, PER_API_CONFORMANCE].concat());
     Ok(with_vary(match wanted {
         Wanted::Json => Json(json!({ "conformsTo": classes })).into_response(),
         Wanted::Html => {
@@ -423,7 +449,7 @@ fn component_ref(section: &str, name: ComponentName, component: &str) -> Value {
     json!({"$ref": format!("#/components/{section}/{}", name(component))})
 }
 
-/// The items and single-item operations of every feature collection, keyed
+/// The items, single-item and sortables operations of every feature collection, keyed
 /// below the mount `m`. Shared by the per-API definition and the shared root.
 pub(crate) fn items_openapi_paths(
     state: &FeaturesState,
@@ -495,6 +521,7 @@ pub(crate) fn items_openapi_paths(
                 }
             }),
         );
+        paths.insert(sortables_url(m, id), sortables_operation(config));
         paths.insert(
             format!("{}/items/{{featureId}}", collection_url(m, id)),
             json!({
@@ -532,6 +559,32 @@ pub(crate) fn items_openapi_paths(
         );
     }
     paths
+}
+
+/// The operation of one collection's Sortables resource.
+fn sortables_operation(config: &CollectionConfig) -> Value {
+    let id = &config.id;
+    json!({
+        "get": {
+            "summary": format!("Get the properties {} can be sorted by", config.title),
+            "operationId": format!("getSortables_{id}"),
+            "tags": [id],
+            "parameters": [{
+                "name": "f", "in": "query", "required": false,
+                "schema": {"type": "string", "enum": ["json"]},
+                "description": "Output format; JSON Schema is the only one."
+            }],
+            "responses": {
+                "200": {
+                    "description": "The properties `sortby` takes, as a JSON Schema; none when the collection cannot be sorted",
+                    "content": {SCHEMA_MEDIA_TYPE: {"schema": {"type": "object"}}}
+                },
+                "400": error_response("Bad request"),
+                "404": error_response("Collection not found"),
+                "500": error_response("Server error")
+            }
+        }
+    })
 }
 
 /// This crate's OpenAPI components, named by `name`.
@@ -654,7 +707,7 @@ pub(crate) fn openapi_components(name: ComponentName) -> Value {
                     "minItems": 1,
                     "items": {
                         "type": "string",
-                        "pattern": "[+|-]?[A-Za-z_].*"
+                        "pattern": "^[+-]?[^+\\-\\s,][^\\s,]*$"
                     }
                 },
                 "style": "form",
@@ -922,6 +975,11 @@ fn filterable_names(engine: &dyn FeatureEngine) -> Vec<String> {
         .collect()
 }
 
+fn sortable_names(engine: &dyn FeatureEngine) -> Vec<String> {
+    let sortables = engine.sortables().iter();
+    sortables.map(|s| s.name.to_owned()).collect()
+}
+
 fn owned(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
@@ -929,7 +987,7 @@ fn owned(names: &[&str]) -> Vec<String> {
 fn html_controls(engine: &dyn FeatureEngine) -> crate::html::FeatureControls {
     crate::html::FeatureControls {
         filterables: filterable_names(engine),
-        sortables: owned(engine.sortables()),
+        sortables: sortable_names(engine),
         summary: owned(engine.summary_properties()),
         // The control `/items` accepts `datetime` with (#1143), not whether
         // the collection advertises a span.
@@ -943,23 +1001,26 @@ pub(crate) fn items_overview(engine: &dyn FeatureEngine) -> api_common::workbenc
     api_common::workbench::ItemsOverview {
         description: engine.items_description().map(str::to_owned),
         filterables: filterable_names(engine),
-        sortables: owned(engine.sortables()),
+        sortables: sortable_names(engine),
     }
 }
 
-/// What the features of collection `config` carry beyond the engine's
+/// What the features of collection `id` carry beyond the engine's
 /// properties (#1143): their labels and related links.
 fn annotations<'a>(
     state: &'a FeaturesState,
     engine: &'a dyn FeatureEngine,
-    config: &CollectionConfig,
+    id: &str,
     base: &'a str,
 ) -> Annotations<'a> {
     Annotations {
         engine: Some(engine),
         base,
         collection_pages: Some(&state.collection_pages),
-        edr: config.apis.iter().any(|api| api == "edr"),
+        edr: state
+            .collections
+            .get(id)
+            .is_some_and(|config| config.apis.iter().any(|api| api == "edr")),
     }
 }
 
@@ -1026,68 +1087,97 @@ pub async fn items(
         Err(e) => return Ok(engine_failure(&e, "items")),
     };
 
-    // Hash the ETag over the document with an empty `timeStamp` placeholder:
-    // the field is the response *generation* time, so a hash over the final
-    // body would change on every request and `If-None-Match` would never
-    // match. The `caching::conditional_get` middleware honours this
-    // precomputed ETag instead of hashing the body.
-    // Carry the caller's filters and ordering onto the pagination links:
-    // following `rel="next"` is the OGC-recommended pattern, and a next link
-    // that drops them silently serves page 2 unfiltered and unsorted.
-    // `self` repeats the request; `next` and `prev` carry the interval the
-    // page read, which is the engine's named default window when the request
-    // gave none (#503), so the chain stays on it.
-    let links = |datetime: Option<&ds_core::feature::DatetimeInterval>| {
-        preserved_query(
-            query.bbox.as_ref(),
-            datetime,
-            &query.sortby,
-            &query.property_filters,
-        )
+    // Admitted before anything is built: a page's memory follows its
+    // vertices, which `limit` does not bound (#1610).
+    let footprint = Footprint::of(&page.features, &id, root);
+    let held = match wanted {
+        ds_core::html::Wanted::Json => footprint.geojson(),
+        ds_core::html::Wanted::Html => footprint.listing(),
     };
-    let filters = links(requested_datetime.as_ref());
-    let onward = (requested_datetime != query.datetime).then(|| links(query.datetime.as_ref()));
-    let mut doc = feature_page_to_geojson(
-        &page,
-        &id,
-        limit,
-        offset,
-        query.cursor.as_deref(),
-        PageLinks {
-            this: &filters,
-            onward: onward.as_deref(),
-        },
-        "",
-        root,
-        &crs,
-        &annotations(&state, engine.as_ref(), config, base),
-    );
-    crate::html::representation_links(&mut doc, wanted);
-    let time_stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    // Hash the selected representation with the volatile timestamp blanked.
-    // The HTML page is rendered once: the hash covers that render, and the
-    // generation time is written into it afterwards (#1135).
-    let (etag, mut resp) = match wanted {
-        ds_core::html::Wanted::Json => {
-            let blank = serde_json::to_string(&doc).expect("GeoJSON Value serializes");
-            let etag = api_common::caching::etag(blank.as_bytes());
-            doc["timeStamp"] = json!(time_stamp);
-            (etag, GeoJsonResponse(doc).into_response())
+    let permit = match response_budget::reserve(held, || {
+        let smaller = "request fewer with a smaller limit";
+        let n = page.features.len();
+        if wanted == ds_core::html::Wanted::Html && response_budget::could_fit(footprint.geojson())
+        {
+            format!("These {n} features are too large for an HTML page: request them with f=json, or {smaller}")
+        } else {
+            format!("These {n} features are too large for one response: {smaller}")
         }
-        ds_core::html::Wanted::Html => {
-            let mut page = crate::html::features_html(
-                &doc,
-                &config.title,
-                &id,
-                base,
-                root,
-                &html_controls(engine.as_ref()),
-            );
-            let etag = api_common::caching::etag(page.as_bytes());
-            crate::html::stamp_generation_time(&mut page, &time_stamp);
-            (etag, Html(page).into_response())
-        }
+    }) {
+        Ok(permit) => permit,
+        Err(e) => return Ok(engine_failure(&e, "items")),
     };
+
+    let (engine, title) = (engine.clone(), config.title.clone());
+    let (base, root) = (base.clone(), root.clone());
+    let owner = state.clone();
+    let built = crate::executor::encode(held, move || {
+        // Carry the caller's filters and ordering onto the pagination links:
+        // following `rel="next"` is the OGC-recommended pattern, and a next link
+        // that drops them silently serves page 2 unfiltered and unsorted.
+        // `self` repeats the request; `next` and `prev` carry the interval the
+        // page read, which is the engine's named default window when the request
+        // gave none (#503), so the chain stays on it.
+        let links = |datetime: Option<&ds_core::feature::DatetimeInterval>| {
+            preserved_query(
+                query.bbox.as_ref(),
+                datetime,
+                &query.sortby,
+                &query.property_filters,
+            )
+        };
+        let filters = links(requested_datetime.as_ref());
+        let onward = (requested_datetime != query.datetime).then(|| links(query.datetime.as_ref()));
+        let mut doc = feature_page_to_geojson(
+            &page,
+            &id,
+            limit,
+            offset,
+            query.cursor.as_deref(),
+            PageLinks {
+                this: &filters,
+                onward: onward.as_deref(),
+            },
+            "",
+            &root,
+            &crs,
+            &annotations(&owner, engine.as_ref(), &id, &base),
+        );
+        crate::html::representation_links(&mut doc, wanted);
+        let time_stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // The ETag covers the representation without its `timeStamp`: that is
+        // the response *generation* time, so a hash over the final body would
+        // change on every request and `If-None-Match` would never match. The
+        // `caching::conditional_get` middleware honours this precomputed ETag
+        // instead of hashing the body. Either form is written once, and the
+        // time put in afterwards (#1135, #1610).
+        let (body, etag) = match wanted {
+            ds_core::html::Wanted::Json => {
+                response_budget::encode(&doc, &time_stamp, footprint.body())
+            }
+            ds_core::html::Wanted::Html => {
+                let mut page = crate::html::features_html(
+                    &doc,
+                    &title,
+                    &id,
+                    &base,
+                    &root,
+                    &html_controls(engine.as_ref()),
+                );
+                let etag = api_common::caching::etag(page.as_bytes());
+                crate::html::stamp_generation_time(&mut page, &time_stamp);
+                (page.into_bytes(), etag)
+            }
+        };
+        drop(doc);
+        Ok((permit.into_body(body)?, crs, etag))
+    })
+    .await;
+    let (body, crs, etag) = match built {
+        Ok(built) => built,
+        Err(e) => return Ok(engine_failure(&e, "items")),
+    };
+    let mut resp = items_response(wanted, body);
     resp.headers_mut().insert(header::ETAG, etag);
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1346,26 +1436,59 @@ pub async fn item(
 
     let base = &request_base_url(&state, &headers);
     let root = &mount.root(base);
-    let mut doc = feature_to_geojson(
-        &feature,
-        &id,
-        root,
-        &crs,
-        &annotations(&state, engine.as_ref(), config, base),
-    );
-    crate::html::representation_links(&mut doc, wanted);
-    let resp = match wanted {
-        ds_core::html::Wanted::Json => GeoJsonResponse(doc).into_response(),
-        ds_core::html::Wanted::Html => Html(crate::html::features_html(
-            &doc,
-            &config.title,
-            &id,
-            base,
-            root,
-            &html_controls(engine.as_ref()),
-        ))
-        .into_response(),
+    let footprint = Footprint::of(std::slice::from_ref(&feature), &id, root);
+    let held = match wanted {
+        ds_core::html::Wanted::Json => footprint.geojson(),
+        ds_core::html::Wanted::Html => footprint.item_page(),
     };
+    let permit = match response_budget::reserve(held, || {
+        if wanted == ds_core::html::Wanted::Html && response_budget::could_fit(footprint.geojson())
+        {
+            "This feature is too large for an HTML page: request it with f=json".into()
+        } else {
+            "This feature is too large for the server to send".into()
+        }
+    }) {
+        Ok(permit) => permit,
+        Err(e) => return Ok(engine_failure(&e, "item")),
+    };
+    let (engine, title) = (engine.clone(), config.title.clone());
+    let (base, root) = (base.clone(), root.clone());
+    let owner = state.clone();
+    let built = crate::executor::encode(held, move || {
+        let mut doc = feature_to_geojson(
+            &feature,
+            &id,
+            &root,
+            &crs,
+            &annotations(&owner, engine.as_ref(), &id, &base),
+        );
+        crate::html::representation_links(&mut doc, wanted);
+        let body = match wanted {
+            ds_core::html::Wanted::Json => {
+                let mut body = Vec::with_capacity(footprint.body() as usize);
+                serde_json::to_writer(&mut body, &doc).expect("GeoJSON Value serializes");
+                body
+            }
+            ds_core::html::Wanted::Html => crate::html::features_html(
+                &doc,
+                &title,
+                &id,
+                &base,
+                &root,
+                &html_controls(engine.as_ref()),
+            )
+            .into_bytes(),
+        };
+        drop(doc);
+        Ok((permit.into_body(body)?, crs))
+    })
+    .await;
+    let (body, crs) = match built {
+        Ok(built) => built,
+        Err(e) => return Ok(engine_failure(&e, "item")),
+    };
+    let resp = items_response(wanted, body);
     Ok(with_vary(with_content_crs(resp, &crs)))
 }
 
@@ -1378,8 +1501,49 @@ pub(crate) enum Layout {
     Shared,
 }
 
-/// Features' description of a collection: its standard fields and `items`
-/// links, without `self`. Shared by the per-API service and the shared root.
+const SCHEMA_MEDIA_TYPE: &str = "application/schema+json";
+
+/// The URL of a collection's Sortables resource below `root`, or its OpenAPI
+/// path below a mount.
+fn sortables_url(root: &str, id: &str) -> String {
+    format!("{}/sortables", collection_url(root, id))
+}
+
+/// A collection's Sortables schema (Features Part 5 `/req/schemas/json-schema`,
+/// `/req/sortables/response`). `additionalProperties: false` states what
+/// `sortby` does with any other name: a 400.
+fn sortables_schema(engine: &dyn FeatureEngine, config: &CollectionConfig, root: &str) -> Value {
+    use ds_core::feature::SortableType;
+    let properties: Map<String, Value> = engine
+        .sortables()
+        .iter()
+        .map(|sortable| {
+            let (value_type, format) = match sortable.value_type {
+                SortableType::Number => ("number", None),
+                SortableType::Integer => ("integer", None),
+                SortableType::String => ("string", None),
+                SortableType::Boolean => ("boolean", None),
+                SortableType::DateTime => ("string", Some("date-time")),
+            };
+            let mut schema = json!({"title": sortable.title, "type": value_type});
+            if let Some(format) = format {
+                schema["format"] = json!(format);
+            }
+            (sortable.name.to_owned(), schema)
+        })
+        .collect();
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": sortables_url(root, &config.id),
+        "title": format!("{}: sortable properties", config.title),
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+    })
+}
+
+/// Features' description of a collection: its standard fields, `items` and
+/// `sortables` links, without `self`. Shared by the per-API service and the shared root.
 pub(crate) fn collection_parts(
     engine: &dyn FeatureEngine,
     config: &CollectionConfig,
@@ -1406,6 +1570,12 @@ pub(crate) fn collection_parts(
         }));
         fields.insert("dataType".into(), json!("vector"));
     }
+    links.push(json!({
+        "href": sortables_url(root, &config.id),
+        "rel": api_common::rel::SORTABLES,
+        "type": SCHEMA_MEDIA_TYPE,
+        "title": "Sortable properties"
+    }));
     // Part 2: exactly the CRSs `/items` accepts in `crs` and `bbox-crs`.
     fields.insert("crs".into(), json!(crate::crs::supported_uris()));
     fields.insert("storageCrs".into(), json!(FeatureCrs::Crs84.uri()));

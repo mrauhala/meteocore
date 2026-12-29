@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
@@ -3817,6 +3817,47 @@ pub struct OdimConfig {
     /// retained volumes × `prewarm_sweeps` × quantities × one sweep (#476).
     #[serde(default)]
     pub prewarm_quantities: Option<Vec<String>>,
+
+    /// Most radar sites one PVOL source (`engine_type = "odim-volume"`)
+    /// registers, each a collection of its own (#1619). A site past it is
+    /// left out with a rate-limited WARN, so a producer writing a changing or
+    /// garbled `NOD` cannot add collections without end. A registered site
+    /// keeps its place while its volumes are gone, until a reload or
+    /// `forget_sites_after` drops its collection. Default `256`, well above
+    /// a national network; `0` is a load error.
+    #[serde(default = "default_max_sites")]
+    pub max_sites: usize,
+
+    /// Where a PVOL source's layout names the radar (`engine_type =
+    /// "odim-volume"`, #1619): the last `/`-separated segments of an object
+    /// key or path, with `{nod}` exactly once and `*` for any other text
+    /// inside a segment. `"{nod}/*/*"` reads the folder two levels above the
+    /// file, `"*_{nod}_PVOL.h5"` its name. A volume whose `NOD` is not the one
+    /// its key names there, ASCII case aside, is skipped with a WARN: set it
+    /// for a source spanning several producers, so one's file cannot appear
+    /// under another's radar. Unset: the `NOD` comes from the file alone.
+    #[serde(default)]
+    pub nod_key_pattern: Option<String>,
+
+    /// How long a registered radar site of a PVOL source (`engine_type =
+    /// "odim-volume"`) may be absent from its catalog before the server drops
+    /// its collection without a reload (#1619): an ISO 8601 duration of at
+    /// least a day, such as `"P7D"`; a shorter one is a load error. Only time
+    /// in which the source goes on delivering other radars' volumes counts,
+    /// so an outage of the whole source, or a prefix that fails to list,
+    /// drops nothing. A site that comes back is registered again. Set it
+    /// longer than the longest outage of one radar: past it the site's URLs
+    /// are 404 instead of empty maps. Unset: a site stays until a reload.
+    #[serde(default)]
+    pub forget_sites_after: Option<String>,
+}
+
+/// Default [`OdimConfig::max_sites`]. Exposed so the COMP engine, which
+/// ignores the setting, can tell it was set.
+pub const DEFAULT_MAX_SITES: usize = 256;
+
+fn default_max_sites() -> usize {
+    DEFAULT_MAX_SITES
 }
 
 /// Default lowest-sweep pre-warm depth: the base tilt (the common animation
@@ -3866,6 +3907,56 @@ pub const DEFAULT_GRIB_READ_AHEAD: usize = 3;
 /// of its run ahead, the pre-warm's job: every frame then spends its share
 /// on steps a client may never draw.
 pub const MAX_GRIB_READ_AHEAD: usize = 12;
+
+/// The run hours of `[grib] run_hours` unset.
+const DEFAULT_GRIB_RUN_HOURS: &[u32] = &[0, 6, 12, 18];
+
+/// The longest step `[grib] expected_steps` may name, in hours: 100 years,
+/// the longest engine-grib's index parsers accept.
+const MAX_EXPECTED_STEP_HOURS: u32 = 100 * 366 * 24;
+
+/// The most steps `[grib] expected_steps` may name for one run hour: over a
+/// year of hourly ones.
+const MAX_EXPECTED_STEPS: usize = 10_000;
+
+/// `text` as a number written in digits only.
+fn parse_digits(text: &str) -> Option<u32> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// The hours of one run hour's `[grib] expected_steps`: a comma-separated
+/// list of single hours and `first/last/every` ranges, both ends included.
+fn parse_step_schedule(text: &str) -> Result<BTreeSet<u32>, String> {
+    let mut steps = BTreeSet::new();
+    for item in text.split(',').map(str::trim) {
+        let numbers: Option<Vec<u32>> = item.split('/').map(parse_digits).collect();
+        let (first, last, every) = match numbers.as_deref() {
+            Some(&[step]) => (step, step, 1),
+            Some(&[first, last, every]) => (first, last, every),
+            _ => {
+                return Err(format!(
+                    "'{item}' is neither an hour nor a 'first/last/every' range of hours"
+                ))
+            }
+        };
+        if last > MAX_EXPECTED_STEP_HOURS {
+            return Err(format!(
+                "'{item}' is past the longest step, {MAX_EXPECTED_STEP_HOURS} hours"
+            ));
+        }
+        if first > last || every == 0 || !(last - first).is_multiple_of(every) {
+            return Err(format!("the range '{item}' does not end on its last step"));
+        }
+        if ((last - first) / every) as usize >= MAX_EXPECTED_STEPS {
+            return Err(format!("'{item}' is more than {MAX_EXPECTED_STEPS} steps"));
+        }
+        steps.extend((first..=last).step_by(every as usize));
+    }
+    Ok(steps)
+}
 
 fn default_grib_read_ahead() -> usize {
     DEFAULT_GRIB_READ_AHEAD
@@ -4081,6 +4172,14 @@ pub struct GribConfig {
     /// the newest run is kept on top of them while it publishes (#1562).
     /// Unset keeps every run found.
     pub max_runs: Option<usize>,
+    /// The forecast steps the producer publishes, by run hour (#1569): two
+    /// digits to a comma-separated list of hours or `first/last/every`
+    /// ranges, `"00" = "0/144/3,150/360/6"`. The newest run of a listed hour
+    /// has finished publishing once each of its steps has been read, without
+    /// the 30-minute grace; a run hour not listed keeps the grace. Needs
+    /// `max_runs`. Parsed by [`Self::expected_step_hours`].
+    #[serde(default)]
+    pub expected_steps: Option<BTreeMap<String, String>>,
     /// Time window for file selection (ISO 8601 duration)
     pub time_window: Option<String>,
     /// Optional parameter filter — only expose these params. Default: all.
@@ -4158,6 +4257,7 @@ impl GribConfig {
             data_suffix: Some(data_suffix),
             poll_interval_secs: default_grib_poll_interval(),
             max_runs: None,
+            expected_steps: None,
             time_window: None,
             parameters: None,
             grid_cache_mb: None,
@@ -4169,6 +4269,44 @@ impl GribConfig {
             index_format,
             filename_contains: None,
         }
+    }
+
+    /// The run hours substituted into a remote `prefix_pattern`'s `{run}`.
+    pub fn effective_run_hours(&self) -> &[u32] {
+        self.run_hours.as_deref().unwrap_or(DEFAULT_GRIB_RUN_HOURS)
+    }
+
+    /// `expected_steps` as hours by run hour, empty when unset; `Err` says
+    /// what is wrong with it.
+    pub fn expected_step_hours(&self) -> Result<BTreeMap<u32, BTreeSet<u32>>, String> {
+        let Some(schedule) = &self.expected_steps else {
+            return Ok(BTreeMap::new());
+        };
+        if schedule.is_empty() {
+            return Err("names no run hour".into());
+        }
+        if self.max_runs.is_none() {
+            return Err("needs 'max_runs': without it no run is evicted".into());
+        }
+        // A day's prefix, or a fixed one, may hold any run hour.
+        let scanned = self
+            .prefix_pattern
+            .as_deref()
+            .filter(|pattern| self.data_path.is_none() && pattern.contains("{run}"))
+            .map(|_| self.effective_run_hours());
+        let mut hours = BTreeMap::new();
+        for (run, steps) in schedule {
+            let hour = parse_digits(run)
+                .filter(|&hour| run.len() == 2 && hour < 24)
+                .ok_or_else(|| format!("'{run}' is not a run hour, \"00\" to \"23\""))?;
+            if scanned.is_some_and(|scanned| !scanned.contains(&hour)) {
+                return Err(format!("run hour '{run}' is not one of 'run_hours'"));
+            }
+            let steps =
+                parse_step_schedule(steps).map_err(|why| format!("of run hour '{run}': {why}"))?;
+            hours.insert(hour, steps);
+        }
+        Ok(hours)
     }
 
     /// The decoded-grid cache size in MiB: [`DEFAULT_GRID_CACHE_MB`] when
@@ -5966,6 +6104,12 @@ impl ServerConfig {
                     )));
                 }
 
+                if let Err(why) = grib.expected_step_hours() {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': grib expected_steps {why}"
+                    )));
+                }
+
                 // Data source: exactly one of local `data_path`, S3
                 // `endpoint`+`bucket` or `[grib.azure]`. The S3 source needs
                 // *both* its fields, and a remote one `prefix_pattern`
@@ -7490,6 +7634,64 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         ));
         let error = deep.validate().unwrap_err().to_string();
         assert!(error.contains("read_ahead must be at most 12"), "{error}");
+    }
+
+    /// #1569: the steps a run hour publishes, off unless set; a schedule
+    /// that could never be met, or would do nothing, is a load error.
+    #[test]
+    fn grib_expected_steps_parse_and_are_validated() {
+        let source = "endpoint = \"https://s3\"\nbucket = \"b\"\n\
+                      prefix_pattern = \"%Y%m%d/{run}z/\"\nmax_runs = 1\n";
+        let unset = grib_collection(source);
+        let unset = unset.collections[0].grib.as_ref().unwrap();
+        assert_eq!(unset.expected_step_hours(), Ok(BTreeMap::new()));
+
+        let cfg = grib_collection(&format!(
+            "{source}expected_steps = {{ \"00\" = \"0/144/3, 150/360/6\", \"06\" = \"0,3,6\" }}\n"
+        ));
+        cfg.validate().unwrap();
+        let grib = cfg.collections[0].grib.as_ref().unwrap();
+        assert_ne!(grib, unset, "a change rebuilds the engine");
+        let hours = grib.expected_step_hours().unwrap();
+        assert_eq!(hours.keys().copied().collect::<Vec<_>>(), [0, 6]);
+        // ECMWF IFS open data at 00Z: every 3 h to 144 h, every 6 h to 360 h.
+        assert_eq!(hours[&0].len(), 85);
+        assert!(hours[&0].contains(&144) && !hours[&0].contains(&147));
+        assert_eq!(hours[&0].last(), Some(&360));
+        assert_eq!(hours[&6], BTreeSet::from([0, 3, 6]));
+
+        let error = |line: &str| {
+            let cfg = grib_collection(&format!("{source}{line}\n"));
+            cfg.validate().unwrap_err().to_string()
+        };
+        for (schedule, why) in [
+            ("{}", "names no run hour"),
+            ("{ \"6\" = \"0\" }", "'6' is not a run hour"),
+            ("{ \"24\" = \"0\" }", "'24' is not a run hour"),
+            ("{ \"+6\" = \"0\" }", "'+6' is not a run hour"),
+            ("{ \"03\" = \"0\" }", "'03' is not one of 'run_hours'"),
+            ("{ \"00\" = \"\" }", "neither an hour"),
+            ("{ \"00\" = \"0/144\" }", "neither an hour"),
+            ("{ \"00\" = \"0/144/3,\" }", "neither an hour"),
+            ("{ \"00\" = \"0-144\" }", "neither an hour"),
+            ("{ \"00\" = \"0/144/0\" }", "does not end on its last step"),
+            ("{ \"00\" = \"0/144/5\" }", "does not end on its last step"),
+            ("{ \"00\" = \"144/0/3\" }", "does not end on its last step"),
+            ("{ \"00\" = \"0/10000/1\" }", "more than 10000 steps"),
+            ("{ \"00\" = \"4000000000\" }", "past the longest step"),
+        ] {
+            let error = error(&format!("expected_steps = {schedule}"));
+            assert!(error.contains(why), "{schedule}: {error}");
+            assert!(error.contains("grib expected_steps"), "{error}");
+        }
+
+        // Any run hour may be in a directory; without max_runs none leaves.
+        let local = "data_path = \"d\"\nexpected_steps = { \"03\" = \"0/6/3\" }\n";
+        let error = grib_collection(local).validate().unwrap_err().to_string();
+        assert!(error.contains("needs 'max_runs'"), "{error}");
+        grib_collection(&format!("{local}max_runs = 1\n"))
+            .validate()
+            .unwrap();
     }
 
     #[test]
@@ -12390,5 +12592,22 @@ mod netcdf_tests {
         assert!(error.contains("requires a [collections.netcdf]"), "{error}");
         let error = validate(&config("csv", true)).unwrap_err().to_string();
         assert!(error.contains("[collections.netcdf] is set"), "{error}");
+    }
+
+    /// #1619: an `[odim]` table that names none of them registers up to 256
+    /// sites, forgets none
+    /// and takes a volume's `NOD` from its file alone.
+    #[test]
+    fn odim_site_settings_default_to_a_cap_and_no_key_check() {
+        let odim: super::OdimConfig = toml::from_str("").unwrap();
+        assert_eq!((odim.max_sites, odim.nod_key_pattern), (256, None));
+        assert_eq!(odim.forget_sites_after, None);
+        let odim: super::OdimConfig = toml::from_str(
+            "max_sites = 12\nnod_key_pattern = \"{nod}/*\"\nforget_sites_after = \"P7D\"",
+        )
+        .unwrap();
+        assert_eq!(odim.forget_sites_after.as_deref(), Some("P7D"));
+        assert_eq!(odim.max_sites, 12);
+        assert_eq!(odim.nod_key_pattern.as_deref(), Some("{nod}/*"));
     }
 }

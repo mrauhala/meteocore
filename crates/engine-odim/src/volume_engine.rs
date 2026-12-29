@@ -47,7 +47,7 @@
 //! `time_window` bounds both the date-partitioned prefixes scanned and
 //! the timestamps kept.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,6 +93,9 @@ use crate::quantities;
 use crate::read_budget::{Budget, Permit, BUDGET as READ_BUDGET};
 use crate::reader::{PixelClass, RawPixels, ReadError, VALUE_PRECISION};
 use crate::scan_metrics::{ScanCounts, ScanMetrics};
+use crate::sites::{
+    is_url_safe_nod, sites_over_cap, CatalogRules, SiteSlot, SiteSlots, MAX_NOD_LEN,
+};
 
 /// Default lazy-pixel cache size (MB) when `MC_PVOL_PIXEL_CACHE_MB` is
 /// unset. One shared budget bounds resident decoded pixels across every
@@ -516,12 +519,15 @@ pub(crate) struct ParseCache {
     /// 300 B each, where a parsed volume's metadata is about 400 B per moment
     /// (160 moments in an FMI volume): why they do not simply stay in `volumes`.
     left_out: Mutex<HashMap<FileId, LeftOut>>,
+    /// The sites that hold a place in the source's cap (#1619).
+    pub(crate) sites: SiteSlots,
     /// Bumped by [`scan_source`] and [`build_catalog`].
     pub(crate) counts: ScanCounts,
 }
 
 /// What a scan keeps of a volume it read and left out of the catalog
-/// (`max_files`, or a time outside `time_window` its name did not show). A
+/// (`max_files`, `max_sites`, a time outside `time_window` its name did not
+/// show, or a `NOD` its key does not confirm). A
 /// volume's site and time are inside the file, so without this every scan
 /// would read the file again to find it does not belong (#1398).
 #[derive(Debug)]
@@ -2307,6 +2313,17 @@ pub(crate) struct SiteMeta {
     /// lowest tilt ever samples. `None` when that sweep's geometry is
     /// malformed.
     lowest_sweep_range_m: Option<f64>,
+    /// The beam widths the lowest sweep's file states (#653).
+    beamwidth_h_deg: Option<f64>,
+    beamwidth_v_deg: Option<f64>,
+    /// Each sweep of the latest volume, lowest first: its elevation, rounded
+    /// as `vertical`'s levels are, and the Nyquist velocity (m/s) its file
+    /// states. One entry per sweep, so an angle scanned twice is listed
+    /// twice: its scans may differ in velocity.
+    nyquist: Vec<(f64, Option<f64>)>,
+    /// The tasks named by the latest volume's quality groups, sorted
+    /// distinct.
+    quality_tasks: Vec<String>,
     /// This site's sweep elevation angles (degrees).
     vertical: Option<VerticalDimension>,
     /// Pre-built 3D Tiles metadata snapshot, so `VolumeEngine::volume_info`
@@ -2359,6 +2376,8 @@ pub(crate) struct Catalog {
     /// The volumes `by_site` holds, counted in [`derive_catalog`]:
     /// `pvol_catalog_volumes` (#193).
     volumes: usize,
+    /// The sites the scan left out of `by_site` past `max_sites` (#1619).
+    sites_over_cap: usize,
 }
 
 /// The estimated heap of one site's derived metadata (#1307), without its
@@ -2379,6 +2398,8 @@ fn site_meta_bytes(meta: &SiteMeta) -> usize {
         + meta.quantities.heap_size()
         + meta.descriptions.heap_size()
         + meta.times.heap_size()
+        + meta.nyquist.capacity() * size_of::<(f64, Option<f64>)>()
+        + meta.quality_tasks.heap_size()
         + vertical
         + volume_info
         + meta.location.heap_size()
@@ -2481,7 +2502,7 @@ fn scan_source(
     collection_id: &str,
     source: &Source,
     cache: &ParseCache,
-    max_files: Option<usize>,
+    rules: &CatalogRules,
     depth: ScanDepth,
     prewarm: &Prewarm,
     cells_after: Option<&Catalog>,
@@ -2491,7 +2512,7 @@ fn scan_source(
         collection_id,
         source,
         cache,
-        max_files,
+        rules,
         depth,
         prewarm,
         cells_after,
@@ -2520,11 +2541,15 @@ fn scan_source(
 /// radars' files are read in the same pass. A new file's failed read ends
 /// nothing: an object refused for one radar must not keep another's volumes
 /// out. Local reads are one at a time either way: the next file follows.
+///
+/// A site past `max_sites` ([`sites_past_cap`], #1619) is left out with all
+/// its volumes, remembered like the others, so that none is read again until
+/// the site has a place. So is a volume whose `NOD` its key does not confirm.
 fn list_and_build(
     collection_id: &str,
     source: &Source,
     cache: &ParseCache,
-    max_files: Option<usize>,
+    rules: &CatalogRules,
     depth: ScanDepth,
     prewarm: &Prewarm,
     cells_after: Option<&Catalog>,
@@ -2569,17 +2594,29 @@ fn list_and_build(
     let mut remembered =
         std::mem::take(&mut *cache.left_out.lock().unwrap_or_else(|e| e.into_inner()));
     let (mut unread, mut to_read) = (Vec::new(), Vec::new());
+    let mut left_out = HashMap::new();
     for file in listing.pending {
         match remembered.remove(&file.id) {
-            Some(volume) if volume.is_still(&file.version) => unread.push((file, volume)),
-            _ => to_read.push(file),
+            Some(volume) if !volume.is_still(&file.version) => to_read.push(file),
+            // Its key cannot confirm it later either: no scan reads it back.
+            Some(volume) if !rules.confirms(&file.id, &volume.nod) => {
+                left_out.insert(file.id, volume);
+            }
+            Some(volume) => unread.push((file, volume)),
+            None => to_read.push(file),
         }
     }
+    // A failed LIST says nothing of the volumes held below that prefix: they
+    // stay served (#1613), and their sites keep their places.
+    let unlisted = held_below(&listing.unlisted, cells_after, time_filter);
+    let mut holding = cache.sites.held();
+    holding.extend(unlisted.keys().cloned());
 
     let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
-    let mut left_out = HashMap::new();
     // What is remembered of the files this pass reads back.
     let mut returning: HashMap<FileId, LeftOut> = HashMap::new();
+    // A file no read got: whose site it is, the scan cannot tell.
+    let mut unread_files = false;
     loop {
         let (read, failed) =
             build_catalog(collection_id, to_read, source, cache, prewarm, cells_after);
@@ -2590,9 +2627,11 @@ fn list_and_build(
         // listing can include volumes just outside the window (the prefix
         // is a whole UTC day), and a name need not show the volume's time.
         retain_within(&mut by_site, time_filter, &mut left_out);
+        retain_confirmed(collection_id, &mut by_site, rules, &mut left_out);
 
         let store_failing = matches!(source, Source::Remote { .. })
             && failed.iter().any(|id| returning.contains_key(id));
+        unread_files |= !failed.is_empty();
         // A failed read says nothing of the file: it stays remembered.
         for id in failed {
             if let Some(volume) = returning.remove(&id) {
@@ -2602,7 +2641,8 @@ fn list_and_build(
         if store_failing {
             break;
         }
-        let back = back_in_catalog(&by_site, &mut unread, max_files, time_filter);
+        let over = sites_past_cap(&by_site, &unread, time_filter, &holding, cells_after, rules);
+        let back = back_in_catalog(&by_site, &mut unread, rules.max_files, time_filter, &over);
         if back.is_empty() {
             break;
         }
@@ -2614,27 +2654,82 @@ fn list_and_build(
             })
             .unzip();
     }
+    let over = sites_past_cap(&by_site, &unread, time_filter, &holding, cells_after, rules);
+    for nod in &over {
+        let volumes = by_site.remove(nod).unwrap_or_default();
+        left_out.extend(volumes.into_iter().map(|entry| {
+            let volume = LeftOut::of(nod, &entry);
+            (entry.id, volume)
+        }));
+    }
+    cache
+        .sites
+        .warn_over_cap(collection_id, rules.max_sites, &over);
     left_out.extend(unread.into_iter().map(|(file, volume)| (file.id, volume)));
     // A failed LIST says nothing of the files it would have listed, so what
     // is remembered of them stays. An entry is only ever consulted through a
     // listed file, so a stale one is harmless; a clean listing forgets it.
-    // Nor of the volumes held below that prefix: they stay served (#1613).
     if !listing.unlisted.is_empty() {
         left_out.extend(remembered);
-        keep_unlisted(&mut by_site, &listing.unlisted, cells_after, time_filter);
+    }
+    for (nod, volumes) in unlisted {
+        by_site.entry(nod).or_default().extend(volumes);
     }
     *cache.left_out.lock().unwrap_or_else(|e| e.into_inner()) = left_out;
-    Ok(derive_catalog(by_site, cache, max_files))
+    let mut catalog = derive_catalog(by_site, cache, rules.max_files);
+    catalog.sites_over_cap = over.len();
+    if rules.forget_after.is_some() {
+        let now = Utc::now();
+        // A volume stamped in the future would stand still as the newest.
+        let newest = catalog.by_site_meta.values().filter_map(|meta| {
+            let mut times = meta.times.iter().rev();
+            times.find(|time| **time <= now).copied()
+        });
+        cache.sites.note_scan(
+            |nod| catalog.by_site.contains_key(nod),
+            listing.unlisted.is_empty() && !unread_files,
+            newest.max(),
+            std::time::Instant::now(),
+        );
+    }
+    Ok(catalog)
 }
 
-/// Add to `by_site` the volumes `held`, the catalog the scan replaces, has
-/// inside the window below the `unlisted` prefixes, whose LIST failed.
-fn keep_unlisted(
-    by_site: &mut HashMap<String, Vec<VolumeEntry>>,
+/// The sites with volumes in the window that have no place among
+/// [`CatalogRules::max_sites`] ([`sites_over_cap`], #1619): those of the
+/// volumes read (`by_site`) and of the ones remembered (`unread`), beside the
+/// sites `holding` a place. `replaced` is the catalog the scan replaces.
+fn sites_past_cap(
+    by_site: &HashMap<String, Vec<VolumeEntry>>,
+    unread: &[(PendingFile, LeftOut)],
+    filter: Option<TimeRange>,
+    holding: &HashSet<String>,
+    replaced: Option<&Catalog>,
+    rules: &CatalogRules,
+) -> HashSet<String> {
+    let mut asking: HashMap<&str, usize> = HashMap::new();
+    for (nod, volumes) in by_site {
+        if !volumes.is_empty() {
+            *asking.entry(nod).or_default() += volumes.len();
+        }
+    }
+    for (_, volume) in unread {
+        if time_within(volume.time, filter) {
+            *asking.entry(&volume.nod).or_default() += 1;
+        }
+    }
+    let known = |nod: &str| replaced.is_some_and(|catalog| catalog.by_site.contains_key(nod));
+    sites_over_cap(&asking, holding, known, rules.max_sites)
+}
+
+/// The volumes `held`, the catalog the scan replaces, has inside the window
+/// below the `unlisted` prefixes, whose LIST failed.
+fn held_below(
     unlisted: &[ds_storage::object_store::path::Path],
     held: Option<&Catalog>,
     filter: Option<TimeRange>,
-) {
+) -> HashMap<String, Vec<VolumeEntry>> {
+    let mut by_site = HashMap::new();
     let below = |id: &str| unlisted.iter().any(|prefix| below_prefix(prefix, id));
     for (nod, volumes) in held.iter().flat_map(|held| &held.by_site) {
         let kept: Vec<VolumeEntry> = volumes
@@ -2643,14 +2738,16 @@ fn keep_unlisted(
             .cloned()
             .collect();
         if !kept.is_empty() {
-            by_site.entry(nod.clone()).or_default().extend(kept);
+            by_site.insert(nod.clone(), kept);
         }
     }
+    by_site
 }
 
 /// The remembered volumes that rank among their site's newest `max_files`
 /// inside the window, against the volumes `by_site` holds, taken out of
-/// `unread` for the scan to read. The ranking is [`derive_catalog`]'s.
+/// `unread` for the scan to read. The ranking is [`derive_catalog`]'s. A site
+/// in `over`, past the source's cap, gets none back.
 ///
 /// None in steady state: a new volume only pushes them further out. One comes
 /// back when a kept file is removed from the source.
@@ -2659,6 +2756,7 @@ fn back_in_catalog(
     unread: &mut Vec<(PendingFile, LeftOut)>,
     max_files: Option<usize>,
     filter: Option<TimeRange>,
+    over: &HashSet<String>,
 ) -> Vec<(PendingFile, LeftOut)> {
     // A volume competing for its site's slots, and whether it is unread.
     type Competitor<'a> = (DateTime<Utc>, &'a str, bool);
@@ -2668,13 +2766,13 @@ fn back_in_catalog(
         sites.entry(nod).or_default().extend(held);
     }
     for (file, volume) in unread.iter() {
-        if time_within(volume.time, filter) {
+        if time_within(volume.time, filter) && !over.contains(&volume.nod) {
             let competitor = (volume.time, file.id.as_str(), true);
             sites.entry(&volume.nod).or_default().push(competitor);
         }
     }
     let cap = max_files.unwrap_or(usize::MAX);
-    let mut ranked_in = std::collections::HashSet::new();
+    let mut ranked_in = HashSet::new();
     for competitors in sites.values_mut() {
         competitors.sort_unstable();
         let newest = competitors.iter().rev().take(cap);
@@ -2712,6 +2810,32 @@ fn retain_within(
                 left_out.insert(e.id.clone(), LeftOut::of(nod, e));
             }
             within
+        });
+    }
+}
+
+/// Drop volumes whose file key does not name their radar as `[odim]
+/// nod_key_pattern` says into `left_out` (#1619), so one producer's file
+/// never appears under another's radar. Each is logged by the scan that reads
+/// it; no later one does while it is unchanged.
+fn retain_confirmed(
+    collection_id: &str,
+    by_site: &mut HashMap<String, Vec<VolumeEntry>>,
+    rules: &CatalogRules,
+    left_out: &mut HashMap<FileId, LeftOut>,
+) {
+    for (nod, list) in by_site {
+        list.retain(|e| {
+            let confirmed = rules.confirms(&e.id, nod);
+            if !confirmed {
+                tracing::warn!(
+                    "[{collection_id}] skipping PVOL file `{}`: its NOD `{nod}` is not the \
+                     radar its key names (`nod_key_pattern`)",
+                    e.id
+                );
+                left_out.insert(e.id.clone(), LeftOut::of(nod, e));
+            }
+            confirmed
         });
     }
 }
@@ -3449,13 +3573,15 @@ fn insert_volume(
     // and a WMS `LAYERS` token, so reject anything that isn't a clean
     // path segment. ODIM NODs are spec'd as 5 ASCII-alphanumeric chars
     // (2-letter country + 3-letter station), so this only fires on a
-    // malformed/adversarial file — a NOD with `/` would make the
+    // malformed/adversarial file (a longer one would also make a long
+    // collection id and metric label, #1619) — a NOD with `/` would make the
     // collection permanently unreachable (Axum stops `{id}` at the first
     // `/`), and `?`/`#`/space/non-ASCII would corrupt routing or the IRI.
     if !is_url_safe_nod(&nod) {
+        let shown: String = nod.chars().take(2 * MAX_NOD_LEN).collect();
         tracing::warn!(
-            "[{collection_id}] skipping PVOL file `{id}`: NOD `{nod}` contains \
-             characters invalid in a URL path segment (expected ASCII alphanumeric)"
+            "[{collection_id}] skipping PVOL file `{id}`: NOD {shown:?} is not 1 to \
+             {MAX_NOD_LEN} ASCII alphanumeric characters"
         );
         return;
     }
@@ -3464,17 +3590,6 @@ fn insert_volume(
         .entry(nod)
         .or_default()
         .push(VolumeEntry { id, volume });
-}
-
-/// Whether `nod` is safe to embed verbatim in a URL-routed collection id
-/// (`{base}-{nod}`) and a WMS `LAYERS` token: non-empty and **purely ASCII
-/// alphanumeric**. ODIM NODs are exactly that (5 chars, e.g. `fivih`), so
-/// this passes every well-formed code. Forbidding the `-` separator inside
-/// a nod also makes the per-site id `{base}-{nod}` unambiguous — two
-/// different sources can never derive the same id (`radar-a` + `b-fivih`
-/// vs `radar-a-b` + `fivih` would otherwise both yield `radar-a-b-fivih`).
-fn is_url_safe_nod(nod: &str) -> bool {
-    !nod.is_empty() && nod.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Finalise the grouped volume map into a [`Catalog`]: sort and cap each
@@ -3516,8 +3631,7 @@ fn derive_catalog(
     // files dropped from the source, plus volumes aged out of a site's
     // `max_files` window. `kept` is a set, so this is O(cache).
     let cache_bytes = {
-        let kept: std::collections::HashSet<&FileId> =
-            by_site.values().flatten().map(|e| &e.id).collect();
+        let kept: HashSet<&FileId> = by_site.values().flatten().map(|e| &e.id).collect();
         let mut guard = cache.volumes.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|k, _| kept.contains(k));
         // Its table and keys; its volumes are the catalog's, counted below.
@@ -3565,6 +3679,7 @@ fn derive_catalog(
         heap_bytes: heap_bytes as u64,
         snapshot_bytes: snapshot_bytes as u64,
         volumes,
+        sites_over_cap: 0,
     }
 }
 
@@ -3661,13 +3776,27 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
         let r = s.nbins as f64 * s.rscale + s.rstart;
         (s.rscale.is_finite() && s.rscale > 0.0 && r.is_finite() && r > 0.0).then_some(r)
     };
-    let lowest_sweep_range_m = latest
-        .volume
-        .sweeps
+    let sweeps = &latest.volume.sweeps;
+    let lowest_sweep = sweeps
         .iter()
         .filter(|s| s.elangle.is_finite())
-        .min_by(|a, b| a.elangle.total_cmp(&b.elangle))
-        .and_then(sweep_range);
+        .min_by(|a, b| a.elangle.total_cmp(&b.elangle));
+    let lowest_sweep_range_m = lowest_sweep.and_then(sweep_range);
+    let nyquist = sweeps
+        .iter()
+        .filter(|s| s.elangle.is_finite())
+        .map(|s| (round_elevation(s.elangle), s.how.nyquist))
+        .collect();
+    let mut quality_tasks: Vec<String> = sweeps
+        .iter()
+        .flat_map(|s| {
+            let moments = s.moments.iter().flat_map(|m| &m.quality);
+            s.quality.iter().chain(moments)
+        })
+        .filter_map(|q| q.task.clone())
+        .collect();
+    quality_tasks.sort_unstable();
+    quality_tasks.dedup();
 
     let mut times: Vec<DateTime<Utc>> = list.iter().map(|e| e.volume.time).collect();
     times.sort_unstable();
@@ -3802,6 +3931,10 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
         spatial_extent,
         coverage_radius_m,
         lowest_sweep_range_m,
+        beamwidth_h_deg: lowest_sweep.and_then(|s| s.how.beamwidth_h),
+        beamwidth_v_deg: lowest_sweep.and_then(|s| s.how.beamwidth_v),
+        nyquist,
+        quality_tasks,
         vertical,
         volume_info,
         location,
@@ -3823,9 +3956,10 @@ pub struct PolarVolumeEngine {
     /// Behind an `Arc` so per-site views can hold it cheaply for lazy pixel
     /// re-fetches.
     pub(crate) source: Arc<Source>,
-    /// Per-site cap on retained volumes (`OdimConfig.max_files`) — keeps
-    /// an archive source from loading every file into the catalog.
-    max_files: Option<usize>,
+    /// What bounds the catalog: the per-site cap on retained volumes
+    /// (`OdimConfig.max_files`), which keeps an archive source from loading
+    /// every file, the cap on sites and the check of their files' keys (#1619).
+    rules: CatalogRules,
     /// Lock-free catalog snapshot for `raster_info()` + `get_raster_tile`.
     pub(crate) catalog: Arc<ArcSwap<Catalog>>,
     /// Parse cache of **metadata-only** [`PolarVolume`]s keyed by file
@@ -3885,6 +4019,7 @@ impl PolarVolumeEngine {
     ) -> Result<Self, EngineError> {
         let source = Arc::new(build_source(collection_id, data_path, config)?);
         let prewarm = Prewarm::from_config(config)?;
+        let rules = CatalogRules::from_config(config)?;
 
         // An unbounded local source catalogs every `.h5` the directory
         // holds (~288 volumes/site/day at 5-min cadence) and advertises
@@ -3917,7 +4052,7 @@ impl PolarVolumeEngine {
             collection_id,
             &source,
             &parse_cache,
-            config.max_files,
+            &rules,
             ScanDepth::Bootstrap,
             &prewarm,
             None,
@@ -3949,7 +4084,7 @@ impl PolarVolumeEngine {
         let engine = Self {
             collection_id: collection_id.to_string(),
             source,
-            max_files: config.max_files,
+            rules,
             catalog: Arc::new(ArcSwap::from_pointee(catalog)),
             parse_cache,
             poll_interval: Duration::from_secs(config.poll_interval_secs.max(1)),
@@ -4002,13 +4137,14 @@ impl PolarVolumeEngine {
             time_window: None,
         });
         let parse_cache = Arc::new(ParseCache::default());
+        let rules = CatalogRules::keeping(None);
         // Pre-warm one sweep so the test path exercises the prime-from-bytes
         // branch (the integration suite drives the full remote scan).
         let catalog = scan_source(
             collection_id,
             &source,
             &parse_cache,
-            None,
+            &rules,
             ScanDepth::Full,
             &Prewarm::default_quantity(1),
             None,
@@ -4016,7 +4152,7 @@ impl PolarVolumeEngine {
         let engine = Self {
             collection_id: collection_id.to_string(),
             source,
-            max_files: None,
+            rules,
             catalog: Arc::new(ArcSwap::from_pointee(catalog)),
             parse_cache,
             poll_interval: Duration::from_secs(30),
@@ -4056,9 +4192,11 @@ impl PolarVolumeEngine {
     /// atomic loads and one catalog snapshot, for `/metrics`.
     pub fn scan_metrics(&self) -> ScanMetrics {
         let catalog = self.catalog.load();
-        self.parse_cache
-            .counts
-            .snapshot(catalog.volumes, catalog.by_site.len())
+        self.parse_cache.counts.snapshot(
+            catalog.volumes,
+            catalog.by_site.len(),
+            catalog.sites_over_cap,
+        )
     }
 
     /// The bytes read from the remote store since the engine was built:
@@ -4130,7 +4268,7 @@ impl PolarVolumeEngine {
             &self.collection_id,
             &self.source,
             &self.parse_cache,
-            self.max_files,
+            &self.rules,
             ScanDepth::Full,
             &self.prewarm,
             Some(&prev),
@@ -5290,7 +5428,8 @@ fn beam_height_at_ground(elangle_deg: f64, ground_distance_m: f64) -> f64 {
 }
 
 /// Tolerance (degrees) for the sweep-envelope guard in
-/// `sample_polar_slant`. ~Half a typical beam width — wide enough that
+/// `sample_polar_slant`: a sampling policy, not a beam width, and the same
+/// for every radar whatever width its files state. Wide enough that
 /// cells slightly outside the surveyed angle still snap to the nearest
 /// sweep, narrow enough that surface cells far from the radar (whose
 /// 4/3-Earth-inverted el drops below the horizon) and over-cone cells
@@ -5951,7 +6090,8 @@ impl PolarVolumeEngine {
     /// background poll swaps the catalog mid-registration. Snapshot — the
     /// server's recovery loop compares it with the sites it registered and
     /// re-runs the expansion once a poll brings a new one (#1462); a site
-    /// that leaves the catalog keeps its collection until an admin reload.
+    /// that leaves the catalog keeps its collection until an admin reload, or
+    /// until [`Self::sites_to_forget`] names it.
     pub fn sites(&self) -> Vec<(String, String)> {
         let catalog = self.catalog.load();
         let mut sites: Vec<(String, String)> = catalog
@@ -6008,6 +6148,7 @@ impl PolarVolumeEngine {
                         .filter(|x| x.is_finite())
                         .min_by(f64::total_cmp)
                 }),
+                lowest_beamwidth_v_deg: meta.beamwidth_v_deg,
             })
             .collect();
         sites.sort_by(|a, b| a.id.cmp(&b.id));
@@ -6025,7 +6166,34 @@ impl PolarVolumeEngine {
             nod: nod.to_string(),
             collection_id: collection_id.to_string(),
             resampling: self.resampling,
+            _slot: self.hold_site(nod),
         }
+    }
+
+    /// Radar `nod`'s place in the source's cap (`[odim] max_sites`, #1619),
+    /// kept until the last holder drops it. The server holds one per site it
+    /// lists as registered, so a source whose `apis` names only `features`,
+    /// which keeps no views, is capped too.
+    pub fn hold_site(&self, nod: &str) -> Arc<SiteSlot> {
+        self.parse_cache.sites.hold(nod)
+    }
+
+    /// The held sites absent from the catalog for `[odim]
+    /// forget_sites_after`, for the server to drop (#1619). Empty without
+    /// the setting.
+    pub fn sites_to_forget(&self) -> HashSet<String> {
+        let sites = &self.parse_cache.sites;
+        self.rules
+            .forget_after
+            .map(|limit| sites.absent_for(limit))
+            .unwrap_or_default()
+    }
+
+    /// Lengthen every absence the scans have counted, for tests: the least
+    /// `forget_sites_after` is a day.
+    #[doc(hidden)]
+    pub fn lengthen_absences(&self, time: Duration) {
+        self.parse_cache.sites.lengthen_absences(time);
     }
 }
 
@@ -6060,16 +6228,30 @@ impl PolarVolumeEngine {
             "antenna_height_m".into(),
             PropertyValue::Float(meta.height_m),
         );
+        let opt_float = |v: Option<f64>| v.map_or(PropertyValue::Null, PropertyValue::Float);
+        let strings = |list: &[String]| {
+            PropertyValue::List(list.iter().cloned().map(PropertyValue::String).collect())
+        };
+        props.insert("quantities".into(), strings(&meta.quantities));
+        // What the files state of the antenna, the sweeps and their quality
+        // processing (#653); null or empty where they state nothing.
+        props.insert("beamwidth_h_deg".into(), opt_float(meta.beamwidth_h_deg));
+        props.insert("beamwidth_v_deg".into(), opt_float(meta.beamwidth_v_deg));
         props.insert(
-            "quantities".into(),
+            "nyquist_velocities".into(),
             PropertyValue::List(
-                meta.quantities
+                meta.nyquist
                     .iter()
-                    .cloned()
-                    .map(PropertyValue::String)
+                    .map(|&(angle, ni)| {
+                        PropertyValue::Object(vec![
+                            ("elevation_angle".into(), PropertyValue::Float(angle)),
+                            ("nyquist_velocity_ms".into(), opt_float(ni)),
+                        ])
+                    })
                     .collect(),
             ),
         );
+        props.insert("quality_tasks".into(), strings(&meta.quality_tasks));
         let angles = meta
             .vertical
             .as_ref()
@@ -6078,9 +6260,7 @@ impl PolarVolumeEngine {
         props.insert("elevation_angles".into(), PropertyValue::List(angles));
         props.insert(
             "coverage_radius_m".into(),
-            meta.coverage_radius_m
-                .map(PropertyValue::Float)
-                .unwrap_or(PropertyValue::Null),
+            opt_float(meta.coverage_radius_m),
         );
         props.insert(
             "latest_volume_time".into(),
@@ -6194,6 +6374,8 @@ fn feature_version_of(nods: &[String], by_site_meta: &HashMap<String, SiteMeta>)
             meta.lat,
             meta.height_m,
             meta.coverage_radius_m.unwrap_or(f64::NAN),
+            meta.beamwidth_h_deg.unwrap_or(f64::NAN),
+            meta.beamwidth_v_deg.unwrap_or(f64::NAN),
         ] {
             h = fnv1a_update(h, &f.to_bits().to_le_bytes());
         }
@@ -6220,6 +6402,15 @@ fn feature_version_of(nods: &[String], by_site_meta: &HashMap<String, SiteMeta>)
         for a in levels {
             h = fnv1a_update(h, &a.to_bits().to_le_bytes());
         }
+        h = fnv1a_update(h, &(meta.nyquist.len() as u64).to_le_bytes());
+        for (angle, ni) in &meta.nyquist {
+            h = fnv1a_update(h, &angle.to_bits().to_le_bytes());
+            h = fnv1a_update(h, &ni.unwrap_or(f64::NAN).to_bits().to_le_bytes());
+        }
+        for task in &meta.quality_tasks {
+            h = fnv1a_update(h, task.as_bytes());
+            h = fnv1a_update(h, b"\x1f");
+        }
     }
     h
 }
@@ -6245,6 +6436,9 @@ impl FeatureEngine for PolarVolumeEngine {
                         "quantities",
                         "elevation_angles",
                         "coverage_radius_m",
+                        "beamwidth_h_deg",
+                        "beamwidth_v_deg",
+                        "quality_tasks",
                         "latest_volume_time",
                         "volume_count",
                         "collection",
@@ -6381,6 +6575,9 @@ pub struct PolarVolumeSiteView {
     /// Resampling method for the Cartesian render (`OdimConfig.resampling`),
     /// inherited from the owning engine. WMS/Maps/Tiles only.
     pub(crate) resampling: ResamplingMethod,
+    /// The site's place in the source's cap (`OdimConfig.max_sites`), kept
+    /// while a view of it lives: until a reload drops its collection.
+    pub(crate) _slot: Arc<SiteSlot>,
 }
 
 /// The metadata of a site view whose site has no metadata in the catalog
@@ -9044,6 +9241,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let pix = test_pixels();
         assert!(pix
@@ -9202,13 +9400,7 @@ mod tests {
                 PutPayload::from(bytes.clone()),
             ))
             .unwrap();
-        let counted = Arc::new(CountingStore {
-            inner: Arc::new(inner),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(Arc::new(inner));
         let source = Source::Remote {
             store: ds_storage::DataStore::new(counted.clone()),
             endpoint: "https://s3.example.com".to_string(),
@@ -9741,9 +9933,114 @@ mod tests {
         forbidden: Mutex<std::collections::HashSet<String>>,
         /// Prefixes whose LIST fails (#1398).
         failing_lists: Mutex<std::collections::HashSet<String>>,
+        /// The keys with a GET in flight, with how many, and the most keys
+        /// there were at once.
+        in_flight: Mutex<(HashMap<String, usize>, usize)>,
+        /// Set by [`CountingStore::hold_rounds`].
+        rounds: std::sync::OnceLock<Rounds>,
+    }
+
+    /// See [`CountingStore::hold_rounds`].
+    #[derive(Debug)]
+    struct Rounds {
+        keys: usize,
+        size: usize,
+        /// The keys asked for so far, in order; watched, so a held GET wakes.
+        asked: tokio::sync::watch::Sender<Vec<String>>,
+        /// Set once a round stayed incomplete: nothing is held any more.
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl Rounds {
+        /// Wait until the round of `key` is complete.
+        async fn join(&self, key: &str) {
+            use std::sync::atomic::Ordering;
+            let mut asked = self.asked.subscribe();
+            self.asked.send_if_modified(|asked| {
+                let new = !asked.iter().any(|k| k == key);
+                if new {
+                    asked.push(key.to_string());
+                }
+                new
+            });
+            let nth = asked.borrow().iter().position(|k| k == key).unwrap();
+            let complete = ((nth / self.size + 1) * self.size).min(self.keys);
+            if self.broken.load(Ordering::SeqCst) {
+                return;
+            }
+            // Only a walk that does not overlap its downloads waits this
+            // long, and its test then fails on `rounds_completed`.
+            let whole = asked.wait_for(|asked| asked.len() >= complete);
+            if tokio::time::timeout(Duration::from_secs(20), whole)
+                .await
+                .is_err()
+            {
+                self.broken.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// A GET counted in [`CountingStore::in_flight`] until dropped.
+    struct InFlight<'a>(&'a CountingStore, String);
+
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            let mut in_flight = self.0.in_flight.lock().unwrap();
+            let count = in_flight.0.get_mut(&self.1).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                in_flight.0.remove(&self.1);
+            }
+        }
     }
 
     impl CountingStore {
+        fn new(inner: Arc<dyn ds_storage::object_store::ObjectStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                gets: Mutex::default(),
+                fail_first: Mutex::default(),
+                forbidden: Mutex::default(),
+                failing_lists: Mutex::default(),
+                in_flight: Mutex::default(),
+                rounds: std::sync::OnceLock::new(),
+            })
+        }
+
+        /// Hold the first GET of each of the `keys` files a walk reads until
+        /// `size` of them, or the last ones left, are asked for: the first
+        /// `size` together, then the next `size`. A walk then completes its
+        /// rounds only if it has that many files in flight at once, however
+        /// slow the machine is.
+        fn hold_rounds(&self, keys: usize, size: usize) {
+            let rounds = Rounds {
+                keys,
+                size,
+                asked: tokio::sync::watch::Sender::new(Vec::new()),
+                broken: std::sync::atomic::AtomicBool::new(false),
+            };
+            self.rounds.set(rounds).expect("held once");
+        }
+
+        /// Whether every round [`Self::hold_rounds`] held was completed.
+        fn rounds_completed(&self) -> bool {
+            let rounds = self.rounds.get().expect("rounds are held");
+            rounds.asked.borrow().len() == rounds.keys
+                && !rounds.broken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The most files that had a GET in flight at once.
+        fn most_in_flight(&self) -> usize {
+            self.in_flight.lock().unwrap().1
+        }
+
+        fn enter(&self, key: &str) -> InFlight<'_> {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            *in_flight.0.entry(key.to_string()).or_default() += 1;
+            in_flight.1 = in_flight.1.max(in_flight.0.len());
+            InFlight(self, key.to_string())
+        }
+
         /// The GETs of the volume file `file_id` so far.
         fn gets(&self, file_id: &str) -> usize {
             let key = ds_storage::object_store::path::Path::from(file_id).to_string();
@@ -9805,6 +10102,10 @@ mod tests {
                     path: key,
                     source: "Access Denied".into(),
                 });
+            }
+            let _in_flight = self.enter(&key);
+            if let Some(rounds) = self.rounds.get() {
+                rounds.join(&key).await;
             }
             let result = self.inner.get_opts(location, options).await;
             if self.fail_first.lock().unwrap().remove(&key) {
@@ -9917,13 +10218,7 @@ mod tests {
             wait_get_per_call: delay,
             ..ThrottleConfig::default()
         };
-        let counted = Arc::new(CountingStore {
-            inner: Arc::new(ThrottledStore::new(inner, config)),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(Arc::new(ThrottledStore::new(inner, config)));
         let source = Source::Remote {
             store: ds_storage::DataStore::new(counted.clone()),
             endpoint: "https://s3.example.com".to_string(),
@@ -10025,22 +10320,19 @@ mod tests {
     }
 
     /// #999: a walk over V cold remote volumes downloads them concurrently,
-    /// at most `MAX_WALK_VOLUMES_IN_FLIGHT` (four) at a time: its wall time
-    /// scales with ceil(V / 4) round trips, not V, and each file is
-    /// downloaded exactly once, ahead of the walk reaching it. For level
+    /// at most `MAX_WALK_VOLUMES_IN_FLIGHT` (four) at a time, and each file
+    /// is downloaded exactly once, ahead of the walk reaching it. For level
     /// series and profiles on a query runtime worker and cross-sections on
-    /// its blocking pool. 17 volumes are five rounds at four in flight but
-    /// four at five, so the lower bound pins the cap; the upper bound is
-    /// half the sequential walk's time, 0.7 s above the lower one for a
-    /// loaded runner.
+    /// its blocking pool. The store holds the downloads until four are in
+    /// flight, round after round, so the walk completes the rounds only by
+    /// overlapping them, and counts the most in flight at once: a fifth
+    /// would start while [`READ_DELAY`] keeps the four in flight.
     #[test]
     fn walks_download_volumes_concurrently_at_most_four_at_once() {
         let n: usize = 17;
-        let rounds = n.div_ceil(MAX_WALK_VOLUMES_IN_FLIGHT) as u32;
-        let sequential = READ_DELAY * n as u32;
         for walk in [Walk::Series, Walk::Profiles, Walk::Section] {
-            let (source, volumes) = throttled_remote_volumes(n, READ_DELAY, None);
-            let started = std::time::Instant::now();
+            let (source, volumes, counted) = counted_remote_volumes(n, READ_DELAY, None);
+            counted.hold_rounds(n, MAX_WALK_VOLUMES_IN_FLIGHT);
             let results = run_walk(
                 walk,
                 source.clone(),
@@ -10049,20 +10341,19 @@ mod tests {
                 None,
             )
             .unwrap_or_else(|e| panic!("{walk:?}: {e}"));
-            let elapsed = started.elapsed();
             let coverages = match walk {
                 Walk::Series => 2,
                 Walk::Profiles | Walk::Section => n,
             };
             assert_eq!(results.len(), coverages, "{walk:?}");
             assert!(
-                elapsed >= READ_DELAY * rounds,
-                "{walk:?}: {elapsed:?} for {n} volumes: more than \
-                 {MAX_WALK_VOLUMES_IN_FLIGHT} downloads overlapped"
+                counted.rounds_completed(),
+                "{walk:?}: the downloads did not overlap"
             );
-            assert!(
-                elapsed < sequential / 2,
-                "{walk:?}: {elapsed:?} is not well under the sequential {sequential:?}"
+            assert_eq!(
+                counted.most_in_flight(),
+                MAX_WALK_VOLUMES_IN_FLIGHT,
+                "{walk:?}: volumes in flight at once"
             );
             for e in volumes.iter() {
                 assert_eq!(file_fetches::count(&e.id), 1, "{walk:?}: `{}`", e.id);
@@ -10420,8 +10711,8 @@ mod tests {
     /// #1261: a walk over volumes whose moments have a byte-range plan reads
     /// ahead only those ranges, never the whole file: a GET per range, as
     /// many bytes as the plan, each volume read ahead once, and still at
-    /// most four volumes at a time (wall time ≈ ceil(V/4) GET delays, as in
-    /// `walks_download_volumes_concurrently_at_most_four_at_once`). The
+    /// most four volumes at a time, round after round, as in
+    /// `walks_download_volumes_concurrently_at_most_four_at_once`. The
     /// answers are the sequential walk's, which reads the same ranges as it
     /// reaches each volume.
     #[test]
@@ -10456,19 +10747,18 @@ mod tests {
             assert_eq!(bytes_read(&source), n as u64 * plan.bytes(), "{walk:?}");
 
             let n: usize = 17;
-            let rounds = n.div_ceil(MAX_WALK_VOLUMES_IN_FLIGHT) as u32;
-            let (source, volumes, _, _) = ranged_remote_volumes(n, READ_DELAY);
-            let started = std::time::Instant::now();
+            let (source, volumes, store, _) = ranged_remote_volumes(n, READ_DELAY);
+            store.hold_rounds(n, MAX_WALK_VOLUMES_IN_FLIGHT);
             run_walk(walk, source, volumes, Some(query_runtime()), None)
                 .unwrap_or_else(|e| panic!("{walk:?}: {e}"));
-            let elapsed = started.elapsed();
             assert!(
-                elapsed >= READ_DELAY * rounds,
-                "{walk:?}: {elapsed:?}: more than {MAX_WALK_VOLUMES_IN_FLIGHT} volumes in flight"
+                store.rounds_completed(),
+                "{walk:?}: the ranged reads did not overlap"
             );
-            assert!(
-                elapsed < READ_DELAY * n as u32 / 2,
-                "{walk:?}: {elapsed:?}: the ranged reads did not overlap"
+            assert_eq!(
+                store.most_in_flight(),
+                MAX_WALK_VOLUMES_IN_FLIGHT,
+                "{walk:?}: volumes in flight at once"
             );
         }
     }
@@ -11302,6 +11592,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -11310,6 +11601,8 @@ mod tests {
             rscale: 1_000.0, // 1 km per bin
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         PolarVolume {
@@ -11604,6 +11897,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         (moment, RawPixels::U16(data))
     }
@@ -11889,6 +12183,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -11897,6 +12192,8 @@ mod tests {
             rscale: 1_000.0,
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         let vol = PolarVolume {
@@ -11978,6 +12275,7 @@ mod tests {
             dataset_path: SYNTHETIC_DS.to_string(),
             cell_bytes: 2,
             spans: None,
+            quality: Vec::new(),
         };
         let sweep = Sweep {
             elangle: 0.5,
@@ -11986,6 +12284,8 @@ mod tests {
             rscale: 1_000.0,
             rstart: 0.0,
             a1gate: 0,
+            how: Default::default(),
+            quality: Vec::new(),
             moments: vec![moment],
         };
         let vol = PolarVolume {
@@ -12095,6 +12395,9 @@ mod tests {
             resampling: Default::default(),
             prewarm_sweeps: 1,
             prewarm_quantities: None,
+            max_sites: ds_core::config::DEFAULT_MAX_SITES,
+            nod_key_pattern: None,
+            forget_sites_after: None,
         }
     }
 
@@ -12601,6 +12904,7 @@ mod tests {
             nod: nod.to_string(),
             collection_id: format!("test-{nod}"),
             resampling: ResamplingMethod::default(),
+            _slot: Arc::default(),
         }
     }
 
@@ -12710,6 +13014,7 @@ mod tests {
             nod: nod.to_string(),
             collection_id: format!("test-{nod}"),
             resampling: view.resampling,
+            _slot: Arc::default(),
         };
 
         let first = view.raster_info_shared();
@@ -13233,6 +13538,7 @@ mod tests {
             nod: "good".into(),
             collection_id: "test".into(),
             resampling: ResamplingMethod::default(),
+            _slot: Arc::default(),
         };
         // The view for `good` advertises its quantity; metadata is present.
         assert!(!MapEngine::raster_info(&view).parameters.is_empty());
@@ -13251,24 +13557,6 @@ mod tests {
             derive_site_meta("fivih", &list).is_none(),
             "a site whose sweeps carry no moments must yield no SiteMeta"
         );
-    }
-
-    /// `is_url_safe_nod` accepts well-formed ODIM codes and rejects any NOD
-    /// that would break URL routing if used in a `{base}-{nod}` collection
-    /// id.
-    #[test]
-    fn is_url_safe_nod_accepts_codes_rejects_routing_breakers() {
-        for ok in ["fivih", "fianj", "se1", "ukabc2"] {
-            assert!(is_url_safe_nod(ok), "{ok} should be accepted");
-        }
-        // Routing-breakers, degenerate boundary separators, and any nod with
-        // a `-`/`_` (which could make `{base}-{nod}` collide across sources).
-        for bad in [
-            "", "fi/bad", "fi?x", "fi#x", "fi bad", "fiäö", "a.b", "-", "_", "-a", "a-", "_x",
-            "x_", "b-fivih", "uk-abc_2",
-        ] {
-            assert!(!is_url_safe_nod(bad), "{bad:?} should be rejected");
-        }
     }
 
     /// When every selected volume yields no plottable coverage (a sweep
@@ -14033,7 +14321,7 @@ mod tests {
                 data_dir: PathBuf::from("/nonexistent-test-pvol"),
                 time_window: None,
             }),
-            max_files: None,
+            rules: CatalogRules::keeping(None),
             catalog: Arc::new(ArcSwap::from_pointee(catalog)),
             parse_cache: Arc::default(),
             poll_interval: Duration::from_secs(30),
@@ -14124,6 +14412,77 @@ mod tests {
             Some(&PropertyValue::String(
                 "radar-fi-volume-local-h5-fivih".into()
             ))
+        );
+    }
+
+    /// #653: a site's properties and its entry in the beam-geometry join
+    /// carry what its files state of beam widths, Nyquist velocities and
+    /// quality processing, and null or nothing where they state nothing.
+    #[test]
+    fn site_metadata_states_only_what_the_files_do() {
+        use ds_core::radar_sites::RadarSiteSource;
+        let volume = |bytes: &'static [u8]| {
+            crate::pvol::read_polar_volume(&Bytes::from_static(bytes)).unwrap()
+        };
+        let by_site = HashMap::from([
+            (
+                "stated".to_string(),
+                vec![entry(volume(crate::pvol::tests::HOW_QUALITY), "v0")],
+            ),
+            (
+                "silent".to_string(),
+                vec![entry(volume(crate::pvol::tests::COLD_BATCH), "v0")],
+            ),
+        ]);
+        let engine = engine_for(by_site, "radar");
+        let property = |nod: &str, name: &str| {
+            let site = FeatureEngine::get_feature(&engine, nod).unwrap();
+            site.properties.get(name).cloned().unwrap()
+        };
+        let sweep = |angle: f64, ni: PropertyValue| {
+            PropertyValue::Object(vec![
+                ("elevation_angle".into(), PropertyValue::Float(angle)),
+                ("nyquist_velocity_ms".into(), ni),
+            ])
+        };
+        use PropertyValue::{Float, List, Null};
+        assert_eq!(property("stated", "beamwidth_h_deg"), Float(1.1));
+        assert_eq!(property("stated", "beamwidth_v_deg"), Float(0.9));
+        assert_eq!(
+            property("stated", "nyquist_velocities"),
+            List(vec![
+                sweep(0.5, Float(24.0)),
+                sweep(1.0, Float(40.125)),
+                sweep(1.5, Null),
+            ])
+        );
+        assert_eq!(
+            property("stated", "quality_tasks"),
+            List(
+                [
+                    "fi.fmi.rack.AnDRe.Detector.OverallQuality",
+                    "pl.imgw.quality.qi_total",
+                    "se.smhi.detector.beamblockage",
+                ]
+                .map(|t| PropertyValue::String(t.into()))
+                .to_vec()
+            )
+        );
+        assert_eq!(property("silent", "beamwidth_h_deg"), Null);
+        assert_eq!(property("silent", "beamwidth_v_deg"), Null);
+        assert_eq!(
+            property("silent", "nyquist_velocities"),
+            List(vec![sweep(0.5, Null), sweep(1.0, Null)])
+        );
+        assert_eq!(property("silent", "quality_tasks"), List(vec![]));
+        let widths: Vec<_> = engine
+            .radar_sites()
+            .into_iter()
+            .map(|s| (s.id, s.lowest_beamwidth_v_deg))
+            .collect();
+        assert_eq!(
+            widths,
+            [("silent".into(), None), ("stated".into(), Some(0.9))]
         );
     }
 
@@ -14343,6 +14702,10 @@ mod tests {
                 spatial_extent: None,
                 coverage_radius_m: None,
                 lowest_sweep_range_m: None,
+                beamwidth_h_deg: None,
+                beamwidth_v_deg: None,
+                nyquist: Vec::new(),
+                quality_tasks: Vec::new(),
                 vertical: None,
                 volume_info: Arc::default(),
                 location: Arc::default(),
@@ -14363,6 +14726,20 @@ mod tests {
         .into_iter()
         .collect();
         assert_ne!(v0, feature_version_of(&nods, &plc_fixed), "PLC change");
+
+        // #653: each of the properties read from `how` and quality groups.
+        let changes: [fn(&mut SiteMeta); 4] = [
+            |m| m.beamwidth_h_deg = Some(1.0),
+            |m| m.beamwidth_v_deg = Some(1.0),
+            |m| m.nyquist = vec![(0.5, Some(48.0))],
+            |m| m.quality_tasks = vec!["task".into()],
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut meta = meta_with(Some("Vihti"), 100.0);
+            change(&mut meta);
+            let changed = HashMap::from([("fivih".to_string(), meta)]);
+            assert_ne!(v0, feature_version_of(&nods, &changed), "change {i}");
+        }
 
         let height_fixed: HashMap<String, SiteMeta> =
             [("fivih".to_string(), meta_with(Some("Vihti"), 101.0))]
@@ -14478,13 +14855,7 @@ mod tests {
         };
         put("scan-193/202609161200_test_PVOL.h5", COLD_BATCH).await;
         put("scan-193/202609161205_test_PVOL.h5", COLD_BATCH).await;
-        let counted = Arc::new(CountingStore {
-            inner: inner.clone(),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(inner.clone());
         let store = ds_storage::DataStore::new(counted.clone());
         let engine =
             PolarVolumeEngine::new_remote_for_test("pvol-remote-193", store, "scan-193/").unwrap();
@@ -14590,7 +14961,7 @@ mod tests {
         dir: tempfile::TempDir,
         source: Source,
         cache: ParseCache,
-        max_files: usize,
+        rules: CatalogRules,
     }
 
     impl ScanRig {
@@ -14617,7 +14988,7 @@ mod tests {
                 dir,
                 source,
                 cache: ParseCache::default(),
-                max_files,
+                rules: CatalogRules::keeping(Some(max_files)),
             }
         }
 
@@ -14666,7 +15037,7 @@ mod tests {
                 "scan-rig",
                 &self.source,
                 cache,
-                Some(self.max_files),
+                &self.rules,
                 depth,
                 &Prewarm::default_quantity(0),
                 None,
@@ -14696,7 +15067,7 @@ mod tests {
         /// The volumes this rig's scans have read and parsed, and the files
         /// they have read that did not parse.
         fn reads(&self) -> (u64, u64) {
-            let counts = self.cache.counts.snapshot(0, 0);
+            let counts = self.cache.counts.snapshot(0, 0, 0);
             (counts.parsed, counts.parse_failures)
         }
     }
@@ -14810,13 +15181,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let counted = Arc::new(CountingStore {
-            inner: inner.clone(),
-            gets: Mutex::default(),
-            fail_first: Mutex::default(),
-            forbidden: Mutex::default(),
-            failing_lists: Mutex::default(),
-        });
+        let counted = CountingStore::new(inner.clone());
         let store = ds_storage::DataStore::new(counted.clone());
         let source = Source::Remote {
             store: store.clone(),
@@ -14831,7 +15196,7 @@ mod tests {
                 "trim-1398",
                 &source,
                 &cache,
-                Some(2),
+                &CatalogRules::keeping(Some(2)),
                 ScanDepth::Full,
                 &Prewarm::default_quantity(0),
                 None,
@@ -15094,19 +15459,13 @@ mod tests {
         counted: Arc<CountingStore>,
         source: Source,
         cache: ParseCache,
-        max_files: usize,
+        rules: CatalogRules,
     }
 
     impl CountedRig {
         fn new(prefix_pattern: &str, time_window: Option<&str>, max_files: usize) -> Self {
             let inner = Arc::new(ds_storage::object_store::memory::InMemory::new());
-            let counted = Arc::new(CountingStore {
-                inner: inner.clone(),
-                gets: Mutex::default(),
-                fail_first: Mutex::default(),
-                forbidden: Mutex::default(),
-                failing_lists: Mutex::default(),
-            });
+            let counted = CountingStore::new(inner.clone());
             let source = Source::Remote {
                 store: ds_storage::DataStore::new(counted.clone()),
                 endpoint: "test://local".to_string(),
@@ -15119,7 +15478,7 @@ mod tests {
                 counted,
                 source,
                 cache: ParseCache::default(),
-                max_files,
+                rules: CatalogRules::keeping(Some(max_files)),
             }
         }
 
@@ -15156,7 +15515,7 @@ mod tests {
                 "counted-rig",
                 &self.source,
                 cache,
-                Some(self.max_files),
+                &self.rules,
                 ScanDepth::Full,
                 &Prewarm::default_quantity(0),
                 None,
@@ -15205,7 +15564,7 @@ mod tests {
         // The GET that the failing store refuses, of the newest alone.
         assert_eq!(rig.calls(&keys), read_all + 1);
         assert_eq!(rig.counted.gets(&keys[4]), 1 + 1);
-        assert_eq!(rig.cache.counts.snapshot(0, 0).read_failures, 1);
+        assert_eq!(rig.cache.counts.snapshot(0, 0, 0).read_failures, 1);
 
         // The store recovers: one file read, and the catalog is whole again.
         keys[..5]
@@ -15214,7 +15573,7 @@ mod tests {
         assert_eq!(rig.scan(), [keys[4].clone()]);
         assert_eq!(rig.remembered(), 4);
         assert_eq!(rig.calls(&keys), read_all + 1 + 1, "the GET of that one");
-        assert_eq!(rig.cache.counts.snapshot(0, 0).parsed, 7);
+        assert_eq!(rig.cache.counts.snapshot(0, 0, 0).parsed, 7);
     }
 
     /// #1398 review: a failed read of a new file says nothing of the volumes
@@ -15253,12 +15612,12 @@ mod tests {
         assert_eq!(catalog.get("sita"), Some(&names("sita", &[0, 1, 2])));
         assert_eq!(catalog.get("sitb"), Some(&names("sitb", &[2, 3, 4])));
         assert_eq!(catalog, rig.scan_sites(&ParseCache::default()));
-        let counts = rig.cache.counts.snapshot(0, 0);
+        let counts = rig.cache.counts.snapshot(0, 0, 0);
         assert_eq!((counts.parsed, counts.read_failures), (16, 1), "{counts:?}");
 
         // The refused object is read again by each scan, and nothing else.
         assert_eq!(rig.scan_sites(&rig.cache), catalog);
-        let counts = rig.cache.counts.snapshot(0, 0);
+        let counts = rig.cache.counts.snapshot(0, 0, 0);
         assert_eq!((counts.parsed, counts.read_failures), (16, 2), "{counts:?}");
 
         rig.counted.forbid(&refused, false);
@@ -15358,7 +15717,7 @@ mod tests {
                 rig.put(&key(back, i), at).await;
             }
         }
-        let parsed = || rig.cache.counts.snapshot(0, 0).parsed;
+        let parsed = || rig.cache.counts.snapshot(0, 0, 0).parsed;
         assert_eq!(rig.scan(), [key(1, 3), key(1, 4)]);
         assert_eq!((parsed(), rig.remembered()), (10, 8));
 
@@ -15407,7 +15766,7 @@ mod tests {
                 "counted-rig",
                 &rig.source,
                 &rig.cache,
-                Some(rig.max_files),
+                &rig.rules,
                 ScanDepth::Full,
                 &Prewarm::default_quantity(0),
                 held,
@@ -15430,7 +15789,7 @@ mod tests {
         rig.put(&key(2, 1), at(2, 1)).await;
         let during = poll(Some(&held));
         assert_eq!(ids(&during), [key(2, 1), key(1, 0), key(1, 1)]);
-        let parsed = || rig.cache.counts.snapshot(0, 0).parsed;
+        let parsed = || rig.cache.counts.snapshot(0, 0, 0).parsed;
         assert_eq!(parsed(), 4, "only the new one read");
 
         rig.counted.failing_lists.lock().unwrap().remove(&failing);
@@ -15465,6 +15824,7 @@ mod tests {
         };
         let mut by_site = HashMap::new();
         by_site.insert("sita".to_string(), vec![held(5, "e"), held(1, "a")]);
+        let none = HashSet::new();
         let mut unread = vec![
             remembered(2, "b", "sita"),
             remembered(3, "c", "sita"),
@@ -15480,19 +15840,19 @@ mod tests {
         // Only `future` outranks what is held and `c`, but it is out of the
         // window; `other` has its site to itself.
         let window = Some((minute(0), minute(10)));
-        let back = back_in_catalog(&by_site, &mut unread, Some(2), window);
+        let back = back_in_catalog(&by_site, &mut unread, Some(2), window, &none);
         assert_eq!(names(back), ["c", "other"]);
         assert_eq!(unread.len(), 2);
 
         // The window reaches it: it takes a slot from what is held.
         let window = Some((minute(0), minute(70)));
-        let back = back_in_catalog(&by_site, &mut unread, Some(2), window);
+        let back = back_in_catalog(&by_site, &mut unread, Some(2), window, &none);
         assert_eq!(names(back), ["future"]);
         assert_eq!(unread.len(), 1);
 
         // A tie on time ranks by id, as `derive_catalog` cuts it.
         let mut ties = vec![remembered(5, "d", "sita"), remembered(5, "f", "sita")];
-        let back = back_in_catalog(&by_site, &mut ties, Some(1), None);
+        let back = back_in_catalog(&by_site, &mut ties, Some(1), None, &none);
         assert_eq!(names(back), ["f"]);
         let mut by_cut = HashMap::new();
         by_cut.insert(
@@ -15503,7 +15863,7 @@ mod tests {
         assert_eq!(catalog.by_site["sita"][0].id, "f");
 
         // No cap: every remembered volume has room.
-        let back = back_in_catalog(&by_site, &mut unread, None, None);
+        let back = back_in_catalog(&by_site, &mut unread, None, None, &none);
         assert_eq!(names(back), ["b"]);
         assert!(unread.is_empty());
     }
@@ -15534,7 +15894,7 @@ mod tests {
             "scan-rig",
             &rig.source,
             &rig.cache,
-            Some(2),
+            &rig.rules,
             ScanDepth::Full,
             &Prewarm::default_quantity(0),
             None,
@@ -15587,5 +15947,290 @@ mod tests {
                 "remote {remote}: the one at 40 minutes"
             );
         }
+    }
+
+    /// A volume of radar `nod`, which need not fit the fixture's `NOD:test`.
+    fn volume_of(nod: &str, time: DateTime<Utc>) -> Arc<PolarVolume> {
+        let mut volume = synthetic_volume(25.0, 60.0);
+        volume.time = time;
+        volume.site.nod = Some(nod.to_string());
+        Arc::new(volume)
+    }
+
+    /// #1619: a `NOD` longer than any radar's names no site, as one with a
+    /// `-` in it does not.
+    #[test]
+    fn a_volume_with_an_unusable_nod_is_skipped() {
+        let mut by_site = HashMap::new();
+        let longest = "n".repeat(MAX_NOD_LEN);
+        let too_long = "n".repeat(MAX_NOD_LEN + 1);
+        for (i, nod) in ["fivih", "fi-vih", "", &longest, &too_long]
+            .into_iter()
+            .enumerate()
+        {
+            let volume = volume_of(nod, minute(0));
+            insert_volume("nod-1619", &mut by_site, format!("{i}.h5"), volume);
+        }
+        let mut sites: Vec<String> = by_site.into_keys().collect();
+        sites.sort();
+        assert_eq!(sites, ["fivih".to_string(), longest]);
+    }
+
+    /// #1619: a source with more radars than `max_sites` keeps that many, the
+    /// ones with the most volumes, and reads the rest once: they are
+    /// remembered, and come back when a place is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_keeps_max_sites_and_reads_the_others_once() {
+        for remote in [false, true] {
+            let mut rig = ScanRig::new(remote, 2, None);
+            rig.rules.max_sites = 2;
+            rig.write_stamped("aaaa", [0]);
+            rig.write_stamped("bbbb", [0]);
+            rig.write_stamped("sita", 0..3);
+            rig.write_stamped("sitb", 0..2);
+            let first = rig.scan();
+            assert_eq!(
+                first.keys().collect::<Vec<_>>(),
+                ["sita", "sitb"],
+                "remote {remote}"
+            );
+            assert_eq!(rig.reads(), (7, 0), "remote {remote}");
+            assert_eq!(rig.scan(), first);
+            assert_eq!(rig.reads(), (7, 0), "remote {remote}: nothing read again");
+
+            rig.remove(&stamped("sitb", minute(0)));
+            rig.remove(&stamped("sitb", minute(1)));
+            assert_eq!(
+                rig.scan().keys().collect::<Vec<_>>(),
+                ["aaaa", "sita"],
+                "remote {remote}"
+            );
+            assert_eq!(rig.reads(), (8, 0), "remote {remote}: only its volume");
+        }
+    }
+
+    /// #1619: the cap counts registered collections. A site with a live view
+    /// keeps its place while its volumes are gone, so changing `NOD`s cannot
+    /// add collections one after another; the reload that drops the view
+    /// frees it. A site already served never loses its place to a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registered_site_keeps_its_place_until_its_view_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |nod: &str, i: i64| dir.path().join(stamped(nod, minute(i)));
+        let write = |nod: &str, i: i64| {
+            std::fs::write(path(nod, i), volume_at(nod, minute(i))).unwrap();
+        };
+        let config = ds_core::config::OdimConfig {
+            max_sites: 2,
+            prewarm_sweeps: 0,
+            ..empty_config()
+        };
+        write("sita", 0);
+        write("sitb", 0);
+        let engine = PolarVolumeEngine::new("pvol-cap-1619", dir.path().to_str(), &config).unwrap();
+        let sites = || -> Vec<String> { engine.sites().into_iter().map(|(nod, _)| nod).collect() };
+        assert_eq!(sites(), ["sita", "sitb"]);
+        assert_eq!(engine.scan_metrics().sites_over_cap, 0);
+        let mut views: Vec<_> = sites()
+            .iter()
+            .map(|nod| engine.site_view(nod, "site"))
+            .collect();
+
+        // More volumes, and a name sorting first: still no place.
+        (0..3).for_each(|i| write("aaaa", i));
+        engine.poll_once().await;
+        assert_eq!(sites(), ["sita", "sitb"]);
+        assert_eq!(engine.scan_metrics().sites_over_cap, 1);
+
+        std::fs::remove_file(path("sitb", 0)).unwrap();
+        engine.poll_once().await;
+        assert_eq!(sites(), ["sita"], "its collection still counts");
+        assert_eq!(engine.scan_metrics().sites_over_cap, 1);
+
+        views.pop();
+        engine.poll_once().await;
+        assert_eq!(sites(), ["aaaa", "sita"]);
+        let metrics = engine.scan_metrics();
+        assert_eq!((metrics.sites, metrics.sites_over_cap), (2, 0));
+    }
+
+    /// #1619: a registered site whose volumes are gone is one to forget once
+    /// it has been absent for the time configured, and none while it is there,
+    /// nor without the setting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_absent_site_is_one_to_forget_only_when_configured() {
+        for forget in [None, Some("P2D")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = |nod: &str, i: i64| dir.path().join(stamped(nod, minute(i)));
+            let write = |nod: &str, i: i64| {
+                std::fs::write(path(nod, i), volume_at(nod, minute(i))).unwrap();
+            };
+            let config = ds_core::config::OdimConfig {
+                forget_sites_after: forget.map(str::to_string),
+                prewarm_sweeps: 0,
+                ..empty_config()
+            };
+            write("sita", 0);
+            write("sitb", 0);
+            let engine =
+                PolarVolumeEngine::new("pvol-forget-1619", dir.path().to_str(), &config).unwrap();
+            let day = Duration::from_secs(24 * 3600);
+            let _held = (engine.hold_site("sita"), engine.hold_site("sitb"));
+
+            std::fs::remove_file(path("sitb", 0)).unwrap();
+            engine.poll_once().await;
+            engine.lengthen_absences(day);
+            assert!(engine.sites_to_forget().is_empty(), "too soon");
+            engine.lengthen_absences(day);
+            let due: Vec<String> = engine.sites_to_forget().into_iter().collect();
+            assert_eq!(due, forget.map(|_| "sitb").as_slice(), "{forget:?}");
+
+            write("sitb", 1);
+            engine.poll_once().await;
+            assert!(engine.sites_to_forget().is_empty(), "back");
+        }
+    }
+
+    /// #1619: without views, a site the replaced catalog holds goes before a
+    /// new one with more volumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_served_site_goes_before_a_new_one() {
+        let mut rig = ScanRig::new(false, 5, None);
+        rig.rules.max_sites = 1;
+        rig.write_stamped("sitb", [0]);
+        let scan = |held: Option<&Catalog>| {
+            let depth = ScanDepth::Full;
+            let prewarm = Prewarm::default_quantity(0);
+            scan_source(
+                "rig",
+                &rig.source,
+                &rig.cache,
+                &rig.rules,
+                depth,
+                &prewarm,
+                held,
+            )
+            .unwrap()
+        };
+        let served = scan(None);
+        rig.write_stamped("sita", 0..3);
+        let polled = scan(Some(&served));
+        assert_eq!(polled.by_site.keys().collect::<Vec<_>>(), ["sitb"]);
+        assert_eq!(polled.sites_over_cap, 1);
+    }
+
+    /// #1619: with `nod_key_pattern`, a volume whose `NOD` is not the radar
+    /// its key names is skipped, and read once; without it, today's behaviour.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_under_another_radars_key_is_skipped() {
+        for remote in [false, true] {
+            let mut rig = ScanRig::new(remote, 2, None);
+            rig.write_stamped("sita", [0]);
+            rig.write(&stamped("sita", minute(1)), "sitb", minute(1));
+            rig.write_stamped("sitb", [2]);
+            assert_eq!(
+                rig.scan()["sitb"],
+                [stamped("sita", minute(1)), stamped("sitb", minute(2))],
+                "remote {remote}: the NOD alone"
+            );
+
+            rig.cache = ParseCache::default();
+            let pattern = crate::sites::NodKeyPattern::parse("*_{nod}_PVOL.h5").unwrap();
+            rig.rules.nod_key = Some(pattern);
+            let checked = rig.scan();
+            assert_eq!(checked["sita"], [stamped("sita", minute(0))]);
+            assert_eq!(checked["sitb"], [stamped("sitb", minute(2))]);
+            assert_eq!(rig.reads(), (3, 0), "remote {remote}");
+            assert_eq!(rig.scan(), checked);
+            assert_eq!(rig.reads(), (3, 0), "remote {remote}: nothing read again");
+        }
+    }
+
+    /// #1619: the settings a source cannot run with fail its load.
+    #[test]
+    fn unusable_site_settings_fail_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |config| PolarVolumeEngine::new("rules-1619", dir.path().to_str(), &config);
+        let none = ds_core::config::OdimConfig {
+            max_sites: 0,
+            ..empty_config()
+        };
+        assert!(matches!(load(none), Err(EngineError::ZeroMaxSites)));
+        let pattern = |pattern: &str| ds_core::config::OdimConfig {
+            nod_key_pattern: Some(pattern.to_string()),
+            ..empty_config()
+        };
+        let error = load(pattern("*/{NOD}")).err().unwrap();
+        assert!(error.to_string().contains("exactly once"), "{error}");
+        assert!(load(pattern("{nod}/*")).is_ok());
+        let forget = |after: &str| ds_core::config::OdimConfig {
+            forget_sites_after: Some(after.to_string()),
+            ..empty_config()
+        };
+        let error = load(forget("PT1H")).err().unwrap();
+        assert!(error.to_string().contains("at least a day"), "{error}");
+        assert!(load(forget("P7D")).is_ok());
+    }
+
+    /// #1619: a site whose volumes lie below a prefix that failed to list is
+    /// still served (#1613), so it keeps its place from a new site.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_list_frees_no_place() {
+        let now = Utc::now();
+        let day = |back: i64| now - chrono::Duration::days(back);
+        let prefix = |back: i64| day(back).format("%Y%m%d").to_string();
+        let mut rig = CountedRig::new("%Y%m%d/", Some("-P2D"), 5);
+        rig.rules.max_sites = 1;
+        rig.put_for("sitb", &format!("{}/b.h5", prefix(1)), day(1))
+            .await;
+        let poll = |held: Option<&Catalog>| {
+            let depth = ScanDepth::Full;
+            let prewarm = Prewarm::default_quantity(0);
+            scan_source(
+                "rig",
+                &rig.source,
+                &rig.cache,
+                &rig.rules,
+                depth,
+                &prewarm,
+                held,
+            )
+            .unwrap()
+        };
+        let served = poll(None);
+        rig.put_for(
+            "sita",
+            &format!("{}/a.h5", prefix(0)),
+            now - chrono::Duration::seconds(1),
+        )
+        .await;
+        rig.counted.failing_lists.lock().unwrap().insert(prefix(1));
+        let polled = poll(Some(&served));
+        assert_eq!(polled.by_site.keys().collect::<Vec<_>>(), ["sitb"]);
+        assert_eq!(polled.sites_over_cap, 1);
+    }
+    /// #1619: a scan that could not list a prefix says nothing of a site's
+    /// absence, whose volumes may lie below it; the next clean one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_list_starts_no_absence() {
+        let now = Utc::now();
+        let yesterday = (now - chrono::Duration::days(1)).format("%Y%m%d");
+        let mut rig = CountedRig::new("%Y%m%d/", Some("-P2D"), 5);
+        rig.rules.forget_after = Some(Duration::from_secs(24 * 3600));
+        rig.put_for("sita", &format!("{}/a.h5", now.format("%Y%m%d")), now)
+            .await;
+        let _held = rig.cache.sites.hold("sitb");
+        let absent = || {
+            let depth = ScanDepth::Full;
+            let prewarm = Prewarm::default_quantity(0);
+            let (source, cache) = (&rig.source, &rig.cache);
+            scan_source("rig", source, cache, &rig.rules, depth, &prewarm, None).unwrap();
+            cache.sites.absent_for(Duration::ZERO)
+        };
+        let failing = &rig.counted.failing_lists;
+        failing.lock().unwrap().insert(yesterday.to_string());
+        assert!(absent().is_empty());
+        failing.lock().unwrap().clear();
+        assert_eq!(absent(), HashSet::from(["sitb".to_string()]));
     }
 }

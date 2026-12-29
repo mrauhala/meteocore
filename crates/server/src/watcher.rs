@@ -485,6 +485,7 @@ pub(crate) mod tests {
             engine_handles: RwLock::new(result.engines_by_id),
             wind_handles: RwLock::new(result.wind_by_id),
             delivery_delays: Default::default(),
+            metrics_body: Default::default(),
             startup: if startup {
                 crate::startup::StartupLoad::loading(config.server.startup_readiness_grace_secs)
             } else {

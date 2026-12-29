@@ -22,6 +22,9 @@ use ds_core::map_engine::{MapEngine, OutputCrs, ParameterInfo, RasterInfo, Raste
 use ds_mvt::VectorTileCache;
 use ds_render::{RenderedCache, StyleContext};
 
+#[path = "../../api-common/tests/support/long_render_deadline.rs"]
+mod long_render_deadline;
+
 const ID: &str = "nwp";
 
 fn time() -> DateTime<Utc> {
@@ -115,6 +118,11 @@ fn collection() -> CollectionConfig {
 /// The router, with the style layers the server resolves for the
 /// collection: its own and one per parameter, built-in defaults included.
 fn app() -> axum::Router {
+    app_on(Arc::new(tokio::sync::Semaphore::new(4)))
+}
+
+/// [`app`], rendering on `slots`.
+fn app_on(slots: Arc<tokio::sync::Semaphore>) -> axum::Router {
     let ctx = StyleContext::with_builtins();
     let collection = collection();
     let mut styles = ctx
@@ -130,7 +138,7 @@ fn app() -> axum::Router {
         styles,
         feature_engines: HashMap::new(),
         feature_collections: HashMap::new(),
-        render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        render_semaphore: slots,
         rendered_cache: Arc::new(RenderedCache::new(16)),
         vector_tile_cache: Arc::new(VectorTileCache::new(16)),
         base_url: String::new(),
@@ -342,6 +350,9 @@ async fn phases(
 /// what it was encoded as and its size class.
 #[tokio::test]
 async fn phases_and_image_labels_per_style_format_and_size() {
+    if long_render_deadline::ran_in_child("phases_and_image_labels_per_style_format_and_size") {
+        return;
+    }
     let app = app();
     let uri = |style: &str, extra: &str| tile_uri(style, 2, 1, 2, extra);
     let png = ["queue", "engine", "colorize", "palette", "encode"];
@@ -376,4 +387,29 @@ async fn phases_and_image_labels_per_style_format_and_size() {
         assert_eq!(ran, expected, "{style} {extra}");
         assert_eq!(encoded, image, "{style} {extra}");
     }
+}
+
+/// #1610: a legend image takes a render slot, so without one it is shed
+/// with 503 and `Retry-After`, as a map is, instead of joining the blocking
+/// pool unbounded. The JSON legend renders nothing and needs none. The pool
+/// is closed: a wait for one of its slots ends at once.
+#[tokio::test]
+async fn legend_images_are_admitted_as_renders() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(0));
+    slots.close();
+    let app = app_on(slots);
+    let uri = format!("/collections/{ID}/styles/contours/legend?parameter-name=msl&f=png");
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let json = uri.replace("f=png", "f=json");
+    let response = app
+        .oneshot(Request::builder().uri(json).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

@@ -9,6 +9,25 @@ apply here.
 
 - **Must be tiled COG.** Strip-based TIFFs are rejected. One parameter
   (band) per collection.
+- **`band` against the files (#34):** `do_scan` drops a scanned file without
+  the configured band with a WARN, from the header the scan reads anyway. A
+  first scan that keeps nothing for that reason is a load error; an empty
+  source is not. A STAC item is listed before its header is read, never at
+  boot, so its asset gets the WARN when its header loads
+  (`install_stac_metadata`) and reads as nodata. `TiffMetadata::has_band`
+  guards every read: an index past the pixel's samples is the next pixel's.
+  Pinned in `band_tests`.
+- **Where a band is (`PlanarConfiguration`):** interleaved by pixel, or
+  each band's tiles in a plane of its own (`TiffMetadata::planar`, per level
+  in `OverviewLevel::planar`). Take a chunk's index from
+  `TiffMetadata::band_chunk` and its samples from `chunk_layout` /
+  `chunk_samples`, never `safe_tile_index` and `samples_per_pixel`; the
+  pre-warm plans from the same `plane_start`. The range-read decoder swaps
+  big-endian samples, then undoes predictor 2 per band on whole samples, as
+  libtiff does. `band_tests` reads every layout of `tests/fixtures/bands/`
+  locally and by range.
+- **Window copies go row by row** (`reader::for_each_tile_row`, #210): one
+  bounds check a row, clipped edge chunks included, never one a pixel.
 - **CRS:** WGS84, TM, LAEA, LCC, Stereographic (math in
   `ds-core/src/geo.rs`). Earth model: `reader::stated_figure` (#1243),
   libgeotiff's order: semi-major axis (2057) with semi-minor (2058) or
@@ -282,13 +301,22 @@ apply here.
 
 `[memory.caches] geotiff_decode` (default 1024; 0 rejects cold decodes) bounds
 transient local/remote GeoTIFF decoding across collections and APIs.
-Decoded-chunk cache hits bypass it; cache retention has its own budget. Local
+Decoded-chunk cache hits reserve no tile; cache retention has its own budget. Local
 misses reserve native output plus the decoder’s capped 64 MiB intermediate
 buffer. Remote reservations include the encoded input, bounded raw output and
 the one-band native tile, and stay owned until parallel tile assembly releases
-them. Exhaustion propagates as HTTP 503, never
+them. A map's source windows (`f64` with NaN for nodata, 8 B a
+pixel, or the u8 path's bytes) are reserved by `reader::reserve_map_windows`
+before the first tile is read, but only the pixels past 16 a pixel of output
+(#1614). What the output bounds must stay uncharged: a view on the overview
+made for it reads 1 to 4 source pixels an output pixel, about 9 in square
+degrees at 68°N, and charged, 24 warm 2560 × 1440 renders side by side
+filled the default budget and were refused. Pinned by
+`only_source_windows_the_output_does_not_bound_are_reserved`. An EDR area's
+window is bounded by `MAX_AREA_VALUES`, not reserved.
+Exhaustion propagates as HTTP 503, never
 as transparent pixels or an error image. This is separate from render output
-admission and does not cover other engines or the final source-window buffer.
+admission and does not cover other engines.
 A full-resolution map window has its own source-pixel cap,
 `reader::MAX_MAP_PIXELS`; the root CLAUDE.md "Pixel budgets" lists each
 budget and its client-visible failure. `decode_budget` owns the static and

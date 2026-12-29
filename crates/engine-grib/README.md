@@ -219,12 +219,43 @@ parameters = ["2t", "10u", "10v", "msl", "tp", "t", "z"]
 | `level_types` | – | Non-empty list of `"single"`, `"pressure"`, `"model"`. |
 | `poll_interval_secs` | `600` | Poll cadence, > 0. |
 | `max_runs` | none | Keep the newest N runs that have finished publishing, and the newest run on top of them while it publishes: until no poll has seen a new or rewritten index file of it for 30 minutes, by the server's clock. A new run's first steps then add to the forecast horizon and instances rather than replacing the oldest run. After a start one more run is listed, read and kept for 30 minutes, since a start cannot tell whether the newest run still publishes, unless the catalog snapshot (`[server] state_dir`) says that run had finished and the store still lists its files unchanged. Unset keeps every run found. |
+| `expected_steps` | none | The steps the producer publishes, by run hour, so the newest run is known to have finished; see below. Needs `max_runs`. |
 | `time_window` | none | ISO 8601 duration relative to the current time: `-PT12H` keeps steps valid in the last 12 h, `P5D` in the next 5 days. |
 | `grid_cache_mb` | `256` | Decoded-grid cache per source; `0` disables it. An EDR query over more fields than it holds reads around it; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `message_cache_mb` | `0` | Compressed-message cache per source; `0` disables it; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `point_index_cache_mb` | 25 % of `message_cache_mb`, at least `16` | Point-index cache per source, one shard, for CCSDS and template 5.3 fields; `0` decodes every position field in full. An index is 1–6 KB for CCSDS and 100–140 KB for GFS 0.25°, 13–23 % of its message. Unset, it follows the message cache, so the indexes of the messages it keeps stay resident: 256 MiB for `message_cache_mb = 1024`. A value set, `0` included, is the size; `{ min, max }` leaves it to the memory plan within those bounds. |
 | `prewarm` | `true` | As the poll catalogues new steps of the newest run, fetch their messages of the parameters and levels EDR position queries read in the last 24 h into the message cache and index them. At most 25 % of `message_cache_mb` per run, earliest steps first, two GETs at a time; nothing without a message cache or a recent read, and nothing of a parameter level whose messages of the run the cache cannot hold. Reads are remembered in memory only. |
 | `read_ahead` | `3` | Steps a map animation reads ahead: when a WMS, Maps or Tiles view draws a step within a minute of the step before, fetch the messages it would draw at the run's next `read_ahead` steps carrying the parameter into the message cache, on the GRIB I/O runtime. Queued, in flight and unread within half the cache's cold ring and 25 % of `message_cache_mb`, a fill unread for two minutes no longer counted, two GETs at a time together with the pre-warm, nothing either cache holds. Fills are admitted undecoded and read once without promotion; one that does not decode is evicted when read. A request for a message being read ahead joins that GET for at most half its remaining time. At most `12`; `0` turns it off. |
+
+`expected_steps` tells the engine when a run is complete, which an index
+file does not. Producers publish a fixed list of steps per run hour. ECMWF IFS
+open data has 85 at 00Z and 12Z, and 49 at 06Z and 18Z:
+
+```toml
+[collections.grib.expected_steps]
+"00" = "0/144/3,150/360/6"
+"06" = "0/144/3"
+"12" = "0/144/3,150/360/6"
+"18" = "0/144/3"
+```
+
+A key is a run hour in two digits. A value is a comma-separated list of hours
+and `first/last/every` ranges, both ends included. A malformed value, a range
+that does not end on its last step, and a run hour not in `run_hours` when
+`prefix_pattern` uses `{run}` are load errors.
+
+- The newest run has finished as soon as a poll has read an index file of
+  every listed step, and the run it replaces is evicted then, not 30 minutes
+  later. A step counts though `parameters` or `time_window` keeps none of it.
+- A run that lacks a listed step finishes by the 30-minute rule, as without
+  the setting, with one WARN naming the missing steps. A WARN at every run
+  means the producer has changed its schedule.
+- A run hour not listed keeps the 30-minute rule.
+- List the whole schedule. One that is too short ends the run early: the run
+  it replaces is evicted while later steps are still to come. They are served
+  as they arrive, with no WARN.
+- With several index files per step, such as separate surface and pressure
+  files, a step counts from the first one read.
 
 `[grib.azure]` (`[collections.grib.azure]` in `config.toml`) names an Azure
 Blob container whose token endpoint issues shared access signature (SAS)

@@ -57,10 +57,24 @@ impl Runs {
 
     /// `run_hours`: the run hours scanned, `[0, 6, 12, 18]` unless set.
     fn with(max_runs: usize, run_hours: Option<Vec<u32>>) -> Self {
+        Self::configured(|config| {
+            config.max_runs = Some(max_runs);
+            config.run_hours = run_hours;
+        })
+    }
+
+    /// `max_runs` runs kept, 00Z expected to have the steps `schedule`.
+    fn expecting(max_runs: usize, schedule: &str) -> Self {
+        Self::configured(|config| {
+            config.max_runs = Some(max_runs);
+            config.expected_steps = Some([("00".to_owned(), schedule.to_owned())].into());
+        })
+    }
+
+    fn configured(change: impl FnOnce(&mut GribConfig)) -> Self {
         let source = TestSource::new();
         let mut config = source.config();
-        config.max_runs = Some(max_runs);
-        config.run_hours = run_hours;
+        change(&mut config);
         // Built over the empty directory, then scanned by run prefix.
         let mut engine = GribEngine::new("publishing", &config).unwrap();
         Arc::get_mut(&mut engine.source).unwrap().scan_mode = ScanMode::Remote {
@@ -681,4 +695,177 @@ fn a_directory_of_more_runs_than_max_runs_reads_no_index_on_a_quiet_poll() {
     assert_eq!(runs(), [reference("2026040608"), reference("2026040609")]);
     engine.scan_at(rewritten + minutes(10)).unwrap();
     assert_eq!(gets(), Vec::<String>::new());
+}
+
+/// The WARN lines about expected steps logged while `scan` runs.
+fn missing_step_warnings(scan: impl FnOnce()) -> Vec<String> {
+    let ((), lines) = crate::test_support::log::capture(tracing::Level::WARN, scan);
+    lines
+        .iter()
+        .filter_map(|line| line["message"].as_str())
+        .filter(|message| message.contains("expected_steps"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// With `expected_steps`, the run the newest replaces goes on the scan that
+/// reads the last expected step, not a grace later (#1569), and the run
+/// stays finished.
+#[test]
+fn a_run_with_every_expected_step_has_finished_at_once() {
+    let runs = Runs::expecting(2, "0/24/6,36/48/12");
+    let warnings = missing_step_warnings(|| {
+        runs.finished_runs();
+        runs.scan(t("2026-04-06T07:30:00Z"));
+        runs.publish_run(R00, 0, 36, t("2026-04-06T07:41:00Z"));
+        runs.scan(t("2026-04-06T07:50:00Z"));
+        let three = [reference(R12), reference(R18), reference(R00)];
+        assert_eq!(runs.runs(), three, "48 h is still to come");
+
+        // 42 h, which the schedule does not name, stays unpublished.
+        runs.publish(R00, 48, t("2026-04-06T07:54:00Z"));
+        runs.scan(t("2026-04-06T07:55:00Z"));
+        let two = [reference(R18), reference(R00)];
+        assert_eq!(runs.runs(), two, "every expected step is read");
+        // What the catalog snapshot keeps for a restart (#1603).
+        let finished = runs.engine.source.publication.lock().unwrap();
+        assert_eq!(finished.finished_run(), Some(reference(R00)));
+        drop(finished);
+
+        // A late file is still served, and keeps no run on top again.
+        runs.publish(R00, 42, t("2026-04-06T07:56:00Z"));
+        runs.relist_all();
+        runs.scan(t("2026-04-06T08:00:00Z"));
+        assert_eq!(runs.runs(), two);
+        let times = runs.engine.run_times(None, reference(R00)).unwrap();
+        assert_eq!(times.len(), 9);
+        runs.scan(t("2026-04-06T09:00:00Z"));
+    });
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// A schedule the run never meets falls back to the grace, and one WARN
+/// names the steps it lacks (#1569).
+#[test]
+fn a_schedule_the_run_does_not_meet_falls_back_to_the_grace() {
+    let runs = Runs::expecting(2, "0/60/6");
+    runs.finished_runs();
+    runs.scan(t("2026-04-06T07:30:00Z"));
+    runs.publish_run(R00, 0, 48, t("2026-04-06T07:41:00Z"));
+    let seen = t("2026-04-06T07:55:00Z");
+    let warnings = missing_step_warnings(|| {
+        runs.scan(seen);
+        runs.scan(seen + PUBLISHING_GRACE - chrono::Duration::seconds(1));
+        assert_eq!(runs.runs().len(), 3);
+    });
+    assert_eq!(warnings, Vec::<String>::new());
+    let warnings = missing_step_warnings(|| {
+        runs.scan(seen + PUBLISHING_GRACE);
+        assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
+        runs.scan(seen + PUBLISHING_GRACE + minutes(5));
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("2026-04-06T00:00:00Z")
+            && warnings[0].contains("2 of its 11 expected_steps: 54 h, 60 h"),
+        "{warnings:?}"
+    );
+}
+
+/// An index a throttle left unread holds the run open though every expected
+/// step has been read, as it does the grace (#1530).
+#[test]
+fn an_index_a_throttle_left_unread_holds_a_complete_run_open() {
+    let mut runs = Runs::expecting(2, "0/36/6");
+    runs.finished_runs();
+    runs.scan(t("2026-04-06T07:30:00Z"));
+    runs.publish_run(R00, 0, 42, t("2026-04-06T07:41:00Z"));
+    let bucket = ds_storage::test_util::ThrottledBucket::new("s3.test/forecasts");
+    let store = Arc::new(TestStore {
+        bucket: Some(bucket.clone()),
+        ..Default::default()
+    });
+    mirror(&runs.source.dir, &store);
+    let refused = "20260406/00/f042.idx";
+    store.reads.lock().unwrap().throttled.insert(refused.into());
+    let reads: Arc<dyn ds_storage::object_store::ObjectStore> = store.clone();
+    Arc::get_mut(&mut runs.engine.source).unwrap().store = bucket.store(reads);
+
+    runs.scan(t("2026-04-06T07:55:00Z"));
+    assert_eq!(runs.runs().len(), 3, "42 h waits for the next poll");
+
+    bucket.quiet();
+    store.reads.lock().unwrap().throttled.clear();
+    runs.scan(t("2026-04-06T08:00:00Z"));
+    assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
+}
+
+/// A run hour the schedule does not name keeps the grace, with no WARN.
+#[test]
+fn a_run_hour_without_expected_steps_keeps_the_grace() {
+    let runs = Runs::expecting(1, "0/48/6");
+    let warnings = missing_step_warnings(|| {
+        runs.publish_run(R12, 0, 48, t("2026-04-05T19:00:00Z"));
+        runs.scan(t("2026-04-05T20:00:00Z"));
+        runs.publish_run(R18, 0, 24, t("2026-04-06T01:00:00Z"));
+        let seen = t("2026-04-06T01:10:00Z");
+        runs.scan(seen);
+        assert_eq!(runs.runs(), [reference(R12), reference(R18)]);
+        runs.scan(seen + PUBLISHING_GRACE);
+        assert_eq!(runs.runs(), [reference(R18)]);
+    });
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// An expected step whose index was read counts though none of it is
+/// served: its valid time is outside `time_window`, or the `parameters`
+/// filter emptied it.
+#[test]
+fn an_expected_step_read_and_not_catalogued_counts() {
+    // The window leaves out 00Z's steps to 6 h from the first scan of them.
+    let runs = Runs::configured(|config| {
+        config.max_runs = Some(2);
+        config.expected_steps = Some([("00".to_owned(), "0/48/6".to_owned())].into());
+        config.time_window = Some("P3D".into());
+    });
+    runs.finished_runs();
+    runs.scan(t("2026-04-06T07:30:00Z"));
+    runs.publish_run(R00, 0, 48, t("2026-04-06T07:41:00Z"));
+    runs.scan(t("2026-04-06T07:55:00Z"));
+    assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
+    let times = runs.engine.run_times(None, reference(R00)).unwrap();
+    assert_eq!(times.len(), 7);
+
+    // 0 h holds only a field the filter drops.
+    let runs = Runs::configured(|config| {
+        config.max_runs = Some(2);
+        config.expected_steps = Some([("00".to_owned(), "0/48/6".to_owned())].into());
+        config.parameters = Some(vec!["TMP".into()]);
+    });
+    runs.finished_runs();
+    runs.scan(t("2026-04-06T07:30:00Z"));
+    runs.publish_run(R00, 6, 48, t("2026-04-06T07:41:00Z"));
+    runs.source.write_run(
+        "20260406/00/f000",
+        R00,
+        &[(
+            "RH",
+            "2 m above ground",
+            "anl",
+            message(0, 50.0, [0; 4], 103, 2),
+        )],
+    );
+    runs.scan(t("2026-04-06T07:55:00Z"));
+    assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
+}
+
+/// A run complete when the server starts is finished on the first scan: the
+/// extra run that scan reads is not kept for the grace.
+#[test]
+fn a_start_after_a_complete_run_keeps_no_extra_run() {
+    let runs = Runs::expecting(2, "0/48/6");
+    runs.finished_runs();
+    runs.publish_run(R00, 0, 48, t("2026-04-06T07:41:00Z"));
+    runs.scan(t("2026-04-06T12:00:00Z"));
+    assert_eq!(runs.runs(), [reference(R18), reference(R00)]);
 }

@@ -60,14 +60,15 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Object, Pool};
+use deadpool_postgres::Object;
 use ds_core::error::DataServerError;
 use tokio::sync::{Semaphore, SemaphorePermit};
-use tokio_postgres::{CancelToken, NoTls, Row};
+use tokio_postgres::{CancelToken, Row};
 
 use crate::engine::map_pg_error;
-use crate::pool::checkout_error;
+use crate::pool::{checkout_error, DbPool};
 use crate::query::{params_as_refs, BuiltQuery};
+use crate::tls::Connector;
 
 /// How long one cancel request may take to reach the server: it opens a
 /// connection of its own, which a dead server would hold.
@@ -103,8 +104,14 @@ struct Tracker {
 
 #[derive(Default)]
 struct State {
-    held: Held<CancelToken>,
+    held: Held<Cancel>,
     stopped: Stopped,
+}
+
+/// A held connection's cancel token, and how to reach its server.
+struct Cancel {
+    token: CancelToken,
+    connector: Arc<Connector>,
 }
 
 /// The cancel tokens of the connections a call holds, from checkout until
@@ -212,15 +219,15 @@ impl Tracker {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn hold(&self, token: CancelToken) -> u64 {
-        self.lock().held.hold(token)
+    fn hold(&self, cancel: Cancel) -> u64 {
+        self.lock().held.hold(cancel)
     }
 
     fn give_back(&self, id: u64) -> bool {
         self.lock().held.give_back(id)
     }
 
-    fn expire(&self) -> Vec<CancelToken> {
+    fn expire(&self) -> Vec<Cancel> {
         self.lock().held.expire()
     }
 
@@ -323,7 +330,7 @@ impl Checkouts {
     /// A pooled connection for this call. A failed checkout is the opaque
     /// 500, as before, and one the pool's wait timeout ended the 503
     /// ([`checkout_error`]); the deadline ends a wait for one first.
-    pub(crate) async fn get(&self, pool: &Pool) -> Result<Conn, DataServerError> {
+    pub(crate) async fn get(&self, pool: &DbPool) -> Result<Conn, DataServerError> {
         let waiting = InFlight::new(self.tracker.as_deref(), Doing::Connection);
         let object = self
             .before_start(pool.get())
@@ -331,8 +338,11 @@ impl Checkouts {
             .map_err(checkout_error)?;
         waiting.finish();
         let slot = self.tracker.as_ref().map(|tracker| {
-            let token = object.cancel_token();
-            (Arc::clone(tracker), tracker.hold(token))
+            let cancel = Cancel {
+                token: object.cancel_token(),
+                connector: Arc::clone(pool.connector()),
+            };
+            (Arc::clone(tracker), tracker.hold(cancel))
         });
         Ok(Conn {
             object: Some(object),
@@ -445,12 +455,13 @@ impl Conn {
 /// Send each cancel as a task on `runtime`, so the worker returns at once;
 /// outside any runtime (the throwaway one of [`block_on_async`] would drop
 /// the tasks) wait for them, each bounded by [`CANCEL_TIMEOUT`].
-async fn cancel(tokens: Vec<CancelToken>, runtime: Option<&tokio::runtime::Handle>) {
-    let sends = tokens.into_iter().map(|token| async move {
-        match tokio::time::timeout(CANCEL_TIMEOUT, token.cancel_query(NoTls)).await {
+async fn cancel(tokens: Vec<Cancel>, runtime: Option<&tokio::runtime::Handle>) {
+    let sends = tokens.into_iter().map(|cancel| async move {
+        let sent = cancel.connector.cancel(&cancel.token);
+        match tokio::time::timeout(CANCEL_TIMEOUT, sent).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(
-                error = %e,
+                error = ?e,
                 "postgis: a cancel request at the request deadline failed"
             ),
             Err(_) => tracing::warn!(

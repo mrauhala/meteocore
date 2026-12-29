@@ -122,6 +122,14 @@ path can leave the WMS symptom unchanged (#448 vs #452).
   the direct path. `[server] metatile_cache_mb = 0` bypasses all meta-tiling.
 - Assembly resampling is nearest-neighbour — bilinear blending destroyed the
   discrete radar palette and killed PNG8 (~9× bigger output, #451).
+- Each uncached meta-tile renders once however many requests want it (#512,
+  `render_metatiled_with`): a tile another request is rendering is left for
+  last, so concurrent requests for a new frame split its tiles, and only
+  then waited for, until the request deadline. A request holds one claim at
+  a time and none while it waits; keep it so, or two requests can wait on
+  each other. The wait parks its thread: call it on a `RenderJob` blocking
+  worker only. A view that waited is `cold`, not `assembled`
+  (`MetaTileStats::shared`).
 - Meta-tiling is engine-agnostic and WMS-only; keep it enabled (it is the pan
   substrate — 86% marginal tile hit rate in production).
 - The direct path calls `ds_core::map_engine::get_raster_tile_in_domain` /
@@ -273,7 +281,7 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `RasterInfo.vertical.levels` here: what is drawable is the engine's
   (GRIB: the parameter's own levels in the selected run; ODIM PVOL: the
   sweeps carrying the quantity; a derived parameter: its first input's
-  level, which every input must have). The tie rule (midway: the level nearer the ground) is
+  level, or the nearest one every input has). The tie rule (midway: the level nearer the ground) is
   `ds_core::vertical::nearest`'s, which the engines share. An `ELEVATION`
   the engine resolves to `None` (no level to draw) is
   `InvalidDimensionValue` in GetMap and GetFeatureInfo, before any read,
@@ -283,8 +291,17 @@ error images never are. Measured on a day of a live deployment's GetMaps
   `crates/server/tests/wms_elevation.rs` (NetCDF, GRIB, PVOL).
 - **`reference_time` (forecast model run, #337/#345):** forecast layers
   (non-empty `RasterInfo.reference_times`) advertise a custom
-  `<Dimension name="reference_time">` alongside `time`, defaulting to the
-  latest run. GetMap accepts `DIM_REFERENCE_TIME=<run>` (RFC 3339, which is
+  `<Dimension name="reference_time">` alongside `time`. Its values and
+  default are per layer (#1528): `capabilities::LayerAxes` lists the runs
+  that have the layer (`MapEngine::run_times` not empty) and defaults to the
+  run a GetMap naming neither draws, `resolve_parameter_reference_time` at
+  the default time. A child layer re-declares the dimension where that
+  differs from its parent's. The default is not always the latest run: one
+  still arriving, or shorter than an older one, does not reach the default
+  time, and advertised as default it made the defaults, sent together,
+  `InvalidDimensionValue`. Pinned by `server/tests/grib_parameter_times.rs`
+  `each_layers_advertised_defaults_draw_together`, whose helper requests
+  every named layer with all its defaults. GetMap accepts `DIM_REFERENCE_TIME=<run>` (RFC 3339, which is
   also the EDR instance id, or the pre-#947 compact `%Y%m%dT%H%MZ` instance
   id), validated against the advertised runs —
   unknown run or non-forecast layer → `InvalidDimensionValue` (HTTP 400), no
@@ -306,8 +323,8 @@ error images never are. Measured on a day of a live deployment's GetMaps
   WMS 1.3.0 C.3.4 ("cannot comply with the dimensional parameters as
   specified"); C.4.3's nearest value is for a value imprecise on the axis,
   not a valid time another run has. Never the red error tile. The
-  advertised `time` default stays the latest over every run (one default
-  per `<Dimension>`). Pinned by `tests/integration.rs`
+  advertised `time` default is the latest over every run that has the
+  layer. Pinned by `tests/integration.rs`
   `a_named_run_draws_its_own_steps` (mock) and, on real data,
   `crates/server/tests/grib_reference_time.rs` and
   `wms_get_feature_info.rs` `a_netcdf_named_run_draws_and_reads_its_own_steps`.

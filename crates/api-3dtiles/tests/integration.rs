@@ -21,8 +21,15 @@ use ds_render::{BuiltinColormap, LutColorMap};
 #[path = "../../api-common/tests/support/engine_errors.rs"]
 mod engine_errors;
 
-/// Mock engine: a tiny fixed cloud, one quantity (`DBZH`), a coverage region.
+/// Mock engine: a tiny fixed cloud, one quantity (`DBZH`), a coverage region,
+/// and a voxel grid of [`MOCK_DIMS`] whatever the resolution tier.
 struct MockVolume;
+
+/// Radius × angle × height cells of [`MockVolume`]'s grid. A real tier is 2 to
+/// 12 million cells, which an unoptimised build on a loaded machine can smooth
+/// and mesh for longer than the 30 s volume deadline. These tests are about
+/// admission, caching and the encoded structure, which a small grid shows too.
+const MOCK_DIMS: [usize; 3] = [32, 24, 16];
 
 impl VolumeEngine for MockVolume {
     fn read_point_cloud(
@@ -67,7 +74,7 @@ impl VolumeEngine for MockVolume {
         &self,
         quantity: Option<&str>,
         _time: Option<chrono::DateTime<chrono::Utc>>,
-        dims: Option<[usize; 3]>,
+        _dims: Option<[usize; 3]>,
         _reference_time: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Arc<VoxelGrid>, DataServerError> {
         if let Some(q) = quantity {
@@ -75,14 +82,14 @@ impl VolumeEngine for MockVolume {
                 return Err(DataServerError::InvalidParameter(format!("unknown {q}")));
             }
         }
-        let dims = dims.unwrap_or([16, 16, 16]);
+        let dims = MOCK_DIMS;
         let [n_r, n_a, n_h] = dims;
         // Clear air is the finite no-echo floor (matching the post-#360 engine
         // fill), with a finite >threshold echo core spanning the middle half of
         // the radius/height axes (full angle ring) — so the isosurface (which
         // the handler seals with `background=Some(floor)` and then smooths
-        // before marching, #381) produces a non-empty mesh: the core scales
-        // with the requested grid and its interior survives the blur against
+        // before marching, #381) produces a non-empty mesh: the core spans
+        // half of each axis and its interior survives the blur against
         // the floor, like a physical echo spanning many cells (a fixed
         // 2-cell-wide ring would smooth entirely below the threshold).
         let mut values = vec![ds_core::volume::NO_ECHO_FLOOR_DBZ; n_r * n_a * n_h];
@@ -468,6 +475,19 @@ async fn viewer_page_runs_under_a_csp_matching_its_cdn() {
     }
     assert_eq!(external, 2, "Cesium.js and widgets.css");
     assert!(csp_sources(csp, "worker-src").contains(&"blob:"));
+    // The basemap's tile host is allowed where CesiumJS fetches images.
+    let tiles = script
+        .split("url: `")
+        .nth(1)
+        .and_then(|rest| rest.split("/ArcGIS/").next())
+        .unwrap();
+    assert!(tiles.starts_with("https://"), "{tiles}");
+    for fetched in ["connect-src", "img-src"] {
+        assert!(
+            csp_sources(csp, fetched).contains(&tiles),
+            "{fetched}: {csp}"
+        );
+    }
     // No inline script: the only <script> without a src would be one the CSP blocks.
     assert_eq!(
         html.matches("<script").count(),
@@ -1591,12 +1611,14 @@ async fn content_computes_while_every_raster_render_slot_is_taken() {
         "/collections/radar-raster-busy/content.glb?resolution=low",
         "/collections/radar-raster-busy/content.glb?representation=echotop&resolution=low",
     ] {
-        // Far inside the 30 s volume deadline a raster-slot wait would burn.
-        let (status, _, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), get_on(&app, uri))
-                .await
-                .unwrap_or_else(|_| panic!("{uri} waited for a raster render slot"));
-        assert_eq!(status, StatusCode::OK, "{uri}");
+        // No raster slot is ever given back here, so a compute waiting for one
+        // would answer 503 at its volume deadline.
+        let (status, _, _) = get_on(&app, uri).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri} waited for a raster render slot"
+        );
     }
     assert_eq!(raster.available_permits(), 0);
 }
@@ -1689,8 +1711,7 @@ impl VolumeEngine for SlowVoxels {
     ) -> Result<Arc<VoxelGrid>, DataServerError> {
         self.voxel_reads.lock().unwrap().push(time);
         std::thread::sleep(self.delay);
-        // A small grid whatever the tier: the test counts reads, not cells.
-        MockVolume.read_voxel_grid(quantity, time, Some([8, 16, 8]), reference_time)
+        MockVolume.read_voxel_grid(quantity, time, None, reference_time)
     }
 
     fn resolve_volume_time(
@@ -1710,7 +1731,7 @@ impl VolumeEngine for SlowVoxels {
 }
 
 /// A voxel computation is admitted as points and meshes are: while it waits
-/// for a content slot it holds a place in the shared bounded render queue,
+/// for a content slot it holds a place in the bounded 3D content queue,
 /// and the 30 s volume deadline ends the wait with a 503 and ends the flight
 /// with it, so nothing computes later for a request nobody waits for. On a
 /// paused clock, so the deadline passes without real waiting.
@@ -1730,12 +1751,15 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     // It waits in the bounded queue, not outside it. The queue is
     // process-wide, so other tests' waiters may count too.
     for _ in 0..10_000 {
-        if ds_executor::metrics().queued > 0 {
+        if ds_executor::volume_queue_metrics().queued > 0 {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(ds_executor::metrics().queued > 0, "no place in the queue");
+    assert!(
+        ds_executor::volume_queue_metrics().queued > 0,
+        "no place in the queue"
+    );
     let (status, _, headers) = tokio::time::timeout(std::time::Duration::from_secs(120), request)
         .await
         .expect("a queued voxel computation waits no longer than its deadline")
@@ -1743,8 +1767,11 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     let waited = start.elapsed();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[axum::http::header::RETRY_AFTER], "1");
+    // The deadline is 30 s of the system clock from admission, while this
+    // clock stood still: `waited` is longer by the real time up to admission.
+    let latest = std::time::Duration::from_millis(30_100) + start.into_std().elapsed();
     assert!(
-        waited >= std::time::Duration::from_secs(30) && waited < std::time::Duration::from_secs(31),
+        waited >= std::time::Duration::from_secs(30) && waited < latest,
         "{waited:?}"
     );
     // The flight ended with its deadline: a free slot starts nothing.
@@ -1754,24 +1781,17 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     }
     assert!(engine.voxel_reads().is_empty());
     assert_eq!(pool.available_permits(), 1);
-    // The next request computes. Let real time run from here: on a paused
-    // clock the runtime jumps to the next timer whenever it idles waiting on
-    // the blocking computation. The render queue is process-wide, so the
-    // waiters of tests running alongside can fill it for a moment, and a
-    // busy answer is retried a bounded number of times; under that load an
-    // attempt can compute and still answer busy, so the reads are counted as
-    // at least one.
-    tokio::time::resume();
-    let mut status = StatusCode::SERVICE_UNAVAILABLE;
-    for _ in 0..50 {
-        status = get_on(&app, uri).await.0;
-        if status != StatusCode::SERVICE_UNAVAILABLE {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert_eq!(status, StatusCode::OK);
-    assert!(!engine.voxel_reads().is_empty());
+    // The next request computes. It runs on a runtime of its own: this one's
+    // clock has jumped the 30 s ahead of the system clock the deadline is
+    // taken from, and stays ahead when resumed, so a request here would have
+    // only the few milliseconds the test has run left of its 30 s.
+    let next = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async { get_on(&app, uri).await.0 })
+    });
+    assert_eq!(next.join().unwrap(), StatusCode::OK);
+    assert_eq!(engine.voxel_reads().len(), 1);
 }
 
 /// Voxel content keys the volume the engine selects, not the instant asked

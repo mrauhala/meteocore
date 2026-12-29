@@ -49,8 +49,8 @@ pub use palette::{
 };
 pub use palette_formats::{parse_cpt, parse_gdal_txt, parse_pal};
 pub use plot::{
-    render_chart, render_heatmap, Heatmap, OverlayLine, Panel, Series, HEATMAP_MAX_HEIGHT_PX,
-    HEATMAP_MIN_PANEL_PX,
+    render_chart, render_heatmap, render_time_height, Heatmap, OverlayLine, Panel, Series,
+    TimeHeight, TimeHeightColumn, CHART_MIN_PANEL_PX, HEATMAP_MAX_HEIGHT_PX, HEATMAP_MIN_PANEL_PX,
 };
 pub use rasterize::{fill_polygon, Combine};
 pub use style::{ResolvedColormap, StyleContext, StyleSpec};

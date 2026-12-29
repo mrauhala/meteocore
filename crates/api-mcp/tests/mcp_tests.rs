@@ -66,9 +66,14 @@ impl CellEngine {
     }
 }
 
+const SORTABLES: &[Sortable] = &[
+    Sortable::new("significance", "Significance", SortableType::Number),
+    Sortable::new("max_dbz", "Maximum reflectivity", SortableType::Number),
+];
+
 impl FeatureEngine for CellEngine {
-    fn sortables(&self) -> &[&'static str] {
-        &["significance", "max_dbz"]
+    fn sortables(&self) -> &[Sortable] {
+        SORTABLES
     }
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {
@@ -1656,8 +1661,8 @@ async fn a_future_at_is_flagged_and_names_the_frame_served() {
 struct ManyCellEngine(usize);
 
 impl FeatureEngine for ManyCellEngine {
-    fn sortables(&self) -> &[&'static str] {
-        &["significance", "max_dbz"]
+    fn sortables(&self) -> &[Sortable] {
+        SORTABLES
     }
 
     fn get_features(&self, query: &FeatureQuery) -> Result<FeaturePage, DataServerError> {

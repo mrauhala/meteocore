@@ -277,18 +277,8 @@ impl Reservation {
     /// Shrinking first keeps the budget counting what stays allocated. A
     /// buffer that outgrew the reservation is charged its whole capacity
     /// instead, or fails.
-    pub(crate) fn into_bytes(mut self, mut data: Vec<u8>) -> Result<Bytes, Failure> {
-        data.shrink_to_fit();
-        let permit = if data.capacity() <= self.bytes {
-            drop(self.split(self.bytes - data.capacity()));
-            self.permit
-        } else {
-            reserve_from(&self.budget, data.capacity())?.permit
-        };
-        Ok(Bytes::from_owner(Allocation {
-            data,
-            _permit: Some(permit),
-        }))
+    pub(crate) fn into_bytes(self, data: Vec<u8>) -> Result<Bytes, Failure> {
+        self.permit.into_body(data).map_err(|_| Failure::Memory)
     }
 }
 

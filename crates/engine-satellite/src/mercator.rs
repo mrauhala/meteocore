@@ -34,6 +34,10 @@ use netcdf_reader::{NcFile, NcSliceInfo, NcSliceInfoElem, NcType, NcVariable};
 /// ellipsoid instead would miss by ~1 px.
 const TOLERANCE_PX: f64 = 0.01;
 
+/// The transient of reading one GMGSI lat/lon array: its 15 M floats
+/// inflated and unshuffled. One array is read at a time.
+pub(crate) const GMGSI_ARRAY_BYTES: u64 = 120_000_000;
+
 /// A regular spherical-Mercator grid spanning the globe.
 #[derive(Debug)]
 pub(crate) struct MercatorGrid {

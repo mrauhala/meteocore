@@ -117,13 +117,14 @@ const CESIUM_STYLE = {
 // 3D view.
 const CESIUM_TIMEOUT_MS = 12000;
 
-// Token-free CesiumJS: CARTO Dark Matter basemap, no Cesium Ion. Startup is
-// guarded (#1137): while CesiumJS is loading, and when the CDN is blocked or
-// slow, the SRI hash or CSP is stale, or WebGL is off, `viewer` stays null and
-// the page still lists the collections with links to their data.
+// Token-free CesiumJS: Esri's dark gray canvas basemap, no Cesium Ion.
+// Startup is guarded (#1137): while CesiumJS is loading, and when the CDN is
+// blocked or slow, the SRI hash or CSP is stale, or WebGL is off, `viewer`
+// stays null and the page still lists the collections with links to their data.
 let viewer = null;
 let startupError = null;     // null | "missing" (did not load) | "timeout" | the Viewer's error
 let collectionList = null;   // the `/collections` list once fetched (the fallback lists it)
+let collectionsFailed = false; // the list could not be read (the fallback says so)
 
 function loadCesium() {
   if (typeof Cesium !== "undefined") { startViewer(); return; } // already on the page
@@ -157,18 +158,28 @@ function cesiumFailed(reason) {
   renderFallback();
 }
 
+// One layer of Esri's dark gray canvas: the map, or its place names on top.
+// The tile path is z/y/x, and past level 16 every tile says "Map data not yet
+// available". The host is in the page's Content-Security-Policy (`VIEWER_CSP`).
+// Esri requires its attribution on the map itself, so the credit is shown on
+// screen, not only under CesiumJS's "Data attribution" link.
+function basemapLayer(service) {
+  return new Cesium.ImageryLayer(new Cesium.UrlTemplateImageryProvider({
+    url: `https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/${service}/MapServer/tile/{z}/{y}/{x}`,
+    maximumLevel: 16,
+    credit: new Cesium.Credit("Powered by Esri | Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community", true),
+  }));
+}
+
 function startViewer() {
   if (viewer) return;
   try {
     viewer = new Cesium.Viewer("cesium", {
-      baseLayer: new Cesium.ImageryLayer(new Cesium.UrlTemplateImageryProvider({
-        url: "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-        subdomains: "abcd", maximumLevel: 19,
-        credit: "© OpenStreetMap contributors © CARTO",
-      })),
+      baseLayer: basemapLayer("World_Dark_Gray_Base"),
       baseLayerPicker: false, timeline: false, animation: false, geocoder: false,
       homeButton: false, sceneModePicker: false, navigationHelpButton: false, infoBox: false, selectionIndicator: false,
     });
+    viewer.imageryLayers.add(basemapLayer("World_Dark_Gray_Reference"));
     viewer.scene.backgroundColor = Cesium.Color.BLACK;
     viewer.scene.globe.depthTestAgainstTerrain = false;
   } catch (e) {
@@ -226,7 +237,10 @@ let refreshingTimes = false;
 async function loadCollections() {
   setStatus("loading collections…");
   try {
-    const data = await (await fetch(`${BASE}/collections`)).json();
+    const response = await fetch(`${BASE}/collections`);
+    // An error body has no `collections`: without this it reads as an empty server.
+    if (!response.ok) throw new Error(`collections request failed (${response.status})`);
+    const data = await response.json();
     const cols = data.collections || [];
     $coll.innerHTML = "";
     for (const c of cols) {
@@ -241,6 +255,7 @@ async function loadCollections() {
     if (wanted && cols.some(c => c.id === wanted)) $coll.value = wanted;
     await loadCollectionMeta(true); // first view → frame the volume
   } catch (e) {
+    if (!collectionList) { collectionsFailed = true; renderFallback(); }
     setStatus("can't reach " + BASE + " — " + e, true);
   }
 }
@@ -255,14 +270,17 @@ function renderFallback() {
   let title, text;
   if (startupError === "missing") {
     title = "3D library could not be loaded";
-    text = "The 3D view needs CesiumJS from cesium.com, which did not load: the host may be blocked on this network. The volumes are still served:";
+    text = "The 3D view needs CesiumJS from cesium.com, which did not load: the host may be blocked on this network.";
   } else if (startupError === "timeout") {
     title = "3D library has not loaded";
-    text = `The 3D view needs CesiumJS from cesium.com, which has not arrived after ${CESIUM_TIMEOUT_MS / 1000} s: the host may be blocked or slow on this network. The view starts by itself if it arrives. The volumes are still served:`;
+    text = `The 3D view needs CesiumJS from cesium.com, which has not arrived after ${CESIUM_TIMEOUT_MS / 1000} s: the host may be blocked or slow on this network. The view starts by itself if it arrives.`;
   } else {
     title = "3D view could not start";
-    text = `This browser could not start the 3D view (${startupError.message || startupError}). WebGL may be off. The volumes are still served:`;
+    text = `This browser could not start the 3D view (${startupError.message || startupError}). WebGL may be off.`;
   }
+  // Only above a list: it may still be loading, have failed, or be empty.
+  if (collectionList && collectionList.length) text += " The volumes are still served:";
+  else if (collectionsFailed) text += " The list of volumes could not be read from this server either.";
   $fallbackTitle.textContent = title;
   $fallbackText.textContent = text;
   $fallbackList.textContent = "";

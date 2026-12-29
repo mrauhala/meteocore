@@ -1168,18 +1168,29 @@ pub async fn style_legend(
     params::reject_unknown_parameters(query.as_deref(), params::LEGEND_PARAMETERS)?;
     let state = state.load_full();
     let (engine, _config) = lookup_engine(&state, &id)?;
-    legend(engine, &state.styles, &id, &style_id, &params).await
+    legend(
+        engine,
+        &state.styles,
+        &id,
+        &style_id,
+        &params,
+        &state.render_semaphore,
+    )
+    .await
 }
 
 /// The legend of style `style_id` of collection `id`, drawn by `engine`
 /// with the style layers `styles`: the body of every Maps legend route,
-/// the shared root's for a collection only Tiles draws included (#792).
+/// the shared root's for a collection only Tiles draws included (#792). An
+/// image is admitted to the render `slots` and queue as a map is, so a burst
+/// of legends sheds instead of filling the blocking pool (#1610).
 pub(crate) async fn legend(
     engine: &Arc<dyn MapEngine>,
     styles: &HashMap<String, HashMap<String, StyleInfo>>,
     id: &str,
     style_id: &str,
     params: &LegendQueryParams,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<Response, MapsError> {
     let format = params.validate()?;
 
@@ -1188,7 +1199,7 @@ pub(crate) async fn legend(
         if style_id != ds_render::COMPOSITE_STYLE {
             return Err(composite_style_not_found(id, &spec.name, style_id));
         }
-        return composite_legend(engine.as_ref(), spec, format).await;
+        return composite_legend(engine.as_ref(), spec, format, slots).await;
     }
 
     // The style resolves as on the map routes: `?parameter-name=` selects
@@ -1229,19 +1240,20 @@ pub(crate) async fn legend(
             let title = ds_render::legend_title(style_info, parameter.as_deref(), unit.as_deref());
             // A contour style's legend is its line swatch (#1378).
             let style_info = style_info.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
-                ds_render::render_style_legend(
-                    &style_info,
-                    unit.as_deref(),
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                    title.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| MapsError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| MapsError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    ds_render::render_style_legend(
+                        &style_info,
+                        unit.as_deref(),
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                        title.as_deref(),
+                    )
+                })
+                .await?
+                .map_err(|e| MapsError::Internal(format!("Legend render error: {e}")))?;
 
             Ok((
                 [
@@ -1261,11 +1273,12 @@ pub(crate) async fn legend(
 
 /// The legend of an RGB composite (#819): its channel list, each channel's
 /// bands, range, gamma and unit, with no colour bar. The units are the
-/// bands' own.
+/// bands' own. The image takes one of the render `slots`, as a style's does.
 async fn composite_legend(
     engine: &dyn MapEngine,
     spec: Arc<CompositeSpec>,
     format: LegendFormat,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<Response, MapsError> {
     let info = engine.raster_info_shared();
     let units: Vec<Option<String>> = ds_render::composite_units(&spec, &info)
@@ -1288,19 +1301,20 @@ async fn composite_legend(
             return Ok(response);
         }
         LegendFormat::Png => {
-            let bytes = tokio::task::spawn_blocking(move || {
-                let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
-                ds_render::render_composite_legend(
-                    &spec,
-                    &units,
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                )
-            })
-            .await
-            .map_err(|e| MapsError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| MapsError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
+                    ds_render::render_composite_legend(
+                        &spec,
+                        &units,
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                    )
+                })
+                .await?
+                .map_err(|e| MapsError::Internal(format!("Legend render error: {e}")))?;
             ("image/png", bytes)
         }
     };

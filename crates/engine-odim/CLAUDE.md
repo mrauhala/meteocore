@@ -23,7 +23,9 @@ around `ds-storage` calls (Critical Rules 6–7).
   `"features"`, the owning engine is registered as a `FeatureEngine` under
   the base id — one Point Feature per radar site (id = NOD, geometry =
   antenna, properties = `name`/`wmo`/`quantities`/`elevation_angles`/
-  `coverage_radius_m`/`latest_volume_time`/`volume_count`/`collection`).
+  `coverage_radius_m`/`beamwidth_h_deg`/`beamwidth_v_deg`/
+  `nyquist_velocities`/`quality_tasks`/`latest_volume_time`/`volume_count`/
+  `collection`). A new property also goes into `feature_version_of`.
   `quantities`/`elevation_angles` use `PropertyValue::List`.
   `GET /features/collections/{base}/items[/{nod}]` supports
   bbox/limit/offset/datetime (`datetime` = a volume inside the interval,
@@ -38,8 +40,8 @@ around `ds-storage` calls (Critical Rules 6–7).
   snapshot. The server's recovery loop registers a site a later poll finds,
   local or remote, an initially empty source included, within 30 s of that
   poll, reusing the engine (#1462, `crates/server/CLAUDE.md`). A site whose
-  volumes leave the catalog keeps its collection until an explicit reload,
-  `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
+  volumes leave the catalog keeps its collection until an explicit reload
+  or, opt-in, `forget_sites_after` (below), `Degraded` in `/health` (#1511). Its view then has no `by_site_meta`
   entry (`PolarVolumeSiteView::listed`), so it serves this until its
   volumes return:
   - WMS lists one layer under the site's id, with the default style, no
@@ -68,6 +70,38 @@ around `ds-storage` calls (Critical Rules 6–7).
     asks, and its reads fail.
   - EDR answers 404 for `position` and the site's location, and lists no
     location.
+- **What may become a site (#1619, `src/sites.rs`).** Every `NOD` a scan
+  accepts becomes a collection the server by default keeps until a reload, so
+  `sites.rs` bounds them:
+  - `is_url_safe_nod`: ASCII alphanumeric, 1 to `MAX_NOD_LEN` (16).
+  - `[odim] max_sites` (default 256) caps collections, not one scan's sites:
+    each `PolarVolumeSiteView` and each site the server lists as registered
+    (`RegisteredSite::slot`, `hold_site`) holds the site's `SiteSlot`, and
+    `SiteSlots::held` counts the sites whose slot is held, in the catalog or
+    not. So changing `NOD`s cannot add sites one after another, and a reload,
+    which registers only the catalog's sites, frees the others' places with
+    them. Anything that keeps a view or a slot keeps the place. A source
+    whose `apis` names only `features` keeps no views, but its registered
+    sites, each a `/health` entry, hold their slots all the same.
+  - `sites_over_cap` gives free places to the sites of the catalog being
+    replaced, then to those with the most volumes. A site below a prefix that
+    failed to list keeps its place.
+  - A site past the cap has all its volumes in `ParseCache::left_out`, so
+    they are read once, and `back_in_catalog` takes none of them back until
+    it has a place. `ScanMetrics::sites_over_cap` is the last scan's count,
+    `pvol_sites_over_cap` on `/metrics`;
+    the WARN comes at most once an hour.
+  - `[odim] nod_key_pattern` (`NodKeyPattern`) checks the `NOD` against the
+    end of the file's key. It fails closed: a key of another shape confirms
+    no radar. A refused volume is remembered in `left_out` too.
+  - `[odim] forget_sites_after` (off by default, at least a day): each good
+    scan tells `AbsenceClock` which held sites it lacks, and
+    `sites_to_forget` names those absent that long, for the server's
+    recovery pass to drop. An outage must not (#1462, #1511): the clock
+    moves only with the source's newest volume time (none in the future), at
+    most an hour a step, and not on a scan that failed to list a prefix or
+    to read a file. Never replace it by wall time since a site was last seen:
+    the first radar back after a long outage would drop all the others.
 - **Map metadata is a snapshot (#1485).** Each site's `RasterInfo` is
   built in `derive_site_meta` and kept in its `SiteMeta`, so a view's
   `raster_info_shared` is an `Arc` clone that swaps with the catalog; a
@@ -108,6 +142,27 @@ around `ds-storage` calls (Critical Rules 6–7).
   ODIM_H5 specification), and kilometres when the root `Conventions` is
   missing or unrecognised. `Sweep::rstart` is always metres; `rscale` is
   metres in every version. Tested on `testdata/pvol-rstart.h5`.
+
+## `how` attributes and quality groups (#653)
+
+- `pvol::read_how` fills `Sweep::how`: `beamwidth_h`/`beamwidth_v`
+  (`beamwH`/`beamwV`, else `beamwidth`) and `nyquist` (`NI`). The sweep's
+  `how` group overrides the root's, and within one level the specific name
+  comes before `beamwidth`. Absent, an array, non-finite or ≤ 0 is `None`.
+  Never fill it with a typical width or a velocity computed from the PRF and
+  wavelength.
+- Producers differ: FMI and SMHI state `NI` per sweep, single-sweep files
+  often at the root, MET Norway's reflectivity volumes nowhere.
+- `Sweep::quality` and `PolarMoment::quality` hold each `qualityK` group's
+  `how/task` and `what/quantity`, not its array, gain or offset: provenance
+  only. They are no parameter and no map layer.
+- Of these only the vertical width leaves the crate besides the Features
+  properties: `RadarSiteInfo::lowest_beamwidth_v_deg`, for #642. Nothing
+  reads it yet. `SWEEP_ENVELOPE_TOL_DEG` (1°) is a sampling policy and does
+  not follow the stated width.
+- Composites' `how` and quality groups are not read.
+- Fixture: `testdata/pvol-how-quality.h5`. `pvol-cold-batch.h5`,
+  `pvol-rstart.h5` and the DMI composite carry none of these.
 
 ## Parameters & labels
 
@@ -370,7 +425,7 @@ around `ds-storage` calls (Critical Rules 6–7).
   as the walk reaches it, inside the per-file lock. Never
   loop `Pixels::prefetch` over remote volumes outside `walk_volumes`.
   Pinned by `walks_download_volumes_concurrently_at_most_four_at_once`
-  (wall time ≈ ceil(V/4) GET delays, each file once),
+  (four downloads in flight at once, round after round, each file once),
   `read_ahead_walks_answer_as_the_sequential_walk`,
   `read_ahead_walk_stops_at_the_deadline`,
   `walks_read_ahead_only_their_moments_byte_ranges` and
@@ -607,7 +662,8 @@ in `crates/api-3dtiles/CLAUDE.md`.
 gates of the exact requested quantity. `voxel_diagnostics` contains the offline
 range-band comparison and declared beam-support integration model, with
 fixture-free regression tests. See [method and measured baseline](../../docs/odim-voxel-validation.md).
-The beam width is an assumption; its VIL-like integrals are not ground truth.
+The beam width is the one the file states or the one given to it as an
+assumption; its VIL-like integrals are not ground truth.
 Nearest sampling can miss peaks and extend echoes vertically; larger grids do
 not guarantee monotonic improvement. This baseline does not enable #642.
 
@@ -738,7 +794,8 @@ not guarantee monotonic improvement. This baseline does not enable #642.
 - **A volume left out is read once (#1398).** The catalog drops volumes after
   reading them, since a volume's site and time are in the file, and the parse
   cache holds exactly the catalog's. So `ParseCache::left_out` remembers the
-  site, time and version of each volume the cap or `time_window` left out,
+  site, time and version of each volume `max_files`, `time_window`,
+  `max_sites` or `nod_key_pattern` left out,
   about 300 B per file, counted in `catalog_bytes`. `list_and_build` leaves
   those files unread and, after reading the others, re-ranks them against
   what it holds (`back_in_catalog`). One ranking among its site's newest

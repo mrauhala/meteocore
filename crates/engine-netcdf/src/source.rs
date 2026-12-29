@@ -11,7 +11,7 @@ use ds_core::redact;
 use netcdf_reader::{DynStorage, NcFile, NcFormat, NcSliceInfo, NcSliceInfoElem, NcVariable};
 
 use crate::ingest::{reads_unsigned, FieldRead, Packing, Span, Stored};
-use crate::opendap::DapFile;
+use crate::opendap::{DapFile, MAX_COORDINATE_BYTES};
 use crate::remote::{ReadFailure, RemoteFile};
 
 // What a netcdf-reader file holds (#1307), fitted to the heap the
@@ -69,6 +69,34 @@ pub(crate) fn variable_bytes(var: &NcVariable) -> usize {
             .iter()
             .map(|a| a.name.capacity() + value(&a.value))
             .sum::<usize>()
+}
+
+/// Whether `var` is small enough to read whole (#1614): a 2-D variable, the
+/// latitude or longitude of a curvilinear grid, at most
+/// `ds_core::resample::curvilinear::MAX_NODES` values, any other at most
+/// [`MAX_COORDINATE_BYTES`] as stored. A file states any dimension it
+/// likes, and a dataset without a written chunk still reads as that many
+/// fill values.
+fn check_whole_read(var: &NcVariable) -> Result<(), String> {
+    use ds_core::resample::curvilinear::MAX_NODES;
+    let values = var
+        .dimensions
+        .iter()
+        .fold(1u64, |n, d| n.saturating_mul(d.size));
+    if var.dimensions.len() == 2 {
+        if values > MAX_NODES as u64 {
+            return Err(format!("{values} values are more than {MAX_NODES}"));
+        }
+        return Ok(());
+    }
+    let bytes = values.saturating_mul(var.dtype.size().map_or(8, |size| size as u64));
+    if bytes > MAX_COORDINATE_BYTES {
+        return Err(format!(
+            "the file declares {bytes} bytes, more than the {} MiB a coordinate may take",
+            MAX_COORDINATE_BYTES >> 20
+        ));
+    }
+    Ok(())
 }
 
 /// One open file's reader.
@@ -166,9 +194,12 @@ impl Reader {
     /// Every value of `var`, scalar or not, as stored (no packing applied;
     /// unsigned when `var` says so, [`reads_unsigned`]), row-major. A slice
     /// read, so nothing stays cached in netcdf-reader; a scalar is the one
-    /// `read_variable_as_f64` (a few bytes).
+    /// `read_variable_as_f64` (a few bytes). Its size, as the file's
+    /// metadata states it, is checked before anything is read or allocated
+    /// ([`check_whole_read`]), however the file is read.
     pub(crate) fn read_all(&self, var: &NcVariable) -> Result<Vec<f64>, String> {
         let read = |e: &dyn std::fmt::Display| format!("coordinate '{}': {e}", var.name);
+        check_whole_read(var).map_err(|e| read(&e))?;
         let whole = |nc: &NcFile| {
             let array = if var.dimensions.is_empty() {
                 nc.read_variable_as_f64(&var.name)

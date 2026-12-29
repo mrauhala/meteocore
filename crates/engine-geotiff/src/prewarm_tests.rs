@@ -303,7 +303,7 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
         .sum();
     let budget = Duration::from_secs(60);
 
-    let plan = prewarm::plan_frame(&path, &metadata, &source, &cache, overview_bytes).unwrap();
+    let plan = prewarm::plan_frame(&path, &metadata, &source, 0, &cache, overview_bytes).unwrap();
     let outcome = prewarm::warm(&[plan], &cache, budget, || false).await;
     assert_eq!(
         outcome.capped_levels, 1,
@@ -362,11 +362,16 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
             0,
         )
         .unwrap();
-        assert_eq!(&cold, warm, "IFD {} reads back exactly", ov.ifd_index);
+        assert_eq!(
+            reader::boxed(&cold),
+            reader::boxed(warm),
+            "IFD {} reads back exactly",
+            ov.ifd_index
+        );
     }
 
     // Lifting the cap fetches the full resolution only.
-    let plan = prewarm::plan_frame(&path, &metadata, &source, &cache, usize::MAX).unwrap();
+    let plan = prewarm::plan_frame(&path, &metadata, &source, 0, &cache, usize::MAX).unwrap();
     let outcome = prewarm::warm(&[plan], &cache, budget, || false).await;
     let DataSource::Remote { tile_info, .. } = source.as_ref() else {
         unreachable!()
@@ -392,12 +397,12 @@ async fn the_cap_keeps_coarse_levels_and_warm_tiles_serve_reads_without_io() {
     );
 
     assert!(
-        prewarm::plan_frame(&path, &metadata, &source, &cache, usize::MAX)
+        prewarm::plan_frame(&path, &metadata, &source, 0, &cache, usize::MAX)
             .unwrap()
             .is_empty()
     );
     let local = Arc::new(DataSource::from_path(&fixture_dir().join(FRAMES[0])));
-    assert!(prewarm::plan_frame(&path, &metadata, &local, &cache, usize::MAX).is_none());
+    assert!(prewarm::plan_frame(&path, &metadata, &local, 0, &cache, usize::MAX).is_none());
 }
 
 /// #1004: a stop request (engine shutdown) defers every read not yet
@@ -407,13 +412,13 @@ async fn shutdown_defers_reads_and_a_zero_cap_plans_nothing() {
     let (store, source, metadata, path) = remote_frame();
     let cache = TileCache::new(64 * 1024 * 1024);
     let fetched = store.bytes_read();
-    let plan = prewarm::plan_frame(&path, &metadata, &source, &cache, usize::MAX).unwrap();
+    let plan = prewarm::plan_frame(&path, &metadata, &source, 0, &cache, usize::MAX).unwrap();
     let outcome = prewarm::warm(&[plan], &cache, Duration::from_secs(60), || true).await;
     assert_eq!(outcome.reads, 0);
     assert!(outcome.deferred > 0);
     assert_eq!(store.bytes_read(), fetched);
 
-    let plan = prewarm::plan_frame(&path, &metadata, &source, &cache, 0).unwrap();
+    let plan = prewarm::plan_frame(&path, &metadata, &source, 0, &cache, 0).unwrap();
     assert!(plan.is_empty());
 }
 
@@ -425,7 +430,7 @@ fn full_plan(
     path: &Path,
     cache: &TileCache,
 ) -> (prewarm::FramePlan, usize) {
-    let plan = prewarm::plan_frame(path, metadata, source, cache, usize::MAX).unwrap();
+    let plan = prewarm::plan_frame(path, metadata, source, 0, cache, usize::MAX).unwrap();
     let reads = plan.read_count();
     (plan, reads)
 }

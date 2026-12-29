@@ -123,6 +123,13 @@ impl PassedOver {
         self.files.get(path).map(|entry| entry.run)
     }
 
+    /// The steps of `run` with a file here: read, though nothing of the file
+    /// was kept.
+    pub(crate) fn steps_of(&self, run: DateTime<Utc>) -> impl Iterator<Item = Step> + '_ {
+        let of_run = move |entry: &&Entry| entry.run == run;
+        self.files.values().filter(of_run).map(|entry| entry.step)
+    }
+
     /// The files the `parameters` filter emptied: path, version, run and
     /// step.
     pub(crate) fn filtered(

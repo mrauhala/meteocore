@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio_postgres::{Client, Row};
 
 use crate::config::PostgisEngineConfig;
+use crate::pool::DbPool;
 use crate::schema::{ObservationSchema, QualifiedTable};
 use crate::security::quote_ident;
 
@@ -31,9 +32,12 @@ pub(crate) enum ValidationError {
 /// A dedicated connection bounds acquisition, catalog and view/sample work
 /// together. Driving it inline ensures timeout drops the socket, rather than
 /// returning a pooled connection with validation still running on it.
-pub(crate) async fn validate(cfg: &PostgisEngineConfig) -> Result<(), ValidationError> {
+pub(crate) async fn validate(
+    pool: &DbPool,
+    cfg: &PostgisEngineConfig,
+) -> Result<(), ValidationError> {
     let work = async {
-        let (client, connection) = tokio_postgres::connect(&cfg.dsn, tokio_postgres::NoTls).await?;
+        let (client, connection) = pool.connect_apart().await?;
         tokio::pin!(connection);
         tokio::select! {
             result = validate_on(&client, cfg) => result,

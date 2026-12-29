@@ -8,6 +8,9 @@
 //! which CI sets (`.github/workflows/postgis-db.yml`) so a missing database
 //! fails there instead of skipping silently.
 //!
+//! `MC_TEST_POSTGIS_CA` names the CA file of the database's `localhost`
+//! certificate for the TLS test (`support/tls.rs`), under the same rule.
+//!
 //! Each test drops and rebuilds its own schema of synthetic data and reaches
 //! the engine through its public load path: `PostgisEngineConfig::resolve`
 //! (the DSN comes from the same environment variable), `PoolRegistry`,
@@ -2844,3 +2847,6 @@ mod request_deadline;
 
 #[path = "support/nearest_station.rs"]
 mod nearest_station;
+
+#[path = "support/tls.rs"]
+mod tls;

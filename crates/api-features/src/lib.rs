@@ -6,6 +6,7 @@ mod html;
 mod map_preview;
 pub mod params;
 pub mod response;
+pub mod response_budget;
 pub mod shared;
 
 use axum::routing::get;
@@ -22,6 +23,8 @@ pub fn router(state: AppState) -> Router {
 /// The Features router for a `mount` path below the external base URL. Every
 /// link the handlers emit is built from base URL + `mount`.
 pub fn router_at(state: AppState, mount: &'static str) -> Router {
+    // Entered in the memory plan with the router, not at the first page.
+    response_budget::metrics();
     let router = Router::new()
         .route("/", get(handlers::landing_page))
         .route(
@@ -33,6 +36,7 @@ pub fn router_at(state: AppState, mount: &'static str) -> Router {
         .route("/conformance", get(handlers::conformance))
         .route("/collections", get(handlers::collections))
         .route("/collections/{id}", get(handlers::collection))
+        .route("/collections/{id}/sortables", shared::sortables_route())
         .route("/collections/{id}/items", get(handlers::items))
         .route("/collections/{id}/items/{feature_id}", get(handlers::item))
         // Cache-Control + ETag/If-None-Match on every 200 (#499).

@@ -1847,6 +1847,12 @@ static PVOL_CATALOG_SITES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         "Radar sites a PVOL source's catalog holds",
     )
 });
+static PVOL_SITES_OVER_CAP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    collection_gauge(
+        "pvol_sites_over_cap",
+        "Radar sites the last good scan of a PVOL source left out, past its max_sites",
+    )
+});
 static PVOL_READ_USED: LazyLock<IntGauge> = LazyLock::new(|| {
     int_gauge(
         "pvol_read_reserved_bytes",
@@ -1866,6 +1872,30 @@ static PVOL_READ_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
     DeltaCounter::new(
         "pvol_read_rejected_total",
         "PVOL EDR reads rejected by memory admission",
+    )
+});
+static SATELLITE_READ_USED: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_reserved_bytes",
+        "Reserved satellite scan read memory: scans being downloaded and decoded",
+    )
+});
+static SATELLITE_READ_PEAK: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_reserved_peak_bytes",
+        "Most satellite scan read memory reserved at once since the previous scrape",
+    )
+});
+static SATELLITE_READ_LIMIT: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "satellite_read_capacity_bytes",
+        "Satellite scan read memory capacity",
+    )
+});
+static SATELLITE_READ_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
+    DeltaCounter::new(
+        "satellite_read_rejected_total",
+        "Downloads of evicted satellite scans rejected by memory admission",
     )
 });
 
@@ -2973,6 +3003,26 @@ static RENDER_QUEUE_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
         "Requests rejected immediately because the render queue was full",
     )
 });
+// Cold 3D Tiles contents waiting for the 3D content pool, in a queue of
+// their own (#1610).
+static TILES3D_QUEUE_DEPTH: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "tiles3d_queue_depth",
+        "3D Tiles content computations waiting for a content slot",
+    )
+});
+static TILES3D_QUEUE_CAPACITY: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "tiles3d_queue_capacity",
+        "Maximum 3D Tiles content computations waiting for a content slot",
+    )
+});
+static TILES3D_QUEUE_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
+    DeltaCounter::new(
+        "tiles3d_queue_rejected_total",
+        "3D Tiles content requests rejected immediately because their queue was full",
+    )
+});
 /// By `stage` (#147): a render that expires is never in
 /// `render_phase_seconds`, so this says whether it ran out of time waiting
 /// for admission or while rendering.
@@ -3045,6 +3095,32 @@ static EDR_RESPONSE_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
         "EDR responses rejected by memory admission",
     )
 });
+// Features item bodies in memory (#1610): one process-wide byte budget,
+// `[memory.caches] features_response`.
+static FEATURES_RESPONSE_USED: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "features_response_reserved_bytes",
+        "Reserved Features items response memory",
+    )
+});
+static FEATURES_RESPONSE_PEAK: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "features_response_reserved_peak_bytes",
+        "Most Features items response memory reserved at once since the previous scrape",
+    )
+});
+static FEATURES_RESPONSE_LIMIT: LazyLock<IntGauge> = LazyLock::new(|| {
+    int_gauge(
+        "features_response_capacity_bytes",
+        "Features items response memory capacity",
+    )
+});
+static FEATURES_RESPONSE_REJECTED: LazyLock<DeltaCounter> = LazyLock::new(|| {
+    DeltaCounter::new(
+        "features_response_rejected_total",
+        "Features items responses rejected by memory admission",
+    )
+});
 
 /// The `*_reserved_peak_bytes` gauge of an admission budget, by its id in
 /// the memory plan (#1307). A budget missing here gets no peak gauge, which
@@ -3054,10 +3130,12 @@ fn budget_peak_gauge(id: &str) -> Option<&'static IntGauge> {
     let gauge = match id {
         "render_budget" => &RENDER_MEMORY_PEAK,
         "edr_response" => &EDR_RESPONSE_PEAK,
+        "features_response" => &FEATURES_RESPONSE_PEAK,
         "geotiff_decode" => &GEOTIFF_DECODE_PEAK,
         "zarr_read" => &ZARR_READ_PEAK,
         "netcdf_read" => &NETCDF_READ_PEAK,
         "pvol_read" => &PVOL_READ_PEAK,
+        "satellite_read" => &SATELLITE_READ_PEAK,
         "station_grid_compute" => &STATION_GRID_COMPUTE_PEAK,
         _ => return None,
     };
@@ -3219,6 +3297,8 @@ pub struct ServerState {
     /// The startup load while it runs (#317): every collection is built on
     /// its own and published once built ([`crate::startup`]).
     pub startup: crate::startup::StartupLoad,
+    /// The last `/metrics` body, shared by scrapes close together (#1610).
+    pub metrics_body: MetricsBody,
 }
 
 pub type AdminState = Arc<ServerState>;
@@ -3305,6 +3385,9 @@ pub struct RegisteredSite {
     pub label: String,
     /// The quantities its layer styles were resolved for.
     pub parameters: Vec<ds_core::map_engine::ParameterInfo>,
+    /// Its place in the source's `[odim] max_sites` (#1619), held as long as
+    /// the site is listed here, whichever APIs serve it.
+    pub slot: Arc<engine_odim::SiteSlot>,
 }
 
 impl LoadResult {
@@ -5593,10 +5676,11 @@ fn load_collections_scoped(
                     .into_iter()
                     .map(|(nod, label)| (nod, label, None))
                     .collect();
-                // A recovery pass never drops a site (#1462): one the live
-                // registry holds that the catalog no longer does, its
-                // volumes aged out during an outage, is registered again as
-                // it was. An explicit reload hands over none.
+                // A recovery pass drops no site for an outage (#1462): one
+                // the live registry holds that the catalog no longer does,
+                // its volumes aged out, is registered again as it was. Not
+                // handed over is one absent for `forget_sites_after`
+                // (#1619). An explicit reload hands over none.
                 for (nod, site) in kept {
                     if !sites.iter().any(|(known, ..)| *known == nod) {
                         sites.push((nod, site.label, Some(site.parameters)));
@@ -5661,6 +5745,7 @@ fn load_collections_scoped(
                             RegisteredSite {
                                 label: label.clone(),
                                 parameters: kept_parameters.clone().unwrap_or_default(),
+                                slot: engine.hold_site(nod),
                             },
                         );
                         health.push(CollectionHealth {
@@ -5698,6 +5783,7 @@ fn load_collections_scoped(
                         RegisteredSite {
                             label: label.clone(),
                             parameters: raster_params.clone(),
+                            slot: engine.hold_site(nod),
                         },
                     );
 
@@ -8576,7 +8662,8 @@ fn netcdf_registration_changed(state: &AdminState) -> bool {
 /// its engine reused (#1462). Only an added site counts: one whose volumes
 /// left the catalog keeps its collection, and the recovery pass registers
 /// it again as it was ([`EngineReuse::pvol_sites`]), so an outage never
-/// removes collections one by one.
+/// removes collections one by one. The exception is opt-in: a site absent for
+/// `[odim] forget_sites_after` ([`sites_to_forget`], #1619).
 fn pvol_registration_changed(state: &AdminState) -> bool {
     let engines = state
         .odim_volume_engines
@@ -8589,7 +8676,24 @@ fn pvol_registration_changed(state: &AdminState) -> bool {
             .sites()
             .iter()
             .any(|(nod, _)| !known.is_some_and(|sites| sites.contains_key(nod)))
-    })
+    }) || !sites_to_forget(&engines, &registered).is_empty()
+}
+
+/// The registered radar sites absent from a source that goes on delivering
+/// for its `[odim] forget_sites_after` (#1619), as (source id, `nod`): the
+/// next recovery pass drops them.
+fn sites_to_forget(
+    engines: &[Arc<engine_odim::PolarVolumeEngine>],
+    registered: &PvolSites,
+) -> std::collections::HashSet<(String, String)> {
+    let due = engines.iter().flat_map(|engine| {
+        let base = engine.collection_id();
+        let sites = registered.get(base);
+        let mut due = engine.sites_to_forget();
+        due.retain(|nod| sites.is_some_and(|sites| sites.contains_key(nod)));
+        due.into_iter().map(move |nod| (base.to_owned(), nod))
+    });
+    due.collect()
 }
 
 fn apply_load(
@@ -8654,6 +8758,19 @@ fn apply_load(
         });
         reusable_collections(&old_collections, &config.collections, &live)
     };
+    // Sites a recovery pass drops (#1619); an explicit reload drops every
+    // site the catalog lacks.
+    let mut forgotten = if recovery {
+        sites_to_forget(
+            &state
+                .odim_volume_engines
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+            &state.pvol_sites.read().unwrap_or_else(|e| e.into_inner()),
+        )
+    } else {
+        Default::default()
+    };
     let engine_reuse = EngineReuse {
         engines: live_handles
             .iter()
@@ -8669,8 +8786,8 @@ fn apply_load(
             .map(|(id, w)| (id.clone(), w.clone()))
             .collect(),
         plan_sized: config.plans_sizes(),
-        // A recovery pass adds radar sites and never drops one (#1462); an
-        // explicit reload registers what each catalog holds.
+        // A recovery pass adds radar sites and drops none (#1462) but the
+        // forgotten; an explicit reload registers what each catalog holds.
         pvol_sites: if recovery {
             state
                 .pvol_sites
@@ -8678,7 +8795,11 @@ fn apply_load(
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter(|(id, _)| reusable.contains(id.as_str()))
-                .map(|(id, sites)| (id.clone(), sites.clone()))
+                .map(|(id, sites)| {
+                    let mut sites = sites.clone();
+                    sites.retain(|nod, _| !forgotten.contains(&(id.clone(), nod.clone())));
+                    (id.clone(), sites)
+                })
                 .collect()
         } else {
             HashMap::new()
@@ -8777,10 +8898,26 @@ fn apply_load(
     // Push a `Degraded` entry so monitoring can see it — but only when the
     // site's base source is still configured (a fully-removed source is a
     // config change, not a data gap). Degraded, so it doesn't affect the
-    // `ready` guard above. A recovery pass, which never drops a site, keeps
-    // the entry of one an explicit reload dropped until it serves the site
-    // again (#1511).
+    // `ready` guard above. A recovery pass keeps the entry of a site an
+    // explicit reload dropped until it serves the site again (#1511). A site
+    // it drops itself, forgotten after `forget_sites_after`, leaves
+    // `/health` too: a stray one would stay there until a reload (#1619).
     {
+        // One whose volumes came back meanwhile is registered as usual.
+        forgotten.retain(|(base, nod)| {
+            let sites = result.pvol_sites.get(base);
+            !sites.is_some_and(|sites| sites.contains_key(nod))
+        });
+        let forgotten: std::collections::HashSet<String> = forgotten
+            .iter()
+            .map(|(base, nod)| format!("{base}-{nod}"))
+            .collect();
+        for id in &forgotten {
+            tracing::warn!(
+                "Radar site collection '{id}' dropped: no volumes for `forget_sites_after` \
+                 while its source delivered others. It is registered again if they return"
+            );
+        }
         let old_health = state.health.read().unwrap_or_else(|e| e.into_inner());
         let new_ids: std::collections::HashSet<&str> =
             result.health.iter().map(|h| h.id.as_str()).collect();
@@ -8795,7 +8932,7 @@ fn apply_load(
                 (h.engine_type == "odim-volume" && h.status == CollectionStatus::Ready)
                     || (recovery && is_absent_radar_site(h))
             })
-            .filter(|h| !new_ids.contains(h.id.as_str()))
+            .filter(|h| !new_ids.contains(h.id.as_str()) && !forgotten.contains(&h.id))
             .filter(|h| {
                 // `{base}-{nod}` where `nod` is plain alphanumeric (no `-`).
                 // Require the suffix after the base to be exactly `-{nod}`,
@@ -10413,25 +10550,62 @@ pub async fn health_handler(
     (status_code, Json(body)).into_response()
 }
 
+/// How long an encoded `/metrics` body answers further scrapes.
+const METRICS_BODY_AGE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The last encoded `/metrics` body and when it was built. Its lock is held
+/// while a body is built, so concurrent scrapes build one (#1610).
+pub type MetricsBody = Arc<tokio::sync::Mutex<Option<(std::time::Instant, axum::body::Bytes)>>>;
+
 /// GET /metrics — Prometheus text format.
 ///
-/// Updates gauge-style metrics from engine/cache state before gathering,
-/// so Prometheus always gets a fresh snapshot.
-pub async fn metrics_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    refresh_metrics(&state);
+/// The refresh and the encoding run on the blocking pool, one at a time;
+/// scrapes that waited for them, or that come within [`METRICS_BODY_AGE`],
+/// get the same body (#1610).
+pub async fn metrics_handler(State(state): State<AdminState>) -> axum::response::Response {
+    let mut last = state.metrics_body.clone().lock_owned().await;
+    let body = match &*last {
+        Some((built, body)) if built.elapsed() < METRICS_BODY_AGE => body.clone(),
+        _ => {
+            // The task owns the lock: a scraper that disconnects leaves the
+            // build running, and the next one waits for its body.
+            let build = tokio::task::spawn_blocking(move || {
+                let body = axum::body::Bytes::from(encode_metrics(&state));
+                *last = Some((std::time::Instant::now(), body.clone()));
+                body
+            });
+            match build.await {
+                Ok(body) => body,
+                Err(e) => {
+                    tracing::error!("/metrics task failed: {e}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Every `/metrics` family, brought up to date from engine and cache state
+/// and encoded. Takes the admission budgets' high-water marks, so each body
+/// built holds the peaks since the one before it: a body served again loses
+/// none.
+pub(crate) fn encode_metrics(state: &AdminState) -> Vec<u8> {
+    refresh_metrics(state);
     LazyLock::force(&ADMIN_AUTH_FAILURES);
     update_budget_peaks();
     let encoder = TextEncoder::new();
     let metric_families = REGISTRY.gather();
     let mut buffer = Vec::new();
     encoder.encode(&metric_families, &mut buffer).unwrap();
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        buffer,
-    )
+    buffer
 }
 
 /// Bring every `/metrics` family up to date from engine and cache state,
@@ -10451,6 +10625,10 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
     RENDER_QUEUE_DEPTH.set(execution.queued as i64);
     RENDER_QUEUE_CAPACITY.set(execution.capacity as i64);
     RENDER_QUEUE_REJECTED.feed(execution.rejected);
+    let volumes = ds_executor::volume_queue_metrics();
+    TILES3D_QUEUE_DEPTH.set(volumes.queued as i64);
+    TILES3D_QUEUE_CAPACITY.set(volumes.capacity as i64);
+    TILES3D_QUEUE_REJECTED.feed(volumes.rejected);
     let [queue, render] = &*RENDER_DEADLINES;
     queue.feed(execution.timed_out_queue);
     render.feed(execution.timed_out_render);
@@ -10475,6 +10653,10 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
     EDR_RESPONSE_USED.set(used.min(i64::MAX as u64) as i64);
     EDR_RESPONSE_LIMIT.set(limit.min(i64::MAX as u64) as i64);
     EDR_RESPONSE_REJECTED.feed(rejected);
+    let (used, limit, rejected) = api_features::response_budget::metrics();
+    FEATURES_RESPONSE_USED.set(used.min(i64::MAX as u64) as i64);
+    FEATURES_RESPONSE_LIMIT.set(limit.min(i64::MAX as u64) as i64);
+    FEATURES_RESPONSE_REJECTED.feed(rejected);
 
     // Rendered image cache: global (single cache shared across collections).
     RENDERED_CACHE_METRICS.update(
@@ -10567,6 +10749,9 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
             PVOL_CATALOG_SITES
                 .with_label_values(&[collection])
                 .set(scans.sites.min(i64::MAX as u64) as i64);
+            PVOL_SITES_OVER_CAP
+                .with_label_values(&[collection])
+                .set(scans.sites_over_cap.min(i64::MAX as u64) as i64);
             feed_storage_bytes(collection, "odim-volume", engine.storage_bytes_read());
         }
     }
@@ -10745,6 +10930,10 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
         SATELLITE_FRAME_CACHE_METRICS.update(engine_satellite::frame_metrics(), None);
         SATELLITE_STRIP_CACHE_METRICS.update(engine_satellite::strip_metrics(), None);
         SATELLITE_FRAME_REINGESTS.feed(engine_satellite::frame_reingests());
+        let (used, limit, rejected) = engine_satellite::read_budget::metrics();
+        SATELLITE_READ_USED.set(used.min(i64::MAX as u64) as i64);
+        SATELLITE_READ_LIMIT.set(limit.min(i64::MAX as u64) as i64);
+        SATELLITE_READ_REJECTED.feed(rejected);
         for engine in &satellite_engines {
             let window = engine.frame_window();
             let collection = [engine.collection_id()];
@@ -15839,16 +16028,64 @@ prewarm_sweeps = 0
         }
     }
 
-    /// `/metrics` scraped through the handler.
+    /// `/metrics` as it is now, never a body kept for later scrapes.
     async fn scrape(state: &super::AdminState) -> String {
-        use axum::response::IntoResponse;
-        let response = super::metrics_handler(axum::extract::State(state.clone()))
-            .await
-            .into_response();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        String::from_utf8(body.to_vec()).unwrap()
+        String::from_utf8(super::encode_metrics(state)).unwrap()
+    }
+
+    /// #1610: scrapes that arrive together, or within a second, get one body
+    /// built once on the blocking pool; an older one is built anew. The
+    /// budgets' high-water marks are taken when a body is built, so the
+    /// shared body carries them to every scrape.
+    #[tokio::test]
+    async fn scrapes_close_together_share_one_body() {
+        async fn get(state: &super::AdminState) -> axum::body::Bytes {
+            let response = super::metrics_handler(axum::extract::State(state.clone())).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/plain; version=0.0.4; charset=utf-8"
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "collections = []\n[server]\nhost = \"127.0.0.1\"\nport = 0\n",
+        )
+        .unwrap();
+        let state = crate::watcher::tests::build_state(&config);
+        let (first, second) = tokio::join!(get(&state), get(&state));
+        assert!(!first.is_empty());
+        assert_eq!(first.as_ptr(), second.as_ptr(), "one body, built once");
+        assert_eq!(first.as_ptr(), get(&state).await.as_ptr());
+        assert!(std::str::from_utf8(&first)
+            .unwrap()
+            .contains("tiles3d_queue_capacity"));
+
+        let old = std::time::Instant::now() - 2 * super::METRICS_BODY_AGE;
+        state.metrics_body.lock().await.as_mut().unwrap().0 = old;
+        let _next = get(&state).await;
+        let built = state.metrics_body.lock().await.as_ref().unwrap().0;
+        assert!(built > old, "a body past its age is built again");
+
+        // A scraper that goes away mid-build leaves the build running, under
+        // the lock, and the next scrape gets its body.
+        *state.metrics_body.lock().await = None;
+        {
+            let mut scrape = std::pin::pin!(get(&state));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(scrape.as_mut(), &mut cx).is_pending());
+        }
+        let left = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            state.metrics_body.lock().await.clone().unwrap().1
+        })
+        .await
+        .unwrap();
+        assert_eq!(left.as_ptr(), get(&state).await.as_ptr());
     }
 
     /// The series of `collection` in a scrape, `family{labels}` → value.

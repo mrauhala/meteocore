@@ -21,14 +21,15 @@ use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::{MapEngine, RasterInfo};
 use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming, RenderedImage};
 use ds_mvt::{
-    encode_tile, properties_hash, CachedTile, PropertyAllowlist, TileEncodeOptions, TmsKind,
-    VectorTileCache, VectorTileKey,
+    properties_hash, CachedTile, PropertyAllowlist, TileSelection, TmsKind, VectorTileCache,
+    VectorTileKey,
 };
 use ds_render::{CacheKey, CachedRendered, ColorMap, CompositeSpec, RenderedCache, StyleInfo};
 
 use crate::error::TilesError;
 use crate::params::{self, LegendFormat, LegendQueryParams, TileQueryParams};
 use crate::tilematrixset::{self, SUPPORTED_TILE_MATRIX_SETS};
+use crate::vector_fill::VectorFill;
 
 /// Pre-generated 256×256 fully transparent PNG `CachedRendered` for empty
 /// (all-nodata) tiles — the bytes and their FNV-1a ETag are computed once per
@@ -673,26 +674,32 @@ pub(crate) fn collection_openapi_paths(
         });
         api_common::errors::declare_json_only(&mut collection_paths[&tilesets]);
 
-        let tileset = format!("{collection}/tiles/{{tileMatrixSetId}}");
-        collection_paths[&tileset] = json!({
-            "get": {
-                "summary": format!("Get tileset metadata for {}", config.title),
-                "operationId": format!("getTileset_{id}"),
-                "tags": [id],
-                "parameters": [{
-                    "name": "tileMatrixSetId",
-                    "in": "path",
-                    "required": true,
-                    "schema": {"type": "string", "enum": SUPPORTED_TILE_MATRIX_SETS},
-                    "description": "Tile matrix set identifier"
-                }],
-                "responses": {
-                    "200": {"description": "Tileset metadata"},
-                    "404": {"description": "Collection or tile matrix set not found"}
+        let mut tilesets = vec![("tiles", "getTileset", "tileset")];
+        if has_raster && has_vector {
+            tilesets.push(("vector/tiles", "getVectorTileset", "vector tileset"));
+        }
+        for (path, operation, what) in tilesets {
+            let tileset = format!("{collection}/{path}/{{tileMatrixSetId}}");
+            collection_paths[&tileset] = json!({
+                "get": {
+                    "summary": format!("Get {what} metadata for {}", config.title),
+                    "operationId": format!("{operation}_{id}"),
+                    "tags": [id],
+                    "parameters": [{
+                        "name": "tileMatrixSetId",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string", "enum": SUPPORTED_TILE_MATRIX_SETS},
+                        "description": "Tile matrix set identifier"
+                    }],
+                    "responses": {
+                        "200": {"description": "Tileset metadata"},
+                        "404": {"description": "Collection or tile matrix set not found"}
+                    }
                 }
-            }
-        });
-        api_common::errors::declare_json_only(&mut collection_paths[&tileset]);
+            });
+            api_common::errors::declare_json_only(&mut collection_paths[&tileset]);
+        }
 
         let mut content = serde_json::Map::new();
         if has_raster {
@@ -1405,10 +1412,16 @@ impl TileSources<'_> {
         map.into_iter().chain(vector)
     }
 
-    /// The kind `…/tiles/{tileMatrixSetId}` describes. That path holds one
-    /// tileset per tiling scheme, so a collection serving both kinds exposes
-    /// its map tileset there; the shared root gives each kind its own tileset
-    /// resource (#789 Phase 1: map tiles under `…/map/tiles`).
+    /// Whether the collection serves map tiles and vector tiles.
+    fn has_both_kinds(&self) -> bool {
+        self.raster_info.is_some() && self.has_vector
+    }
+
+    /// The kind `…/tiles/{tileMatrixSetId}` describes on the per-API service.
+    /// That path holds one tileset per tiling scheme, so a collection serving
+    /// both kinds has its map tileset there, and its vector tileset at
+    /// `…/vector/tiles/{tileMatrixSetId}` (#793). The shared root gives each
+    /// kind a path of its own (#789 Phase 1: map tiles under `…/map/tiles`).
     fn resource_kind(&self) -> TileKind {
         if self.raster_info.is_some() {
             TileKind::Map
@@ -1478,9 +1491,13 @@ pub(crate) fn tile_sources<'a>(
         .ok_or_else(|| TilesError::NotFound(format!("Collection '{id}' has no tile source")))
 }
 
-/// Where a list of tilesets lives: tilesets are at `{url}/{tileMatrixSetId}`.
+/// Where a list of tilesets lives: tilesets are at `{url}/{tileMatrixSetId}`,
+/// their tiles below that.
 pub(crate) struct TilesetList<'a> {
     url: String,
+    /// Where vector tilesets are when `url` holds map tilesets too, whose
+    /// tiling schemes take its paths (#793). Their tiles stay below `url`.
+    vector_url: Option<String>,
     /// Query that selects vector tiles in tile URL templates (`?f=mvt` on the
     /// per-API service, where both kinds share one path).
     vector_query: &'static str,
@@ -1494,9 +1511,13 @@ pub(crate) struct TilesetList<'a> {
 }
 
 impl<'a> TilesetList<'a> {
-    fn per_api(root: &str, id: &str) -> Self {
+    fn per_api(root: &str, sources: &TileSources<'_>) -> Self {
+        let id = &sources.config.id;
         Self {
             url: format!("{}/tiles", collection_url(root, id)),
+            vector_url: sources
+                .has_both_kinds()
+                .then(|| format!("{}/vector/tiles", collection_url(root, id))),
             vector_query: "?f=mvt",
             style: None,
             query: String::new(),
@@ -1510,6 +1531,7 @@ impl<'a> TilesetList<'a> {
         };
         Self {
             url: format!("{}/{path}", collection_url(root, id)),
+            vector_url: None,
             vector_query: "",
             style: None,
             query: String::new(),
@@ -1527,6 +1549,7 @@ impl<'a> TilesetList<'a> {
     ) -> Self {
         Self {
             url: format!("{}/map/tiles", style_path(root, id, style_id)),
+            vector_url: None,
             vector_query: "",
             style: Some((style_id, style)),
             query: parameter_query(parameter),
@@ -1562,12 +1585,11 @@ fn parameter_query(parameter: Option<&str>) -> String {
 }
 
 /// Tileset metadata for one tiling scheme and kind of tiles (Tiles Req 8):
-/// the registered tiling scheme, the source collection and a templated link to
-/// tiles of that kind. A tileset served at `{list}/{tileMatrixSetId}` also
-/// carries the `self` link a tileset list entry needs (Req 10 B).
+/// the registered tiling scheme, the source collection, a templated link to
+/// tiles of that kind, and the `self` link to its own resource that a tileset
+/// list entry needs (Req 10 B).
 fn tileset_json(
     list: &TilesetList<'_>,
-    with_self: bool,
     root: &str,
     sources: &TileSources<'_>,
     tms: &tilematrixset::TileMatrixSetDef,
@@ -1576,26 +1598,29 @@ fn tileset_json(
     let id = &sources.config.id;
     let tms_id = tms.id;
     let tileset = format!("{}/{tms_id}", list.url);
-    let mut links = Vec::new();
-    if with_self {
-        links.push(json!({
-            "href": format!("{tileset}{}", list.query),
+    let own = match (&list.vector_url, kind) {
+        (Some(vector), TileKind::Vector) => format!("{vector}/{tms_id}"),
+        _ => format!("{tileset}{}", list.query),
+    };
+    let mut links = vec![
+        json!({
+            "href": own,
             "rel": "self",
             "type": "application/json",
             "title": "This tileset"
-        }));
-    }
-    links.push(json!({
-        "href": format!("{root}/tileMatrixSets/{tms_id}"),
-        "rel": rel::TILING_SCHEME,
-        "type": "application/json"
-    }));
-    links.push(json!({
-        "href": collection_url(root, id),
-        "rel": rel::GEODATA,
-        "type": "application/json",
-        "title": sources.config.title
-    }));
+        }),
+        json!({
+            "href": format!("{root}/tileMatrixSets/{tms_id}"),
+            "rel": rel::TILING_SCHEME,
+            "type": "application/json"
+        }),
+        json!({
+            "href": collection_url(root, id),
+            "rel": rel::GEODATA,
+            "type": "application/json",
+            "title": sources.config.title
+        }),
+    ];
     let (data_type, query, media_type) = match kind {
         TileKind::Map => ("map", list.query.as_str(), "image/png"),
         TileKind::Vector => ("vector", list.vector_query, MVT_CONTENT_TYPE),
@@ -1656,15 +1681,12 @@ pub async fn collection_tilesets(
     let state = state.load_full();
     let sources = tile_sources(&state, &id)?;
     let root = &mount.root(&request_base_url(&state, &headers));
-    let list = TilesetList::per_api(root, &id);
+    let list = TilesetList::per_api(root, &sources);
     let tilesets = supported_tile_matrix_sets()
         .flat_map(|tms| {
             sources
                 .kinds()
-                .map(|kind| {
-                    let with_self = kind == sources.resource_kind();
-                    tileset_json(&list, with_self, root, &sources, tms, kind)
-                })
+                .map(|kind| tileset_json(&list, root, &sources, tms, kind))
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -1682,15 +1704,32 @@ pub async fn collection_tileset(
     let sources = tile_sources(&state, &id)?;
     let tms = lookup_tile_matrix_set(&tms_id)?;
     let root = &mount.root(&request_base_url(&state, &headers));
-    let list = TilesetList::per_api(root, &id);
-    Ok(Json(tileset_json(
-        &list,
-        true,
-        root,
-        &sources,
-        tms,
-        sources.resource_kind(),
-    )))
+    let list = TilesetList::per_api(root, &sources);
+    let kind = sources.resource_kind();
+    Ok(Json(tileset_json(&list, root, &sources, tms, kind)))
+}
+
+/// GET {mount}/collections/{id}/vector/tiles/{tileMatrixSetId} — the vector
+/// tileset of a collection whose `…/tiles/{tileMatrixSetId}` is its map
+/// tileset (#793). Any other collection has all its tilesets there: 404.
+pub async fn mixed_vector_tileset(
+    Path((id, tms_id)): Path<(String, String)>,
+    State(state): State<AppState>,
+    Extension(mount): Extension<Mount>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, TilesError> {
+    let state = state.load_full();
+    let sources = tile_sources(&state, &id)?;
+    if !sources.has_both_kinds() {
+        return Err(TilesError::NotFound(format!(
+            "Collection '{id}' does not serve both map and vector tiles; its tilesets are under /tiles"
+        )));
+    }
+    let tms = lookup_tile_matrix_set(&tms_id)?;
+    let root = &mount.root(&request_base_url(&state, &headers));
+    let list = TilesetList::per_api(root, &sources);
+    let kind = TileKind::Vector;
+    Ok(Json(tileset_json(&list, root, &sources, tms, kind)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,17 +1814,10 @@ async fn shared_tilesets(
         None => TilesetList::shared(root, id, kind),
     };
     Ok(Json(match tms_id {
-        Some(tms_id) => tileset_json(
-            &list,
-            true,
-            root,
-            &sources,
-            lookup_tile_matrix_set(tms_id)?,
-            kind,
-        ),
+        Some(tms_id) => tileset_json(&list, root, &sources, lookup_tile_matrix_set(tms_id)?, kind),
         None => list.json(
             supported_tile_matrix_sets()
-                .map(|tms| tileset_json(&list, true, root, &sources, tms, kind))
+                .map(|tms| tileset_json(&list, root, &sources, tms, kind))
                 .collect(),
         ),
     })
@@ -2104,7 +2136,10 @@ async fn render_vector_tile(
         // Engines bump their data version on reload/refresh; folding it into
         // the ETag forces a fresh fetch instead of an infinite `304` loop.
         data_version: engine.data_version(),
-        time: datetime.clone(),
+        selection: match &datetime {
+            Some(interval) => TileSelection::Time(interval.clone()),
+            None => TileSelection::Default,
+        },
     };
     let cache_control = "public, max-age=300";
     // Every line of it (RFC 9110 §5.3), never only the first.
@@ -2113,99 +2148,44 @@ async fn render_vector_tile(
     // ETag is content-derived, so we must look at the cached bytes (or freshly
     // encoded bytes) before we can answer `If-None-Match`. A key-derived ETag
     // would let stale browser caches survive a server fix indefinitely.
-    if let Some(cached) = state.vector_tile_cache.get(&cache_key) {
-        if let Some(ref inm) = if_none_match {
-            if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
-                return Ok(mvt_not_modified(&cached, cache_control));
-            }
+    let (cached, x_cache) = match state.vector_tile_cache.get_untracked(&cache_key) {
+        Some(cached) => {
+            state.vector_tile_cache.record_hit();
+            (cached, "HIT")
         }
-        return Ok(axum::response::Response::builder()
-            .header(header::CONTENT_TYPE, MVT_CONTENT_TYPE)
-            .header(header::ETAG, cached.etag())
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            )
-            .header(header::HeaderName::from_static("x-cache"), "HIT")
-            .body(axum::body::Body::from(cached.bytes))
-            .unwrap()
-            .into_response());
-    }
-
-    let query_bbox = Bbox::new(bbox[0], bbox[1], bbox[2], bbox[3])
-        .map_err(|e| TilesError::BadRequest(format!("Invalid tile bbox: {e}")))?;
-    // `limit` semantics differ across engines: `GeoJsonEngine` honours zero
-    // literally (returns nothing), `PostgisEngine` treats zero as "no limit".
-    // Asking for `MAX_FEATURES_PER_TILE + 1` is unambiguous: every engine
-    // returns at most that many features, engines with native SQL limits can
-    // stop early, and the density guard below fires cleanly when we hit the
-    // cap.
-    let query = FeatureQuery {
-        bbox: Some(query_bbox),
-        limit: params::MAX_FEATURES_PER_TILE + 1,
-        offset: 0,
-        datetime,
-        // Vector tiles carry the whole tile's features and are rendered by
-        // the client; a server-side order would cost a sort per tile and
-        // change nothing the client can observe.
-        sortby: Vec::new(),
-        property_filters: Vec::new(),
-        cursor: None,
+        None => {
+            let query_bbox = Bbox::new(bbox[0], bbox[1], bbox[2], bbox[3])
+                .map_err(|e| TilesError::BadRequest(format!("Invalid tile bbox: {e}")))?;
+            // `limit` semantics differ across engines: `GeoJsonEngine` honours zero
+            // literally (returns nothing), `PostgisEngine` treats zero as "no limit".
+            // Asking for `MAX_FEATURES_PER_TILE + 1` is unambiguous: every engine
+            // returns at most that many features, engines with native SQL limits can
+            // stop early, and the density guard below fires cleanly when we hit the
+            // cap.
+            let query = FeatureQuery {
+                bbox: Some(query_bbox),
+                limit: params::MAX_FEATURES_PER_TILE + 1,
+                offset: 0,
+                datetime,
+                // Vector tiles carry the whole tile's features and are rendered by
+                // the client; a server-side order would cost a sort per tile and
+                // change nothing the client can observe.
+                sortby: Vec::new(),
+                property_filters: Vec::new(),
+                cursor: None,
+            };
+            let fill = VectorFill {
+                engine,
+                cache: state.vector_tile_cache.clone(),
+                slots: state.render_semaphore.clone(),
+                key: cache_key,
+                query,
+                bbox,
+                properties: allowlist,
+            };
+            (fill.join().await?, "MISS")
+        }
     };
-
-    // The miss's cost, the feature query and the encode (#1314): a failed
-    // or refused tile drops it.
-    let fill = state.vector_tile_cache.fill_timer();
-    let page = engine
-        .get_features(&query)
-        .map_err(|e| TilesError::from_engine(e, "vector tile", id))?;
-
-    if page.features.len() > params::MAX_FEATURES_PER_TILE {
-        // 422 (Unprocessable Content), not 400: the request itself is
-        // well-formed — valid TMS, valid coords, registered collection —
-        // and only the data exceeds the per-tile budget.
-        return Err(TilesError::Unprocessable(format!(
-            "tile-too-dense: {} features exceed maximum of {} — raise minzoom or narrow bbox",
-            page.features.len(),
-            params::MAX_FEATURES_PER_TILE
-        )));
-    }
-
-    let features = page.features;
-    let layer_name = id.to_string();
-    let collection_label = id.to_string();
-
-    // Share the raster semaphore — encoding is CPU-bound and a single budget
-    // for tile production keeps DoS surface area minimal. Acquire here (just
-    // before `spawn_blocking`) rather than around `get_features` so an engine
-    // that does I/O during the feature query doesn't hold a render slot while
-    // it waits.
-    let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone())
-        .await
-        .map_err(TilesError::from)?;
-
-    let bytes = job
-        .run(move || -> Result<Vec<u8>, ds_mvt::EncodeError> {
-            let mut opts = TileEncodeOptions::new(layer_name, tms_kind);
-            opts.properties = allowlist;
-            encode_tile(&features, bbox, &opts)
-        })
-        .await
-        .map_err(TilesError::from)?
-        .map_err(|e| match e {
-            // The encode stopped at the render deadline: the 503 a render
-            // that runs out of time answers.
-            ds_mvt::EncodeError::DeadlineExceeded => TilesError::ServiceUnavailable,
-            e => {
-                tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
-                TilesError::Internal(format!("Encode failed: {e}"))
-            }
-        })?;
-
-    let cached = CachedTile::new(bytes::Bytes::from(bytes));
-    state.vector_tile_cache.insert(cache_key, cached.clone());
-    fill.finish();
 
     if let Some(ref inm) = if_none_match {
         if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
@@ -2221,7 +2201,7 @@ async fn render_vector_tile(
             header::HeaderName::from_static("x-content-type-options"),
             "nosniff",
         )
-        .header(header::HeaderName::from_static("x-cache"), "MISS")
+        .header(header::HeaderName::from_static("x-cache"), x_cache)
         .body(axum::body::Body::from(cached.bytes))
         .unwrap()
         .into_response())
@@ -2305,7 +2285,7 @@ pub async fn style_legend(
         if style_id != ds_render::COMPOSITE_STYLE {
             return Err(composite_style_not_found(&id, &spec.name, &style_id));
         }
-        return composite_legend(engine.as_ref(), spec, format).await;
+        return composite_legend(engine.as_ref(), spec, format, &state.render_semaphore).await;
     }
 
     // The style resolves as on the tile routes: `?parameter-name=` selects
@@ -2351,19 +2331,20 @@ pub async fn style_legend(
             let title = ds_render::legend_title(style_info, parameter.as_deref(), unit.as_deref());
             // A contour style's legend is its line swatch (#1378).
             let style_info = style_info.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
-                ds_render::render_style_legend(
-                    &style_info,
-                    unit.as_deref(),
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                    title.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| TilesError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    ds_render::render_style_legend(
+                        &style_info,
+                        unit.as_deref(),
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                        title.as_deref(),
+                    )
+                })
+                .await?
+                .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
 
             Ok((
                 [
@@ -2383,11 +2364,12 @@ pub async fn style_legend(
 
 /// The legend of an RGB composite (#819): its channel list, each channel's
 /// bands, range, gamma and unit, with no colour bar. The units are the
-/// bands' own.
+/// bands' own. The image takes one of the render `slots`, as a style's does.
 async fn composite_legend(
     engine: &dyn MapEngine,
     spec: Arc<CompositeSpec>,
     format: LegendFormat,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<Response, TilesError> {
     let info = engine.raster_info_shared();
     let units: Vec<Option<String>> = ds_render::composite_units(&spec, &info)
@@ -2410,19 +2392,20 @@ async fn composite_legend(
             return Ok(response);
         }
         LegendFormat::Png => {
-            let bytes = tokio::task::spawn_blocking(move || {
-                let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
-                ds_render::render_composite_legend(
-                    &spec,
-                    &units,
-                    ds_render::LEGEND_DEFAULT_WIDTH,
-                    ds_render::LEGEND_DEFAULT_HEIGHT,
-                    ds_render::ImageFormat::Png,
-                )
-            })
-            .await
-            .map_err(|e| TilesError::Internal(format!("Legend render failed: {e}")))?
-            .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
+            let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+            let bytes = job
+                .run(move || {
+                    let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
+                    ds_render::render_composite_legend(
+                        &spec,
+                        &units,
+                        ds_render::LEGEND_DEFAULT_WIDTH,
+                        ds_render::LEGEND_DEFAULT_HEIGHT,
+                        ds_render::ImageFormat::Png,
+                    )
+                })
+                .await?
+                .map_err(|e| TilesError::Internal(format!("Legend render error: {e}")))?;
             ("image/png", bytes)
         }
     };

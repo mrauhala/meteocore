@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, TimeDelta, Utc};
-use deadpool_postgres::Pool;
 use ds_core::feature::{FilterableProperties, PropertyValue};
 use ds_core::map_engine::RasterInfo;
 use ds_core::model::{Location, LocationSnapshot, ParameterDescription, ParameterDescriptions};
@@ -27,6 +26,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Row;
 
 use crate::config::{PostgisEngineConfig, ValidatedParameter};
+use crate::pool::DbPool;
 use crate::query::{
     build_locations, build_locations_from_observations, build_temporal_extent, BuiltQuery,
 };
@@ -363,7 +363,7 @@ impl MetadataCache {
     pub async fn refresh(
         &self,
         cfg: &PostgisEngineConfig,
-        pool: &Pool,
+        pool: &DbPool,
     ) -> Result<(), MetadataError> {
         let locations = fetch_locations(cfg, pool).await?;
         let temporal = fetch_temporal_extent(cfg, pool).await?;
@@ -433,7 +433,7 @@ fn spatial_extent_from(locations: &[Location]) -> Option<[f64; 4]> {
 /// there as truncated (#1061).
 async fn fetch_locations(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     match &cfg.location_source {
         LocationSource::Stations(_) => fetch_station_rows(cfg, pool).await,
@@ -456,7 +456,7 @@ async fn fetch_locations(
 /// the rest (#1061).
 async fn fetch_station_rows(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     let stations = cfg.location_source.stations().ok_or_else(|| {
         MetadataError::Decode("fetch_station_rows called without a stations table".into())
@@ -527,16 +527,17 @@ async fn fetch_station_rows(
 /// pre-materialize if that bites.
 async fn fetch_observation_rows(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<LocationSet, MetadataError> {
     // `Some(window)` ⇒ only stations seen since `now - window` (the default —
     // keeps the per-table DISTINCT ON on recent chunks); `None` ⇒ full history.
     // `checked_sub_signed` so an absurd window (e.g. a typo'd huge duration)
     // degrades to full history instead of panicking the background refresh.
-    let since = cfg
-        .locations_window
-        .and_then(|w| Utc::now().checked_sub_signed(w));
-    let queries = build_locations_from_observations(cfg, since)
+    // Rows after `now` make no station a reporter, as they are left out of the
+    // temporal extent (#1139).
+    let now = Utc::now();
+    let since = cfg.locations_window.and_then(|w| now.checked_sub_signed(w));
+    let queries = build_locations_from_observations(cfg, since, now)
         .map_err(|e| MetadataError::Decode(e.to_string()))?;
     let client = pool
         .get()
@@ -545,13 +546,13 @@ async fn fetch_observation_rows(
 
     let mut merged = DerivedLocations::new(cfg.max_locations);
     for built in &queries {
-        let stmt = client
-            .prepare_cached(&built.sql)
-            .await
-            .map_err(|e| MetadataError::Db(e.to_string()))?;
+        // Prepared anew each refresh, never cached, so PostgreSQL plans it
+        // for the bound window every time. After five executions of a cached
+        // statement it may plan for any window, and it takes a time range
+        // between two unknown bounds for 0.5 % of the table.
         let param_refs = crate::query::params_as_refs(&built.params);
         let rows = client
-            .query(&stmt, &param_refs)
+            .query(&built.sql, &param_refs)
             .await
             .map_err(|e| MetadataError::Db(e.to_string()))?;
         if !merged.merge_table(&rows, derived_row_id, derived_row_lat_lon)? {
@@ -780,7 +781,7 @@ fn decode_property(row: &Row, col_idx: usize) -> Result<PropertyValue, MetadataE
 /// Every row after `now` leaves no extent at all.
 async fn fetch_temporal_extent(
     cfg: &PostgisEngineConfig,
-    pool: &Pool,
+    pool: &DbPool,
 ) -> Result<TemporalRead, MetadataError> {
     let build = |not_after| {
         build_temporal_extent(cfg, not_after).map_err(|e| MetadataError::Decode(e.to_string()))

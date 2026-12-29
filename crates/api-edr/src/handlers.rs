@@ -18,22 +18,24 @@ use ds_core::error::{DataServerError, ErrorClass};
 use ds_core::feature::MAX_AREA_VALUES;
 use ds_core::model::{CoverageResponse, Location, LocationSnapshot};
 use ds_core::trajectory::{TrajectoryPath, MAX_TRAJECTORY_NODES, MAX_TRAJECTORY_SAMPLES};
-use ds_render::{render_chart, render_heatmap};
+use ds_render::{render_chart, render_heatmap, render_time_height};
 
 use crate::geojson::{
     encode_path_segment, FeatureIdentity, GeoJsonError, GeoJsonLink, LocationIndex,
 };
 use crate::params::{
-    check_crs, negotiate_edr_format, negotiate_list_format, parse_cube_bbox, parse_datetime,
-    parse_edr_format, parse_instances_query, parse_limit, parse_locations_query, parse_resolution,
-    parse_within_metres, parse_z, plot_dimensions, query_formats, resolve_z_levels,
+    chart_plot_dimensions, check_crs, negotiate_edr_format, negotiate_list_format, parse_cube_bbox,
+    parse_datetime, parse_edr_format, parse_instances_query, parse_limit, parse_locations_query,
+    parse_resolution, parse_within_metres, parse_z, query_formats, resolve_z_levels,
     section_plot_dimensions, split_location_ids, split_position_coords, AreaQueryParams,
     CubeQueryParams, DatetimeSelector, EdrFormat, LocationQueryParams, NegotiatedFormat,
     PositionQueryParams, RadiusQueryParams, TrajectoryQueryParams, ZSelector, CRS84_WKT,
     DATA_QUERY_CRS, LOCATIONS_FORMATS, MAX_LIMIT, MAX_LOCATION_IDS, MAX_LOCATION_LOOKUPS,
     MAX_LOCATION_VALUES, WITHIN_UNITS,
 };
-use crate::plot_convert::{coverage_response_to_panels, section_response_to_heatmaps};
+use crate::plot_convert::{
+    coverage_response_to_panels, section_response_to_heatmaps, time_height_sections,
+};
 use crate::response::{
     collection_parameter_json, locations_to_writer, CoverageJson, LocationRows, LocationsContext,
     LocationsPage, COVERAGE_JSON_MEDIA_TYPE,
@@ -118,7 +120,7 @@ fn data_response(content_type: &'static str, body: impl Into<axum::body::Bytes>)
 /// (#1500), a query past its deadline the 504. Any other failure (`None`,
 /// a body that could not be built, or a size cap only `/locations` has and
 /// maps itself) is a 500, after `log`.
-fn response_budget_error(
+pub(crate) fn response_budget_error(
     failure: Option<crate::response_budget::Failure>,
     log: impl FnOnce(),
 ) -> HandlerError {
@@ -147,6 +149,10 @@ fn response_budget_error(
         }
     }
 }
+
+/// Sizes a plot of a number of stacked panels from a request's `width` and
+/// `height`, or says why it cannot fit.
+type PlotSize = fn(Option<u32>, Option<u32>, usize) -> Result<(u32, u32), DataServerError>;
 
 /// What a data query's GeoJSON representation needs besides the result: the
 /// engine (to name each station) and the request (for its `links`).
@@ -257,9 +263,20 @@ impl GeoJsonRequest {
             facts.push(("Requested time".to_owned(), datetime.clone()));
         }
         // The query's PNG: a cross-section's heatmap, or a series or
-        // profile plot where the result has one.
+        // profile plot where the result has one. One whose panels do not
+        // fit is a 400, not an image: the page leaves it out.
+        let height = pairs
+            .iter()
+            .find(|(k, _)| k == "height")
+            .and_then(|(_, v)| v.parse().ok());
+        let fits =
+            |size: PlotSize| size(None, height, crate::plot_convert::panel_count(result)).is_ok();
         let chart = (self.offered.contains(&EdrFormat::Png)
-            && (query_type == "trajectory" || crate::plot_convert::is_plottable(result)))
+            && if query_type == "trajectory" {
+                fits(section_plot_dimensions)
+            } else {
+                crate::plot_convert::is_plottable(result) && fits(chart_plot_dimensions)
+            })
         .then(|| crate::html::Chart {
             src: self.url(EdrFormat::Png),
             alt: format!("Plot of {}: {title}", plotted_parameters(result)),
@@ -512,8 +529,9 @@ fn render_station_csv(
 /// `CoverageJSON` is the default; `GeoJSON` encodes station series (only
 /// offered where the engine serves them), with `number_matched` (the
 /// top-level coverages before `limit`, `None` when uncounted) as its
-/// `numberMatched`; `PNG` renders a vertical-profile or time-series plot
-/// (one stacked panel per parameter); `CSV` encodes station series as one
+/// `numberMatched`; `PNG` renders a vertical-profile or time-series plot, or
+/// a time-height section (`render_plot_png`, one stacked panel per
+/// parameter); `CSV` encodes station series as one
 /// row per location, time and parameter (#1066, offered where GeoJSON is,
 /// and on a station collection's area); `HTML` is a page of the CoverageJSON
 /// (#971), plus the GeoJSON's location identity where GeoJSON is offered.
@@ -524,8 +542,7 @@ fn render_coverage_response(
     result: CoverageResponse,
     number_matched: Option<usize>,
     format: EdrFormat,
-    width: Option<u32>,
-    height: Option<u32>,
+    plot: Option<&PlotRequest>,
     geojson: &GeoJsonRequest,
     expired: &dyn Fn() -> bool,
 ) -> Result<Response, HandlerError> {
@@ -533,15 +550,7 @@ fn render_coverage_response(
         EdrFormat::CoverageJson => coverage_json_response(&result, "EDR", expired),
         EdrFormat::GeoJson => render_station_geojson(&result, number_matched, geojson, expired),
         EdrFormat::Csv => render_station_csv(&result, geojson),
-        EdrFormat::Png => {
-            let panels = coverage_response_to_panels(&result).map_err(|e| bad_request(&e))?;
-            let (w, h) = plot_dimensions(width, height);
-            let png = render_chart(&panels, w, h).map_err(|e| {
-                tracing::error!("EDR plot render error: {e}");
-                server_error()
-            })?;
-            Ok(data_response("image/png", png))
-        }
+        EdrFormat::Png => render_plot_png(&result, plot),
         EdrFormat::Html => {
             let locations = geojson.html_locations(&result, number_matched)?;
             crate::html::coverage_page(
@@ -554,6 +563,47 @@ fn render_coverage_response(
             .map_err(|failure| response_budget_error(Some(failure), || ()))
         }
     }
+}
+
+/// What an `f=png` plot takes from its request beside the result.
+struct PlotRequest {
+    /// Holds the style layers a time-height section colours with.
+    state: Arc<EdrState>,
+    collection_id: String,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// Draw a query's `f=png` plot: a time series of vertical profiles as a
+/// time-height section (#1568), every other plottable result as lines. An
+/// image too low for a section's panels keeps the lines, whose panels may be
+/// a little lower; one too low for those too is a 400, never blank. `plot`
+/// is `None` for a query type that never offers PNG.
+fn render_plot_png(
+    result: &CoverageResponse,
+    plot: Option<&PlotRequest>,
+) -> Result<Response, HandlerError> {
+    let (width, height) = plot.map_or((None, None), |p| (p.width, p.height));
+    let section = plot
+        .and_then(|p| time_height_sections(result, &p.state.styles, &p.collection_id))
+        .and_then(|sections| {
+            let size = section_plot_dimensions(width, height, sections.len()).ok()?;
+            Some((sections, size))
+        });
+    let png = match section {
+        Some((sections, (w, h))) => render_time_height(&sections, w, h),
+        None => {
+            let panels = coverage_response_to_panels(result).map_err(|e| bad_request(&e))?;
+            let (w, h) =
+                chart_plot_dimensions(width, height, panels.len()).map_err(|e| bad_request(&e))?;
+            render_chart(&panels, w, h)
+        }
+    }
+    .map_err(|e| {
+        tracing::error!("EDR plot render error: {e}");
+        server_error()
+    })?;
+    Ok(data_response("image/png", png))
 }
 
 /// Map an engine error from a data query to its HTTP response by its
@@ -1215,7 +1265,13 @@ fn data_format_parameter(formats: &[EdrFormat]) -> serde_json::Value {
                 "GeoJSON (EDR GeoJSON: one feature per station, its series as \
                  `time` and per-parameter property arrays)"
             }
-            EdrFormat::Png => "PNG (a vertical-profile / time-series plot)",
+            EdrFormat::Png => {
+                "PNG (a vertical-profile / time-series plot; profiles at more than 6 times \
+                 are a time-height section; one panel per parameter, 800 × 600 px unless width \
+                 and height say otherwise; without height, 10 or more parameters grow the image \
+                 to at most 2000 px; panels that cannot fit are a 400: raise height or name \
+                 fewer with parameter-name)"
+            }
             EdrFormat::Csv => {
                 "CSV (text/csv;header=present, one row per location, time and parameter: \
                  location_id,label,longitude,latitude,datetime,parameter,value,unit; RFC 4180 \
@@ -3016,6 +3072,12 @@ pub async fn location_query(
         offered,
         location_ids: Vec::new(),
     };
+    let plot = PlotRequest {
+        state: state.clone(),
+        collection_id: id.clone(),
+        width: params.width,
+        height: params.height,
+    };
     // No instance route: the engine's newest run, where it has runs.
     let runs = Runs::of(engine, None);
     let engine = engine.clone();
@@ -3041,8 +3103,7 @@ pub async fn location_query(
                 limit_coverages(result, limit),
                 Some(matched),
                 format.format,
-                params.width,
-                params.height,
+                Some(&plot),
                 &geojson,
                 &|| budget.expired(),
             )
@@ -3077,8 +3138,7 @@ pub async fn location_query(
             CoverageResponse::Collection(found.coverages),
             matched,
             format.format,
-            params.width,
-            params.height,
+            Some(&plot),
             &geojson,
             &|| budget.expired(),
         )
@@ -3382,6 +3442,12 @@ async fn run_position_query(
     let skipped_points = points.len() > limit;
     points.truncate(limit);
     let geojson = request.geojson(&state, engine, config, "position");
+    let plot = PlotRequest {
+        state: state.clone(),
+        collection_id: id.clone(),
+        width: params.width,
+        height: params.height,
+    };
     let engine = engine.clone();
     let response = execute_query(false, move |budget| {
         // Whether `limit` dropped a coverage before the final cap (a point
@@ -3461,8 +3527,7 @@ async fn run_position_query(
             result,
             matched,
             format.format,
-            params.width,
-            params.height,
+            Some(&plot),
             &geojson,
             &|| budget.expired(),
         )
@@ -3565,7 +3630,6 @@ async fn run_area_query(
             limit_coverages(result, limit),
             None,
             format.format,
-            None,
             None,
             &page,
             &|| budget.expired(),
@@ -3679,7 +3743,6 @@ async fn run_radius_query(
             limit_coverages(result, limit),
             Some(matched),
             format.format,
-            None,
             None,
             &geojson,
             &|| budget.expired(),
@@ -3816,7 +3879,6 @@ async fn run_cube_query(
             limit_coverages(result, limit),
             None,
             format.format,
-            None,
             None,
             &page,
             &|| budget.expired(),

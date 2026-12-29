@@ -418,6 +418,13 @@ Read in place by HTTP range, never downloaded whole (decision 4).
   size from `Content-Range`, `Last-Modified` and ETag compared:
   ds-storage's `range_tests::a_conditional_read_over_http_sends_and_checks_the_version`
   pins that a 206 carries the whole object's size).
+- **Coordinate cap (#1614):** `Reader::read_all` checks a whole read's size
+  from the file's metadata before it reads or allocates anything, however
+  the file is read: `opendap::MAX_COORDINATE_BYTES` (16 MiB as stored) for
+  a scalar or 1-D coordinate, `curvilinear::MAX_NODES` values for a 2-D
+  one. A dataset without a written chunk still reads as its whole stated
+  size in fill values, so the file's own size bounds nothing. Over it the
+  file is skipped until it changes. Fixture: `testdata/netcdf-oversized/`.
 - **Read cap:** `remote::MAX_READ_BYTES` (128 MiB) bounds one
   `RemoteFile::read_range`, checked before any GET. The reader asks for
   lengths the file's metadata states (a chunk's stored size, a heap's),

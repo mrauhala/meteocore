@@ -108,7 +108,7 @@ layer, with the same cached images, value and legend. Use the listed name.
 |---|---|---|
 | `time` | `TIME` | ISO 8601 values, `nearestValue="1"`; default the latest, or one the engine sets (CAP: now, as of its latest rebuild) |
 | `elevation` | `ELEVATION` | The vertical levels in their unit, `nearestValue="1"`: a value between levels draws the nearest one ([GetMap](#getmap)); default the first |
-| `reference_time` | `DIM_REFERENCE_TIME` | A forecast layer's model runs; default the latest; exact match: a run named is drawn exactly ([Model runs](#model-runs)) |
+| `reference_time` | `DIM_REFERENCE_TIME` | The model runs that have the layer; default the run its default time is drawn from; exact match: a run named is drawn exactly ([Model runs](#model-runs)) |
 
 A `time` or `reference_time` axis of more than 500 values is written in
 Annex C form: each run of three or more evenly spaced values as one
@@ -134,25 +134,26 @@ one run and time draw one frame on each:
   a server answer a request it cannot comply with as specified. It is
   never the red error image: nothing failed. A client animating over the
   `time` values with the advertised default run on every frame gets the
-  exception for the frames the latest run does not have: omit
+  exception for the frames that run does not have: omit
   `DIM_REFERENCE_TIME` there, or name the run each frame comes from.
 - GetFeatureInfo reads, and reports, the frame GetMap draws. The legend
   does not depend on the time or run.
 
-The layer's advertised `time` default is the latest over every run, and
-its `reference_time` default the latest run: WMS 1.3.0 gives a dimension
-one default, not one per run. So the two defaults sent together are
-refused with `InvalidDimensionValue` in two cases, while omitting
-`DIM_REFERENCE_TIME` draws them:
+Each layer advertises the defaults a request without them draws: `time` is
+the latest valid time over every run that has the layer, and
+`reference_time` the run drawn there. So a layer's defaults, sent together,
+draw the image that omitting them draws. A child layer lists only the runs
+that have its parameter, and states its own `reference_time` where it
+differs from its parent's. Two consequences:
 
-- **A newest run shorter than an older one, or still arriving.** The
-  latest valid time is then an older run's: ECMWF's 06Z and 18Z runs end
-  before the 00Z and 12Z runs, a GRIB run mid-ingest has its first steps
-  only, MEPS leads land one by one.
-- **A child layer whose parameter the newest run lacks.** A GRIB run with
-  only its analysis has no maximum temperature or hour-window aggregate,
-  so with the latest run named every `TIME` of such a layer is refused
-  until that run's later steps land.
+- **The default run is not always the newest one.** ECMWF's 06Z and 18Z
+  runs end before the 00Z and 12Z runs, a GRIB run mid-ingest has its first
+  steps only, MEPS leads land one by one. The latest valid time is then an
+  older run's, and that run is the default. The newest run is the last
+  value listed.
+- **Layers of one collection can have different runs.** A GRIB run with
+  only its analysis has no maximum temperature or hour-window aggregate, so
+  such a layer does not list that run until its later steps land.
 
 ## Parameter names
 

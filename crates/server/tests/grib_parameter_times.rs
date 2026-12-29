@@ -5,6 +5,10 @@
 //! that has it, instead of the red error tile. With two runs, every map
 //! API renders and keys the run that has the window at that time.
 //!
+//! Each WMS layer advertises the runs that have it, and as default the run a
+//! request naming none draws, so a layer's advertised defaults draw together
+//! (#1528).
+//!
 //! A scan that adds steps a frame does not draw from keeps its cached
 //! image and meta-tiles (#1334).
 //!
@@ -14,7 +18,7 @@
 //! average that restarts every six hours, never at the analysis. The engine
 //! is wrapped in `DerivedWind`, as the server registers it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -692,4 +696,332 @@ async fn a_scan_adding_other_steps_keeps_a_frames_cached_tiles() {
     for (app, uri) in &others {
         assert_eq!(get(app, uri).await.x_cache, "MISS", "{uri}");
     }
+}
+
+/// A `<Dimension>` as a layer has it, stated or inherited.
+#[derive(Clone, Debug, PartialEq)]
+struct Dimension {
+    default: String,
+    values: String,
+}
+
+/// Every named layer of a capabilities document with its dimensions, by
+/// WMS 1.3.0 Table 7: a layer inherits its parent's, and one it states
+/// replaces the inherited one of that name.
+fn layers_of(caps: &[u8]) -> Vec<(String, BTreeMap<String, Dimension>)> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(caps);
+    let (mut buf, mut open) = (Vec::new(), Vec::<BTreeMap<String, Dimension>>::new());
+    let mut layers: Vec<(String, BTreeMap<String, Dimension>)> = Vec::new();
+    // Which named layer each open `<Layer>` is.
+    let mut named: Vec<Option<usize>> = Vec::new();
+    let (mut path, mut dimension) = (Vec::<String>::new(), String::new());
+    loop {
+        match reader.read_event_into(&mut buf).unwrap() {
+            Event::Start(e) => {
+                let tag = e.name().as_ref().to_string();
+                if tag == "Layer" {
+                    open.push(open.last().cloned().unwrap_or_default());
+                    named.push(None);
+                }
+                if tag == "Dimension" {
+                    let attribute = |name: &str| {
+                        let value = e.try_get_attribute(name).unwrap();
+                        value.map_or(String::new(), |a| a.value.to_string())
+                    };
+                    dimension = attribute("name");
+                    let (default, values) = (attribute("default"), String::new());
+                    open.last_mut()
+                        .unwrap()
+                        .insert(dimension.clone(), Dimension { default, values });
+                }
+                path.push(tag);
+            }
+            Event::Text(e) => {
+                let text = e.as_ref().to_string();
+                match path.as_slice() {
+                    [.., tag] if tag == "Dimension" => {
+                        let dimensions = open.last_mut().unwrap();
+                        dimensions.get_mut(&dimension).unwrap().values += &text;
+                    }
+                    [.., layer, tag] if layer == "Layer" && tag == "Name" => {
+                        *named.last_mut().unwrap() = Some(layers.len());
+                        layers.push((text, BTreeMap::new()));
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(_) if path.pop().as_deref() == Some("Layer") => {
+                let dimensions = open.pop().unwrap();
+                if let Some(index) = named.pop().unwrap() {
+                    layers[index].1 = dimensions;
+                }
+            }
+            Event::Eof => return layers,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// Request every layer without a dimension, then with all its advertised
+/// defaults: the same frame, so the second is the first's cached image.
+async fn assert_defaults_draw_together(
+    app: &axum::Router,
+) -> BTreeMap<String, BTreeMap<String, Dimension>> {
+    let caps = get(app, "/?SERVICE=WMS&REQUEST=GetCapabilities").await;
+    let layers = layers_of(&caps.body);
+    assert!(!layers.is_empty());
+    for (layer, dimensions) in &layers {
+        let map = format!(
+            "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
+             &FORMAT=image/png&CRS=CRS:84&BBOX={BBOX}&WIDTH=64&HEIGHT=64"
+        );
+        let omitted = get(app, &map).await;
+        assert_eq!(
+            (omitted.status, omitted.x_cache.as_str()),
+            (StatusCode::OK, "MISS"),
+            "{layer}"
+        );
+        let mut defaults = map;
+        for (name, dimension) in dimensions {
+            let key = match name.as_str() {
+                "time" => "TIME",
+                "elevation" => "ELEVATION",
+                "reference_time" => "DIM_REFERENCE_TIME",
+                other => panic!("{layer}: dimension {other}"),
+            };
+            let value = dimension.default.replace('+', "%2B");
+            defaults.push_str(&format!("&{key}={value}"));
+        }
+        let named = get(app, &defaults).await;
+        assert_eq!(
+            (named.status, named.x_cache.as_str()),
+            (StatusCode::OK, "HIT"),
+            "{defaults}: {}",
+            String::from_utf8_lossy(&named.body)
+        );
+        assert_eq!(named.body, omitted.body, "{defaults}");
+    }
+    layers.into_iter().collect()
+}
+
+fn dimension(default: i64, values: &[i64]) -> Dimension {
+    let values: Vec<String> = values.iter().map(|&h| rfc3339(h)).collect();
+    Dimension {
+        default: rfc3339(default),
+        values: values.join(","),
+    }
+}
+
+/// #1528: a 06Z run still arriving, with its analysis only, next to the
+/// complete 00Z run. The collection's default time, 09Z, is the 00Z run's,
+/// so that run is the default; the averages list only the run that has
+/// them. The advertised default used to be the 06Z run on every layer,
+/// with which each layer's default time is `InvalidDimensionValue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_layers_advertised_defaults_draw_together() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(dir.path());
+    write_run(dir.path(), "2026051106", &[(0, "anl", None)]);
+    let app = wms(engine(dir.path()), dir.path());
+    let layers = assert_defaults_draw_together(&app).await;
+    let of = |name: &str| &layers[&format!("{ID}/{name}")];
+    for name in ["UGRD", "VGRD"] {
+        assert_eq!(of(name)["time"], dimension(9, &[0, 3, 6, 9]), "{name}");
+        assert_eq!(of(name)["reference_time"], dimension(0, &[0, 6]), "{name}");
+    }
+    assert_eq!(of("WIND_avg_6h")["time"], dimension(6, &[6]));
+    assert_eq!(of("WIND_avg_6h")["reference_time"], dimension(0, &[0]));
+    assert_eq!(of("WIND_avg_3h")["reference_time"], dimension(0, &[0]));
+}
+
+/// The 06Z run reaching past the 00Z run draws the collection's default
+/// time, so it is the collection's default run. The 3 h average is only in
+/// the 00Z run, and the 1 h one only in the 06Z run: each lists that run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layers_default_run_is_the_one_its_default_time_draws() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(dir.path());
+    let first = Some("0-1 hour ave fcst");
+    write_run(
+        dir.path(),
+        "2026051106",
+        &[
+            (0, "anl", None),
+            (1, "1 hour fcst", first),
+            (6, "6 hour fcst", Some("0-6 hour ave fcst")),
+        ],
+    );
+    let app = wms(engine(dir.path()), dir.path());
+    let layers = assert_defaults_draw_together(&app).await;
+    let runs = |name: &str| layers[&format!("{ID}/{name}")]["reference_time"].clone();
+    assert_eq!(runs("UGRD"), dimension(6, &[0, 6]));
+    assert_eq!(runs("WIND_avg_6h"), dimension(6, &[0, 6]));
+    assert_eq!(runs("WIND_avg_3h"), dimension(0, &[0]));
+    assert_eq!(runs("WIND_avg_1h"), dimension(6, &[6]));
+}
+
+/// A component the newest run lacks (#1026) and a level only one component
+/// has: the derived wind speed's runs are those with both, and each layer's
+/// default level, time and run draw together on a pressure collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn derived_and_pressure_level_defaults_draw_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = arpege();
+    let (u, v) = (arpege_message(&source, 2), arpege_message(&source, 3));
+    for (date, step, forecast, v_too) in [
+        ("2026051100", 0, "anl", true),
+        ("2026051100", 3, "3 hour fcst", true),
+        ("2026051106", 0, "anl", false),
+    ] {
+        let mut records = vec![
+            ("UGRD", "850 mb", forecast, u),
+            ("UGRD", "500 mb", forecast, u),
+        ];
+        if v_too {
+            records.push(("VGRD", "850 mb", forecast, v));
+        }
+        write_file(dir.path(), &format!("{date}-f{step:03}"), date, &records);
+    }
+    let mut config = grib_config(dir.path());
+    config.level_types = serde_json::from_str(r#"["pressure"]"#).unwrap();
+    let owner = GribEngine::new(ID, &config).unwrap();
+    let view = owner
+        .level_collections()
+        .into_iter()
+        .find(|view| view.collection_id().ends_with("-pressure"))
+        .expect("a pressure collection");
+    let app = wms(wrapped(Arc::new(view)), dir.path());
+    let layers = assert_defaults_draw_together(&app).await;
+    let runs = |name: &str| layers[&format!("{ID}/{name}")]["reference_time"].clone();
+    assert_eq!(runs("UGRD"), dimension(6, &[0, 6]));
+    assert_eq!(runs("VGRD"), dimension(0, &[0]));
+    assert_eq!(runs("WIND"), dimension(0, &[0]));
+    assert!(layers[&format!("{ID}/WIND")].contains_key("elevation"));
+}
+
+/// A pressure collection of one run and step with `levels`: each record's
+/// parameter, level and which ARPEGE message it holds.
+fn pressure_view(dir: &Path, levels: &[(&str, &str, usize)]) -> Arc<DerivedWind> {
+    let source = arpege();
+    let records: Vec<_> = levels
+        .iter()
+        .map(|&(name, level, index)| (name, level, "anl", arpege_message(&source, index)))
+        .collect();
+    write_file(dir, "2026051100-f000", "2026051100", &records);
+    let mut config = grib_config(dir);
+    config.level_types = serde_json::from_str(r#"["pressure"]"#).unwrap();
+    let owner = GribEngine::new(ID, &config).unwrap();
+    let view = owner
+        .level_collections()
+        .into_iter()
+        .find(|view| view.collection_id().ends_with("-pressure"))
+        .expect("a pressure collection");
+    wrapped(Arc::new(view))
+}
+
+/// u and v with different lowest levels: the derived wind speed without
+/// `ELEVATION`, and at the default its layer advertises, draws the level
+/// both have, never the error tile, and one cached image serves them on
+/// WMS and Maps. EDR without `z` answers every level, missing where a
+/// component is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_derived_speed_draws_the_level_its_components_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pressure_view(
+        dir.path(),
+        &[
+            ("UGRD", "1000 mb", 2),
+            ("UGRD", "850 mb", 2),
+            ("VGRD", "850 mb", 3),
+            ("VGRD", "500 mb", 3),
+        ],
+    );
+    let app = wms(engine.clone(), dir.path());
+    let layers = assert_defaults_draw_together(&app).await;
+    assert_eq!(
+        layers[&format!("{ID}/WIND")]["elevation"],
+        Dimension {
+            default: "1000".into(),
+            values: "1000,850,500".into()
+        }
+    );
+    let map = |elevation: &str| {
+        format!(
+            "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={ID}/WIND&STYLES=\
+             &FORMAT=image/png&CRS=CRS:84&BBOX={BBOX}&WIDTH=64&HEIGHT=64{elevation}"
+        )
+    };
+    let shared = get(&app, &map("&ELEVATION=850")).await;
+    let omitted = get(&app, &map("")).await;
+    assert_eq!(shared.x_cache, "HIT");
+    assert_eq!(shared.body, omitted.body);
+
+    let map = maps(engine.clone(), dir.path());
+    let uri = format!("/collections/{ID}/map?parameter-name=WIND&bbox={BBOX}&width=64&height=64");
+    let omitted = get(&map, &uri).await;
+    assert_eq!(omitted.status, StatusCode::OK);
+    let shared = get(&map, &format!("{uri}&elevation=850")).await;
+    assert_eq!(
+        (shared.status, shared.x_cache.as_str()),
+        (StatusCode::OK, "HIT")
+    );
+    assert_eq!(shared.body, omitted.body);
+
+    let edr = edr(engine, dir.path());
+    let position = "position?coords=POINT(10%2050)";
+    let area = "area?coords=POLYGON((10%2050,11%2050,11%2051,10%2051,10%2050))";
+    for query in [position, area] {
+        let reply = get(
+            &edr,
+            &format!("/collections/{ID}/{query}&parameter-name=WIND"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{query}");
+        let body = json(&reply);
+        // A position is a collection of one profile.
+        let coverage = body.pointer("/coverages/0").unwrap_or(&body);
+        assert_eq!(
+            coverage["domain"]["axes"]["z"]["values"],
+            serde_json::json!([1000.0, 850.0, 500.0])
+        );
+        let values = coverage["ranges"]["WIND"]["values"].as_array().unwrap();
+        let cells = values.len() / 3;
+        assert!(cells > 0, "{query}");
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(value.is_number(), i / cells == 1, "{query}: {values:?}");
+        }
+    }
+}
+
+/// u and v without a level in common have no wind speed: the layer draws no
+/// data without `ELEVATION`, never the error tile, and an `ELEVATION` is
+/// `InvalidDimensionValue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_derived_speed_without_a_shared_level_draws_no_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pressure_view(dir.path(), &[("UGRD", "1000 mb", 2), ("VGRD", "850 mb", 3)]);
+    let app = wms(engine, dir.path());
+    let uri = format!(
+        "/?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={ID}/WIND&STYLES=\
+         &FORMAT=image/png&TRANSPARENT=TRUE&CRS=CRS:84&BBOX={BBOX}&WIDTH=64&HEIGHT=64"
+    );
+    let empty = get(&app, &uri).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_ne!(empty.x_cache, "ERROR");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&empty.body[..]))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((frame.width, frame.height), (64, 64));
+    assert!(
+        pixels.iter().all(|&byte| byte == 0),
+        "{:?}",
+        frame.color_type
+    );
+    let refused = get(&app, &format!("{uri}&ELEVATION=1000")).await;
+    let body = String::from_utf8_lossy(&refused.body).into_owned();
+    assert!(body.contains("InvalidDimensionValue"), "{body}");
 }

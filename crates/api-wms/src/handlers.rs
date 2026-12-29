@@ -49,10 +49,12 @@ enum RenderPath {
 impl RenderPath {
     /// The render-latency outcome (#466): a meta-tiled view whose covering
     /// tiles were all cached only assembled and encoded; every other path
-    /// read the engine.
+    /// read the engine, or waited for a request that did (#512).
     fn outcome(&self) -> RenderOutcome {
         match self {
-            RenderPath::Meta(stats) | RenderPath::MetaEmpty(stats) if stats.misses == 0 => {
+            RenderPath::Meta(stats) | RenderPath::MetaEmpty(stats)
+                if stats.misses == 0 && stats.shared == 0 =>
+            {
                 RenderOutcome::Assembled
             }
             _ => RenderOutcome::Cold,
@@ -1401,7 +1403,15 @@ pub async fn wms_handler(
 
             // An RGB composite layer's legend is its channel list (#819).
             if let Some(spec) = composite {
-                return composite_legend(&query, layer_name, style_name, &info, spec).await;
+                return composite_legend(
+                    &query,
+                    layer_name,
+                    style_name,
+                    &info,
+                    spec,
+                    &state.render_semaphore,
+                )
+                .await;
             }
 
             // Resolve the style exactly as GetMap does
@@ -1472,25 +1482,26 @@ pub async fn wms_handler(
             // A contour style's legend is its line swatch (#1378).
             let style_info = style_info.clone();
 
-            let legend_bytes = tokio::task::spawn_blocking(move || {
-                ds_render::render_style_legend(
-                    &style_info,
-                    unit.as_deref(),
-                    width,
-                    height,
-                    format,
-                    title.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| {
-                WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}"))
-            })?
-            .map_err(|e| {
-                WmsError::Internal(format!(
-                    "Legend render for layer '{layer_name}' failed: {e}"
-                ))
-            })?;
+            // Admitted as a map render is (#1610): a burst of legends queues
+            // and sheds instead of filling the blocking pool.
+            let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone()).await?;
+            let legend_bytes = job
+                .run(move || {
+                    ds_render::render_style_legend(
+                        &style_info,
+                        unit.as_deref(),
+                        width,
+                        height,
+                        format,
+                        title.as_deref(),
+                    )
+                })
+                .await?
+                .map_err(|e| {
+                    WmsError::Internal(format!(
+                        "Legend render for layer '{layer_name}' failed: {e}"
+                    ))
+                })?;
 
             Ok((
                 [
@@ -1854,6 +1865,7 @@ fn log_slow_render(
             render_ms,
             tiles = s.tiles,
             misses = s.misses,
+            shared = s.shared,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
             colorize_ms,
             assemble_ms = (s.assemble + render.assemble).as_millis() as u64,
@@ -1872,6 +1884,7 @@ fn log_slow_render(
             render_ms,
             tiles = s.tiles,
             misses = s.misses,
+            shared = s.shared,
             tile_loop_ms = s.tile_loop.as_millis() as u64,
             width,
             height,
@@ -1950,6 +1963,7 @@ async fn composite_legend(
     style_name: &str,
     info: &ds_core::map_engine::RasterInfo,
     spec: Arc<CompositeSpec>,
+    slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<axum::response::Response, WmsError> {
     if style_name != ds_render::COMPOSITE_STYLE {
         return Err(WmsError::StyleNotDefined(format!(
@@ -1980,17 +1994,18 @@ async fn composite_legend(
         crate::params::LegendFormat::Image(format) => format,
     };
     let (width, height) = legend_size(query);
-    let legend_bytes = tokio::task::spawn_blocking(move || {
-        let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
-        ds_render::render_composite_legend(&spec, &units, width, height, format)
-    })
-    .await
-    .map_err(|e| WmsError::Internal(format!("Legend task for layer '{layer_name}' failed: {e}")))?
-    .map_err(|e| {
-        WmsError::Internal(format!(
-            "Legend render for layer '{layer_name}' failed: {e}"
-        ))
-    })?;
+    let job = ds_executor::RenderJob::acquire(slots.clone()).await?;
+    let legend_bytes = job
+        .run(move || {
+            let units: Vec<Option<&str>> = units.iter().map(Option::as_deref).collect();
+            ds_render::render_composite_legend(&spec, &units, width, height, format)
+        })
+        .await?
+        .map_err(|e| {
+            WmsError::Internal(format!(
+                "Legend render for layer '{layer_name}' failed: {e}"
+            ))
+        })?;
     Ok((
         [
             (header::CONTENT_TYPE, format.content_type()),

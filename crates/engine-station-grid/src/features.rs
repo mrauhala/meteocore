@@ -34,7 +34,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ds_core::error::DataServerError;
 use ds_core::feature::{
     sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, FilterableProperties,
-    Geometry, PropertyFilters, PropertyValue,
+    Geometry, PropertyFilters, PropertyValue, Sortable, SortableType,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::MapEngine;
@@ -53,13 +53,25 @@ const PROPERTIES: [&str; 6] = [
     "neighbours",
 ];
 
-const SORTABLES: &[&str] = &[
-    "residual",
-    "estimate",
-    "value",
-    "neighbours",
-    "time",
-    "parameter",
+const SORTABLES: &[Sortable] = &[
+    Sortable::new(
+        "residual",
+        "Residual: value minus estimate",
+        SortableType::Number,
+    ),
+    Sortable::new(
+        "estimate",
+        "Estimate from the other stations",
+        SortableType::Number,
+    ),
+    Sortable::new("value", "Observed value", SortableType::Number),
+    Sortable::new(
+        "neighbours",
+        "Stations the estimate used",
+        SortableType::Integer,
+    ),
+    Sortable::new("time", "Analysis time", SortableType::DateTime),
+    Sortable::new("parameter", "Parameter", SortableType::String),
 ];
 
 /// The analysis times `datetime` selects: the latest without one, else
@@ -301,7 +313,7 @@ impl FeatureEngine for StationGridEngine {
             .sum()
     }
 
-    fn sortables(&self) -> &[&'static str] {
+    fn sortables(&self) -> &[Sortable] {
         SORTABLES
     }
 

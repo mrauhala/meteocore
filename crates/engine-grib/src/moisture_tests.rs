@@ -252,6 +252,51 @@ fn pressure_level_t_q_give_r_and_dpt() {
     assert_eq!(tile(&derived, "r", None), tile(&derived, "r", Some(850.0)));
 }
 
+/// Temperature and specific humidity with different lowest levels: without
+/// `z`, and at the level only `t` has, the map draws the level both have,
+/// at that level's pressure, and `resolve_elevation` and the frame's
+/// version name it.
+#[test]
+fn ingredients_with_different_lowest_levels_draw_a_shared_one() {
+    let source = TestSource::new();
+    source.write(
+        "f000",
+        &[
+            ("t", "1000 mb", t_message(100, 100_000, 285.0)),
+            ("t", "850 mb", t_message(100, 85000, 275.0)),
+            ("q", "850 mb", q_message(100, 85000, 0.004)),
+            ("q", "500 mb", q_message(100, 50000, 0.0005)),
+        ],
+        0,
+    );
+    let mut config = source.config();
+    config.level_types = serde_json::from_str(r#"["pressure"]"#).unwrap();
+    let owner = GribEngine::new("ifs", &config).unwrap();
+    let pressure = Arc::new(owner.level_collections().remove(0));
+    let (derived, _) = wrap("ifs-pressure", &pressure, Derivations::ALL);
+    let run = Some(reference());
+    let version = |z| derived.content_version_for(Some("r"), run, run, z);
+    let shared = tile(&derived, "r", Some(850.0));
+    for z in [None, Some(1000.0), Some(500.0)] {
+        assert_eq!(
+            derived.resolve_elevation(Some("r"), z, run, run),
+            Some(850.0),
+            "{z:?}"
+        );
+        assert_eq!(tile(&derived, "r", z), shared, "{z:?}");
+        assert_eq!(version(z), version(Some(850.0)), "{z:?}");
+    }
+    let (t, q) = (
+        tile(pressure.as_ref(), "t", Some(850.0)),
+        tile(pressure.as_ref(), "q", Some(850.0)),
+    );
+    for ((rh, t), q) in shared.iter().zip(&t).zip(&q) {
+        let want =
+            relative_humidity_from_specific_humidity(t.unwrap() + K, q.unwrap(), 85_000.0).unwrap();
+        assert!((rh.unwrap() - want).abs() < 1e-3, "{rh:?} {want}");
+    }
+}
+
 /// GFS's 2 m `TMP`, `DPT` and `RH` are all native: nothing is derived, and
 /// the reason is logged; a q at a single level never pairs with MSLP.
 #[test]

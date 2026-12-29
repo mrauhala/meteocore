@@ -173,10 +173,9 @@ impl Resolution {
 /// load. Process lifetime (like `RENDER_SLOTS`) so a reload can't double it;
 /// the server passes it in as [`TilesState3d::content_semaphore`].
 pub static CONTENT_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
-    let n = std::thread::available_parallelism()
-        .map(|c| (c.get() / 4).max(2))
-        .unwrap_or(2);
-    Arc::new(tokio::sync::Semaphore::new(n))
+    Arc::new(tokio::sync::Semaphore::new(
+        ds_executor::content_concurrency(),
+    ))
 });
 
 /// The blue→red **height** colour ramp for the echo-top product (stops at height
@@ -469,7 +468,8 @@ const VIEWER_JS: &str = include_str!("../viewer/viewer.js");
 /// defined) and its decoders compile WebAssembly. CesiumJS starts its workers
 /// from `blob:` URLs that import the CDN scripts; a module worker's imports
 /// are checked against `worker-src`, so the prefix is listed there too
-/// (without it no globe tile is meshed). The basemap tiles come from CARTO.
+/// (without it no globe tile is meshed). The basemap tiles come from Esri's
+/// ArcGIS Online.
 /// Styles allow `'unsafe-inline'` for the page's own `<style>` block. API
 /// requests stay on this origin (`?base=` is same-origin only).
 static VIEWER_CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
@@ -488,7 +488,7 @@ static VIEWER_CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
 /// The pinned CesiumJS release's CDN prefix, as `viewer.js` names it.
 const CESIUM_RELEASE: &str = "https://cesium.com/downloads/cesiumjs/releases/1.142/Build/Cesium/";
 /// The viewer's basemap tiles.
-const BASEMAP_TILES: &str = "https://*.basemaps.cartocdn.com";
+const BASEMAP_TILES: &str = "https://services.arcgisonline.com";
 
 /// The media type of [`VIEWER_JS`].
 const VIEWER_JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
@@ -1193,7 +1193,7 @@ pub async fn get_voxel_content(
         .get_or_compute(key, move |admitted| async move {
             // Admitted as points and meshes are: a slot of the 3D content
             // pool (never a raster render slot, see `CONTENT_SLOTS`), a
-            // place in the shared bounded render queue while it waits for
+            // place in the bounded 3D content queue while it waits for
             // one, and the 30 s volume deadline over the wait, the resample
             // and the encode. The flight outlives its HTTP waiters, so the
             // queue bound and the deadline are what end work nobody reads.

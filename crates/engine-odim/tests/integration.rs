@@ -50,6 +50,9 @@ fn dmi_engine() -> (engine_odim::OdimEngine, tempfile::TempDir) {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
 
     let engine = engine_odim::OdimEngine::new(
@@ -400,6 +403,9 @@ fn edr_query_area_coarsens_too_many_timesteps_to_fit() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::OdimEngine::new(
         "dmi-cap-test",
@@ -526,6 +532,9 @@ fn pvol_engine_renders_fmi_vihti_volume() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
 
     let engine = engine_odim::PolarVolumeEngine::new("fivih-pvol-test", Some(data_dir), &config)
@@ -633,6 +642,9 @@ fn pvol_volume_engine_emits_point_cloud() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::PolarVolumeEngine::new("fivih-vol-test", Some(data_dir), &config)
         .expect("PolarVolumeEngine::new over the PVOL directory");
@@ -756,6 +768,9 @@ fn pvol_volume_engine_voxel_grid() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::PolarVolumeEngine::new("fivih-voxel-test", Some(data_dir), &config)
         .expect("PolarVolumeEngine::new");
@@ -843,6 +858,9 @@ fn pvol_volume_engine_read_cells() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::PolarVolumeEngine::new("fivih-cells-test", Some(data_dir), &config)
         .expect("PolarVolumeEngine::new");
@@ -971,6 +989,9 @@ fn pvol_cells_raster_layer() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine =
         engine_odim::PolarVolumeEngine::new("fivih-cells-wms-test", Some(data_dir), &config)
@@ -1106,6 +1127,9 @@ fn pvol_cells_pick_answers_the_cell_the_layer_draws() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::PolarVolumeEngine::new("fivih-cells-pick", Some(data_dir), &config)
         .expect("PolarVolumeEngine::new");
@@ -1339,6 +1363,9 @@ fn pvol_engine_exposes_sites_as_features() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
 
     let engine =
@@ -1552,6 +1579,9 @@ fn pvol_bare_render_defaults_to_primary_quantity() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine =
         engine_odim::PolarVolumeEngine::new("fivih-pvol-test", Some(data_dir), &config).unwrap();
@@ -1608,6 +1638,9 @@ fn pvol_fixture_view() -> Option<engine_odim::PolarVolumeSiteView> {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
     let engine = engine_odim::PolarVolumeEngine::new(
         "fivih-edr-test",
@@ -2027,6 +2060,9 @@ fn comp_engine_remote_scan_discovers_and_renders_dmi_fixture() {
         resampling: Default::default(),
         prewarm_sweeps: 1,
         prewarm_quantities: None,
+        max_sites: ds_core::config::DEFAULT_MAX_SITES,
+        nod_key_pattern: None,
+        forget_sites_after: None,
     };
 
     // Empty prefix scans the store root, where the fixtures live.

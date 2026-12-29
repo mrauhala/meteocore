@@ -63,6 +63,29 @@ fn safe_tile_index(
     Ok(index as u32)
 }
 
+/// The first chunk of the band at `band_index` in a level of `across` ×
+/// `down` tiles: 0 unless the bands are in planes of their own. `None` past
+/// `usize`.
+pub(crate) fn plane_start(
+    planar: bool,
+    across: u32,
+    down: u32,
+    band_index: usize,
+) -> Option<usize> {
+    if !planar {
+        return Some(0);
+    }
+    (across as usize)
+        .checked_mul(down as usize)?
+        .checked_mul(band_index)
+}
+
+/// Whether the current IFD stores each band in a plane of its own
+/// (`PlanarConfiguration` 2).
+fn is_planar(decoder: &mut DecoderWrapper) -> bool {
+    read_tag_u32(decoder, Tag::PlanarConfiguration) == Some(2)
+}
+
 /// Size of the initial header read for COG range reads (512 KB).
 /// Must be large enough to contain ALL IFDs (full-res + overviews) and their
 /// tile offset/byte count arrays. 64 KB was insufficient for files with
@@ -119,6 +142,8 @@ pub struct RemoteTileInfo {
     pub compression: TiffCompression,
     pub sample_type: SampleType,
     pub predictor: u16,
+    /// Whether the samples are big-endian (`MM`), as the whole file is.
+    pub big_endian: bool,
     pub tile_width: u32,
     pub tile_height: u32,
     /// Process-unique id of the header read this layout came from
@@ -699,6 +724,9 @@ pub struct OverviewLevel {
     pub tile_height: u32,
     pub tiles_across: u32,
     pub tiles_down: u32,
+    /// Whether the level stores its bands in planes of their own
+    /// ([`TiffMetadata::planar`]): an overview may differ from its image.
+    pub planar: bool,
     /// Tile info for remote byte-range reads (None for local sources).
     pub tile_info: Option<RemoteTileInfo>,
 }
@@ -731,6 +759,10 @@ pub struct TiffMetadata {
     pub tiles_across: u32,
     pub tiles_down: u32,
     pub samples_per_pixel: u32,
+    /// Whether each band has its tiles to itself, all of band 1's before
+    /// band 2's (`PlanarConfiguration` 2, GDAL `INTERLEAVE=BAND`), rather
+    /// than every tile interleaving the bands of each pixel.
+    pub planar: bool,
     pub geo_transform: GeoTransform,
     /// The EPSG code of the projected CRS the file states in its
     /// `ProjectedCSTypeGeoKey`, `None` for a user-defined or geographic
@@ -796,6 +828,7 @@ impl TiffMetadata {
         let tiles_across = width.div_ceil(tile_width);
         let tiles_down = height.div_ceil(tile_height);
         let samples_per_pixel = read_tag_u32(decoder, Tag::SamplesPerPixel).unwrap_or(1);
+        let planar = is_planar(decoder);
 
         // Security: check decoded tile size using actual sample size and band count.
         // samples_per_pixel could be large in multi-band files, so we use
@@ -809,7 +842,13 @@ impl TiffMetadata {
         let decoded_tile_bytes = (tile_width as usize)
             .checked_mul(tile_height as usize)
             .and_then(|v| v.checked_mul(bytes_per_sample))
-            .and_then(|v| v.checked_mul(samples_per_pixel as usize))
+            .and_then(|v| {
+                v.checked_mul(if planar {
+                    1
+                } else {
+                    samples_per_pixel as usize
+                })
+            })
             .ok_or_else(|| {
                 DataServerError::Engine(format!(
                     "Decoded tile size overflow ({}x{} px, {} bands, {} bytes/sample)",
@@ -854,6 +893,7 @@ impl TiffMetadata {
                         read_tag_u32(decoder, Tag::TileLength),
                     ) {
                         let ov_tile_info = extract_tile_info_at_level(decoder, ov_tw, ov_th);
+                        let planar = is_planar(decoder);
                         overviews.push(OverviewLevel {
                             ifd_index,
                             width: ov_width,
@@ -862,6 +902,7 @@ impl TiffMetadata {
                             tile_height: ov_th,
                             tiles_across: ov_width.div_ceil(ov_tw),
                             tiles_down: ov_height.div_ceil(ov_th),
+                            planar,
                             tile_info: ov_tile_info,
                         });
                     }
@@ -897,6 +938,7 @@ impl TiffMetadata {
             tiles_across,
             tiles_down,
             samples_per_pixel,
+            planar,
             geo_transform,
             nodata,
             scale,
@@ -1210,6 +1252,47 @@ impl TiffMetadata {
         }
     }
 
+    /// Whether the file has the band at the 0-based `band_index` (#34).
+    /// Indexing a sample past the pixel's own would read the next pixel's.
+    pub(crate) fn has_band(&self, band_index: usize) -> bool {
+        band_index < self.samples_per_pixel as usize
+    }
+
+    /// Samples a chunk holds per pixel: every band's, or in separate planes
+    /// one band's.
+    pub(crate) fn chunk_samples(&self) -> u32 {
+        if self.planar {
+            1
+        } else {
+            self.samples_per_pixel
+        }
+    }
+
+    /// `(samples per pixel, the band's place among them)` in a chunk with
+    /// the band at `band_index` ([`band_chunk`]).
+    fn chunk_layout(&self, band_index: usize) -> (usize, usize) {
+        if self.planar {
+            (1, 0)
+        } else {
+            (self.samples_per_pixel as usize, band_index)
+        }
+    }
+
+    /// The chunk holding the band at `band_index` of tile (`tile_row`,
+    /// `tile_col`): in separate planes, the tile of that band's own plane.
+    fn band_chunk(
+        &self,
+        tile_row: u32,
+        tile_col: u32,
+        band_index: usize,
+    ) -> Result<u32, DataServerError> {
+        let tile = safe_tile_index(tile_row, self.tiles_across, tile_col)?;
+        let first = plane_start(self.planar, self.tiles_across, self.tiles_down, band_index);
+        first
+            .and_then(|first| u32::try_from(first).ok()?.checked_add(tile))
+            .ok_or_else(|| DataServerError::Engine("Tile index overflow".into()))
+    }
+
     /// Apply config overrides for nodata, scale, and offset.
     /// Config values take precedence over file-embedded values.
     pub fn apply_overrides(
@@ -1297,6 +1380,7 @@ fn extract_tile_info(
         compression,
         sample_type,
         predictor,
+        big_endian: decoder.0.byte_order() == tiff::tags::ByteOrder::BigEndian,
         tile_width: metadata.tile_width,
         tile_height: metadata.tile_height,
         generation: RemoteTileInfo::next_generation(),
@@ -1339,6 +1423,7 @@ fn extract_tile_info_at_level(
         compression,
         sample_type,
         predictor,
+        big_endian: decoder.0.byte_order() == tiff::tags::ByteOrder::BigEndian,
         tile_width,
         tile_height,
         generation: RemoteTileInfo::next_generation(),
@@ -1434,21 +1519,44 @@ fn decompress_tile(
     Ok(output)
 }
 
-/// Apply horizontal differencing predictor (TIFF predictor=2).
-/// Undoes the differencing: each sample = prev_sample + delta.
-fn undo_horizontal_predictor(data: &mut [u8], tile_width: u32, bytes_per_sample: usize) {
-    let row_bytes = tile_width as usize * bytes_per_sample;
-    for row_start in (0..data.len()).step_by(row_bytes) {
-        let row_end = (row_start + row_bytes).min(data.len());
-        if row_end - row_start < 2 * bytes_per_sample {
-            continue;
+/// Undo horizontal differencing (TIFF predictor 2) in little-endian tile
+/// rows: each sample was stored less the same band's sample of the pixel
+/// before it, as an integer of the sample's own width, float samples too
+/// (libtiff's `horAcc8` to `horAcc64`).
+fn undo_horizontal_predictor(
+    data: &mut [u8],
+    tile_width: u32,
+    samples_per_pixel: usize,
+    bytes_per_sample: usize,
+) {
+    /// Add to each `N`-byte sample of `row` the one `step` bytes before it.
+    fn accumulate<const N: usize>(
+        row: &mut [u8],
+        step: usize,
+        add: fn([u8; N], [u8; N]) -> [u8; N],
+    ) {
+        for at in (step..=row.len().saturating_sub(N)).step_by(N) {
+            let sample = |at: usize| row[at..at + N].try_into().expect("N bytes");
+            let sum = add(sample(at), sample(at - step));
+            row[at..at + N].copy_from_slice(&sum);
         }
-        // For each byte position within the sample size, accumulate independently.
-        // This matches TIFF spec: differencing is per byte position.
-        for b in 0..bytes_per_sample {
-            for i in (row_start + bytes_per_sample + b..row_end).step_by(bytes_per_sample) {
-                data[i] = data[i].wrapping_add(data[i - bytes_per_sample]);
+    }
+    macro_rules! wrapping {
+        ($int:ty) => {
+            |a, b| {
+                <$int>::from_le_bytes(a)
+                    .wrapping_add(<$int>::from_le_bytes(b))
+                    .to_le_bytes()
             }
+        };
+    }
+    let step = samples_per_pixel * bytes_per_sample;
+    for row in data.chunks_mut((tile_width as usize * step).max(1)) {
+        match bytes_per_sample {
+            1 => accumulate::<1>(row, step, wrapping!(u8)),
+            2 => accumulate::<2>(row, step, wrapping!(u16)),
+            4 => accumulate::<4>(row, step, wrapping!(u32)),
+            _ => accumulate::<8>(row, step, wrapping!(u64)),
         }
     }
 }
@@ -1599,7 +1707,7 @@ fn read_encoded_chunk(
 ) -> Result<RemoteTile, TileReadError> {
     let idx = chunk_index as usize;
     let (raw_size, bytes, offset, byte_count) =
-        remote_chunk_layout(tile_info, metadata.samples_per_pixel, idx)
+        remote_chunk_layout(tile_info, metadata.chunk_samples(), idx)
             .map_err(TileReadError::Fatal)?;
 
     if byte_count == 0 {
@@ -1677,23 +1785,21 @@ fn read_encoded_chunk(
 
     let mut raw = decompress_tile(&compressed, tile_info.compression, raw_size)
         .map_err(TileReadError::Decode)?;
+    let (samples, band) = metadata.chunk_layout(band_index);
+    let bytes_per_sample = tile_info.sample_type.bytes_per_sample();
 
+    if tile_info.big_endian && bytes_per_sample > 1 {
+        for sample in raw.chunks_exact_mut(bytes_per_sample) {
+            sample.reverse();
+        }
+    }
     if tile_info.predictor == 2 {
-        undo_horizontal_predictor(
-            &mut raw,
-            tile_info.tile_width,
-            tile_info.sample_type.bytes_per_sample(),
-        );
+        undo_horizontal_predictor(&mut raw, tile_info.tile_width, samples, bytes_per_sample);
     }
 
     let chunk = Arc::new(
-        decode_raw_band(
-            &raw,
-            tile_info.sample_type,
-            metadata.samples_per_pixel as usize,
-            band_index,
-        )
-        .map_err(TileReadError::Decode)?,
+        decode_raw_band(&raw, tile_info.sample_type, samples, band)
+            .map_err(TileReadError::Decode)?,
     );
     if let Some(decoded) = decoded {
         crate::decoded_cache::insert(decoded, ifd_index, chunk_index, Arc::clone(&chunk));
@@ -1915,7 +2021,8 @@ fn read_http_chunk(
 /// from a store that kept answering 429, 502, 503 or 504 (#1523), else
 /// `ResourceExhausted`, as a forbidden range is; a gone object's range is
 /// `None` (#1074).
-/// `band_index` selects which band (0-based) for multi-band files.
+/// `band_index` selects which band (0-based) for multi-band files; one the
+/// file does not have is nodata, with nothing read (#34).
 pub fn read_pixel(
     source: &DataSource,
     metadata: &TiffMetadata,
@@ -1925,9 +2032,12 @@ pub fn read_pixel(
     file_path: &Path,
     band_index: usize,
 ) -> Result<Option<f64>, DataServerError> {
+    if !metadata.has_band(band_index) {
+        return Ok(None);
+    }
     let tile_col = col / metadata.tile_width;
     let tile_row = row / metadata.tile_height;
-    let chunk_index = safe_tile_index(tile_row, metadata.tiles_across, tile_col)?;
+    let chunk_index = metadata.band_chunk(tile_row, tile_col, band_index)?;
 
     let local_col = col % metadata.tile_width;
     let local_row = row % metadata.tile_height;
@@ -1996,9 +2106,8 @@ pub fn read_pixel(
             let mut decoder = None;
             let chunk = read_chunk_cached(source, &scope, 0, chunk_index, &mut decoder)?;
             let stride = local_tile_data_width(metadata, tile_col);
-            let sample_idx = (local_row as usize * stride + local_col as usize)
-                * metadata.samples_per_pixel as usize
-                + band_index;
+            let (samples, band) = metadata.chunk_layout(band_index);
+            let sample_idx = (local_row as usize * stride + local_col as usize) * samples + band;
             return Ok(raw_sample_at(&chunk, sample_idx)?
                 .and_then(|raw| raw_sample_to_value(raw, metadata)));
         }
@@ -2114,12 +2223,74 @@ fn build_tile_pool(requested: usize, source: &str) -> rayon::ThreadPool {
     }
 }
 
+/// How a source window holds a pixel: `Option<f64>` as EDR answers it, or
+/// for a map `f64` with NaN for nodata, half the bytes (a value is never
+/// NaN: [`raw_sample_to_value`]).
+pub(crate) trait Pixel: Copy {
+    const NODATA: Self;
+    fn of(value: Option<f64>) -> Self;
+}
+
+impl Pixel for Option<f64> {
+    const NODATA: Self = None;
+    #[inline]
+    fn of(value: Option<f64>) -> Self {
+        value
+    }
+}
+
+impl Pixel for f64 {
+    const NODATA: Self = f64::NAN;
+    #[inline]
+    fn of(value: Option<f64>) -> Self {
+        value.unwrap_or(f64::NAN)
+    }
+}
+
+/// Source pixels per output pixel a map render reads without charging
+/// [`BUDGET`]: 128 bytes a pixel of output, whose number the render budget
+/// admitted. A level of a file with overviews holds under twice the output's
+/// pixels on its tighter axis, so a view is 1 to 4 a pixel, and about 9
+/// where its pixels are square in degrees at 68°N. Counted, those views
+/// would take the budget from the tiles, and one another, and be refused
+/// (#1614).
+const UNCHARGED_SOURCE_PER_OUTPUT_PIXEL: usize = 16;
+
+/// Reserve the source windows of a map render, `source` pixels of `bytes`
+/// bytes together for `output` pixels, before any tile of them is read; held
+/// until they are resampled. Only the pixels past
+/// [`UNCHARGED_SOURCE_PER_OUTPUT_PIXEL`] are charged: what no output bounds,
+/// a zoomed-out view of a file without the overview for it, up to
+/// [`MAX_MAP_PIXELS`]. `ResourceExhausted` when they do not fit, as a
+/// tile's are, with nothing fetched or decoded.
+pub(crate) fn reserve_map_windows(
+    source: usize,
+    output: usize,
+    bytes: usize,
+) -> Result<Option<Permit>, DataServerError> {
+    let excess =
+        source.saturating_sub(output.saturating_mul(UNCHARGED_SOURCE_PER_OUTPUT_PIXEL)) as u64;
+    if excess == 0 {
+        return Ok(None);
+    }
+    BUDGET
+        .reserve(excess.saturating_mul(bytes as u64))
+        .map(Some)
+}
+
+/// A map window's pixels, nodata as `None`.
+#[cfg(test)]
+pub(crate) fn boxed(pixels: &[f64]) -> Vec<Option<f64>> {
+    let value = |&v: &f64| (!v.is_nan()).then_some(v);
+    pixels.iter().map(value).collect()
+}
+
 /// Read a bbox from a specific overview level for map rendering.
 ///
 /// Uses the overview's tile layout and geometry. Falls back to full resolution
 /// if the overview doesn't have tile info for remote sources.
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox_overview(
+pub(crate) fn read_bbox_overview(
     source: &DataSource,
     metadata: &TiffMetadata,
     overview: &OverviewLevel,
@@ -2130,10 +2301,13 @@ pub fn read_bbox_overview(
     cache: Option<&crate::cache::TileCache>,
     file_path: &Path,
     band_index: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<f64>, DataServerError> {
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
+    if !metadata.has_band(band_index) {
+        return Ok(vec![f64::NODATA; total_pixels]);
+    }
 
     // Build a temporary metadata for this overview level
     let ov_metadata = overview_metadata(metadata, overview);
@@ -2218,11 +2392,11 @@ pub fn read_bbox_overview(
     let scope = source.decoded_cache_scope()?;
     let mut decoder: Option<DecoderWrapper> = None;
 
-    let mut result = vec![None; total_pixels];
+    let mut result = vec![f64::NODATA; total_pixels];
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, overview.tiles_across, tile_col)?;
+            let chunk_index = ov_metadata.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(
                 source,
                 &scope,
@@ -2243,7 +2417,7 @@ pub fn read_bbox_overview(
                 row_end,
                 nx,
                 local_tile_data_width(&ov_metadata, tile_col),
-                (ov_metadata.samples_per_pixel as usize, band_index),
+                ov_metadata.chunk_layout(band_index),
             )?;
         }
     }
@@ -2262,6 +2436,7 @@ fn overview_metadata(metadata: &TiffMetadata, overview: &OverviewLevel) -> TiffM
         tiles_across: overview.tiles_across,
         tiles_down: overview.tiles_down,
         samples_per_pixel: metadata.samples_per_pixel,
+        planar: overview.planar,
         geo_transform: metadata.overview_geo_transform(overview),
         nodata: metadata.nodata,
         scale: metadata.scale,
@@ -2302,7 +2477,8 @@ pub fn read_bbox_u8(
     if matches!(
         source,
         DataSource::Remote { .. } | DataSource::HttpDirect { .. }
-    ) {
+    ) || !metadata.has_band(band_index)
+    {
         return Ok(None);
     }
     // The sentinel must be an exact integer in u8 range: `is_nodata_raw`
@@ -2346,7 +2522,7 @@ pub fn read_bbox_u8(
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, level_meta.tiles_across, tile_col)?;
+            let chunk_index = level_meta.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(source, &scope, ifd_index, chunk_index, &mut decoder)?;
             let DecodingResult::U8(raw) = chunk.as_ref() else {
                 // Mixed / non-u8 chunks: abandon the fast path entirely.
@@ -2391,29 +2567,71 @@ fn copy_u8_tile(
     tile_data_width: usize,
     band_index: usize,
 ) {
-    let spp = metadata.samples_per_pixel as usize;
+    let window = (col_start, row_start, col_end, row_end);
+    let layout = metadata.chunk_layout(band_index);
+    for_each_tile_row(
+        data,
+        result,
+        (tile_col, tile_row),
+        metadata,
+        window,
+        nx,
+        tile_data_width,
+        layout,
+        |out, samples| match layout {
+            (1, _) => out[..samples.len()].copy_from_slice(samples),
+            (spp, _) => {
+                for (out, sample) in out.iter_mut().zip(samples.iter().step_by(spp)) {
+                    *out = *sample;
+                }
+            }
+        },
+    );
+}
+
+/// The rows a decoded chunk shares with a source window (#210): `copy(out,
+/// samples)` gets each row's window cells and the chunk's samples from the
+/// row's first pixel's one of the band to its last's, every `spp`th that
+/// band's, so the copy itself checks no bounds. A clipped edge chunk, shorter
+/// than a full tile, gives shorter rows or none: the cells past it keep their
+/// nodata fill. `tile_data_width` is the chunk's row stride in pixels
+/// ([`local_tile_data_width`]).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn for_each_tile_row<T, P>(
+    data: &[T],
+    result: &mut [P],
+    (tile_col, tile_row): (u32, u32),
+    metadata: &TiffMetadata,
+    (col_start, row_start, col_end, row_end): (u32, u32, u32, u32),
+    nx: usize,
+    tile_data_width: usize,
+    (spp, band_index): (usize, usize),
+    mut copy: impl FnMut(&mut [P], &[T]),
+) {
     let tile_pixel_col_start = tile_col * metadata.tile_width;
     let tile_pixel_row_start = tile_row * metadata.tile_height;
 
-    let overlap_col_start = col_start.max(tile_pixel_col_start);
-    let overlap_col_end = col_end.min(tile_pixel_col_start + metadata.tile_width);
-    let overlap_row_start = row_start.max(tile_pixel_row_start);
-    let overlap_row_end = row_end.min(tile_pixel_row_start + metadata.tile_height);
+    let cols = col_start.max(tile_pixel_col_start)
+        ..col_end.min(tile_pixel_col_start + metadata.tile_width);
+    let rows = row_start.max(tile_pixel_row_start)
+        ..row_end.min(tile_pixel_row_start + metadata.tile_height);
+    if cols.is_empty() {
+        return;
+    }
+    let width = cols.len();
+    let local_col = (cols.start - tile_pixel_col_start) as usize;
+    let out_col = (cols.start - col_start) as usize;
 
-    for row in overlap_row_start..overlap_row_end {
-        for col in overlap_col_start..overlap_col_end {
-            let local_col = col - tile_pixel_col_start;
-            let local_row = row - tile_pixel_row_start;
-            let tile_idx = local_row as usize * tile_data_width + local_col as usize;
-            let sample_idx = tile_idx * spp + band_index;
-            // Out-of-buffer guard: clipped edge tiles are shorter than a
-            // full tile; the cell keeps its sentinel fill.
-            if sample_idx >= data.len() {
-                continue;
-            }
-            let out_idx = (row - row_start) as usize * nx + (col - col_start) as usize;
-            result[out_idx] = data[sample_idx];
-        }
+    for row in rows {
+        let local_row = (row - tile_pixel_row_start) as usize;
+        let first = (local_row * tile_data_width + local_col) * spp + band_index;
+        let end = (first + (width - 1) * spp + 1).min(data.len());
+        let Some(samples) = data.get(first..end) else {
+            return;
+        };
+        let out = (row - row_start) as usize * nx + out_col;
+        copy(&mut result[out..out + width], samples);
     }
 }
 
@@ -2456,7 +2674,7 @@ pub(crate) fn check_map_pixels(total_pixels: usize) -> Result<(), DataServerErro
 /// Read a bbox for map rendering with a higher pixel limit.
 /// Used by MapEngine::get_raster_tile where output size is already bounded.
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox_map(
+pub(crate) fn read_bbox_map(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2466,7 +2684,7 @@ pub fn read_bbox_map(
     cache: Option<&crate::cache::TileCache>,
     file_path: &Path,
     band_index: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<f64>, DataServerError> {
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
@@ -2488,7 +2706,7 @@ pub fn read_bbox_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox(
+pub(crate) fn read_bbox(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2521,7 +2739,7 @@ pub fn read_bbox(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_inner(
+fn read_bbox_inner<T: Pixel>(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2533,7 +2751,10 @@ fn read_bbox_inner(
     band_index: usize,
     nx: usize,
     total_pixels: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
+    if !metadata.has_band(band_index) {
+        return Ok(vec![T::NODATA; total_pixels]);
+    }
     let tile_col_start = col_start / metadata.tile_width;
     let tile_col_end = (col_end - 1) / metadata.tile_width + 1;
     let tile_row_start = row_start / metadata.tile_height;
@@ -2607,11 +2828,11 @@ fn read_bbox_inner(
     // the IFD parse entirely.
     let scope = source.decoded_cache_scope()?;
     let mut decoder: Option<DecoderWrapper> = None;
-    let mut result = vec![None; total_pixels];
+    let mut result = vec![T::NODATA; total_pixels];
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
-            let chunk_index = safe_tile_index(tile_row, metadata.tiles_across, tile_col)?;
+            let chunk_index = metadata.band_chunk(tile_row, tile_col, band_index)?;
             let chunk = read_chunk_cached(source, &scope, 0, chunk_index, &mut decoder)?;
 
             copy_raw_tile_to_result(
@@ -2626,7 +2847,7 @@ fn read_bbox_inner(
                 row_end,
                 nx,
                 local_tile_data_width(metadata, tile_col),
-                (metadata.samples_per_pixel as usize, band_index),
+                metadata.chunk_layout(band_index),
             )?;
         }
     }
@@ -2774,11 +2995,11 @@ fn read_bbox_tiles(
     let mut jobs = Vec::new();
     let mut misses = Vec::new();
     for (i, &(row, col)) in coords.iter().enumerate() {
-        let chunk = safe_tile_index(row, metadata.tiles_across, col)?;
+        let chunk = metadata.band_chunk(row, col, band_index)?;
         // Validate ALL tile layouts before any I/O; bad metadata cannot hide
         // behind retries or a transparent gap.
         let (_, _, offset, count) =
-            remote_chunk_layout(tile_info, metadata.samples_per_pixel, chunk as usize)?;
+            remote_chunk_layout(tile_info, metadata.chunk_samples(), chunk as usize)?;
         // With batching disabled, keep the original worker-time lookup:
         // another queued render may populate the cache before this job runs.
         // Speculation must neither count a second hit/miss nor retain Bytes
@@ -2934,7 +3155,7 @@ fn read_bbox_tiles(
 /// Uses the shared [`TILE_FETCH_POOL`] (sized by `MC_COG_TILE_CONCURRENCY` /
 /// [`DEFAULT_TILE_CONCURRENCY`]).
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_parallel(
+fn read_bbox_parallel<T: Pixel>(
     store: &ds_storage::DataStore,
     obj_path: &ds_storage::object_store::path::Path,
     health: &ObjectHealth,
@@ -2954,7 +3175,7 @@ fn read_bbox_parallel(
     nx: usize,
     total_pixels: usize,
     ifd_index: u16,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
     // Collect all tile coordinates we need to fetch
     let tile_coords: Vec<(u32, u32)> = (tile_row_start..tile_row_end)
         .flat_map(|tr| (tile_col_start..tile_col_end).map(move |tc| (tr, tc)))
@@ -2998,15 +3219,15 @@ fn read_bbox_parallel(
 
 /// Copy the fetched remote tiles into the source window. Each chunk is the
 /// full padded tile of one band (stride `tile_width`); an all-nodata tile
-/// leaves its pixels `None`.
-fn assemble_remote_tiles(
+/// leaves its pixels nodata.
+fn assemble_remote_tiles<T: Pixel>(
     tiles: &[TileFetchResult],
     metadata: &TiffMetadata,
     (col_start, row_start, col_end, row_end): (u32, u32, u32, u32),
     nx: usize,
     total_pixels: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
-    let mut result = vec![None; total_pixels];
+) -> Result<Vec<T>, DataServerError> {
+    let mut result = vec![T::NODATA; total_pixels];
     for (tile_row, tile_col, tile) in tiles {
         if let Some(chunk) = &tile.chunk {
             copy_raw_tile_to_result(
@@ -3031,7 +3252,7 @@ fn assemble_remote_tiles(
 /// Parallel tile fetching for HTTP direct data sources (reqwest).
 /// Mirrors `read_bbox_parallel` but fetches through `read_http_range` instead of object_store.
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_parallel_http(
+fn read_bbox_parallel_http<T: Pixel>(
     http: &Arc<reqwest::Client>,
     url: &str,
     health: &ObjectHealth,
@@ -3051,7 +3272,7 @@ fn read_bbox_parallel_http(
     nx: usize,
     total_pixels: usize,
     ifd_index: u16,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
     let tile_coords: Vec<(u32, u32)> = (tile_row_start..tile_row_end)
         .flat_map(|tr| (tile_col_start..tile_col_end).map(move |tc| (tr, tc)))
         .collect();
@@ -3106,9 +3327,9 @@ fn local_tile_data_width(metadata: &TiffMetadata, tile_col: u32) -> usize {
 /// `Vec<Option<f64>>` up front. A local chunk interleaves every band; a
 /// remote chunk holds only the engine's band (#468).
 #[allow(clippy::too_many_arguments)]
-fn copy_raw_tile_to_result(
+fn copy_raw_tile_to_result<P: Pixel>(
     chunk: &DecodingResult,
-    result: &mut [Option<f64>],
+    result: &mut [P],
     tile_col: u32,
     tile_row: u32,
     metadata: &TiffMetadata,
@@ -3163,10 +3384,10 @@ fn copy_raw_tile_to_result(
 
 /// Monomorphized inner loop of [`copy_raw_tile_to_result`].
 #[allow(clippy::too_many_arguments)]
-fn copy_raw_samples<T>(
+fn copy_raw_samples<T, P: Pixel>(
     data: &[T],
     to_f64: impl Fn(&T) -> f64,
-    result: &mut [Option<f64>],
+    result: &mut [P],
     tile_col: u32,
     tile_row: u32,
     metadata: &TiffMetadata,
@@ -3176,35 +3397,31 @@ fn copy_raw_samples<T>(
     row_end: u32,
     nx: usize,
     tile_data_width: usize,
-    (spp, band_index): (usize, usize),
+    band_layout: (usize, usize),
 ) {
-    let tile_pixel_col_start = tile_col * metadata.tile_width;
-    let tile_pixel_row_start = tile_row * metadata.tile_height;
-
-    let overlap_col_start = col_start.max(tile_pixel_col_start);
-    let overlap_col_end = col_end.min(tile_pixel_col_start + metadata.tile_width);
-    let overlap_row_start = row_start.max(tile_pixel_row_start);
-    let overlap_row_end = row_end.min(tile_pixel_row_start + metadata.tile_height);
-
-    for row in overlap_row_start..overlap_row_end {
-        for col in overlap_col_start..overlap_col_end {
-            let local_col = col - tile_pixel_col_start;
-            let local_row = row - tile_pixel_row_start;
-            let tile_idx = local_row as usize * tile_data_width + local_col as usize;
-            let sample_idx = tile_idx * spp + band_index;
-
-            // Out-of-buffer guard: clipped edge tiles are shorter than a full
-            // tile.
-            if sample_idx >= data.len() {
-                continue;
+    let pixel = |sample: &T| P::of(raw_sample_to_value(to_f64(sample), metadata));
+    for_each_tile_row(
+        data,
+        result,
+        (tile_col, tile_row),
+        metadata,
+        (col_start, row_start, col_end, row_end),
+        nx,
+        tile_data_width,
+        band_layout,
+        |out, samples| match band_layout {
+            (1, _) => {
+                for (out, sample) in out.iter_mut().zip(samples) {
+                    *out = pixel(sample);
+                }
             }
-
-            let out_col = (col - col_start) as usize;
-            let out_row = (row - row_start) as usize;
-            let out_idx = out_row * nx + out_col;
-            result[out_idx] = raw_sample_to_value(to_f64(&data[sample_idx]), metadata);
-        }
-    }
+            (spp, _) => {
+                for (out, sample) in out.iter_mut().zip(samples.iter().step_by(spp)) {
+                    *out = pixel(sample);
+                }
+            }
+        },
+    );
 }
 
 // ============================================================================
@@ -3849,6 +4066,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 1,
             tile_height: 1,
             generation: 0,
@@ -4155,6 +4373,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 1,
             tile_height: 1,
             generation: 0,
@@ -4706,6 +4925,7 @@ mod tests {
             compression: TiffCompression::None,
             sample_type: SampleType::U8,
             predictor: 1,
+            big_endian: false,
             tile_width: 8,
             tile_height: 8,
             generation: 0,
@@ -5170,6 +5390,7 @@ mod tests {
             tile_height: 256,
             tiles_across: w.div_ceil(256),
             tiles_down: h.div_ceil(256),
+            planar: false,
             tile_info: None,
         };
         TiffMetadata {
@@ -5180,6 +5401,7 @@ mod tests {
             tiles_across: 4963u32.div_ceil(256),
             tiles_down: 7316u32.div_ceil(256),
             samples_per_pixel: 1,
+            planar: false,
             // A valid WGS84 extent (20–30°E, 55–70°N) so bbox→pixel is a clean
             // affine scale; the absolute geography is irrelevant to the test.
             geo_transform: ds_core::geo::GeoTransform {
@@ -5269,6 +5491,7 @@ mod tests {
             tile_height: 256,
             tiles_across: w.div_ceil(256),
             tiles_down: h.div_ceil(256),
+            planar: false,
             tile_info: None,
         };
         let mut m = fmi_like_meta();
@@ -5342,6 +5565,7 @@ mod tests {
             tiles_across: 1,
             tiles_down: 1,
             samples_per_pixel: 1,
+            planar: false,
             geo_transform: ds_core::geo::GeoTransform {
                 origin_x: 0.0,
                 origin_y: 0.0,
@@ -5486,6 +5710,7 @@ mod tests {
             tiles_across: width.div_ceil(tile),
             tiles_down: height.div_ceil(tile),
             samples_per_pixel: 1,
+            planar: false,
             geo_transform: ds_core::geo::GeoTransform {
                 origin_x: 0.0,
                 origin_y: 0.0,
@@ -5560,6 +5785,72 @@ mod tests {
         // (row 1, col 0 of the window = result index `nx`.)
         let out_row1_col4 = result[nx];
         assert_eq!(out_row1_col4, Some(2.0)); // correct; the buggy stride gave 4.0
+    }
+
+    /// #210: the row copies place each sample where its index says, over
+    /// every window of an image of four tiles with clipped edges, whether
+    /// the chunk holds one band or three, is clipped or padded, or is cut
+    /// short: a cell past its end keeps the nodata fill.
+    #[test]
+    fn row_copies_place_every_sample_by_its_index() {
+        let (width, height, tile) = (7u32, 6u32, 4u32);
+        let windows = (0..width).flat_map(|c0| (c0 + 1..=width).map(move |c1| (c0, c1)));
+        let windows: Vec<_> = windows
+            .flat_map(|(c0, c1)| {
+                (0..height).flat_map(move |r0| (r0 + 1..=height).map(move |r1| (c0, r0, c1, r1)))
+            })
+            .collect();
+        for (spp, band) in [(1, 0), (3, 0), (3, 2)] {
+            let mut m = tiny_meta(width, height, tile);
+            m.samples_per_pixel = spp as u32;
+            m.scale = Some(0.5);
+            for (tile_col, tile_row) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let clipped = local_tile_data_width(&m, tile_col);
+                for (stride, rows) in [(clipped, 4), (clipped, 2), (tile as usize, 4)] {
+                    let whole = stride * rows * spp;
+                    for len in [whole, whole - spp - 1] {
+                        // 255 is nodata.
+                        let data: Vec<u8> = (0..len).map(|i| (255 - i) as u8).collect();
+                        let chunk = DecodingResult::U8(data.clone());
+                        for &(c0, r0, c1, r1) in &windows {
+                            let nx = (c1 - c0) as usize;
+                            let cells = nx * (r1 - r0) as usize;
+                            let mut bytes = vec![255u8; cells];
+                            let mut values = vec![None; cells];
+                            copy_u8_tile(
+                                &data, &mut bytes, tile_col, tile_row, &m, c0, r0, c1, r1, nx,
+                                stride, band,
+                            );
+                            copy_raw_tile_to_result(
+                                &chunk,
+                                &mut values,
+                                tile_col,
+                                tile_row,
+                                &m,
+                                c0,
+                                r0,
+                                c1,
+                                r1,
+                                nx,
+                                stride,
+                                (spp, band),
+                            )
+                            .unwrap();
+                            for cell in 0..cells {
+                                let col = c0 + (cell % nx) as u32;
+                                let row = r0 + (cell / nx) as u32;
+                                let here = (col / tile, row / tile) == (tile_col, tile_row);
+                                let pixel = (row % tile) as usize * stride + (col % tile) as usize;
+                                let sample = data.get(pixel * spp + band).filter(|_| here);
+                                assert_eq!(bytes[cell], *sample.unwrap_or(&255));
+                                let value = sample.filter(|&&v| v != 255);
+                                assert_eq!(values[cell], value.map(|&v| f64::from(v) * 0.5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Pins the load-bearing ASSUMPTION behind the #458 fix: the local
@@ -5637,7 +5928,7 @@ mod tests {
 
         assert_eq!(native.nodata, 255);
         assert_eq!(native.data.len(), boxed.len());
-        for (i, (&raw, boxed_v)) in native.data.iter().zip(&boxed).enumerate() {
+        for (i, (&raw, boxed_v)) in native.data.iter().zip(&super::boxed(&boxed)).enumerate() {
             let native_v = if raw == native.nodata {
                 None
             } else {
@@ -5734,7 +6025,11 @@ mod tests {
             h2 - h1 >= n_tiles,
             "repeat read should be served from the decoded-chunk cache (hits {h1} → {h2})"
         );
-        assert_eq!(first, second, "cached read must be value-identical");
+        assert_eq!(
+            boxed(&first),
+            boxed(&second),
+            "cached read must be value-identical"
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -5763,6 +6058,66 @@ mod tests {
             .unwrap();
         let source = DataSource::remote(store.clone(), obj_path, tile_info);
         (store, source, meta, PathBuf::from(filename))
+    }
+
+    /// #1614: the source windows of a view its output bounds are not
+    /// charged, so however many render at once, and whatever else holds the
+    /// decode budget, a view whose tiles are decoded is drawn: here with no
+    /// budget at all, by as many threads as a 12-core host has render slots.
+    /// What the output does not bound is reserved before anything is
+    /// decoded, and one that does not fit is refused and counted.
+    #[test]
+    fn only_source_windows_the_output_does_not_bound_are_reserved() {
+        if !alone_in_a_process(
+            "reader::tests::only_source_windows_the_output_does_not_bound_are_reserved",
+        ) {
+            return;
+        }
+        use crate::map_read_tests::global;
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let render = |engine: &crate::GeoTiffEngine, width, height| {
+            let world = [-180.0, -90.0, 180.0, 90.0];
+            let wgs84 = &OutputCrs::Wgs84;
+            engine.get_raster_tile(world, width, height, None, wgs84, None, None, None)
+        };
+        // With an overview, and nine source pixels to one of output without.
+        let overview = global("window-overview", -180.0, false, true);
+        let full = global("window-full", -180.0, false, false);
+        let views = [(&overview.engine, 192, 96), (&full.engine, 128, 64)];
+        for (engine, width, height) in views {
+            render(engine, width, height).unwrap();
+        }
+        BUDGET.resize(0);
+        std::thread::scope(|scope| {
+            for (engine, width, height) in [views; 12].concat() {
+                scope.spawn(move || render(engine, width, height).unwrap());
+            }
+        });
+        assert_eq!(BUDGET.metrics(), (0, 0, 0));
+
+        // The whole raster, 384 × 192, in 16 × 8 pixels.
+        let excess = (384 * 192 - 16 * 16 * 8) * 8;
+        BUDGET.resize(excess - 1);
+        assert!(matches!(
+            render(&full.engine, 16, 8),
+            Err(DataServerError::ResourceExhausted)
+        ));
+        assert_eq!(BUDGET.metrics(), (0, excess - 1, 1));
+        BUDGET.resize(excess);
+        BUDGET.take_peak();
+        render(&full.engine, 16, 8).unwrap();
+        assert_eq!(BUDGET.take_peak(), excess);
+        assert_eq!(BUDGET.metrics(), (0, excess, 1), "given back");
+
+        // Refused with no tile decoded.
+        let cold = global("window-cold", -180.0, false, false);
+        let misses = crate::decoded_cache::metrics().misses;
+        BUDGET.resize(excess - 1);
+        assert!(render(&cold.engine, 16, 8).is_err());
+        assert_eq!(crate::decoded_cache::metrics().misses, misses);
+        // A byte a pixel on the byte path.
+        let permit = reserve_map_windows(17, 1, 1).unwrap().unwrap();
+        assert_eq!(permit.bytes(), 1);
     }
 
     /// #468: a remote tile decoded once is not decoded — or fetched — again.
@@ -5807,10 +6162,14 @@ mod tests {
             fetched,
             "decoded chunks answer the repeat"
         );
-        assert_eq!(first, second, "cached read must be value-identical");
+        assert_eq!(
+            boxed(&first),
+            boxed(&second),
+            "cached read must be value-identical"
+        );
 
         let other_engine = crate::cache::TileCache::new(0);
-        assert_eq!(read(&other_engine), first);
+        assert_eq!(boxed(&read(&other_engine)), boxed(&first));
         assert!(
             store.bytes_read() > fetched,
             "another engine's namespace must decode its own chunks"
