@@ -488,6 +488,15 @@ entries' generation, so a quiet catalog is not rewritten every poll.
   gzipped (the format notes in `catalog_state.rs`;
   `snapshot_size_of_an_ecmwf_run`, `--ignored --nocapture`).
 
+## JPEG 2000 (template 5.40)
+
+`grib` decodes it with `hayro-jpeg2000` (Rust, `forbid(unsafe_code)`), not
+OpenJPEG: on a 2400 × 1201 GDPS field both take about 0.16 s and give the
+same values. The decoder sizes its buffers by the image the codestream
+declares, so `jpeg2000::check_codestream` first holds that image to the
+encoded values, one component, no subsampling. There are no partial reads:
+a point query decodes the whole field, as a map does.
+
 ## v1 limitations (GFS)
 
 - Only regular lat/lon grids (Template 0) — gaussian-grid products

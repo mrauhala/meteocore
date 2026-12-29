@@ -430,9 +430,11 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
 /// - Complex packing (templates 5.2 and 5.3) has every group it slices in
 ///   Section 7, which it slices without a bounds check (#1325,
 ///   [`crate::complex::check_section7`]).
+/// - JPEG 2000 (template 5.40) declares an image of exactly the encoded
+///   values ([`crate::jpeg2000::check_codestream`]).
 ///
-/// Simple packing reads through a bounded iterator, and JPEG 2000 and PNG
-/// are not built in.
+/// Simple packing reads through a bounded iterator, and PNG is not built
+/// in.
 fn check_data_section<R>(
     submessage: &grib::SubMessage<'_, R>,
     bytes: &[u8],
@@ -469,6 +471,7 @@ fn check_data_section<R>(
         .and_then(|(start, end)| bytes.get(start..end))
         .ok_or("Section 7 outside the message")?;
     crate::ccsds::check_coding(template)?;
+    crate::jpeg2000::check_codestream(template, values, payload)?;
     if let DataRepresentationTemplate::_5_200(template) = template {
         check_run_lengths(template, values, payload)?;
     }
