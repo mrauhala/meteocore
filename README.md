@@ -1845,6 +1845,7 @@ Exactly one of `data_path`, `endpoint`+`bucket` and `[grib.azure]` must be set.
 | `data_suffix` | no | `".grib2"` | Suffix for GRIB data files |
 | `poll_interval_secs` | no | `300` | Poll interval in seconds |
 | `max_runs` | no | none | Keep only the N most recent forecast runs |
+| `expected_steps` | no | none | The steps the producer publishes, by run hour: `{ "00" = "0/144/3,150/360/6", "06" = "0/144/3" }`. The run the newest one replaces is then evicted as soon as every listed step has been read, not after 30 minutes without a new index file. Needs `max_runs`. See the [engine-grib README](crates/engine-grib/README.md#configuration). |
 | `time_window` | no | none | ISO 8601 duration for valid time filtering |
 | `level_types` | no | omitted | Optional non-empty list of `"single"`, `"pressure"`, `"model"`; creates separate collections for enabled families present in the data. |
 | `parameters` | no | all | Optional parameter filter, e.g., `["2t", "msl", "tp"]`. Strongly recommended with `index_format = "wgrib2"` (a single GFS file can have ~700 messages). |
