@@ -942,7 +942,10 @@ async fn serve(cli: CliArgs) {
         server_state.clone(),
         admin::loading_cache_control,
     ));
-    let app = admin::with_request_layers(app);
+    let app = admin::with_request_layers(app).layer(axum::middleware::from_fn_with_state(
+        server_state.clone(),
+        admin::client_network_middleware,
+    ));
 
     // Normalize trailing slashes (e.g., /wms/ → /wms) before routing
     let app = NormalizePathLayer::trim_trailing_slash().layer(app);
