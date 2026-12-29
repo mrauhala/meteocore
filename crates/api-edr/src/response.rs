@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::handlers::edr_collection_url;
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, NdArray, ParameterDescription, QueryResult,
     RangeValue, VerticalCoord,
@@ -914,8 +915,8 @@ pub(crate) fn locations_to_writer(
         .map(|(start, end)| format!("{start}/{end}"))
         .unwrap_or_default();
     let href = format!(
-        "{}/edr/collections/{}/locations",
-        ctx.base_url, ctx.collection_id
+        "{}/locations",
+        edr_collection_url(ctx.base_url, ctx.collection_id)
     );
     let links: Vec<LocationLink> = match page {
         None => vec![LocationLink {
@@ -1011,13 +1012,12 @@ impl serde::Serialize for LocationFeatures<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.locations.len()))?;
+        let collection = edr_collection_url(self.ctx.base_url, self.ctx.collection_id);
         for loc in self.locations.iter() {
             // Ids are free text (CSV station names with spaces and
             // non-ASCII letters): encoded, the link is a valid RFC 3986 URI.
             let endpoint = format!(
-                "{}/edr/collections/{}/locations/{}",
-                self.ctx.base_url,
-                self.ctx.collection_id,
+                "{collection}/locations/{}",
                 crate::geojson::encode_path_segment(&loc.id)
             );
             let title = format!("Data for {}", loc.label);

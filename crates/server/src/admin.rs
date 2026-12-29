@@ -3945,7 +3945,7 @@ fn volume_collection_page(id: &str, shared_root: bool, edr: bool) -> Option<Stri
     } else {
         return None;
     };
-    Some(format!("{mount}/collections/{id}"))
+    Some(api_common::collection_url(mount, id))
 }
 
 /// Whether `engine_type` builds a derived collection, over another

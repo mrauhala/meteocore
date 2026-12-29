@@ -1372,16 +1372,18 @@ fn collection_doc(state: &TilesState3d, id: &str, base: &str, detail: bool) -> s
     }
     // A link per representation so a link-following client (not just one that
     // reads `representations` and builds URLs itself) can discover them.
+    let collection =
+        api_common::collection_url(&format!("{base}{}", api_common::mounts::TILES_3D), id);
     let mut links = vec![
-        json!({ "href": format!("{base}/3dtiles/collections/{id}"), "rel": "self", "type": "application/json", "title": "This document" }),
-        json!({ "href": format!("{base}/3dtiles/collections/{id}/tileset.json"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (point cloud)" }),
+        json!({ "href": collection.as_str(), "rel": "self", "type": "application/json", "title": "This document" }),
+        json!({ "href": format!("{collection}/tileset.json"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (point cloud)" }),
     ];
     if supports_mesh {
-        links.push(json!({ "href": format!("{base}/3dtiles/collections/{id}/tileset.json?representation=isosurface"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (isosurface mesh)" }));
-        links.push(json!({ "href": format!("{base}/3dtiles/collections/{id}/tileset.json?representation=echotop"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (echo-top columns)" }));
+        links.push(json!({ "href": format!("{collection}/tileset.json?representation=isosurface"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (isosurface mesh)" }));
+        links.push(json!({ "href": format!("{collection}/tileset.json?representation=echotop"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (echo-top columns)" }));
     }
     if supports_voxels {
-        links.push(json!({ "href": format!("{base}/3dtiles/collections/{id}/voxel/tileset.json"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (cylindrical voxels)" }));
+        links.push(json!({ "href": format!("{collection}/voxel/tileset.json"), "rel": "3dtiles", "type": "application/json", "title": "3D Tiles tileset (cylindrical voxels)" }));
     }
     // The bundled viewer opened on this collection, and the collection's HTML
     // page where another API serves it: the way forward when the 3D view

@@ -1949,7 +1949,7 @@ fn moments_router(id: &str, velocity_top: &str) -> (axum::Router, api_3dtiles::Q
         colormap: api_3dtiles::default_point_colormap(),
         quantity_styles: HashMap::from([(id.to_string(), styles.clone())]),
         // As the server resolves it for a collection Maps serves.
-        collection_pages: HashMap::from([(id.to_string(), format!("/collections/{id}"))]),
+        collection_pages: HashMap::from([(id.to_string(), api_common::collection_url("", id))]),
         content_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
@@ -1964,6 +1964,39 @@ fn pnts_rgb(bytes: &[u8]) -> [u8; 3] {
     let ft_json = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let rgb = 28 + ft_json + 12;
     [bytes[rgb], bytes[rgb + 1], bytes[rgb + 2]]
+}
+
+/// Every link of a collection whose id a URL path cannot carry as it is
+/// (#1534) names that collection and answers.
+#[tokio::test]
+async fn links_percent_encode_the_collection_id() {
+    let (id, segment) = ("50% rain+sää", "50%25%20rain%2Bs%C3%A4%C3%A4");
+    let (app, _) = moments_router(id, "#cc0000");
+    for path in [
+        "/collections".to_string(),
+        format!("/collections/{segment}"),
+    ] {
+        let (status, body, _) = get_on(&app, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let doc = doc["collections"].get(0).unwrap_or(&doc);
+        let links = doc["links"].as_array().unwrap();
+        assert!(links.len() >= 4, "{path}: {links:?}");
+        for link in links {
+            let href = link["href"].as_str().unwrap();
+            if link["rel"] == "related" {
+                assert_eq!(href, format!("/collections/{segment}?f=html"));
+                continue;
+            }
+            assert!(
+                href.starts_with(&format!("/3dtiles/collections/{segment}"))
+                    || href == format!("/3dtiles/viewer?collection={segment}"),
+                "{href}"
+            );
+            let (status, _, _) = get_on(&app, href.strip_prefix("/3dtiles").unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{href}");
+        }
+    }
 }
 
 /// The collection document gives each quantity its unit, the legend of its own

@@ -12,7 +12,7 @@ use axum::Json;
 use serde_json::json;
 
 use api_common::workbench::Surface;
-use api_common::{mounts, rel, JsonQuery, Mount};
+use api_common::{collection_url, mounts, rel, JsonQuery, Mount};
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
 use ds_core::error::DataServerError;
@@ -220,7 +220,8 @@ fn with_vary(mut resp: Response) -> Response {
 /// names it as `parameter-name`, without which it is not drawn.
 ///
 /// The collection id and style name are percent-encoded path segments
-/// (#1517): nothing restricts either, and a style named `a/b` or `a#b`
+/// (#1517): either may hold any
+/// other character, and a style named `a/b` or `a#b`
 /// would otherwise name another resource.
 fn style_links_for(
     collection_id: &str,
@@ -233,8 +234,8 @@ fn style_links_for(
         .map(|p| format!("?parameter-name={}", path_segment(p)))
         .unwrap_or_default();
     let style = format!(
-        "{root}/collections/{}/styles/{}",
-        path_segment(collection_id),
+        "{}/styles/{}",
+        collection_url(root, collection_id),
         path_segment(style_name)
     );
     let map = format!("{style}/map{query}");
@@ -292,17 +293,18 @@ pub(crate) fn collection_parts(
 
     let style_list = style_list(&config.id, styles, info, root);
 
+    let collection = collection_url(root, &config.id);
     let links = vec![
         // The registered relation Maps Req 46 requires (and the Maps test
         // suite looks for); `…/styles` is the Styles draft's.
         json!({
-            "href": format!("{root}/collections/{}/map", config.id),
+            "href": format!("{collection}/map"),
             "rel": rel::MAP,
             "type": "image/png",
             "title": "Map"
         }),
         json!({
-            "href": format!("{root}/collections/{}/styles", config.id),
+            "href": format!("{collection}/styles"),
             "rel": rel::STYLES,
             "type": "application/json",
             "title": "Styles"
@@ -344,7 +346,7 @@ fn build_collection_metadata(
 ) -> serde_json::Value {
     let (fields, access) = collection_parts(config, engine, info, &state.styles, root);
     let mut links = vec![json!({
-        "href": format!("{root}/collections/{}", config.id),
+        "href": collection_url(root, &config.id),
         "rel": "self",
         "type": "application/json",
         "title": config.title
@@ -357,7 +359,7 @@ fn build_collection_metadata(
     // this collection for raster tiles (the per-API `/tiles` router serves it).
     if state.map_tileset_ids.contains(&config.id) {
         links.push(json!({
-            "href": format!("{base_url}{}/collections/{}/tiles", mounts::TILES, config.id),
+            "href": format!("{}/tiles", collection_url(&format!("{base_url}{}", mounts::TILES), &config.id)),
             "rel": rel::TILESETS_MAP,
             "type": "application/json",
             "title": "Map tilesets"
@@ -559,7 +561,7 @@ pub(crate) fn collection_openapi_paths(
         let id = &config.id;
 
         // GET {mount}/collections/{id}
-        let detail_path = format!("{m}/collections/{id}");
+        let detail_path = collection_url(m, id);
         collection_paths[&detail_path] = json!({
             "get": {
                 "summary": format!("Get {} collection metadata", config.title),
@@ -575,7 +577,7 @@ pub(crate) fn collection_openapi_paths(
         });
 
         // GET {mount}/collections/{id}/map
-        let map_path = format!("{m}/collections/{id}/map");
+        let map_path = format!("{detail_path}/map");
         collection_paths[&map_path] = json!({
             "get": {
                 "summary": format!("Get map for {}", config.title),
@@ -587,7 +589,7 @@ pub(crate) fn collection_openapi_paths(
         });
 
         // GET {mount}/collections/{id}/styles
-        let styles_path = format!("{m}/collections/{id}/styles");
+        let styles_path = format!("{detail_path}/styles");
         collection_paths[&styles_path] = json!({
             "get": {
                 "summary": format!("List styles for {}", config.title),
@@ -610,7 +612,7 @@ pub(crate) fn collection_openapi_paths(
         api_common::errors::declare_json_only(&mut collection_paths[&styles_path]);
 
         // GET {mount}/collections/{id}/styles/{styleId}/map
-        let styled_map_path = format!("{m}/collections/{id}/styles/{{styleId}}/map");
+        let styled_map_path = format!("{detail_path}/styles/{{styleId}}/map");
         let styled_parameters: Vec<serde_json::Value> = std::iter::once(json!({
             "name": "styleId",
             "in": "path",
@@ -631,7 +633,7 @@ pub(crate) fn collection_openapi_paths(
         });
 
         // GET {mount}/collections/{id}/styles/{styleId}/legend
-        let legend_path = format!("{m}/collections/{id}/styles/{{styleId}}/legend");
+        let legend_path = format!("{detail_path}/styles/{{styleId}}/legend");
         collection_paths[&legend_path] = json!({
             "get": {
                 "summary": format!("Get style legend for {}", config.title),
@@ -1141,7 +1143,7 @@ pub async fn styles(
         "styles": style_list,
         "links": [
             {
-                "href": format!("{root}/collections/{}/styles", id),
+                "href": format!("{}/styles", collection_url(root, &id)),
                 "rel": "self",
                 "type": "application/json"
             }

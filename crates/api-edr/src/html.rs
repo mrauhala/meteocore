@@ -106,7 +106,7 @@ impl DataPage<'_> {
         // The shell's text is escaped, so no response value can produce this.
         const SLOT: &str = "<!--edr-body-->";
         let root = format!("{}{}", self.base, api_common::mounts::EDR);
-        let collection_url = format!("{root}/collections/{}", self.collection_id);
+        let collection_url = api_common::collection_url(&root, self.collection_id);
         let mut labels = vec![(collection_url.clone(), self.collection_title.to_owned())];
         labels.extend(crumb_labels(&collection_url, &self.json_url));
         let labels: Vec<(&str, &str)> = labels
@@ -1508,13 +1508,9 @@ pub(crate) fn write_locations(
     );
     w.write_all(body.as_bytes())?;
     let mut points = Vec::with_capacity(shown);
+    let collection = crate::handlers::edr_collection_url(ctx.base_url, ctx.collection_id);
     for loc in locations.iter() {
-        let endpoint = format!(
-            "{}/edr/collections/{}/locations/{}",
-            ctx.base_url,
-            ctx.collection_id,
-            encode_path_segment(&loc.id)
-        );
+        let endpoint = format!("{collection}/locations/{}", encode_path_segment(&loc.id));
         let mut view = Vec::with_capacity(2);
         if let Some(datetime) = view_datetime {
             view.push(("datetime".to_owned(), datetime.to_owned()));

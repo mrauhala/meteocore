@@ -279,7 +279,7 @@ impl<'a> EdrMembers<'a> {
                 .unwrap_or_default(),
             parameter_names: engine.get_parameters(),
             locations,
-            collection_url: format!("{root}/collections/{id}"),
+            collection_url: api_common::collection_url(root, id),
             serves_position: serves("position"),
             serves_radius: serves("radius"),
         })
@@ -601,6 +601,7 @@ pub fn data_query(query_base: &str) -> Value {
 /// The OpenAPI path items of one items-capable collection, keyed below
 /// `/edr`. Parameters reference [`openapi_parameters`].
 pub fn openapi_paths(id: &str, title: &str) -> Vec<(String, Value)> {
+    let collection = api_common::collection_url(api_common::mounts::EDR, id);
     let format = json!({
         "name": "f",
         "in": "query",
@@ -624,7 +625,7 @@ pub fn openapi_paths(id: &str, title: &str) -> Vec<(String, Value)> {
     };
     vec![
         (
-            format!("/edr/collections/{id}/items"),
+            format!("{collection}/items"),
             json!({
                 "get": {
                     "summary": format!("Items query for {title}"),
@@ -651,7 +652,7 @@ pub fn openapi_paths(id: &str, title: &str) -> Vec<(String, Value)> {
             }),
         ),
         (
-            format!("/edr/collections/{id}/items/{{itemId}}"),
+            format!("{collection}/items/{{itemId}}"),
             json!({
                 "get": {
                     "summary": format!("One item of {title}"),
