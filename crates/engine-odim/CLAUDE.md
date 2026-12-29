@@ -174,7 +174,8 @@ around `ds-storage` calls (Critical Rules 6–7).
 - **Labels come from the quantity dictionary** (`src/quantities.rs`): the
   bare quantity stays the parameter *id*; the human label and unit come from
   the dictionary (e.g. `DBZH` → "DBZH — Reflectivity (horizontal)", unit
-  dBZ); unknown codes fall back to the bare string. WMS layer `<Title>`s are
+  dBZ; `1` for a dimensionless quantity, #273, never empty, never scaled to
+  %); unknown codes fall back to the bare string. WMS layer `<Title>`s are
   prefixed with the site place name via `RasterInfo.layer_subtitle` (ODIM
   `/what` PLC).
 - **COMP projdef earth figure (#1243).** `proj::figure` follows PROJ

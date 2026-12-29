@@ -135,8 +135,10 @@ available.
 
 - **Parameters** are the bare ODIM quantity codes (`DBZH`, `VRADH`, `ZDR`,
   …), the union over the newest volume's sweeps. Labels and units come from
-  the table in [`src/quantities.rs`](src/quantities.rs); an unknown code is
-  served without a unit. The default quantity (bare WMS layer, no
+  the table in [`src/quantities.rs`](src/quantities.rs); a
+  dimensionless quantity (`RHOHV`, `SQIH`, `SQIV`, `QIND`) has unit `1`, its
+  values as stored, and an unknown code or a class code (`HCLASS`) has no
+  unit. The default quantity (bare WMS layer, no
   `parameter-name`, no 3D Tiles `quantity`) is `DBZH`, else `TH`, else the
   first alphabetically. `[[wms.parameters]]` entries named by the bare
   quantity on the source style that moment at every site.
