@@ -21,14 +21,15 @@ use ds_core::feature_engine::FeatureEngine;
 use ds_core::map_engine::{MapEngine, RasterInfo};
 use ds_executor::{RenderOutcome, RenderPhase, RenderPhases, RenderTiming, RenderedImage};
 use ds_mvt::{
-    encode_tile, properties_hash, CachedTile, PropertyAllowlist, TileEncodeOptions, TmsKind,
-    VectorTileCache, VectorTileKey,
+    properties_hash, CachedTile, PropertyAllowlist, TileSelection, TmsKind, VectorTileCache,
+    VectorTileKey,
 };
 use ds_render::{CacheKey, CachedRendered, ColorMap, CompositeSpec, RenderedCache, StyleInfo};
 
 use crate::error::TilesError;
 use crate::params::{self, LegendFormat, LegendQueryParams, TileQueryParams};
 use crate::tilematrixset::{self, SUPPORTED_TILE_MATRIX_SETS};
+use crate::vector_fill::VectorFill;
 
 /// Pre-generated 256×256 fully transparent PNG `CachedRendered` for empty
 /// (all-nodata) tiles — the bytes and their FNV-1a ETag are computed once per
@@ -2103,7 +2104,10 @@ async fn render_vector_tile(
         // Engines bump their data version on reload/refresh; folding it into
         // the ETag forces a fresh fetch instead of an infinite `304` loop.
         data_version: engine.data_version(),
-        time: datetime.clone(),
+        selection: match &datetime {
+            Some(interval) => TileSelection::Time(interval.clone()),
+            None => TileSelection::Default,
+        },
     };
     let cache_control = "public, max-age=300";
     // Every line of it (RFC 9110 §5.3), never only the first.
@@ -2112,99 +2116,44 @@ async fn render_vector_tile(
     // ETag is content-derived, so we must look at the cached bytes (or freshly
     // encoded bytes) before we can answer `If-None-Match`. A key-derived ETag
     // would let stale browser caches survive a server fix indefinitely.
-    if let Some(cached) = state.vector_tile_cache.get(&cache_key) {
-        if let Some(ref inm) = if_none_match {
-            if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
-                return Ok(mvt_not_modified(&cached, cache_control));
-            }
+    let (cached, x_cache) = match state.vector_tile_cache.get_untracked(&cache_key) {
+        Some(cached) => {
+            state.vector_tile_cache.record_hit();
+            (cached, "HIT")
         }
-        return Ok(axum::response::Response::builder()
-            .header(header::CONTENT_TYPE, MVT_CONTENT_TYPE)
-            .header(header::ETAG, cached.etag())
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            )
-            .header(header::HeaderName::from_static("x-cache"), "HIT")
-            .body(axum::body::Body::from(cached.bytes))
-            .unwrap()
-            .into_response());
-    }
-
-    let query_bbox = Bbox::new(bbox[0], bbox[1], bbox[2], bbox[3])
-        .map_err(|e| TilesError::BadRequest(format!("Invalid tile bbox: {e}")))?;
-    // `limit` semantics differ across engines: `GeoJsonEngine` honours zero
-    // literally (returns nothing), `PostgisEngine` treats zero as "no limit".
-    // Asking for `MAX_FEATURES_PER_TILE + 1` is unambiguous: every engine
-    // returns at most that many features, engines with native SQL limits can
-    // stop early, and the density guard below fires cleanly when we hit the
-    // cap.
-    let query = FeatureQuery {
-        bbox: Some(query_bbox),
-        limit: params::MAX_FEATURES_PER_TILE + 1,
-        offset: 0,
-        datetime,
-        // Vector tiles carry the whole tile's features and are rendered by
-        // the client; a server-side order would cost a sort per tile and
-        // change nothing the client can observe.
-        sortby: Vec::new(),
-        property_filters: Vec::new(),
-        cursor: None,
+        None => {
+            let query_bbox = Bbox::new(bbox[0], bbox[1], bbox[2], bbox[3])
+                .map_err(|e| TilesError::BadRequest(format!("Invalid tile bbox: {e}")))?;
+            // `limit` semantics differ across engines: `GeoJsonEngine` honours zero
+            // literally (returns nothing), `PostgisEngine` treats zero as "no limit".
+            // Asking for `MAX_FEATURES_PER_TILE + 1` is unambiguous: every engine
+            // returns at most that many features, engines with native SQL limits can
+            // stop early, and the density guard below fires cleanly when we hit the
+            // cap.
+            let query = FeatureQuery {
+                bbox: Some(query_bbox),
+                limit: params::MAX_FEATURES_PER_TILE + 1,
+                offset: 0,
+                datetime,
+                // Vector tiles carry the whole tile's features and are rendered by
+                // the client; a server-side order would cost a sort per tile and
+                // change nothing the client can observe.
+                sortby: Vec::new(),
+                property_filters: Vec::new(),
+                cursor: None,
+            };
+            let fill = VectorFill {
+                engine,
+                cache: state.vector_tile_cache.clone(),
+                slots: state.render_semaphore.clone(),
+                key: cache_key,
+                query,
+                bbox,
+                properties: allowlist,
+            };
+            (fill.join().await?, "MISS")
+        }
     };
-
-    // The miss's cost, the feature query and the encode (#1314): a failed
-    // or refused tile drops it.
-    let fill = state.vector_tile_cache.fill_timer();
-    let page = engine
-        .get_features(&query)
-        .map_err(|e| TilesError::from_engine(e, "vector tile", id))?;
-
-    if page.features.len() > params::MAX_FEATURES_PER_TILE {
-        // 422 (Unprocessable Content), not 400: the request itself is
-        // well-formed — valid TMS, valid coords, registered collection —
-        // and only the data exceeds the per-tile budget.
-        return Err(TilesError::Unprocessable(format!(
-            "tile-too-dense: {} features exceed maximum of {} — raise minzoom or narrow bbox",
-            page.features.len(),
-            params::MAX_FEATURES_PER_TILE
-        )));
-    }
-
-    let features = page.features;
-    let layer_name = id.to_string();
-    let collection_label = id.to_string();
-
-    // Share the raster semaphore — encoding is CPU-bound and a single budget
-    // for tile production keeps DoS surface area minimal. Acquire here (just
-    // before `spawn_blocking`) rather than around `get_features` so an engine
-    // that does I/O during the feature query doesn't hold a render slot while
-    // it waits.
-    let job = ds_executor::RenderJob::acquire(state.render_semaphore.clone())
-        .await
-        .map_err(TilesError::from)?;
-
-    let bytes = job
-        .run(move || -> Result<Vec<u8>, ds_mvt::EncodeError> {
-            let mut opts = TileEncodeOptions::new(layer_name, tms_kind);
-            opts.properties = allowlist;
-            encode_tile(&features, bbox, &opts)
-        })
-        .await
-        .map_err(TilesError::from)?
-        .map_err(|e| match e {
-            // The encode stopped at the render deadline: the 503 a render
-            // that runs out of time answers.
-            ds_mvt::EncodeError::DeadlineExceeded => TilesError::ServiceUnavailable,
-            e => {
-                tracing::warn!("MVT encode error for collection '{collection_label}': {e}");
-                TilesError::Internal(format!("Encode failed: {e}"))
-            }
-        })?;
-
-    let cached = CachedTile::new(bytes::Bytes::from(bytes));
-    state.vector_tile_cache.insert(cache_key, cached.clone());
-    fill.finish();
 
     if let Some(ref inm) = if_none_match {
         if ds_core::http_cache::if_none_match_matches(inm, cached.etag()) {
@@ -2220,7 +2169,7 @@ async fn render_vector_tile(
             header::HeaderName::from_static("x-content-type-options"),
             "nosniff",
         )
-        .header(header::HeaderName::from_static("x-cache"), "MISS")
+        .header(header::HeaderName::from_static("x-cache"), x_cache)
         .body(axum::body::Body::from(cached.bytes))
         .unwrap()
         .into_response())

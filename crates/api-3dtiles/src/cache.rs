@@ -16,8 +16,8 @@
 //! selection changes invalidate naturally without duplicating the engine's
 //! selection logic here.
 //!
-//! Single-flight: concurrent requests for the same key share one compute
-//! (a per-key shared result). Without it, the viewer's frame preload could run
+//! Single-flight (`ds_executor::flights`): concurrent requests for the same
+//! key share one compute. Without it, the viewer's frame preload could run
 //! the identical multi-second resample N times in parallel.
 //!
 //! Process-global (`LazyLock`, like the engine-side pixel cache) rather than
@@ -25,13 +25,13 @@
 //! entries stay correct across config reloads, and one byte budget bounds the
 //! whole server.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ds_cache::{ByteBoundedCache, CacheMetrics};
+use ds_executor::flights::{Flights, Joined};
 
 use crate::error::Tiles3dError;
 
@@ -103,30 +103,13 @@ fn weigh_content(key: &ContentKey, val: &CachedContent) -> u64 {
 }
 
 type ContentResult = Result<CachedContent, Tiles3dError>;
-type Flights = Arc<Mutex<HashMap<ContentKey, tokio::sync::watch::Receiver<Option<ContentResult>>>>>;
 
 /// Byte-bounded content cache with computations owned by the cache, not by
 /// individual HTTP requests. Disconnecting a waiter cannot cancel an encode.
 #[derive(Clone)]
 pub struct ContentCache {
     cache: Arc<ByteBoundedCache<ContentKey, CachedContent>>,
-    inflight: Flights,
-}
-
-/// Remove the flight even when its compute panics or the runtime shuts down.
-/// Dropping the sender also wakes waiters with a closed-channel error.
-struct FlightGuard {
-    key: ContentKey,
-    inflight: Flights,
-}
-
-impl Drop for FlightGuard {
-    fn drop(&mut self) {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-    }
+    inflight: Flights<ContentKey, ContentResult>,
 }
 
 /// A content computation's clock (#1314): when it started computing, which
@@ -164,7 +147,7 @@ impl ContentCache {
                 )
                 .with_ghosts(),
             ),
-            inflight: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Flights::default(),
         }
     }
 
@@ -184,34 +167,18 @@ impl ContentCache {
             self.cache.record_hit();
             return Ok(hit);
         }
-        let mut receiver = {
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            // A compute can finish between the first lookup and taking the lock.
-            if let Some(hit) = self.cache.get_untracked(&key) {
-                self.cache.record_hit();
-                return Ok(hit);
-            }
-            if let Some(receiver) = map.get(&key) {
-                self.cache.record_hit();
-                receiver.clone()
-            } else {
+        let flight = self.inflight.join(
+            key.clone(),
+            || self.cache.get_untracked(&key).map(Ok),
+            || {
                 self.cache.record_miss_for(&key);
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                map.insert(key.clone(), receiver.clone());
                 let cache = self.cache.clone();
                 // The miss's cost, from admission to the insert (#1314): a
                 // failed computation counts nothing.
                 let admitted = Admitted::now();
-                let guard = FlightGuard {
-                    key: key.clone(),
-                    inflight: self.inflight.clone(),
-                };
-                // No await between registering and spawning: cancellation cannot
-                // leave a flight without an owner. Keep encoding and populate the
-                // cache even if every HTTP waiter disconnects.
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let result = compute(admitted.clone()).await.map(|(bytes, etag)| {
+                let key = key.clone();
+                async move {
+                    compute(admitted.clone()).await.map(|(bytes, etag)| {
                         let content = CachedContent {
                             bytes: Bytes::from(bytes),
                             etag: Arc::from(etag),
@@ -219,21 +186,26 @@ impl ContentCache {
                         cache.insert(key, content.clone());
                         cache.record_fills(1, admitted.elapsed());
                         content
-                    });
-                    sender.send_replace(Some(result));
-                });
-                receiver
+                    })
+                }
+            },
+        );
+        let flight = match flight {
+            Joined::Resident(hit) => {
+                self.cache.record_hit();
+                return hit;
             }
+            Joined::Shared(flight) => {
+                self.cache.record_hit();
+                flight
+            }
+            Joined::Started(flight) => flight,
         };
-        loop {
-            let result = receiver.borrow_and_update().clone();
-            if let Some(result) = result {
-                return result;
-            }
-            receiver.changed().await.map_err(|_| {
-                Tiles3dError::Internal("content computation stopped before completion".into())
-            })?;
-        }
+        flight.wait().await.unwrap_or_else(|| {
+            Err(Tiles3dError::Internal(
+                "content computation stopped before completion".into(),
+            ))
+        })
     }
 
     /// Snapshot for `/metrics`.
@@ -353,7 +325,7 @@ mod tests {
         }
         assert_eq!(computes.load(Ordering::Relaxed), 1, "coalesced");
         // The gate map must not leak finished keys.
-        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.inflight.is_empty());
     }
 
     #[tokio::test]
@@ -365,7 +337,7 @@ mod tests {
             })
             .await;
         assert!(err.is_err());
-        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.inflight.is_empty());
         // A later request recomputes and succeeds.
         let got = cache
             .get_or_compute(key(3), |_| async { Ok((vec![4], "\"y\"".to_string())) })
@@ -406,11 +378,7 @@ mod tests {
         started.notified().await;
         request.abort();
         let _ = request.await;
-        assert_eq!(
-            cache.inflight.lock().unwrap().len(),
-            1,
-            "compute still owns the flight"
-        );
+        assert_eq!(cache.inflight.len(), 1, "compute still owns the flight");
         release.notify_one();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -422,7 +390,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&result.bytes[..], &[42]);
-        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.inflight.is_empty());
         assert_eq!(cache.metrics().misses, 1);
     }
 
@@ -460,7 +428,7 @@ mod tests {
             ));
         }
         assert_eq!(computes.load(Ordering::Relaxed), 1);
-        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.inflight.is_empty());
         assert!(cache
             .get_or_compute(key(100), |_| async { Ok((vec![1], "retry".into())) })
             .await
@@ -478,7 +446,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(result, Err(Tiles3dError::Internal(_))));
-        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.inflight.is_empty());
     }
 
     /// #1311: the global content cache resizes in place and reports its new

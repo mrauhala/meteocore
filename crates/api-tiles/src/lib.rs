@@ -3,6 +3,7 @@ pub mod handlers;
 pub mod params;
 pub mod shared;
 pub mod tilematrixset;
+mod vector_fill;
 
 use axum::routing::get;
 use axum::{Extension, Router};
