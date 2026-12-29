@@ -22,6 +22,7 @@ mod geopotential_tests;
 pub mod index;
 #[cfg(test)]
 mod interrupted_scan_tests;
+mod jpeg2000;
 #[cfg(test)]
 mod map_fault_tests;
 #[cfg(test)]
