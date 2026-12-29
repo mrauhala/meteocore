@@ -25,19 +25,15 @@
 //! [`crate::tileset_json_glb`] (antenna-ECEF tile transform).
 
 use crate::isosurface::index_to_gltf_pos;
+use crate::quantize::{quantize_normal, MeshBuffer, PositionQuantizer, EXTENSION};
 use crate::Tiles3dError;
 use ds_core::geo::geodetic_to_ecef;
 use ds_core::volume::VoxelGrid;
 use ds_render::ColorMap;
 use serde_json::json;
 
-/// glTF component types / mode used here.
-const COMPONENT_FLOAT: u32 = 5126; // FLOAT
-const COMPONENT_U32: u32 = 5125; // UNSIGNED_INT (indices)
-const COMPONENT_U8: u32 = 5121; // UNSIGNED_BYTE (normalized vertex colour)
+/// glTF primitive mode `TRIANGLES`.
 const MODE_TRIANGLES: u32 = 4;
-const TARGET_ARRAY_BUFFER: u32 = 34962;
-const TARGET_ELEMENT_ARRAY_BUFFER: u32 = 34963;
 
 /// Cap on emitted triangles — the surface is at most `(n_r-1)·(n_a-1)·2`
 /// (≈90k at the default grid), so this is a generous backstop.
@@ -316,6 +312,7 @@ pub fn encode_echo_top_columns_glb(
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut colors: Vec<[u8; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut tris = 0usize;
@@ -357,41 +354,45 @@ pub fn encode_echo_top_columns_glb(
                 ];
                 // Outward direction = face centre − box centre.
                 let out = [fc[0] - center[0], fc[1] - center[1], fc[2] - center[2]];
-                for &(a, b, cc) in &[(q0, q1, q2), (q0, q2, q3)] {
-                    tris += 1;
-                    if tris > MAX_TRIANGLES {
-                        return Err(Tiles3dError::TooLarge("echo-top column triangles"));
+                tris += 2;
+                if tris > MAX_TRIANGLES {
+                    return Err(Tiles3dError::TooLarge("echo-top column triangles"));
+                }
+                // The face normal from the diagonals: an earth-curved quad is not
+                // quite flat, and this is the mean of its two triangles.
+                let [p0, p1, p2, p3] = face.map(|q| corner_pos[q]);
+                let u = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let v = [p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]];
+                // Outward in winding as well as normal: a renderer flips the
+                // normals of a back face, lighting it from the wrong side.
+                let mut winding = [0, 1, 2, 0, 2, 3];
+                let mut nrm = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
+                if len > 0.0 {
+                    nrm = [nrm[0] / len, nrm[1] / len, nrm[2] / len];
+                    if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
+                        nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                        winding = [0, 2, 1, 0, 3, 2];
                     }
-                    let (p0, p1, p2) = (corner_pos[a], corner_pos[b], corner_pos[cc]);
-                    let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                    let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                    // Outward in winding as well as normal: a renderer flips the
-                    // normals of a back face, lighting it from the wrong side.
-                    let mut corners = [a, b, cc];
-                    let mut nrm = [
-                        u[1] * v[2] - u[2] * v[1],
-                        u[2] * v[0] - u[0] * v[2],
-                        u[0] * v[1] - u[1] * v[0],
-                    ];
-                    let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
-                    if len > 0.0 {
-                        nrm = [nrm[0] / len, nrm[1] / len, nrm[2] / len];
-                        if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
-                            nrm = [-nrm[0], -nrm[1], -nrm[2]];
-                            corners = [a, cc, b];
-                        }
-                    } else {
-                        nrm = up_gltf; // degenerate triangle — no zero normal
-                    }
-                    for ci in corners {
-                        let p = corner_pos[ci];
-                        positions.push(p);
-                        normals.push(nrm);
-                        colors.push(corner_col[ci]);
-                        for k in 0..3 {
-                            min[k] = min[k].min(p[k]);
-                            max[k] = max[k].max(p[k]);
-                        }
+                } else {
+                    nrm = up_gltf; // degenerate face — no zero normal
+                }
+                // Four vertices per face, as flat shading needs, shared by its
+                // two triangles.
+                let first = positions.len() as u32;
+                indices.extend(winding.map(|i| first + i));
+                for ci in face {
+                    let p = corner_pos[ci];
+                    positions.push(p);
+                    normals.push(nrm);
+                    colors.push(corner_col[ci]);
+                    for k in 0..3 {
+                        min[k] = min[k].min(p[k]);
+                        max[k] = max[k].max(p[k]);
                     }
                 }
             }
@@ -400,13 +401,11 @@ pub fn encode_echo_top_columns_glb(
     if positions.is_empty() {
         return Err(Tiles3dError::Empty);
     }
-    // Non-indexed (flat shading needs per-face vertices), so indices are trivial.
-    let indices: Vec<u32> = (0..positions.len() as u32).collect();
     build_glb(&positions, &normals, &colors, &indices, min, max)
 }
 
-/// Assemble an indexed `.glb` with POSITION + NORMAL + COLOR_0 (per-vertex
-/// height colour) + u32 indices.
+/// Assemble an indexed `.glb` with quantized POSITION + NORMAL (#517), COLOR_0
+/// (per-vertex height colour) and indices. `min`/`max` bound `positions`.
 fn build_glb(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
@@ -415,48 +414,25 @@ fn build_glb(
     min: [f32; 3],
     max: [f32; 3],
 ) -> Result<Vec<u8>, Tiles3dError> {
-    let vcount = positions.len();
-    let icount = indices.len();
-    // BIN layout (each section 4-aligned): POSITION f32×3, NORMAL f32×3,
-    // COLOR_0 u8×4 (normalized), INDICES u32.
-    let pos_len = vcount * 12;
-    let nrm_off = pos_len;
-    let nrm_len = vcount * 12;
-    let col_off = nrm_off + nrm_len;
-    let col_len = vcount * 4;
-    let idx_off = col_off + col_len; // col_len is vcount*4 → 4-aligned
-    let idx_len = icount * 4;
-
-    let mut bin = Vec::with_capacity(idx_off + idx_len);
-    for p in positions {
-        for f in p {
-            bin.extend_from_slice(&f.to_le_bytes());
-        }
-    }
-    for n in normals {
-        for f in n {
-            bin.extend_from_slice(&f.to_le_bytes());
-        }
-    }
-    for c in colors {
-        bin.extend_from_slice(c);
-    }
-    for i in indices {
-        bin.extend_from_slice(&i.to_le_bytes());
-    }
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
-    }
+    let quantizer = PositionQuantizer::new(min, max);
+    let quantized: Vec<[i16; 3]> = positions.iter().map(|&p| quantizer.quantize(p)).collect();
+    let mut buffer = MeshBuffer::default();
+    let position = buffer.positions(&quantized);
+    let normal = buffer.normals(normals.iter().map(|&n| quantize_normal(n)));
+    let color = buffer.colors(colors);
+    let index = buffer.indices(indices, positions.len());
 
     let gltf = json!({
         "asset": { "version": "2.0", "generator": "MeteoCore ds-3dtiles echo-top" },
+        "extensionsUsed": [EXTENSION],
+        "extensionsRequired": [EXTENSION],
         "scene": 0,
         "scenes": [ { "nodes": [0] } ],
-        "nodes": [ { "mesh": 0 } ],
+        "nodes": [ quantizer.node() ],
         "meshes": [ {
             "primitives": [ {
-                "attributes": { "POSITION": 0, "NORMAL": 1, "COLOR_0": 2 },
-                "indices": 3,
+                "attributes": { "POSITION": position, "NORMAL": normal, "COLOR_0": color },
+                "indices": index,
                 "material": 0,
                 "mode": MODE_TRIANGLES,
             } ]
@@ -471,30 +447,21 @@ fn build_glb(
             },
             "doubleSided": true,
         } ],
-        "accessors": [
-            { "bufferView": 0, "componentType": COMPONENT_FLOAT, "count": vcount, "type": "VEC3", "min": min, "max": max },
-            { "bufferView": 1, "componentType": COMPONENT_FLOAT, "count": vcount, "type": "VEC3" },
-            { "bufferView": 2, "componentType": COMPONENT_U8, "normalized": true, "count": vcount, "type": "VEC4" },
-            { "bufferView": 3, "componentType": COMPONENT_U32, "count": icount, "type": "SCALAR" },
-        ],
-        "bufferViews": [
-            { "buffer": 0, "byteOffset": 0, "byteLength": pos_len, "target": TARGET_ARRAY_BUFFER },
-            { "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_len, "target": TARGET_ARRAY_BUFFER },
-            { "buffer": 0, "byteOffset": col_off, "byteLength": col_len, "target": TARGET_ARRAY_BUFFER },
-            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": TARGET_ELEMENT_ARRAY_BUFFER },
-        ],
-        "buffers": [ { "byteLength": bin.len() } ],
+        "accessors": buffer.accessors,
+        "bufferViews": buffer.views,
+        "buffers": [ { "byteLength": buffer.bin.len() } ],
     });
 
     // Shared GLB assembler (4-byte chunk padding + `u32`-checked total +
-    // serialize-error path). The BIN above is f32/u8×4/u32 — always 4-aligned —
-    // so the helper's padding is a no-op here.
-    crate::assemble_glb(&gltf, bin)
+    // serialize-error path). The BIN is already 4-aligned, so the helper's
+    // padding is a no-op here.
+    crate::assemble_glb(&gltf, buffer.bin)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quantize::test_util;
     use ds_render::{ColorStop, LutColorMap};
 
     /// A grid where reflectivity is 40 dBZ below a per-column "top" height and
@@ -541,6 +508,12 @@ mod tests {
         LutColorMap::from_stops(&stops, 0.0, 12_000.0)
     }
 
+    /// The BIN chunk of a `.glb`.
+    fn bin_of(glb: &[u8]) -> &[u8] {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        &glb[20 + json_len + 8..]
+    }
+
     fn parse_glb(glb: &[u8]) -> serde_json::Value {
         assert_eq!(&glb[0..4], &0x4654_6C67u32.to_le_bytes(), "glTF magic");
         assert_eq!(
@@ -568,7 +541,7 @@ mod tests {
         let vcount = json["accessors"][0]["count"].as_u64().unwrap();
         assert!(vcount > 0, "has vertices");
         // COLOR_0 accessor is normalized u8 VEC4.
-        assert_eq!(json["accessors"][2]["componentType"], COMPONENT_U8);
+        assert_eq!(json["accessors"][2]["componentType"], 5121);
         assert_eq!(json["accessors"][2]["normalized"], true);
         assert_eq!(json["accessors"][2]["type"], "VEC4");
         // POSITION has min/max.
@@ -614,20 +587,9 @@ mod tests {
         let rtc = geodetic_to_ecef(grid.origin_lon, grid.origin_lat, grid.origin_height);
         let m = (rtc[0] * rtc[0] + rtc[1] * rtc[1] + rtc[2] * rtc[2]).sqrt();
         let up = [rtc[0] / m, rtc[1] / m, rtc[2] / m];
-        let pos_len = json["bufferViews"][0]["byteLength"].as_u64().unwrap() as usize;
-        let bin_start = {
-            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-            20 + json_len + 8
-        };
-        let floats: Vec<f32> = glb[bin_start..bin_start + pos_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| f32::from_le_bytes(*w))
-            .collect();
-        for v in floats.as_chunks::<3>().0 {
+        for v in test_util::positions(&json, bin_of(&glb), 0) {
             // Invert the Y-up flip: glTF (x,y,z) → ECEF offset (x,−z,y).
-            let off = [v[0] as f64, -(v[2] as f64), v[1] as f64];
+            let off = [v[0], -v[2], v[1]];
             let h = off[0] * up[0] + off[1] * up[1] + off[2] * up[2];
             assert!((h - 4000.0).abs() < 30.0, "vertex height {h} ≉ 4000 m");
         }
@@ -641,32 +603,23 @@ mod tests {
         let prim = &json["meshes"][0]["primitives"][0];
         assert!(prim["attributes"]["COLOR_0"].is_number());
         let vcount = json["accessors"][0]["count"].as_u64().unwrap();
-        // Per-face vertices (36 per box) → a multiple of 3, non-empty.
+        // Six faces per box: 4 vertices and 2 triangles each.
         assert!(
-            vcount > 0 && vcount.is_multiple_of(3),
-            "triangle-list vertices: {vcount}"
+            vcount > 0 && vcount.is_multiple_of(24),
+            "vertices: {vcount}"
         );
+        assert_eq!(json["accessors"][3]["count"], vcount / 4 * 6);
 
         // Every column reaches the ground: reconstruct height-above-antenna and
         // assert the minimum is ≈ 0 (the bottom face), not floating.
         let rtc = geodetic_to_ecef(grid.origin_lon, grid.origin_lat, grid.origin_height);
         let m = (rtc[0] * rtc[0] + rtc[1] * rtc[1] + rtc[2] * rtc[2]).sqrt();
         let up = [rtc[0] / m, rtc[1] / m, rtc[2] / m];
-        let pos_len = json["bufferViews"][0]["byteLength"].as_u64().unwrap() as usize;
-        let bin_start = {
-            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-            20 + json_len + 8
-        };
         let mut min_h = f64::INFINITY;
-        for w in glb[bin_start..bin_start + pos_len].as_chunks::<12>().0 {
-            let v = [
-                f32::from_le_bytes(w[0..4].try_into().unwrap()),
-                f32::from_le_bytes(w[4..8].try_into().unwrap()),
-                f32::from_le_bytes(w[8..12].try_into().unwrap()),
-            ];
+        for v in test_util::positions(&json, bin_of(&glb), 0) {
             // small-disc grid (ramp_top_grid radius 100 km) — curvature keeps it
             // modest; the ground vertices land near 0.
-            let off = [v[0] as f64, -(v[2] as f64), v[1] as f64];
+            let off = [v[0], -v[2], v[1]];
             min_h = min_h.min(off[0] * up[0] + off[1] * up[1] + off[2] * up[2]);
         }
         assert!(
@@ -783,26 +736,13 @@ mod tests {
             encode_echo_top_columns_glb(&grid, 20.0, &height_map()).unwrap(),
         ] {
             let json = parse_glb(&glb);
-            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-            let bin = &glb[20 + json_len + 8..];
-            let words = |view: usize| {
-                let view = &json["bufferViews"][view];
-                let offset = view["byteOffset"].as_u64().unwrap() as usize;
-                let length = view["byteLength"].as_u64().unwrap() as usize;
-                bin[offset..offset + length].as_chunks::<4>().0
-            };
-            let vec3s = |view: usize| -> Vec<[f32; 3]> {
-                let floats = words(view).iter().map(|w| f32::from_le_bytes(*w));
-                floats.collect::<Vec<_>>().as_chunks::<3>().0.to_vec()
-            };
-            let (positions, normals) = (vec3s(0), vec3s(1));
-            let indices: Vec<usize> = words(3)
-                .iter()
-                .map(|w| u32::from_le_bytes(*w) as usize)
-                .collect();
+            let bin = bin_of(&glb);
+            let positions = test_util::positions(&json, bin, 0);
+            let normals = test_util::normals(&json, bin, 1);
+            let indices = test_util::indices(&json, bin, 3);
             let mut checked = 0;
             for &[i, j, k] in indices.as_chunks::<3>().0 {
-                let [p, q, r] = [i, j, k].map(|v| positions[v]);
+                let [p, q, r] = [i, j, k].map(|v| positions[v as usize]);
                 let u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
                 let v = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
                 let face = [
@@ -813,7 +753,7 @@ mod tests {
                 if face == [0.0; 3] {
                     continue; // the inner wall of a column at the antenna
                 }
-                let n = normals[i];
+                let n = normals[i as usize];
                 let dot = face[0] * n[0] + face[1] * n[1] + face[2] * n[2];
                 assert!(dot > 0.0, "triangle ({i}, {j}, {k}) faces away");
                 checked += 1;

@@ -26,6 +26,11 @@ claiming correctness.**
 - glTF content: a runtime re-applies Y-up→Z-up to glTF, so mesh vertices are
   pre-flipped Z-up→Y-up at encode. The `.pnts` path skips this flip (pnts is
   not glTF).
+- Mesh `.glb`s use `KHR_mesh_quantization` through `quantize.rs` (#517):
+  `POSITION` normalized SHORT (stride 8) under a node `translation` + uniform
+  `scale`, `NORMAL` normalized BYTE (stride 4), `u16` indices up to 65 535
+  vertices. It must be in `extensionsRequired`: CesiumJS 1.142 normalizes the
+  accessor bounds only then. All shells share one node, so one quantization.
 - `.pnts` tilesets are region-only (RTC_CENTER self-places); glTF tilesets
   carry the antenna ECEF as the tile **`transform`** (`tileset_json_glb`) —
   glTF content has no embedded origin. The geodetic `region` is unaffected.
@@ -64,8 +69,8 @@ claiming correctness.**
   `background` must sit below the LOWEST threshold; the triangle cap bounds
   the SUM.
 - **Indexed mesh + smooth normals (#382):** `MeshBuilder` interns vertices by
-  exact position bits (marching-tet shared crossings are bit-identical — no
-  quantisation) and accumulates area-weighted outward face normals,
+  exact position bits, then again on the quantized position
+  (`MeshBuilder::quantized`, which drops the triangles that collapse) and accumulates area-weighted outward face normals,
   normalized at encode. Kills the flat-shaded facets and shrinks the `.glb`
   ~2.5×. Keep the `out_ref` outward-orientation logic — it keeps winding +
   normals consistent.

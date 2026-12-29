@@ -41,6 +41,10 @@ so a viewer that animates dozens of volumes does not recompute them.
 | `echotop` | `tileset.json?representation=echotop` | `.glb` columns from the ground to the highest echo at or above the threshold, heights smoothed over neighbouring columns | height, 0–15 km |
 | `voxels` | `voxel/tileset.json` | `.glb` cylinder grid, `EXT_primitive_voxels` (draft extension), implicit tiling | values only; the client colours them |
 
+Isosurface and echo-top meshes require the glTF extension
+`KHR_mesh_quantization`, a ratified Khronos extension that CesiumJS supports: 16-bit
+positions, 8-bit normals.
+
 ## Routes
 
 Mounted at `/3dtiles`. `{c}` is `/3dtiles/collections/{id}`.

@@ -2723,6 +2723,8 @@ Each per-site PVOL collection exposes four product representations selectable at
 | `echotop` | glTF `.glb` echo-top column mesh — extruded bins from ground up to the highest echo ≥ threshold, heights smoothed over neighbouring columns, height-coloured | `content.glb` |
 | `voxels` | glTF `.glb` cylindrical voxel grid (`EXT_primitive_voxels` draft extension, CesiumJS ≥ 1.142 only) | `voxel/tileset.json` + content |
 
+The two mesh representations require the glTF extension `KHR_mesh_quantization` (16-bit positions, 8-bit normals), which CesiumJS supports.
+
 ### Time-Dynamic Playback
 
 Each tileset includes a `times` manifest of all available volume timestamps (RFC 3339 `…Z`, sorted ascending). The bundled CesiumJS viewer preloads one tileset per timestamp and animates by toggling visibility — scrubbing and playback require no additional network requests per frame.
