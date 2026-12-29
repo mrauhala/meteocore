@@ -749,7 +749,9 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `api_common::subset::resolve_frame`), render at that level and key the
    no-TTL caches on it (#1477, the level twin of #507); a `None` for a WMS
    `ELEVATION` is `InvalidDimensionValue`. A derived parameter's inputs
-   are all drawn at its first input's level (`ds_core::derive`). A per-frame
+   are all drawn at one level (`ds_core::derive`): its first input's, or,
+   where another input lacks that, the nearest level they all have; none in
+   common is no data. A per-frame
    `content_version_for` selects the level with the same helper. WMS
    GetFeatureInfo passes that level to the position query as `z` (#1064).
    EDR `z` stays exact.
@@ -1318,7 +1320,7 @@ one never implies the other.
   from `Plan::build` and a `Derivations` flag with its config opt-out,
   never a second wrapper, as humidity did (#898). A formula that reads the
   level's pressure (`Formula::reads_level_pressure`) gets it, in Pa, as its
-  last sample: on a map from `resolve_elevation` of its first input on an
+  last sample: on a map from the level its inputs are drawn at, on an
   isobaric axis, in EDR from each value's level in the coverage's `z`
   (none ⇒ null values).
 - **`ds_core::geopotential`** — geopotential height derived from

@@ -13,6 +13,7 @@ use crate::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
     QueryResult, ValuePrecision,
 };
+use crate::vertical::{VerticalDimension, VerticalKind};
 use crate::wind::*;
 
 fn hour(h: u32) -> DateTime<Utc> {
@@ -42,6 +43,8 @@ type Call = (
 struct Mock {
     facts: RwLock<Arc<WindFacts>>,
     info: Arc<RasterInfo>,
+    /// Each parameter's levels, bottom first ([`levels`] by default).
+    levels: HashMap<&'static str, Vec<f64>>,
     /// Per-parameter time axes, like a satellite collection's.
     axes: HashMap<&'static str, Arc<[DateTime<Utc>]>>,
     tiles: Mutex<Vec<Call>>,
@@ -73,12 +76,21 @@ impl Mock {
                         unit: if p == "2t" { "°C" } else { "m s-1" }.into(),
                     })
                     .collect(),
-                vertical: None,
+                // Every parameter's levels together, as an engine
+                // advertises them.
+                vertical: Some(VerticalDimension::new(
+                    VerticalKind::Pressure,
+                    vec![1000.0, 925.0, 875.0, 850.0, 700.0, 600.0],
+                )),
                 grid_size: Some([2, 2]),
                 layer_subtitle: None,
                 reference_times: vec![hour(0)],
                 native_grid: None,
             }),
+            levels: PARAMETERS
+                .iter()
+                .map(|&p| (p, levels(p).to_vec()))
+                .collect(),
             axes: HashMap::new(),
             tiles: Mutex::new(Vec::new()),
             versions: Mutex::new(Vec::new()),
@@ -241,7 +253,7 @@ impl MapEngine for Mock {
         _time: Option<DateTime<Utc>>,
         _reference_time: Option<DateTime<Utc>>,
     ) -> Option<f64> {
-        let levels = levels(parameter.unwrap_or("2t"));
+        let levels = &self.levels[parameter.unwrap_or("2t")];
         match z {
             Some(z) => crate::vertical::nearest_level(levels, z).map(|i| levels[i]),
             None => levels.first().copied(),
@@ -249,7 +261,7 @@ impl MapEngine for Mock {
     }
 }
 
-/// [`Mock`]'s levels of `parameter`, bottom first.
+/// [`Mock`]'s default levels of `parameter`, bottom first.
 fn levels(parameter: &str) -> &'static [f64] {
     match parameter {
         "10u" => &[925.0, 850.0, 700.0],
@@ -534,10 +546,10 @@ fn a_derived_speed_is_drawn_at_its_u_components_level() {
 }
 
 /// #1477: a `z` between levels is resolved once, to the level the engine
-/// draws u at, which v must draw too, and both components are drawn and
+/// draws u at if v has it, and both components are drawn and
 /// versioned at that level: never u at its nearest level and v at another
-/// of its own. A `z` whose u level v lacks has no level to draw; without
-/// `z`, both are drawn at u's default.
+/// of its own. Where v lacks that level, the nearest one both have.
+/// Without `z`, both are drawn at u's default.
 #[test]
 fn components_between_levels_are_drawn_at_one_level() {
     let mock = Mock::new(VectorFrame::Earth);
@@ -585,22 +597,114 @@ fn components_between_levels_are_drawn_at_one_level() {
         );
     }
 
-    // At 650 hPa u is drawn at 700, which v does not have: no level, and
-    // nothing drawn, rather than u at 700 and v at 600.
+    // At 650 hPa u alone is drawn at 700, which v lacks, and v alone at
+    // 600, which u lacks: the nearest level both have is 850.
+    let (time, run) = (Some(hour(1)), Some(hour(0)));
     assert_eq!(
-        wind.resolve_elevation(Some("10si"), Some(650.0), Some(hour(1)), Some(hour(0))),
-        None
+        wind.resolve_elevation(Some("10si"), Some(650.0), time, run),
+        Some(850.0)
     );
+    at(Some(650.0)).unwrap();
+    assert_eq!(
+        *mock.tiles.lock().unwrap(),
+        [call("10u", 850.0), call("10v", 850.0)]
+    );
+}
+
+/// Components with different lowest levels: without `z`, and at the level
+/// the layer advertises as its default, the speed is drawn at the level
+/// nearest u's default that both have, never an error, and the resolved
+/// level, the frame's version and the tiles all name it (#1477).
+#[test]
+fn components_with_different_lowest_levels_are_drawn_at_a_shared_one() {
+    let mut mock = Mock::new(VectorFrame::Earth);
+    for (u, v, default) in [
+        // v starts above u, u above v, and neither has the other's first.
+        (&[1000.0, 925.0, 850.0][..], &[850.0, 700.0][..], 850.0),
+        (&[850.0, 700.0], &[1000.0, 925.0, 850.0, 700.0], 850.0),
+        (&[1000.0, 875.0, 600.0], &[925.0, 875.0, 600.0], 875.0),
+        // Midway between two shared levels: the one nearer the ground.
+        (&[925.0, 1000.0, 850.0], &[1000.0, 850.0], 1000.0),
+    ] {
+        {
+            let mock = Arc::get_mut(&mut mock).unwrap();
+            mock.levels.insert("10u", u.to_vec());
+            mock.levels.insert("10v", v.to_vec());
+        }
+        let (wind, _) = wrap(&mock);
+        let (time, run) = (Some(hour(1)), Some(hour(0)));
+        let advertised = wind.raster_info_shared().vertical.clone().unwrap().levels[0];
+        for z in [None, Some(advertised), Some(default)] {
+            let what = format!("{u:?} {v:?} {z:?}");
+            let level = wind.resolve_elevation(Some("10si"), z, time, run);
+            assert_eq!(level, Some(default), "{what}");
+            let call = |p: &str| (p.to_string(), time, level, run);
+            wind.get_raster_tile(
+                [0.0, 0.0, 1.0, 1.0],
+                2,
+                2,
+                time,
+                &OutputCrs::WebMercator,
+                Some("10si"),
+                z,
+                run,
+            )
+            .unwrap();
+            assert_eq!(
+                std::mem::take(&mut *mock.tiles.lock().unwrap()),
+                [call("10u"), call("10v")],
+                "{what}"
+            );
+            wind.content_version_for(Some("10si"), time, run, z);
+            assert_eq!(
+                std::mem::take(&mut *mock.versions.lock().unwrap()),
+                [call("10u"), call("10v")],
+                "{what}"
+            );
+        }
+    }
+}
+
+/// Components with no level in common have no speed anywhere: without `z`
+/// a tile of missing values, keyed on the collection's version, which moves
+/// when a level arrives; a `z` has no level to draw. No component is read.
+#[test]
+fn components_without_a_shared_level_draw_no_data() {
+    let mut mock = Mock::new(VectorFrame::Earth);
+    {
+        let mock = Arc::get_mut(&mut mock).unwrap();
+        mock.levels.insert("10u", vec![1000.0, 925.0]);
+        mock.levels.insert("10v", vec![850.0, 700.0]);
+    }
+    let (wind, _) = wrap(&mock);
+    let (time, run) = (Some(hour(1)), Some(hour(0)));
+    let at = |z| {
+        wind.get_raster_tile(
+            [0.0, 0.0, 1.0, 1.0],
+            2,
+            2,
+            time,
+            &OutputCrs::WebMercator,
+            Some("10si"),
+            z,
+            run,
+        )
+    };
+    let empty = at(None).unwrap();
+    assert_eq!((empty.width, empty.height, empty.values.len()), (2, 2, 4));
+    assert!(empty.values.is_all_nodata());
     assert!(matches!(
-        at(Some(650.0)),
-        Err(DataServerError::InvalidParameter(m)) if m.contains("'10v'")
+        at(Some(1000.0)),
+        Err(DataServerError::InvalidParameter(m)) if m.contains("no level in common")
     ));
+    for z in [None, Some(1000.0)] {
+        assert_eq!(wind.resolve_elevation(Some("10si"), z, time, run), None);
+        assert_eq!(
+            wind.content_version_for(Some("10si"), time, run, z),
+            mock.content_version()
+        );
+    }
     assert!(mock.tiles.lock().unwrap().is_empty());
-    mock.versions.lock().unwrap().clear();
-    assert_eq!(
-        wind.content_version_for(Some("10si"), Some(hour(1)), Some(hour(0)), Some(650.0)),
-        mock.content_version()
-    );
     assert!(mock.versions.lock().unwrap().is_empty());
 }
 

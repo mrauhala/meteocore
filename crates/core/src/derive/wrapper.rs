@@ -28,6 +28,8 @@ use crate::wind::{OutcomeLog, WindFacts, WindSource};
 type Times = Arc<[DateTime<Utc>]>;
 type Datetime = Option<(DateTime<Utc>, DateTime<Utc>)>;
 type OutcomeKey = (&'static str, String, String);
+/// A derived parameter's inputs have no level in common.
+struct NoSharedLevel;
 /// The valid time and model run a frame is rendered at.
 type TimeAndRun = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
@@ -44,9 +46,11 @@ type TimeAndRun = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 ///   run), combined per pixel: no second projection, and the engine's own
 ///   sampling. The level is first resolved, `z` or the default, to the
 ///   one the engine draws the first input at
-///   ([`MapEngine::resolve_elevation`]), and every input is drawn at that
-///   one level; an input that cannot draw it leaves no level to draw,
-///   never each input at a nearest level of its own (#1477). A formula that reads the level's pressure
+///   ([`MapEngine::resolve_elevation`]), or where another input lacks it
+///   to the nearest level every input has, and every input is drawn at
+///   that one level, never each at a nearest level of its own (#1477).
+///   Inputs with no level in common are no data without a `z`, and have no
+///   level to draw for one. A formula that reads the level's pressure
 ///   ([`super::Formula::reads_level_pressure`]) takes the isobaric level
 ///   the engine draws its first input at ([`MapEngine::resolve_elevation`]).
 /// - **EDR**: every derived parameter in `parameter_names` and every
@@ -211,14 +215,36 @@ impl Derived {
     ) -> Result<RasterTile, DataServerError> {
         let names: Vec<&str> = d.inputs.iter().map(String::as_str).collect();
         let (time, reference_time) = self.input_frame(d, &names, time, reference_time)?;
-        let z = self.input_level(d, &names, z, time, reference_time)?;
+        let pixels = width as usize * height as usize;
+        let z = match self.input_level(&names, z, time, reference_time) {
+            Ok(level) => level,
+            // No level holds the quantity, so the layer is empty: not a
+            // failure, and `content_version_for` moves with the catalog, so
+            // a level arriving later is not hidden by a cached empty tile.
+            Err(NoSharedLevel) if z.is_none() => {
+                return Ok(RasterTile {
+                    width,
+                    height,
+                    values: RasterValues::F32 {
+                        data: vec![f32::NAN; pixels],
+                        nodata: None,
+                    },
+                });
+            }
+            Err(NoSharedLevel) => {
+                return Err(DataServerError::InvalidParameter(format!(
+                    "'{}' has no level to draw: {} have no level in common",
+                    d.name,
+                    DerivedParameter::quoted(&d.inputs)
+                )));
+            }
+        };
         // The pressure of the level the inputs are drawn at, in Pa.
         let pressure = if d.formula.reads_level_pressure() {
             Some(self.level_pressure(d, names[0], z, time, reference_time)?)
         } else {
             None
         };
-        let pixels = width as usize * height as usize;
         let input = |name: &str| {
             let tile = self.map.get_raster_tile(
                 bbox,
@@ -326,19 +352,22 @@ impl Derived {
     /// The one level every input of a derived parameter is drawn at for `z`
     /// (#1477): the level the engine draws the first of `names` at
     /// ([`MapEngine::resolve_elevation`]), for `z` or, without one, by
-    /// default, which every other input must draw as itself. Inputs drawn
-    /// from one request share one level even where the engine would pick
-    /// a nearest level for each on its own. `Ok(None)` when the engine
-    /// names no level for the first input (no vertical axis, or none to
-    /// draw); `Err` with the input that cannot draw the first's level:
-    /// then there is no level to draw, never inputs at different levels.
-    fn shared_level<'n>(
+    /// default, when every other input draws it as itself. Otherwise the
+    /// level nearest `z`, or nearest the first input's default, that every
+    /// input has ([`Self::common_level`]): the inputs of one request share
+    /// one level even where the engine would pick another for each on its
+    /// own. The level is one every input has, so resolving it again gives
+    /// it back.
+    ///
+    /// `Ok(None)` when the engine names no level for the first input (no
+    /// vertical axis, or none to draw).
+    fn shared_level(
         &self,
-        names: &[&'n str],
+        names: &[&str],
         z: Option<f64>,
         time: Option<DateTime<Utc>>,
         reference_time: Option<DateTime<Utc>>,
-    ) -> Result<Option<f64>, &'n str> {
+    ) -> Result<Option<f64>, NoSharedLevel> {
         let Some((&first, others)) = names.split_first() else {
             return Ok(None);
         };
@@ -348,35 +377,62 @@ impl Derived {
         else {
             return Ok(None);
         };
-        match others.iter().find(|&&other| {
-            self.map
-                .resolve_elevation(Some(other), Some(level), time, reference_time)
-                != Some(level)
-        }) {
-            None => Ok(Some(level)),
-            Some(&other) => Err(other),
+        if self.all_draw(others, level, time, reference_time) {
+            return Ok(Some(level));
         }
+        self.common_level(names, z.unwrap_or(level), time, reference_time)
+            .map(Some)
+            .ok_or(NoSharedLevel)
     }
 
-    /// The `z` every input of `d` is drawn at: [`Self::shared_level`], else
-    /// `z` itself when the engine names no level for the first input, so
-    /// the inputs fail as the engine fails, or have no levels. An input
-    /// that cannot draw the first input's level is the error.
+    /// Whether the engine draws every one of `names` at `level` itself.
+    fn all_draw(
+        &self,
+        names: &[&str],
+        level: f64,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> bool {
+        names.iter().all(|&name| {
+            self.map
+                .resolve_elevation(Some(name), Some(level), time, reference_time)
+                == Some(level)
+        })
+    }
+
+    /// Of the collection's advertised levels, the one nearest `z` that
+    /// every one of `names` has at this frame, by the rule every engine
+    /// draws a nearest level by ([`crate::vertical::nearest`]). Asks the
+    /// engine about each level, so it runs only for inputs that do not
+    /// share the first one's.
+    fn common_level(
+        &self,
+        names: &[&str],
+        z: f64,
+        time: Option<DateTime<Utc>>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Option<f64> {
+        let info = self.map.raster_info_shared();
+        let common = info
+            .vertical
+            .iter()
+            .flat_map(|vertical| vertical.levels.iter().copied())
+            .filter(|&level| self.all_draw(names, level, time, reference_time));
+        crate::vertical::nearest(common, z, |&level| level)
+    }
+
+    /// The `z` every input (`names`) is drawn at: [`Self::shared_level`],
+    /// else `z` itself when the engine names no level for the first input,
+    /// so the inputs fail as the engine fails, or have no levels.
     fn input_level(
         &self,
-        d: &DerivedParameter,
         names: &[&str],
         z: Option<f64>,
         time: Option<DateTime<Utc>>,
         reference_time: Option<DateTime<Utc>>,
-    ) -> Result<Option<f64>, DataServerError> {
-        match self.shared_level(names, z, time, reference_time) {
-            Ok(level) => Ok(level.or(z)),
-            Err(other) => Err(DataServerError::InvalidParameter(format!(
-                "'{}' has no level to draw: '{other}' is not at the level '{}' is drawn at",
-                d.name, names[0]
-            ))),
-        }
+    ) -> Result<Option<f64>, NoSharedLevel> {
+        self.shared_level(names, z, time, reference_time)
+            .map(|level| level.or(z))
     }
 
     /// The pressure, in Pa, of the isobaric level the engine draws `input`
@@ -1129,19 +1185,22 @@ impl MapEngine for Derived {
         };
         let names: Vec<&str> = d.inputs.iter().map(String::as_str).collect();
         // The one frame and level `derived_tile` draws every input at.
-        let frame =
-            self.input_frame(d, &names, time, reference_time)
-                .and_then(|(time, reference_time)| {
-                    let z = self.input_level(d, &names, z, time, reference_time)?;
-                    Ok((time, reference_time, z))
-                });
+        let frame = self
+            .input_frame(d, &names, time, reference_time)
+            .ok()
+            .and_then(|(time, reference_time)| {
+                let z = self.input_level(&names, z, time, reference_time).ok()?;
+                Some((time, reference_time, z))
+            });
         match frame {
-            Ok((time, reference_time, z)) => combined_version(names.iter().map(|&input| {
+            Some((time, reference_time, z)) => combined_version(names.iter().map(|&input| {
                 self.map
                     .content_version_for(Some(input), time, reference_time, z)
             })),
-            // The render fails the same way and caches nothing.
-            Err(_) => self.map.content_version(),
+            // The render fails the same way and caches nothing, or draws no
+            // data for inputs without a shared level, until the catalog
+            // changes.
+            None => self.map.content_version(),
         }
     }
 
@@ -1255,11 +1314,12 @@ impl MapEngine for Derived {
     }
 
     /// A derived parameter is drawn at the level the wrapped engine draws
-    /// its first input (u, geopotential) at, which every other input must
-    /// draw too ([`Derived::shared_level`], #1477): `None`, no level to
-    /// draw, when one cannot, never inputs at different levels. At the
-    /// frame `derived_tile` draws; a frame that fails echoes `z`, as the
-    /// render then fails. Every other layer is the wrapped engine's.
+    /// its first input (u, geopotential) at, or the nearest one every input
+    /// has where another lacks that ([`Derived::shared_level`], #1477):
+    /// `None`, no level to draw, when they have none in common, never
+    /// inputs at different levels. At the frame `derived_tile` draws; a
+    /// frame that fails echoes `z`, as the render then fails. Every other
+    /// layer is the wrapped engine's.
     fn resolve_elevation(
         &self,
         parameter: Option<&str>,
