@@ -131,6 +131,10 @@ Opened from disk, the viewer targets the public instance.
   leaves the per-quantity legends out. The top-level `legend` is the
   default quantity's. A quantity a poll adds after load draws with the
   fallback `TilesState3d.colormap` until a reload, like its WMS layer.
+- **Colour axis per representation** (#385): the collection document's
+  `color_axes` (`COLOR_AXES`, handlers.rs) says what the colours encode, one
+  entry per advertised representation; a new representation adds one.
+  `REP_META.legend` in the viewer draws the matching legend.
 - The viewer relabels the numeric field `min <unit>` per quantity, leaves it
   empty for non-reflectivity (a quantity change in the same unit keeps the
   value typed), and offers isosurface/echo-top/voxels for dBZ quantities only
