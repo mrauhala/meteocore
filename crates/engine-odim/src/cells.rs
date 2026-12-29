@@ -104,11 +104,10 @@ pub(crate) const CELLS_OVERLAY: ds_core::map_engine::LayerOverlay =
 /// regardless of storm activity.
 const DEFAULT_CELL_SET_CACHE_MB: u64 = 64;
 
-/// Cache key: source-qualified volume file id + quantity + grid dims + the
+/// Cache key: source-qualified, versioned volume file id + quantity + grid dims + the
 /// extraction options **verbatim** (threshold/min-volume bit patterns and
 /// the cell cap — not a hash of them, so distinct options can never collide
-/// onto one entry). Volumes are immutable once scanned, so the key needs no
-/// data-version (the `VOXEL_GRID_CACHE` argument).
+/// onto one entry). A volume file rewritten in place has another id (#294).
 type CellSetKey = (Arc<str>, Arc<str>, [usize; 3], (u64, u64, u64));
 
 /// Approximate resident bytes of a cached [`CellSet`]: the struct itself,
@@ -178,12 +177,13 @@ fn extraction_key(opts: &CellExtractionOptions) -> (u64, u64, u64) {
 fn cell_set_key(
     source: &Source,
     file_id: &str,
+    volume: &PolarVolume,
     quantity: &str,
     dims: [usize; 3],
     extraction: &CellExtractionOptions,
 ) -> CellSetKey {
     (
-        Arc::from(pixel_cache_id(source, file_id).as_ref()),
+        Arc::from(pixel_cache_id(source, file_id, volume.version.as_ref()).as_ref()),
         Arc::from(quantity),
         dims,
         extraction_key(extraction),
@@ -234,6 +234,27 @@ fn layer_query(quantity: &str, time: Option<DateTime<Utc>>) -> CellQuery {
         track_scans: CELLS_TRACK_SCANS,
         ..CellQuery::default()
     }
+}
+
+/// The volumes, of a site's `volumes` in time order, a `CELLS` tile of the
+/// volume at `time` draws: that scan and its tracking window
+/// ([`tracking_window`] of [`layer_query`]).
+pub(crate) fn layer_window(volumes: &[VolumeEntry], time: DateTime<Utc>) -> &[VolumeEntry] {
+    tracking_window(volumes, time, CELLS_TRACK_SCANS).unwrap_or_default()
+}
+
+/// The volume at `target` and up to `track_scans` before it. `None` when
+/// `volumes` has none at that time.
+fn tracking_window(
+    volumes: &[VolumeEntry],
+    target: DateTime<Utc>,
+    track_scans: usize,
+) -> Option<&[VolumeEntry]> {
+    let target = volumes.iter().position(|e| e.volume.time == target)?;
+    // Same window ceiling as the trait default: even with the per-scan
+    // memo, a cold window is one grid resample per scan.
+    let start = target.saturating_sub(track_scans.min(MAX_TRACK_SCANS));
+    Some(&volumes[start..=target])
 }
 
 /// How long a tile may wait for another caller's build: until its deadline,
@@ -291,26 +312,28 @@ impl PolarVolumeSiteView {
         // The tracking window: up to `track_scans` volumes preceding the
         // target, from the site's time-sorted list.
         let target_time = target.volume.time;
-        let target_idx = volumes
-            .iter()
-            .position(|e| e.volume.time == target_time)
-            .ok_or_else(|| {
-                // `target` came from this same slice, so a miss is a logic
-                // error — surface it rather than silently tracking against
-                // the wrong window.
-                DataServerError::Engine(format!(
-                    "[{}] selected volume at {target_time} not found in site `{}` volume list",
-                    self.collection_id, self.nod
-                ))
-            })?;
-        // Same window ceiling as the trait default: even with the per-scan
-        // memo, a cold window is one grid resample per scan.
-        let start = target_idx.saturating_sub(query.track_scans.min(MAX_TRACK_SCANS));
+        let window = tracking_window(volumes, target_time, query.track_scans).ok_or_else(|| {
+            // `target` came from this same slice, so a miss is a logic
+            // error — surface it rather than silently tracking against
+            // the wrong window.
+            DataServerError::Engine(format!(
+                "[{}] selected volume at {target_time} not found in site `{}` volume list",
+                self.collection_id, self.nod
+            ))
+        })?;
         let dims = query.dims.unwrap_or(DEFAULT_VOXEL_DIMS);
-        let window = &volumes[start..=target_idx];
         let keys: Vec<CellSetKey> = window
             .iter()
-            .map(|entry| cell_set_key(&self.source, &entry.id, &quantity, dims, &query.extraction))
+            .map(|entry| {
+                cell_set_key(
+                    &self.source,
+                    &entry.id,
+                    &entry.volume,
+                    &quantity,
+                    dims,
+                    &query.extraction,
+                )
+            })
             .collect();
 
         let mut sets: Vec<Option<Arc<CellSet>>> = vec![None; window.len()];
@@ -588,10 +611,10 @@ fn warm_one(
 }
 
 /// The key of `file_id`'s cell set in the `CELLS` layer's tracking windows.
-fn layer_key(source: &Source, file_id: &str, quantity: &str) -> CellSetKey {
+fn layer_key(source: &Source, file_id: &str, volume: &PolarVolume, quantity: &str) -> CellSetKey {
     let query = layer_query(quantity, None);
     let dims = query.dims.unwrap_or(DEFAULT_VOXEL_DIMS);
-    cell_set_key(source, file_id, quantity, dims, &query.extraction)
+    cell_set_key(source, file_id, volume, quantity, dims, &query.extraction)
 }
 
 /// Build the `CELLS` layer's cell set of a volume the poll loop just
@@ -614,7 +637,7 @@ pub(crate) fn warm_from_bytes(
     let Some(quantity) = layer_quantity(&quantities) else {
         return false;
     };
-    let key = layer_key(source, file_id, quantity);
+    let key = layer_key(source, file_id, volume, quantity);
     match CELL_SET_CACHE.get_value_or_guard_untracked(&key, Duration::ZERO) {
         // The poll read the file for its own scan: only the segmentation.
         CacheEntry::Vacant(fill) => warm_one(
@@ -658,7 +681,7 @@ pub(crate) fn warm_windows(source: &Source, catalog: &Catalog) -> usize {
             let Some(entry) = window.iter().rev().nth(depth) else {
                 continue;
             };
-            let key = layer_key(source, &entry.id, quantity);
+            let key = layer_key(source, &entry.id, &entry.volume, quantity);
             if CELL_SET_CACHE.contains_key(&key) {
                 continue;
             }
@@ -1213,7 +1236,9 @@ mod tests {
     fn warm_by_volume(engine: &crate::PolarVolumeEngine, nod: &str) -> Vec<bool> {
         engine.catalog.load().by_site[nod]
             .iter()
-            .map(|e| CELL_SET_CACHE.contains_key(&layer_key(&engine.source, &e.id, "DBZH")))
+            .map(|e| {
+                CELL_SET_CACHE.contains_key(&layer_key(&engine.source, &e.id, &e.volume, "DBZH"))
+            })
             .collect()
     }
 
@@ -1251,7 +1276,7 @@ mod tests {
         }
 
         let volume = &catalog.by_site["sa01"][1];
-        let cache_id = pixel_cache_id(&engine.source, &volume.id);
+        let cache_id = pixel_cache_id(&engine.source, &volume.id, volume.volume.version.as_ref());
         let pixels = crate::volume_engine::pixel_cache();
         for sweep in &volume.volume.sweeps[1..] {
             for moment in &sweep.moments {

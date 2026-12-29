@@ -288,6 +288,13 @@ discovery), `radar-fi-volume-s3-h5` (polar volumes on public S3). The
   `max_files` until it reads, leaves the listing or new volumes fill the slot.
   Other radars stay whole. A local file that fails to read only skips to the
   next.
+- Write volumes under a temporary name and rename them, or give each its own
+  name. A volume rewritten in place under one name is read again by the next
+  poll that lists its new size, modification time or ETag. Until then, and
+  while it does not parse, maps and queries keep the old volume's geometry,
+  so moments not yet cached can come out empty. Its frames are then served
+  with a short `Cache-Control`, not `immutable`; copies a browser already
+  holds stay until they expire.
 - `max_files` counts files per radar, so a radar that splits a volume over
   several files keeps fewer volumes than `max_files`.
 - A sweep's `rstart` is read in kilometres from files up to ODIM_H5 V2.3 and

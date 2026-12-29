@@ -809,13 +809,30 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   version it was read as (`LeftOut::is_still` over `PolarVolume::version`:
   size, modification time, ETag; local files from the `stat` that tells them
   from a directory) is read again, so a source reusing fixed names does not
-  freeze. It is the version as read, so a file rewritten while kept is read
-  once it is trimmed; while kept it stays frozen in the parse cache, as ever.
+  freeze. A kept file is held to the same test (#294, next bullet).
   A file no longer listed is forgotten, so memory follows the listing, unless
   a prefix failed to list (`Listing::unlisted`): an entry is only consulted
   through a listed file, so a stale one is harmless, and a clean listing
   forgets it. The catalog's own volumes below the failed prefix stay served,
   with their parse-cache entries, so none is read again (#1613).
+- **A file rewritten in place is read again by the next scan (#294).**
+  - `build_catalog` takes a cached parse only while its `PolarVolume::version`
+    matches the listing. A rewrite that cannot be read or parsed yet (listed
+    half written) leaves the volume held in the catalog, and each scan tries
+    again.
+  - `pixel_cache_id(source, file_id, version)` names the version, so the
+    pixel, voxel-grid and cell-set caches, the known-bad and refused marks
+    and the shared downloads of the old file never answer for the new one;
+    the old entries age out. Always pass the volume's own `version`, never a
+    listing's: `ObjectVersion::matches` ignores a field one side lacks, an id
+    does not. It holds nothing of this process, so an unchanged file keeps
+    its id over a reload, and `prewarm_floor` weighs entries with it.
+  - `PolarVolume::revision` is 0 for a file as first read, else a hash of the
+    version that replaced it (kept in `LeftOut` for a volume that returns).
+    `content_version_for` returns it for the frame drawn, for `CELLS` folded
+    over `cells::layer_window`; `VolumeInfo::revisions` carries it to 3D
+    Tiles. So a source that never rewrites a file keeps `immutable` answers,
+    and only rewritten frames get a new key and a short `Cache-Control`.
 - **A remembered file's failed remote read ends the passes (Critical Rule
   9).** No further left-out volume is read in that scan, and the rest stay
   remembered, the one that failed too. Walking the memory a few files per pass
