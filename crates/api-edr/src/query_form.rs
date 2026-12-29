@@ -33,7 +33,7 @@ use ds_core::instances::RunInfo;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use crate::handlers::{data_query_variables, execute_query, request_base_url, with_vary, AppState};
-use crate::params::{query_formats, EdrFormat, WITHIN_UNITS};
+use crate::params::{self, query_formats, EdrFormat, WITHIN_UNITS};
 
 /// The data queries a coordinate parameter places, each with that
 /// parameter: `coords`, or a cube's `bbox`. The one list the query forms,
@@ -46,6 +46,18 @@ pub(crate) const DATA_QUERIES: [(&str, &str); 5] = [
     ("trajectory", "coords"),
     ("cube", "bbox"),
 ];
+
+/// The query parameters a data query of [`DATA_QUERIES`] accepts: what its
+/// route checks, so its form page rejects the same names.
+fn accepted_parameters(query_type: &str) -> &'static [&'static str] {
+    match query_type {
+        "position" => params::POSITION_PARAMETERS,
+        "area" => params::AREA_PARAMETERS,
+        "radius" => params::RADIUS_PARAMETERS,
+        "trajectory" => params::TRAJECTORY_PARAMETERS,
+        _ => &params::CUBE_PARAMETERS,
+    }
+}
 
 /// The parameter that places a data query, from [`DATA_QUERIES`]. `None`
 /// for a query type without one (a location query names its place in the
@@ -939,7 +951,8 @@ fn clamp_centre((lon, lat): (f64, f64), half: f64) -> (f64, f64) {
 /// its form (#1138), status 200. Runs after routing, so the route's `id`
 /// (and `instanceId`) are known; anything it cannot place (an unknown
 /// collection or run, a query the collection does not offer) goes on to the
-/// handler, whose error page says so.
+/// handler, whose error page says so, as does a parameter the query does not
+/// take: the form would carry it into a request that is a 400.
 pub(crate) async fn bare_query_form(
     State(state): State<AppState>,
     request: Request,
@@ -950,6 +963,14 @@ pub(crate) async fn bare_query_form(
     };
     let query_type = query_type.to_owned();
     if errors::wanted(request.uri().query(), request.headers()) != Wanted::Html {
+        return next.run(request).await;
+    }
+    if api_common::subset::unknown_parameter(
+        request.uri().query(),
+        accepted_parameters(&query_type),
+    )
+    .is_some()
+    {
         return next.run(request).await;
     }
     let pairs = Query::<Vec<(String, String)>>::try_from_uri(request.uri())

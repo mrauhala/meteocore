@@ -874,17 +874,8 @@ async fn serve(cli: CliArgs) {
             api_common::mounts::TILES_3D,
             api_3dtiles::router(tiles_3d_swap.clone()),
         )
-        // Trailing-slash variants for /edr/ and /3dtiles/. Maps, Tiles and
-        // Features need none: `NormalizePathLayer` below trims the slash before
-        // routing, and their handlers require the router's `Mount` extension.
-        .route(
-            "/3dtiles/",
-            get(api_3dtiles::handlers::landing_page).with_state(tiles_3d_swap),
-        )
-        .route(
-            "/edr/",
-            get(api_edr::handlers::landing_page).with_state(edr_swap),
-        )
+        // `/edr/`, `/3dtiles/` and the like need no route of their own:
+        // `NormalizePathLayer` below trims the slash before routing.
         .route("/robots.txt", get(robots::handler))
         .route(
             "/health",

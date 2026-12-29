@@ -2212,3 +2212,106 @@ color = "#ff00ff"
         .collect();
     assert_eq!(rgb, [1.0, 0.0, 1.0]);
 }
+
+/// Every data and metadata route answers a query parameter it does not take
+/// with a 400 naming it and the accepted ones, never a 200 that ignored it
+/// (#605). Names are case-sensitive.
+#[tokio::test]
+async fn an_unknown_query_parameter_is_a_400_on_every_route() {
+    const TILESET: &str = "representation, quantity, datetime, min_value, threshold, resolution";
+    const VOXEL: &str = "quantity, datetime, resolution";
+    for (route, accepted) in [
+        ("/", "f"),
+        ("/collections", "f"),
+        ("/collections/radar-fivih", "f"),
+        ("/collections/radar-fivih/tileset.json", TILESET),
+        ("/collections/radar-fivih/content.pnts", TILESET),
+        ("/collections/radar-fivih/content.glb", TILESET),
+        ("/collections/radar-fivih/voxel/tileset.json", VOXEL),
+        (
+            "/collections/radar-fivih/voxel/subtrees/0/0/0/0.json",
+            VOXEL,
+        ),
+        ("/collections/radar-fivih/voxel/content/0/0/0/0.glb", VOXEL),
+    ] {
+        for unknown in ["nosuch", "Quantity", "F"] {
+            let (status, body, _) = get(&format!("{route}?{unknown}=1")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} ignored {unknown}");
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["error"],
+                format!("Unknown query parameter '{unknown}'. Supported: {accepted}"),
+                "{route}"
+            );
+        }
+        for name in accepted.split(", ") {
+            let (_, body, _) = get(&format!("{route}?{name}=json")).await;
+            assert!(
+                !String::from_utf8_lossy(&body).contains("Unknown query parameter"),
+                "{route} refused its own {name}"
+            );
+        }
+    }
+    // The viewer page reads its own query, whatever is in it.
+    let (status, _, _) = get("/viewer?collection=radar-fivih&utm_source=x").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// CesiumJS adds the tileset URL's query to each content and subtree request,
+/// a name the content URI states itself keeping that value
+/// (`Resource.getDerivedResource`), so every route takes the whole query of
+/// the tileset that leads to it.
+#[tokio::test]
+async fn content_requests_carrying_the_tileset_query_are_served() {
+    fn derived(tileset_query: &str, uri: &str) -> String {
+        let (path, own) = uri.split_once('?').unwrap_or((uri, ""));
+        let name = |pair: &str| pair.split('=').next().unwrap().to_owned();
+        let mut pairs: Vec<&str> = own.split('&').filter(|p| !p.is_empty()).collect();
+        let stated: Vec<String> = pairs.iter().map(|p| name(p)).collect();
+        pairs.extend(
+            tileset_query
+                .split('&')
+                .filter(|p| !stated.contains(&name(p))),
+        );
+        format!("{path}?{}", pairs.join("&"))
+    }
+    let root = "/collections/radar-fivih";
+    for query in [
+        "quantity=DBZH&representation=points&min_value=5&resolution=low",
+        "quantity=DBZH&representation=isosurface&threshold=20&resolution=low&min_value=5",
+        "quantity=DBZH&representation=echotop&threshold=18&resolution=low",
+    ] {
+        let (status, body, _) = get(&format!("{root}/tileset.json?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let tileset: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let uri = derived(query, tileset["root"]["content"]["uri"].as_str().unwrap());
+        let (status, body, _) = get(&format!("{root}/{uri}")).await;
+        assert_ne!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let query = "quantity=DBZH&resolution=low&datetime=2024-01-01T00:00:00Z";
+    let (status, body, _) = get(&format!("{root}/voxel/tileset.json?{query}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let tileset: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let fill = |uri: &str| {
+        let uri = uri.replace("{level}", "0").replace("{x}", "0");
+        derived(query, &uri.replace("{y}", "0").replace("{z}", "0"))
+    };
+    let content = tileset["root"]["content"]["uri"].as_str().unwrap();
+    let subtrees = tileset["root"]["implicitTiling"]["subtrees"]["uri"]
+        .as_str()
+        .unwrap();
+    for uri in [fill(content), fill(subtrees)] {
+        let (status, body, _) = get(&format!("{root}/voxel/{uri}")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}

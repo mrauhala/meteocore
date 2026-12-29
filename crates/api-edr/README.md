@@ -294,6 +294,13 @@ with a 404.
 | `offset` | pages `/locations` and `/instances` (only with `limit`) and `items` |
 | `width`, `height` | PNG size, clamped to 160–2000 × 120–2000 px; 800 × 600 by default. A PNG stacks one panel per parameter. Without `height` a line chart keeps 600 px up to 9 parameters and grows by 160 px per parameter from 10; cross-sections and time-height sections grow so from 4. Past 2000 px the panels get lower instead, down to 61 px (line chart) or 64 px (section). A `height` with less for each panel, or more than 32 parameters (31 in a cross-section), is a 400 asking for a larger `height` or fewer in `parameter-name`; a time-height section that does not fit is drawn as lines where those do. The HTML page leaves out a chart that would be that 400 |
 
+A query parameter a route does not take is a 400 naming it and the ones it
+takes, on every route but the Swagger UI page and its files; names are
+case-sensitive, and the check runs before any other. `width` and `height`
+are taken by `position`, `locations/{locationId}` and `trajectory`, the
+queries that can be a PNG. `/api` lists every operation's parameters.
+Metadata resources take `f`, and `/collections` its search parameters too.
+
 `/locations` takes only `limit`, `offset`, `bbox`, `datetime` and `f`. Its
 `datetime` keeps the locations with an observation in the window, which
 only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.

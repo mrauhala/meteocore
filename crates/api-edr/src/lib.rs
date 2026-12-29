@@ -13,6 +13,7 @@ mod query_form;
 pub mod response;
 mod response_budget;
 
+use api_common::errors::{format_only_get, get_accepting};
 use axum::routing::get;
 use axum::Router;
 
@@ -30,28 +31,39 @@ pub fn router(state: AppState) -> Router {
     // is reported.
     response_budget::init();
     let router = Router::new()
-        .route("/", get(handlers::landing_page))
-        .route(
-            "/api",
-            api_common::errors::format_only_get(handlers::api_definition),
-        )
+        // Every route below answers a query parameter it does not take with a
+        // 400 naming it (#605). A handler whose query is a struct, or that
+        // reads only `f`, is routed with its accepted names; `/collections`,
+        // `/locations`, `/cube`, `/items` and `/instances` check their raw
+        // pairs themselves.
+        .route("/", format_only_get(handlers::landing_page))
+        .route("/api", format_only_get(handlers::api_definition))
         .route("/api/docs", get(handlers::api_docs))
         .route("/api/docs/{asset}", get(handlers::api_docs_asset))
-        .route("/conformance", get(handlers::conformance))
+        .route("/conformance", format_only_get(handlers::conformance))
         .route("/collections", get(handlers::collections))
-        .route("/collections/{id}", get(handlers::collection))
+        .route("/collections/{id}", format_only_get(handlers::collection))
         .route("/collections/{id}/locations", get(handlers::locations))
         .route(
             "/collections/{id}/locations/{loc_id}",
-            get(handlers::location_query),
+            get_accepting(handlers::location_query, params::LOCATION_PARAMETERS),
         )
-        .route("/collections/{id}/position", get(handlers::position_query))
-        .route("/collections/{id}/area", get(handlers::area_query))
-        .route("/collections/{id}/radius", get(handlers::radius_query))
+        .route(
+            "/collections/{id}/position",
+            get_accepting(handlers::position_query, params::POSITION_PARAMETERS),
+        )
+        .route(
+            "/collections/{id}/area",
+            get_accepting(handlers::area_query, params::AREA_PARAMETERS),
+        )
+        .route(
+            "/collections/{id}/radius",
+            get_accepting(handlers::radius_query, params::RADIUS_PARAMETERS),
+        )
         .route("/collections/{id}/cube", get(handlers::cube_query))
         .route(
             "/collections/{id}/trajectory",
-            get(handlers::trajectory_query),
+            get_accepting(handlers::trajectory_query, params::TRAJECTORY_PARAMETERS),
         )
         // Items (#928): the collection's FeatureEngine, where it has one.
         .route("/collections/{id}/items", get(items::items))
@@ -61,19 +73,22 @@ pub fn router(state: AppState) -> Router {
         .route("/collections/{id}/instances", get(handlers::instances))
         .route(
             "/collections/{id}/instances/{instanceId}",
-            get(handlers::instance),
+            format_only_get(handlers::instance),
         )
         .route(
             "/collections/{id}/instances/{instanceId}/position",
-            get(handlers::instance_position_query),
+            get_accepting(
+                handlers::instance_position_query,
+                params::POSITION_PARAMETERS,
+            ),
         )
         .route(
             "/collections/{id}/instances/{instanceId}/area",
-            get(handlers::instance_area_query),
+            get_accepting(handlers::instance_area_query, params::AREA_PARAMETERS),
         )
         .route(
             "/collections/{id}/instances/{instanceId}/radius",
-            get(handlers::instance_radius_query),
+            get_accepting(handlers::instance_radius_query, params::RADIUS_PARAMETERS),
         )
         .route(
             "/collections/{id}/instances/{instanceId}/cube",
@@ -81,7 +96,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/collections/{id}/instances/{instanceId}/trajectory",
-            get(handlers::instance_trajectory_query),
+            get_accepting(
+                handlers::instance_trajectory_query,
+                params::TRAJECTORY_PARAMETERS,
+            ),
         )
         // A data query asked for as HTML without its coordinates is
         // answered with its form (#1138), cached like any page.

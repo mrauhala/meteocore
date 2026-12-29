@@ -1,9 +1,10 @@
 //! Error type for the 3D Tiles API, mapped to HTTP responses.
 
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{FromRequestParts, Query};
+use axum::extract::{FromRequestParts, Query, Request};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ds_core::error::{DataServerError, ErrorClass};
@@ -30,6 +31,32 @@ where
             .map(|Query(value)| Self(value))
             .map_err(|rejection| Tiles3dError::BadRequest(rejection.body_text()))
     }
+}
+
+/// A GET route taking the query parameters `accepted` lists. Any other is
+/// the 400 naming it and them, before the handler runs: serde drops a name
+/// a struct does not have, and some handlers here read no query at all (root
+/// CLAUDE.md "Adding a new API endpoint" rule 3, #605). The check and its
+/// wording are `api_common`'s; only the `{"error": …}` body is this API's.
+pub fn get_accepting<H, T, S>(
+    handler: H,
+    accepted: &'static [&'static str],
+) -> axum::routing::MethodRouter<S>
+where
+    H: axum::handler::Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    use api_common::subset::{unknown_parameter, unknown_parameter_message};
+    axum::routing::get(handler).layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| async move {
+            match unknown_parameter(request.uri().query(), accepted) {
+                Some(name) => Tiles3dError::BadRequest(unknown_parameter_message(&name, accepted))
+                    .into_response(),
+                None => next.run(request).await,
+            }
+        },
+    ))
 }
 
 /// HTTP-facing error for the 3D Tiles API.

@@ -242,6 +242,20 @@ it:
 The `Trajectory` domain's composite tuples must be unique (`uniqueItems`):
 the plan drops a repeated node, which reads the same field at the same place.
 
+## Unknown query parameters
+
+Every route but `/api/docs` answers a query parameter it does not take with a
+400 naming it. serde drops a name a `*QueryParams` struct lacks, so a route
+with one goes through `api_common::errors::get_accepting(handler,
+params::*_PARAMETERS)`, and one that reads only `f` through `format_only_get`;
+`/collections`, `/locations`, `/cube`, `/items` and `/instances` check their
+raw pairs. A new parameter needs the struct field, the list and the
+operation in `/api`: `every_operation_takes_exactly_its_declared_parameters`
+(`tests/openapi_tests.rs`) fails when the last two differ. The query form
+(`query_form::bare_query_form`) answers before the handler, so it checks the
+same lists. `server/tests/collection_id_links.rs` crawls the server's own
+links and fails on one a route refuses.
+
 ## Cube queries (#925)
 
 `GET /collections/{id}/cube` (and the `/instances/{id}/cube` twin) calls

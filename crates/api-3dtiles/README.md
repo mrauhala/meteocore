@@ -49,14 +49,22 @@ Mounted at `/3dtiles`. `{c}` is `/3dtiles/collections/{id}`.
 |---|---|---|
 | `GET /3dtiles/` | `f` (`json` only) | Landing document |
 | `GET /3dtiles/collections` | `f` (`json` only) | All 3D Tiles collections, without per-quantity legends |
-| `GET {c}` | — | Collection document |
+| `GET {c}` | `f` (ignored) | Collection document |
 | `GET {c}/tileset.json` | `representation`, `quantity`, `datetime`, `min_value`, `threshold`, `resolution` | Tileset (`application/json`) |
-| `GET {c}/content.pnts` | `quantity`, `datetime`, `min_value` | Point cloud (`application/octet-stream`) |
-| `GET {c}/content.glb` | `representation`, `quantity`, `datetime`, `threshold`, `resolution` | Mesh (`model/gltf-binary`) |
+| `GET {c}/content.pnts` | `quantity`, `datetime`, `min_value` [1] | Point cloud (`application/octet-stream`) |
+| `GET {c}/content.glb` | `representation`, `quantity`, `datetime`, `threshold`, `resolution` [1] | Mesh (`model/gltf-binary`) |
 | `GET {c}/voxel/tileset.json` | `quantity`, `datetime`, `resolution` | Voxel tileset |
-| `GET {c}/voxel/subtrees/0/0/0/0.json` | — | Implicit-tiling subtree |
+| `GET {c}/voxel/subtrees/0/0/0/0.json` | none [1] | Implicit-tiling subtree |
 | `GET {c}/voxel/content/0/0/0/0.glb` | `quantity`, `datetime`, `resolution` | Voxel content |
 | `GET /3dtiles/viewer` | see Viewer | CesiumJS viewer page; script at `/3dtiles/viewer.js` |
+
+[1] CesiumJS adds the tileset URL's query to every request for its content
+and subtrees. The point cloud and mesh routes therefore accept every
+`tileset.json` parameter, and the subtree every `voxel/tileset.json` one, and
+ignore those not listed.
+
+Any other query parameter is a 400 naming it and the accepted ones. Names are
+case-sensitive. The viewer page and script take any query.
 
 Parameters:
 
@@ -82,8 +90,8 @@ one `rel=3dtiles` link per representation, the viewer (`alternate`), and the
 collection's HTML page in the shared OGC API or EDR (`related`) when it has
 one.
 
-Errors are JSON `{"error": "…"}`: 400 for a bad parameter (one given twice
-or of the wrong type included), an unsupported
+Errors are JSON `{"error": "…"}`: 400 for a bad parameter (an unknown one,
+one given twice or of the wrong type included), an unsupported
 representation or a threshold too low to mesh; 404 for an unknown collection
 or no data for the request; 503 with `Retry-After: 1` when the queue is full
 or the 30 s deadline passed, and with `Retry-After: 10` when an object store
@@ -166,8 +174,7 @@ repository.
   quantity, and the voxel tileset's value range is fixed at 0–70 dBZ. The
   grid products are meaningful for reflectivity only.
 - `datetime` picks the nearest volume however old; no model-run parameter.
-- Unknown query parameters are ignored, and so are parameters that do not
-  apply to the chosen representation.
+- Parameters that do not apply to the chosen representation are ignored.
 - A quantity a poll adds after load uses the fallback `radar_dbz` ramp until
   the next reload.
 - `EXT_primitive_voxels` is a draft extension; generic 3D Tiles clients may

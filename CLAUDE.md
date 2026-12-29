@@ -848,7 +848,8 @@ Same pattern for api-edr, api-features, api-maps, api-tiles:
    returns 200 having done nothing — indistinguishable from success at the
    call site. That was the `sortby` bug (#605): validate against what the
    engine actually supports and return 400 naming the valid options.
-   Extract a struct-shaped query with `api_common::JsonQuery`, never axum's
+   Route a struct-shaped query with `api_common::errors::get_accepting` and
+   its accepted names, and extract it with `api_common::JsonQuery`, never axum's
    `Query`, so a malformed or repeated parameter is the JSON 400, not
    axum's plain text (#1121). A route whose handler reads no query is no
    exception: route it with `api_common::errors::json_only_get` (JSON-only
