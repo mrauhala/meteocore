@@ -124,6 +124,10 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   override on an enhanced element needs `:not([hidden])` (the `.js
   .enhanced` rules are `!important`). The fixture starts at
   `<div class="map-panel map-raster">`.
+- A route whose handler extracts a struct-shaped query is
+  `errors::get_accepting(handler, NAMES)`: serde drops a name the struct
+  lacks, and `NAMES` makes it a 400. 3D Tiles has its own, over the same
+  `subset::unknown_parameter`, for its `{"error"}` body.
 - A route whose handler reads no query is `errors::json_only_get` or
   `errors::format_only_get` (`/api`), never a bare `get`: `f` only, and
   another parameter or a repeated `f` is the 400 naming `f` (#1123). Every

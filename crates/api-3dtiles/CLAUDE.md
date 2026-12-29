@@ -35,6 +35,13 @@ drives the collection JSON's `representations` array → the viewer's toggle.
   `error::JsonQuery`, never axum's `Query`: a repeated or mistyped parameter
   is this API's `{"error"}` JSON 400 (#1123).
 
+- A query parameter a data or metadata route does not take is a 400 naming
+  it: every route is `error::get_accepting(handler, handlers::*_PARAMETERS)`.
+  CesiumJS adds the tileset URL's query to each content and subtree request
+  (`Resource.getDerivedResource`), so those routes accept their tileset's
+  whole list, unused names included; narrowing it breaks the viewer
+  (`content_requests_carrying_the_tileset_query_are_served`).
+
 ## Routes (mounted at `/3dtiles`)
 
 - `GET /collections/{id}/tileset.json`

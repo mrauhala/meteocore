@@ -251,6 +251,30 @@ fn lookup<'a>(
     Ok((engine, config))
 }
 
+/// The query parameters of the landing document, the collection list and a
+/// collection document.
+pub const FORMAT_PARAMETERS: &[&str] = &["f"];
+
+/// The query parameters of `tileset.json`, and of the `content.pnts` and
+/// `content.glb` it names. The content routes read only those their product
+/// uses, but accept them all: CesiumJS adds the tileset URL's own query to
+/// every content request (`Resource.getDerivedResource`; the content URI's
+/// value wins), so a point cloud's content arrives with the
+/// `representation` or `resolution` its tileset was asked with.
+pub const TILESET_PARAMETERS: &[&str] = &[
+    "representation",
+    "quantity",
+    "datetime",
+    "min_value",
+    "threshold",
+    "resolution",
+];
+
+/// The query parameters of the voxel tileset, its content and its subtree.
+/// The subtree is constant and reads none, but CesiumJS sends it the
+/// tileset's, as it does with [`TILESET_PARAMETERS`].
+pub const VOXEL_PARAMETERS: &[&str] = &["quantity", "datetime", "resolution"];
+
 #[derive(Debug, Deserialize)]
 pub struct TilesetParams {
     /// Quantity to render (`None` → the collection default).

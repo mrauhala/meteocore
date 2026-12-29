@@ -1243,6 +1243,51 @@ fn document_router_responses(paths: &mut serde_json::Value) {
     }
 }
 
+/// Declare the `width` and `height` of a PNG plot in `openapi`, on every
+/// operation whose `200` offers `image/png`: the routes take both, and a
+/// parameter they do not take is a 400, so the document lists what they do.
+fn document_plot_size(openapi: &mut serde_json::Value) {
+    let parameter = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "in": "query",
+            "required": false,
+            "schema": {"type": "integer", "minimum": 0},
+            "description": description
+        })
+    };
+    let components = &mut openapi["components"]["parameters"];
+    components["width"] = parameter(
+        "width",
+        "Width in pixels of the PNG plot, 800 when absent; a value outside 160 to 2000 is \
+         drawn at the nearer of the two. Other formats ignore it.",
+    );
+    components["height"] = parameter(
+        "height",
+        "Height in pixels of the PNG plot; a value outside 120 to 2000 is drawn at the nearer \
+         of the two, and one too small for the parameters plotted is a 400. When absent it is \
+         600, or more where the number of parameters needs it. Other formats ignore it.",
+    );
+    let operations = openapi["paths"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|paths| paths.values_mut())
+        .filter_map(serde_json::Value::as_object_mut)
+        .flat_map(|item| item.values_mut());
+    for operation in operations {
+        if operation["responses"]["200"]["content"]
+            .get("image/png")
+            .is_none()
+        {
+            continue;
+        }
+        if let Some(parameters) = operation["parameters"].as_array_mut() {
+            parameters.push(json!({"$ref": "#/components/parameters/width"}));
+            parameters.push(json!({"$ref": "#/components/parameters/height"}));
+        }
+    }
+}
+
 /// The `200` of a metadata resource: JSON, or HTML with `f=html`.
 fn metadata_ok(description: &str) -> serde_json::Value {
     json!({
@@ -2199,6 +2244,7 @@ pub async fn api_definition(
     });
     // Outside the `json!` above, whose size is at the macro recursion limit.
     api_common::set_openapi_servers(&mut openapi, &request_base_url(&state, &headers));
+    document_plot_size(&mut openapi);
     // Items components (#928), named `items-*` so they cannot collide with
     // another query's parameters.
     if !state.feature_engines.is_empty() {

@@ -2,8 +2,8 @@
 //! resolves (#1534): a crawl of the shared OGC API root and of the per-API
 //! EDR, Maps, Tiles, Features and WMS services, in JSON and HTML, over a
 //! collection of each awkward id. Every URL is an RFC 3986 URI and answers,
-//! and none names another collection. The OpenAPI path keys are the paths
-//! the routes answer.
+//! and none names another collection or a query parameter its route does not
+//! take. The OpenAPI path keys are the paths the routes answer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -318,6 +318,19 @@ fn urls(body: &str) -> BTreeSet<String> {
     found
 }
 
+/// Whether a 400's body is about a query parameter the route does not take,
+/// in the wording of any of the routes.
+fn refuses_a_parameter(body: &str) -> bool {
+    [
+        "Unknown query parameter",
+        "Unknown collection query parameter",
+        "Unknown cube query parameter",
+        "unsupported parameter",
+    ]
+    .iter()
+    .any(|wording| body.contains(wording))
+}
+
 /// Crawl every link from every service's landing page and the EDR queries
 /// `segment` names; the broken ones with the first page naming them.
 async fn broken_links(app: &Router, segment: &str) -> (usize, BTreeMap<String, String>) {
@@ -329,6 +342,9 @@ async fn broken_links(app: &Router, segment: &str) -> (usize, BTreeMap<String, S
         format!("{BASE}/?f=html"),
         format!("{BASE}/wms?SERVICE=WMS&REQUEST=GetCapabilities"),
         format!("{edr}/{area}&f=html"),
+        format!("{edr}/radius?coords=POINT(25%2065)&within=500&within-units=km&f=html"),
+        format!("{edr}/radius?f=html"),
+        format!("{edr}/locations/Kemi?width=400&height=300&limit=1&f=html"),
         format!("{edr}/locations/Kemi?f=GeoJSON"),
         format!("{edr}/locations/Kemi?f=html"),
         format!("{edr}/instances/2026-01-01T00:00:00Z/{area}&f=html"),
@@ -361,9 +377,12 @@ async fn broken_links(app: &Router, segment: &str) -> (usize, BTreeMap<String, S
             .is_none_or(|named| named == segment);
         let (status, body) = get(app, &url).await;
         // A link's 400 is a resource that wants parameters (`/area`): it is
-        // there. Of the start, only the two bad requests are one.
+        // there, unless it carries a parameter the route does not take. Of
+        // the start, only the two bad requests are one.
         let expected = status.is_success()
-            || status == StatusCode::BAD_REQUEST && (from != "the start" || url.contains("nope"));
+            || status == StatusCode::BAD_REQUEST
+                && (from != "the start" || url.contains("nope"))
+                && !refuses_a_parameter(&body);
         if !expected || !names_the_id {
             broken.insert(url, format!("{status}, on {from}"));
             continue;

@@ -288,9 +288,10 @@ a heading, a message, a hint, and accepted values shown as links.
 `errors::not_found` is the server's 404 fallback: an HTML page for a
 browser, an empty 404 otherwise. `errors::json_only_get` returns 400 for any
 `f` other than JSON on routes that only serve JSON (style lists, tilesets,
-tile matrix sets). It and `errors::format_only_get`, for `/api`, wrap routes
-whose handler reads no query: they take `f` and nothing else, so another
-parameter, or `f` given twice, is a 400 naming `f`.
+tile matrix sets). It and `errors::format_only_get`, for `/api` and EDR's
+metadata documents, wrap routes that take `f` and nothing else, so another
+parameter, or `f` given twice, is a 400 naming `f`. `errors::get_accepting`
+does the same with a route's own list of names: EDR's data queries use it.
 
 ## Map request helpers
 

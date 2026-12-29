@@ -916,3 +916,97 @@ async fn crs_names_crs84_or_is_a_400() {
         assert!(description.contains("OGC/1.3/CRS84"), "{description}");
     }
 }
+
+/// The first query parameter a 400 refuses as unknown and the ones it lists
+/// as accepted, in any of the routes' wordings.
+fn refused(reply: &Reply) -> Option<(String, Vec<String>)> {
+    let text = reply.body["description"].as_str()?;
+    let (_, rest) = text.split_once("nknown ")?;
+    let (_, rest) = rest.split_once("query parameter '")?;
+    let (name, rest) = rest.split_once('\'')?;
+    let (_, accepted) = rest.split_once(": ")?;
+    Some((
+        name.to_owned(),
+        accepted.split(", ").map(str::to_owned).collect(),
+    ))
+}
+
+/// Every operation of `/api` answers a query parameter it does not declare
+/// with a 400 naming it, and the names it says it accepts are the declared
+/// ones: a parameter dropped by the parser cannot return 200 as if it had
+/// worked (#605), and none a client may send is refused.
+#[tokio::test]
+async fn every_operation_takes_exactly_its_declared_parameters() {
+    let app = app();
+    let api = api(&app).await;
+    let mut checked = 0;
+    for (path, op) in operations(&api) {
+        let mut declared: Vec<&str> = op["parameters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| resolve(&api, p))
+            .filter(|p| p["in"] == "query")
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        declared.sort_unstable();
+        let uri = path
+            .strip_prefix("/edr")
+            .unwrap()
+            .replace("{instanceId}", "2026-06-07T00:00:00Z")
+            .replace("{locationId}", "s1");
+        // Names are case-sensitive, and an unknown one is refused before a
+        // missing required one is.
+        for unknown in ["nosuch", "Datetime", "F"] {
+            let reply = send(&app, &format!("{uri}?{unknown}=1"), None).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::BAD_REQUEST,
+                "{path} ignored {unknown}"
+            );
+            assert_eq!(reply.body["code"], "BadRequest", "{path}");
+            let (name, mut accepted) =
+                refused(&reply).unwrap_or_else(|| panic!("{path}: {}", reply.body));
+            assert_eq!(name, unknown, "{path}");
+            accepted.sort_unstable();
+            // An along-path trajectory is no plot, so its operation declares
+            // no size, but every trajectory takes one.
+            if path.ends_with("/trajectory") && !declared.contains(&"width") {
+                accepted.retain(|name| name != "width" && name != "height");
+            }
+            assert_eq!(accepted, declared, "{path}");
+        }
+        for name in &declared {
+            let reply = send(&app, &format!("{uri}?{name}=x"), None).await;
+            assert_eq!(refused(&reply), None, "{path} refused its own {name}");
+        }
+        checked += 1;
+    }
+    assert!(checked > 20, "{checked}");
+}
+
+/// A request that asked for HTML gets the 400 as a page naming the
+/// parameter, a data query without its coordinates included: its form would
+/// carry the parameter into a request that is refused.
+#[tokio::test]
+async fn an_unknown_parameter_is_an_html_error_page() {
+    for uri in [
+        "/collections/obs/position?coords=POINT(25%2060)&paramter-name=t&f=html",
+        "/collections/obs/position?paramter-name=t&f=html",
+        "/collections/obs/cube?paramter-name=t&f=html",
+        "/conformance?paramter-name=t&f=html",
+    ] {
+        let resp = app()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let html = resp.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains("<html"), "{uri}");
+        assert!(html.contains("paramter-name"), "{uri}");
+    }
+    // Without one the form is still the answer.
+    let form = send(&app(), "/collections/obs/position?f=html", None).await;
+    assert_eq!(form.status, StatusCode::OK);
+}

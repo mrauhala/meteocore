@@ -478,10 +478,11 @@ where
     format_only_route(handler, Some(what), allowed)
 }
 
-/// A GET route whose handler reads no query and serves one representation
-/// whatever `f` says: the OpenAPI document at `/api`, which Common lists
-/// with an `f`. Any other parameter, or `f` given twice, is the 400
-/// [`format_only`] words (#1123).
+/// A GET route whose only query parameter is `f`: the OpenAPI document at
+/// `/api`, which serves one representation whatever `f` says but which
+/// Common lists with an `f`, and EDR's landing page, conformance, collection
+/// and instance documents, whose handlers negotiate it. Any other
+/// parameter, or `f` given twice, is the 400 [`format_only`] words (#1123).
 pub fn format_only_get<H, T, S>(handler: H) -> axum::routing::MethodRouter<S>
 where
     H: axum::handler::Handler<T, S>,
@@ -489,6 +490,24 @@ where
     S: Clone + Send + Sync + 'static,
 {
     format_only_route(handler, None, FORMAT_ONLY)
+}
+
+/// A GET route whose handler extracts a struct-shaped query with
+/// [`crate::JsonQuery`], which drops a name it does not know: `accepted`
+/// lists every name the handler reads, `f` among them if it does, and any
+/// other is the 400 naming it and them, before the handler runs (root
+/// CLAUDE.md "Adding a new API endpoint" rule 3, #605). EDR's data queries
+/// use it.
+pub fn get_accepting<H, T, S>(
+    handler: H,
+    accepted: &'static [&'static str],
+) -> axum::routing::MethodRouter<S>
+where
+    H: axum::handler::Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    format_only_route(handler, None, accepted)
 }
 
 /// `handler` behind [`format_only`], and behind [`json_only_format`] for

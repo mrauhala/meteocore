@@ -222,6 +222,75 @@ pub const DATA_QUERY_CRS: &str = "CRS84";
 /// `ds_core::geo`, next to the other WGS 84 constants.
 pub use ds_core::geo::CRS84_WKT;
 
+// The query parameters each struct-shaped data query accepts, in the order
+// its 400 for any other name lists them: the fields of its `*QueryParams`,
+// under their request names. The routes check them
+// (`api_common::errors::get_accepting`), since serde drops a name it does
+// not know. `tests/openapi_tests.rs` pins them to the parameters `/api`
+// declares.
+
+/// [`LocationQueryParams`]' names, for `/locations/{locationId}`.
+pub const LOCATION_PARAMETERS: &[&str] = &[
+    "datetime",
+    "parameter-name",
+    "z",
+    "crs",
+    "f",
+    "limit",
+    "width",
+    "height",
+];
+
+/// [`PositionQueryParams`]' names.
+pub const POSITION_PARAMETERS: &[&str] = &[
+    "coords",
+    "datetime",
+    "parameter-name",
+    "z",
+    "crs",
+    "f",
+    "limit",
+    "width",
+    "height",
+];
+
+/// [`AreaQueryParams`]' names.
+pub const AREA_PARAMETERS: &[&str] = &[
+    "coords",
+    "datetime",
+    "parameter-name",
+    "z",
+    "crs",
+    "f",
+    "limit",
+];
+
+/// [`RadiusQueryParams`]' names.
+pub const RADIUS_PARAMETERS: &[&str] = &[
+    "coords",
+    "within",
+    "within-units",
+    "datetime",
+    "parameter-name",
+    "z",
+    "crs",
+    "f",
+    "limit",
+];
+
+/// [`TrajectoryQueryParams`]' names.
+pub const TRAJECTORY_PARAMETERS: &[&str] = &[
+    "coords",
+    "datetime",
+    "parameter-name",
+    "z",
+    "crs",
+    "f",
+    "limit",
+    "width",
+    "height",
+];
+
 #[derive(Debug, Deserialize)]
 pub struct LocationQueryParams {
     pub datetime: Option<String>,
