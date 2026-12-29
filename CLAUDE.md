@@ -1073,7 +1073,11 @@ one never implies the other.
   at every longitude; TM's area edges. Never use the plain `bbox()` for an
   extent. `footprint_envelope()` is its `east`-past-180 form for footprint
   guards; engine-geotiff, engine-querydata, engine-odim, engine-netcdf and
-  `SourceGrid` take it (#1167). `polar_stereographic_k0(lat_ts, &figure)`
+  `SourceGrid` take it (#1167). `crs84_envelope(crs, bbox)` is the same
+  calculation, sampled more densely, for a projected box a client selects by
+  (Features `bbox-crs`, a Maps bbox drawn in a geographic CRS, #871);
+  `wgs84_envelope` is a projected map's read window, in the turn the CRS's
+  inverse gives, never wrapped. `polar_stereographic_k0(lat_ts, &figure)`
   is the one conversion of a polar standard parallel (PROJ `+lat_ts`, CF
   `standard_parallel`) to the `k0` of `Crs::Stereographic` on its figure
   (engine-odim, `ds_core::cf`); LAEA's polar

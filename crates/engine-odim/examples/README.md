@@ -61,9 +61,9 @@ cargo run --offline --release -p engine-odim --example voxel_validation -- \
 ```
 
 Reports range-banded native/voxel peaks, 18/45/50 dBZ centre-height tops,
-beam-support counts, and vertical integration proxies. Beam width is an
-explicit assumption in degrees, not retrieved metadata; the reference is not
-measured VIL. Missing files or quantities fail rather than skip or fall back.
+beam-support counts, and vertical integration proxies. The third
+argument is a beam width in degrees to assume, or `file` (the default) for the
+vertical width the file states; the reference is not measured VIL. Missing files or quantities fail rather than skip or fall back.
 See [method, fixture hashes and measured results](../../../docs/odim-voxel-validation.md).
 
 ## Why `.pnts` and not `.glb` (and other gotchas)

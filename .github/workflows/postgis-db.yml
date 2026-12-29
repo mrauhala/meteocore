@@ -76,6 +76,31 @@ jobs:
     - name: Rust cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+    # A throwaway CA and a certificate for localhost, so every test connects
+    # with TLS (the default sslmode=prefer takes it) and the TLS test can
+    # verify the server.
+    - name: Turn on TLS in the database
+      env:
+        POSTGRES: ${{ job.services.postgres.id }}
+      run: |
+        umask 077
+        mkdir "$RUNNER_TEMP/tls" && cd "$RUNNER_TEMP/tls"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=MeteoCore test CA" \
+          -keyout ca.key -out ca.pem
+        openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+        printf 'subjectAltName=DNS:localhost\n' > san.ext
+        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+          -extfile san.ext -out server.crt
+        sql() { docker exec -u postgres "$POSTGRES" psql -h 127.0.0.1 -v ON_ERROR_STOP=1 -At "$@"; }
+        data=$(sql -c 'SHOW data_directory')
+        for file in server.key server.crt; do
+          docker exec -i -u postgres "$POSTGRES" sh -c "umask 077; cat > '$data/$file'" < "$file"
+        done
+        sql -c "ALTER SYSTEM SET ssl_cert_file = 'server.crt'" \
+          -c "ALTER SYSTEM SET ssl_key_file = 'server.key'" \
+          -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
+        echo "MC_TEST_POSTGIS_CA=$RUNNER_TEMP/tls/ca.pem" >> "$GITHUB_ENV"
+
     # One test at a time: the timing table is meaningful only when nothing
     # else competes for the database. `--nocapture` prints it in the log.
     - name: engine-postgis database tests

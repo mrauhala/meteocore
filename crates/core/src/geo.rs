@@ -724,6 +724,10 @@ fn edge_envelope(bbox: [f64; 4], map: impl Fn(f64, f64) -> Option<(f64, f64)>) -
 /// fall back to a global extent: a global read window on a planet-scale
 /// GRIB/COG source would decode the whole dataset for one request.
 ///
+/// A selection by the bbox, or an extent to advertise, is
+/// [`crs84_envelope`] instead, which crosses the antimeridian as a
+/// `west > east` box where this one spans nearly every longitude.
+///
 /// The edge samples skip what lies past the valid area. Where the LAEA
 /// disk's rim cuts an edge of the bbox between two samples, the envelope
 /// can stop short of the disk by up to a sample's spacing along that edge.
@@ -996,6 +1000,9 @@ const GRID_EXTENT_SAMPLES: usize = 20;
 ///   Transverse Mercator too, whose inverse ends at the pole's northing
 ///   but whose forward maps the far side of the Earth past it, into the
 ///   grid's cells. A grid that spans a turn of longitude is −180…180 too.
+/// - **LAEA's rim.** The disk's whole rim is one place, the antipode of its
+///   centre. An edge that leaves or enters the disk runs to it, past the
+///   last sample inside.
 /// - **Transverse Mercator's area.** Where the valid area's own edges run
 ///   inside the grid, past which its inverse answers nothing, the extent
 ///   takes them too ([`area_edge_points`]).
@@ -1005,10 +1012,45 @@ const GRID_EXTENT_SAMPLES: usize = 20;
 /// Returns the `[MAX, MAX, MIN, MIN]` sentinel when no point
 /// inverse-projects; [`crs84_extent`] turns that into `None`.
 pub fn grid_extent(crs: &Crs, bbox: [f64; 4]) -> [f64; 4] {
+    projected_box_extent(crs, bbox, GRID_EXTENT_SAMPLES)
+}
+
+/// Edge samples per side of [`crs84_envelope`]: a third of
+/// [`GRID_EXTENT_SAMPLES`]'s spacing, so the bow between two samples, which
+/// falls with its square, is a tenth. A 2000 km side leaves out some 30 m
+/// of it, not 300 m.
+const CRS84_ENVELOPE_SAMPLES: usize = 64;
+
+/// The CRS84 box `[west, south, east, north]` of the places in the projected
+/// `bbox` `[min_x, min_y, max_x, max_y]`, which a client gave to select by:
+/// a Features `bbox` in EPSG:3067 or EPSG:3035 (#871), or a Maps `bbox`
+/// drawn in another CRS. By [`grid_extent`]'s rules, sampled more densely:
+/// `west > east` across the antimeridian, a pole the bbox holds reached at
+/// every longitude, and Transverse Mercator's area up to its edges.
+///
+/// `None` when it holds no place: no edge point inverse-projects, and no
+/// edge of a Transverse Mercator area runs inside it. An EPSG:3035 box
+/// wider than the LAEA disk is `None` too, as in [`wgs84_envelope`]. Beside
+/// the disk's rim, where the projection stretches without bound, the bow
+/// between two samples can leave out up to some 2° of a box thousands of
+/// kilometres wide.
+///
+/// [`wgs84_envelope`] is the read window of a projected map instead: in the
+/// turn the CRS's inverse gives a map's nodes, never wrapped, so near-global
+/// for an EPSG:3035 view across 170°W, where that inverse cuts.
+pub fn crs84_envelope(crs: &Crs, bbox: [f64; 4]) -> Option<[f64; 4]> {
+    let [w, s, e, n] = projected_box_extent(crs, bbox, CRS84_ENVELOPE_SAMPLES);
+    // An inverse can overshoot a pole by a rounding error. The sentinel of
+    // a box holding no place has `s > n`.
+    (s <= n).then(|| [w, s.max(-90.0), e, n.min(90.0)])
+}
+
+/// [`grid_extent`] with `samples` steps along each edge.
+fn projected_box_extent(crs: &Crs, bbox: [f64; 4], samples: usize) -> [f64; 4] {
     if let Some(geos) = Geos::from_crs(crs) {
         return geostationary_extent(&geos, crs, bbox);
     }
-    let (extent, poles) = unrolled_grid_extent(crs, bbox);
+    let (extent, poles) = unrolled_grid_extent(crs, bbox, samples);
     extent.finish(poles)
 }
 
@@ -1035,21 +1077,33 @@ pub fn ring_extent(ring: impl IntoIterator<Item = (f64, f64)>, poles: [bool; 2])
 
 /// [`grid_extent`]'s edges, unrolled from the first that inverse-projects,
 /// with whether the bbox holds the North and South Pole.
-fn unrolled_grid_extent(crs: &Crs, bbox: [f64; 4]) -> (UnrolledExtent, [bool; 2]) {
+fn unrolled_grid_extent(crs: &Crs, bbox: [f64; 4], samples: usize) -> (UnrolledExtent, [bool; 2]) {
     let [w, s, e, n] = bbox;
-    let x_at = |i: usize| w + (i as f64 / GRID_EXTENT_SAMPLES as f64) * (e - w);
-    let y_at = |i: usize| s + (i as f64 / GRID_EXTENT_SAMPLES as f64) * (n - s);
+    let x_at = |i: usize| w + (i as f64 / samples as f64) * (e - w);
+    let y_at = |i: usize| s + (i as f64 / samples as f64) * (n - s);
     // The perimeter as one closed ring (bottom W→E, right S→N, top E→W,
     // left N→S), so consecutive samples are neighbours on a continuous
     // curve.
-    let ring = (0..=GRID_EXTENT_SAMPLES)
+    let ring = (0..=samples)
         .map(|i| (x_at(i), s))
-        .chain((0..=GRID_EXTENT_SAMPLES).map(|i| (e, y_at(i))))
-        .chain((0..=GRID_EXTENT_SAMPLES).rev().map(|i| (x_at(i), n)))
-        .chain((0..=GRID_EXTENT_SAMPLES).rev().map(|i| (w, y_at(i))));
+        .chain((0..=samples).map(|i| (e, y_at(i))))
+        .chain((0..=samples).rev().map(|i| (x_at(i), n)))
+        .chain((0..=samples).rev().map(|i| (w, y_at(i))));
+    // LAEA's disk ends at the antipode of its centre, which its whole rim
+    // is: an edge crossing the rim between two samples runs on to there.
+    let rim = match *crs {
+        Crs::LambertAzimuthalEqualArea { lat0, lon0, .. } => {
+            Some((lon0.to_degrees() + 180.0, -lat0.to_degrees()))
+        }
+        _ => None,
+    };
     let mut extent = UnrolledExtent::default();
+    let mut inside = None;
     for (x, y) in ring {
-        if let Some((lon, lat)) = crs.inverse(x, y) {
+        let point = crs.inverse(x, y);
+        let crossed = inside.is_some_and(|inside| inside != point.is_some());
+        inside = Some(point.is_some());
+        for (lon, lat) in rim.filter(|_| crossed).into_iter().chain(point) {
             extent.add(lon, lat);
         }
     }
@@ -1653,7 +1707,7 @@ impl GeoTransform {
         if Geos::from_crs(&self.crs).is_some() {
             return self.footprint_envelope().map(|[w, _, e, _]| (w + e) / 2.0);
         }
-        let (extent, poles) = unrolled_grid_extent(&self.crs, self.edges());
+        let (extent, poles) = unrolled_grid_extent(&self.crs, self.edges(), GRID_EXTENT_SAMPLES);
         extent.unrolled(poles).map(|[w, _, e, _]| (w + e) / 2.0)
     }
 
@@ -4119,6 +4173,68 @@ mod tests {
         // cut it there.
         assert!(gt.bbox()[2] > 184.0);
         assert_eq!(crs84_extent(gt.bbox()).unwrap()[2], 180.0);
+    }
+
+    /// The CRS84 box of a projected one a client selects by (#871): PROJ's
+    /// envelope of 2001 points an edge, `cs2cs -f %.9f EPSG:3035
+    /// EPSG:4326`, for boxes over the Bering Strait. The first crosses the
+    /// antimeridian, both the inverse's cut along 170°W, for which the read
+    /// window spans every longitude.
+    #[test]
+    fn crs84_envelope_crosses_the_antimeridian_west_to_east() {
+        let laea = projected_output_crs("EPSG:3035").unwrap();
+        for ((x0, x1), want) in [
+            (
+                (4.0e6, 5.2e6),
+                [
+                    171.779_456_002,
+                    57.385_759_983,
+                    -163.065_273_726,
+                    69.022_215_191,
+                ],
+            ),
+            (
+                (3.6e6, 4.6e6),
+                [
+                    -176.037_220_246,
+                    57.717_257_976,
+                    -154.826_146_903,
+                    69.022_215_191,
+                ],
+            ),
+        ] {
+            let bbox = [x0, 9.5e6, x1, 1.05e7];
+            let got = crs84_envelope(&laea, bbox).unwrap();
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-3, "{got:?}, want {want:?}");
+            }
+            let [w, _, e, _] = wgs84_envelope(&laea, bbox).unwrap();
+            assert!(e - w > 300.0, "{w}..{e}");
+        }
+        // A box over the disk's rim, about the antipode of 52°N 10°E, holds
+        // the antipode itself, which the last samples inside the rim stop
+        // short of, and every place found on a grid over it, to the bow
+        // between two samples.
+        let rim = [1.2e7, 2.0e6, 1.8e7, 4.5e6];
+        let [w, s, e, n] = crs84_envelope(&laea, rim).unwrap();
+        assert!(e < w, "{w}..{e}");
+        assert!((e + 170.0).abs() < 5.0 && s <= -52.0, "{w}, {s}, {e}, {n}");
+        for i in 0..100 {
+            for j in 0..100 {
+                let x = rim[0] + (f64::from(i) + 0.5) * 6.0e4;
+                let y = rim[1] + (f64::from(j) + 0.5) * 2.5e4;
+                let Some((lon, lat)) = laea.inverse(x, y) else {
+                    continue;
+                };
+                let lon = wrap_lon(lon);
+                assert!(
+                    (lon >= w - 0.2 || lon <= e + 0.2) && (s - 0.2..=n + 0.2).contains(&lat),
+                    "({x}, {y}) is ({lon}, {lat}), outside {w}, {s}, {e}, {n}"
+                );
+            }
+        }
+        // Past the disk: no place.
+        assert_eq!(crs84_envelope(&laea, [5.0e7, 5.0e7, 6.0e7, 6.0e7]), None);
     }
 
     /// A polar stereographic grid off the pole that crosses the meridian

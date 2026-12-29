@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use deadpool_postgres::{Client, Pool};
+use deadpool_postgres::Client;
 use tokio::sync::OnceCell;
 use tokio::time::{timeout_at, Instant};
 
 use crate::catalog::{AuditClient, AuditError, AUDIT_TIMEOUT};
 use crate::config::PostgisEngineConfig;
+use crate::pool::DbPool;
 use crate::schema::{LocationSource, ObservationSchema, QualifiedTable};
 use crate::security::quote_ident;
 
@@ -23,7 +24,7 @@ pub(crate) struct IndexAudit {
 }
 
 impl IndexAudit {
-    pub(crate) fn new(cfg: &PostgisEngineConfig, pool: &Arc<Pool>) -> Self {
+    pub(crate) fn new(cfg: &PostgisEngineConfig, pool: &Arc<DbPool>) -> Self {
         Self {
             mappings: mappings(cfg),
             completed: OnceCell::new(),
@@ -32,7 +33,7 @@ impl IndexAudit {
         }
     }
 
-    pub(crate) async fn check(&self, collection: &str, pool: &Pool) {
+    pub(crate) async fn check(&self, collection: &str, pool: &DbPool) {
         let result = self
             .completed
             .get_or_try_init(|| async {
@@ -78,9 +79,9 @@ impl IndexAudit {
 
 // Keep warning identity across incremental reloads without retaining pools or
 // caching catalog results. A changed mapping always performs a fresh audit.
-fn warnings_for_pool(pool: &Arc<Pool>) -> Arc<Mutex<HashSet<Diagnostic>>> {
+fn warnings_for_pool(pool: &Arc<DbPool>) -> Arc<Mutex<HashSet<Diagnostic>>> {
     type Warnings = Mutex<HashSet<Diagnostic>>;
-    type Entry = (Weak<Pool>, Weak<Warnings>);
+    type Entry = (Weak<DbPool>, Weak<Warnings>);
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Entry>>> = OnceLock::new();
     let mut registry = REGISTRY
         .get_or_init(Mutex::default)
@@ -249,7 +250,7 @@ struct Index {
     keys: Vec<Key>,
 }
 
-async fn inspect(pool: &Pool, mappings: &[Mapping]) -> Result<Vec<Finding>, AuditError> {
+async fn inspect(pool: &DbPool, mappings: &[Mapping]) -> Result<Vec<Finding>, AuditError> {
     let deadline = Instant::now() + AUDIT_TIMEOUT;
     let client = timeout_at(deadline, pool.get())
         .await

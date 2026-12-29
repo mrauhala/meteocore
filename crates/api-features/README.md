@@ -70,7 +70,8 @@ while the engines stay free of HTTP and JSON.
 | `/features/api/docs` | HTML | Swagger UI from embedded assets under `/features/api/docs/`; no CDN |
 | `/features/conformance` | JSON, HTML | |
 | `/features/collections` | JSON, HTML | collections that have a feature engine; Common collection search |
-| `/features/collections/{id}` | JSON, HTML | `itemType: "feature"`, `crs`, `storageCrs` (CRS84), `numberItems` (left out where the engine cannot count its features from memory: PostGIS `events`), `extent`, an `items` link, and a `tilesets-vector` link when api-tiles serves the collection as vector tiles; WIS2 topic `themes`, configured or from a WIS2 subscription, and WCMP2 `describedby` links, configured or learned from WIS2 notifications (#1356) |
+| `/features/collections/{id}` | JSON, HTML | `itemType: "feature"`, `crs`, `storageCrs` (CRS84), `numberItems` (left out where the engine cannot count its features from memory: PostGIS `events`), `extent`, an `items` link, a `sortables` link, and a `tilesets-vector` link when api-tiles serves the collection as vector tiles; WIS2 topic `themes`, configured or from a WIS2 subscription, and WCMP2 `describedby` links, configured or learned from WIS2 notifications (#1356) |
+| `/features/collections/{id}/sortables` | JSON Schema | the properties `sortby` takes; takes only `f=json` |
 | `/features/collections/{id}/items` | GeoJSON, HTML | a page of features |
 | `/features/collections/{id}/items/{featureId}` | GeoJSON, HTML | one feature; takes only `f` and `crs` |
 
@@ -93,8 +94,9 @@ any `bbox` or `datetime`. The search rules are in
 | Part 1 `gmlsf0` / `gmlsf2` | no | no GML encoding |
 | Part 3 Filtering (CQL2) | no | `filter`, `filter-lang`, `filter-crs` are a 400; no `/queryables` |
 | Part 4 Create, Replace, Update, Delete | no | read-only |
-| Part 5 Schemas | no | no `/schema` |
-| Part 8 Sorting (draft) | no | `sortby` works on `/items`; the class and `/sortables` are absent |
+| Part 5 Schemas (Common Part 3) `schemas`, `sortables` | yes | `/collections/{id}/sortables`, on every collection; see [Sortables](#sortables). The shared root serves the resource without declaring the classes: they ask for the link on all collections, and it also lists collections without features |
+| Part 5 `returnables-and-receivables`, `queryables` | no | no `/schema`, no `/queryables` |
+| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | no | `sortby` works on `/items` and its properties are published, but two rules are unmet: a value outside the draft's schema must be a 400, while spaces around a name (`score,%20-size`) are accepted here; and a property listed twice fits that schema but is a 400 here |
 
 `/conformance` also lists OGC API - Common Part 1 (`core`, `landing-page`,
 `oas30`) and Part 2 (`collections`, `json`, `html`). Common Part 4
@@ -142,6 +144,16 @@ Property filters:
   once per request (`ds_core::feature::PropertyFilters`), not per feature.
 
 Example: `/features/collections/cap-alerts/items?severity=Severe&limit=10`.
+
+### Sortables
+
+`/collections/{id}/sortables` is a JSON Schema (`application/schema+json`,
+draft 2020-12) with one property per name `sortby` takes on that collection:
+its `title`, `type`, and `format: date-time` for an instant. An engine states
+them in `FeatureEngine::sortables`. `additionalProperties` is `false`: any
+other name is a 400. A collection that cannot be sorted has the resource with
+no properties. The features carry a null, or leave the property out, where
+the value is unknown; those sort last.
 
 ### CRS by reference
 
@@ -303,7 +315,10 @@ api-tiles vector-tile cache key.
 - Every `bbox` test above handles a box that crosses the antimeridian.
 - ODIM PVOL site filters: `nod`, `name`, `wmo`, `longitude`, `latitude`,
   `antenna_height_m`, `quantities`, `elevation_angles`,
-  `coverage_radius_m`, `latest_volume_time`, `volume_count`, `collection`.
+  `coverage_radius_m`, `beamwidth_h_deg`, `beamwidth_v_deg`,
+  `quality_tasks`, `latest_volume_time`, `volume_count`, `collection`. The
+  property `nyquist_velocities`, a list of records, is served but is not a
+  filter.
 - Nowcast sorts on `significance`, `significance_rank`, `max_dbz`,
   `area_km2`, `track_age`, `speed_ms`, `bearing_deg`,
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and

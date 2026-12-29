@@ -80,9 +80,30 @@ Derivation rules (hard-won from production timeouts):
 
 - **DSN via env var only:** `[postgis].dsn_env` names an env var; a literal
   `postgres://` URL in TOML is rejected unless `MC_ALLOW_INLINE_DB_URL=1`.
-- **TLS is deferred (#110 follow-up):** v1 passes `NoTls`; `sslmode=` is
-  parsed but not applied; a startup WARN fires when a non-loopback DSN
-  lacks `sslmode=require`. Reach the DB over private network/VPN/loopback.
+- **TLS follows the DSN's `sslmode` as libpq means it (#531, `tls.rs`):**
+  the driver knows only `disable`/`prefer`/`require`, so
+  `tls::take_ssl_params` takes `sslmode` and `sslrootcert` out of the DSN
+  before it parses the rest; `pool::normalize_dsn` is the one DSN parser.
+  A setting that asks for more than it would get (`verify-ca` without
+  `sslrootcert`, a root under `prefer`, client certificates, `allow`) is a
+  load error, never a weaker mode; its message names no DSN value, since
+  `/health` shows it.
+  - Every connection goes through the pool's `tls::Connector`: the pool's
+    own, `DbPool::connect_apart` (ping, schema validation) and
+    `Connector::cancel`. Never call `tokio_postgres::connect` or
+    `cancel_query` elsewhere in the engine: a connection opened another way
+    disagrees with the pool about the server.
+  - Only `prefer` retries without TLS, and only after a `HandshakeError`
+    (one WARN per pool). The driver itself does not retry, which would make
+    an upgrade cut off a server with a broken TLS setup.
+  - `WithoutHostName` still checks that the server holds its certificate's
+    key: SCRAM channel binding relies on it.
+  - A pool whose mode leaves the server unverified WARNs once at build for a
+    host that is not local (`pool::exposure`).
+  - The driver's `Display` of a TLS error leaves out the cause: log `?e`.
+  - `src/tls/tests.rs` runs real handshakes against a server of its own;
+    `tests/support/tls.rs` against PostgreSQL in CI, where the workflow turns
+    TLS on, so every database test runs over it.
 - Every identifier: `ds_core::config::is_valid_sql_identifier` at load +
   `security::quote_ident` at emit. Every value: `$N` bind.
 - **An area polygon is parsed before any SQL (#1494).** Every mode reads
@@ -152,7 +173,7 @@ Derivation rules (hard-won from production timeouts):
   (#1617). Never collect a window's `Row`s. A station grid's analysis reads
   run on its compute pool, without a deadline.
 - **Per-URL pool** shared across collections on the same
-  `(host, port, db, user, sslmode)` tuple; first-caller-wins on size;
+  `(host, port, db, user, sslmode, sslrootcert)` tuple; first-caller-wins on size;
   `HARD_POOL_CAP = 32`. A checkout waits at most `pool::POOL_WAIT_TIMEOUT`
   (30 s, the longest request deadline) for a free connection; past it the
   checkout is `ResourceExhausted` (`pool::checkout_error`), so a call

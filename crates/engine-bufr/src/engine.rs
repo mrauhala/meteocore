@@ -14,7 +14,8 @@ use ds_core::datetime::parse_iso8601_duration;
 use ds_core::error::DataServerError;
 use ds_core::feature::{
     check_area_station_count, check_mask_budget, parse_area_coords, parse_point_coords,
-    sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, MAX_AREA_POINT_COVERAGES,
+    sort_features, DatetimeInterval, Feature, FeaturePage, FeatureQuery, Sortable, SortableType,
+    MAX_AREA_POINT_COVERAGES,
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::great_circle_distance_m;
@@ -1131,7 +1132,12 @@ impl ds_core::edr_engine::EdrEngine for BufrEngine {
 // FeatureEngine
 // ---------------------------------------------------------------------------
 
-const SORTABLES: &[&str] = &["last_report", "first_report", "report_count", "name"];
+const SORTABLES: &[Sortable] = &[
+    Sortable::new("last_report", "Latest report", SortableType::DateTime),
+    Sortable::new("first_report", "Oldest report kept", SortableType::DateTime),
+    Sortable::new("report_count", "Reports kept", SortableType::Integer),
+    Sortable::new("name", "Station name", SortableType::String),
+];
 
 impl FeatureEngine for BufrEngine {
     fn filterables(&self) -> ds_core::feature::FilterableProperties {
@@ -1207,7 +1213,7 @@ impl FeatureEngine for BufrEngine {
         self.snapshot.load().features.len()
     }
 
-    fn sortables(&self) -> &[&'static str] {
+    fn sortables(&self) -> &[Sortable] {
         SORTABLES
     }
 

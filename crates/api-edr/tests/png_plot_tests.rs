@@ -637,3 +637,135 @@ async fn section_png_is_drawn_on_the_query_executor() {
         assert!(place.in_query, "drawn outside the query: {place:?}");
     }
 }
+
+/// A forecast's pressure-level profiles at one point: hourly times, with Q0
+/// and Q1 on two levels each.
+struct ProfileSeriesEngine {
+    times: u32,
+}
+
+impl EdrEngine for ProfileSeriesEngine {
+    fn get_locations(&self) -> Result<Arc<LocationSnapshot>, DataServerError> {
+        Ok(LocationSnapshot::empty())
+    }
+    fn query_location(
+        &self,
+        _id: &str,
+        _dt: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        _p: Option<&[String]>,
+        _z: Option<&[f64]>,
+        _rt: Option<DateTime<Utc>>,
+    ) -> Result<CoverageResponse, DataServerError> {
+        self.query_position("", None, None, None, None)
+    }
+    fn get_parameters(&self) -> Vec<String> {
+        vec!["Q0".into(), "Q1".into()]
+    }
+    fn get_temporal_extent(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        None
+    }
+    fn get_spatial_extent(&self) -> Option<[f64; 4]> {
+        None
+    }
+    fn supported_query_types(&self) -> Vec<String> {
+        vec!["position".into(), "locations".into()]
+    }
+    fn query_position(
+        &self,
+        _coords: &str,
+        _dt: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        _p: Option<&[String]>,
+        _z: Option<&[f64]>,
+        _rt: Option<DateTime<Utc>>,
+    ) -> Result<CoverageResponse, DataServerError> {
+        let start: DateTime<Utc> = "2026-05-15T00:00:00Z".parse().unwrap();
+        let profile = |hour: u32| {
+            let named = ["Q0", "Q1"].map(|name| {
+                let description = ParameterDescription {
+                    label: name.into(),
+                    unit: "K".into(),
+                    observed_property: name.into(),
+                    standard_name: None,
+                };
+                let range = NdArray {
+                    shape: vec![2],
+                    axis_names: vec!["z".into()],
+                    values: vec![Some(10.0), Some(20.0)],
+                    precision: ValuePrecision::F64,
+                };
+                (name.to_string(), (description, range))
+            });
+            QueryResult {
+                domain: DomainDescription::VerticalProfile {
+                    x: 25.0,
+                    y: 60.0,
+                    t: Some(start + chrono::Duration::hours(hour.into())),
+                    z: VerticalCoord {
+                        kind: VerticalKind::Pressure,
+                        values: vec![1000.0, 500.0],
+                    },
+                },
+                parameters: named
+                    .iter()
+                    .map(|(n, (d, _))| (n.clone(), d.clone()))
+                    .collect(),
+                ranges: named.into_iter().map(|(n, (_, r))| (n, r)).collect(),
+            }
+        };
+        Ok(CoverageResponse::Collection(
+            (0..self.times).map(profile).collect(),
+        ))
+    }
+}
+
+/// #1568: more than six profile times are a time-height section on
+/// `position` and `locations`, a panel per parameter in its own style; up to
+/// six stay lines, which draw in none of the styles' colours.
+#[tokio::test]
+async fn a_long_series_of_profiles_is_a_time_height_section() {
+    let styles = solid_layers(&[("c", GREEN), ("c/Q0", RED)]);
+    for uri in [
+        "/collections/c/position?coords=POINT(25%2060)&f=png",
+        "/collections/c/locations/here?f=png",
+    ] {
+        let (status, ct, body) = request_styled(
+            Arc::new(ProfileSeriesEngine { times: 7 }),
+            styles.clone(),
+            uri,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(ct, "image/png");
+        assert_eq!(png_size(&body), (800, 600));
+        let counts = colours_per_panel(&body, 2, &[RED, GREEN]);
+        // Every pixel of the 678 × 244 plot area inside its frame.
+        assert!(counts[0][0] > 677 * 242, "Q0 fills red: {counts:?}");
+        assert!(counts[1][1] > 677 * 242, "Q1 fills green: {counts:?}");
+        assert_eq!((counts[0][1], counts[1][0]), (0, 0), "{counts:?}");
+
+        let (status, _, body) = request_styled(
+            Arc::new(ProfileSeriesEngine { times: 6 }),
+            styles.clone(),
+            uri,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let lines = colours_per_panel(&body, 1, &[RED, GREEN]);
+        assert_eq!(lines, [[0, 0]], "six times are lines: {uri}");
+    }
+}
+
+/// A height that cannot hold the section's panels was answered with lines
+/// before there were sections, and still is.
+#[tokio::test]
+async fn a_time_height_section_that_cannot_fit_falls_back_to_lines() {
+    let (status, _, body) = request_styled(
+        Arc::new(ProfileSeriesEngine { times: 7 }),
+        solid_layers(&[("c", RED)]),
+        "/collections/c/position?coords=POINT(25%2060)&f=png&height=120",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(png_size(&body), (800, 120));
+    assert_eq!(colours_per_panel(&body, 1, &[RED]), [[0]]);
+}

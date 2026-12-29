@@ -9,6 +9,7 @@ pub mod query;
 pub mod schema;
 pub mod security;
 pub mod station_map;
+pub mod tls;
 
 pub use engine::PostgisEngine;
 pub use health::{Health, HealthSnapshot, HealthStatus, LiveHealth};

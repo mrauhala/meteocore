@@ -12,6 +12,8 @@ certify VIL, change serving behaviour, or enable the nowcast `VolumeFacts` join
 ```sh
 cargo run --offline --release -p engine-odim --example voxel_validation -- \
   testdata/radar-fmi-pvol/202605191050_fivih_PVOL.h5 DBZH 1
+# Third argument: a beam width in degrees to assume, or `file`, the default,
+# for the vertical width the file states (`how/beamwV`, else `how/beamwidth`).
 # Optional fourth argument: semicolon-separated radius,azimuth,height counts.
 cargo run --offline --release -p engine-odim --example voxel_validation -- \
   testdata/radar-fmi-pvol/202605191050_fivih_PVOL.h5 DBZH 0.5 '128,360,48'
@@ -42,8 +44,10 @@ The angular/radial centres change too, so these grids are not nested samples.
   50 dBZ. `n/a` means no qualifying sample, not a zero-height top. These are
   band-wide threshold diagnostics, not matched storm-cell attributes. The
   cell product's top-face convention is different.
-- **Beam support model:** each tilt has a declared full angular width (default
-  1°; an assumption, not retrieved beam metadata). At each output column it
+- **Beam support model:** each tilt has one full angular width: the one given on
+  the command line, an assumption, or else the vertical half-power width the
+  file states. A file that states none, or sweeps that differ, needs the
+  argument. The results below assume 1°, whatever their files state. At each output column it
   holds the native ray/bin value constant across that beam. Overlaps are split
   at adjacent-tilt midpoints; gaps remain unobserved. Repeated tilts contribute
   depth once, using the first requested-quantity sweep. This agrees with the

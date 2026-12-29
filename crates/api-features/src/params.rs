@@ -1,5 +1,5 @@
 use ds_core::error::DataServerError;
-use ds_core::feature::{Bbox, DatetimeInterval, SortDirection, SortKey};
+use ds_core::feature::{Bbox, DatetimeInterval, SortDirection, SortKey, Sortable};
 
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
@@ -199,9 +199,12 @@ impl ItemQueryParams {
 /// arrives here as `" id"`. A leading space is therefore treated as the
 /// ascending marker it actually is; clients that percent-encode it as `%2B`
 /// (as the spec's own example does) land on the same result.
-pub fn parse_sortby(s: &str, sortables: &[&str]) -> Result<Vec<SortKey>, DataServerError> {
+pub fn parse_sortby(s: &str, sortables: &[Sortable]) -> Result<Vec<SortKey>, DataServerError> {
     let invalid = |msg: String| DataServerError::InvalidParameter(msg);
-    let valid_list = || sortables.join(", ");
+    let valid_list = || {
+        let names: Vec<&str> = sortables.iter().map(|s| s.name).collect();
+        names.join(", ")
+    };
 
     let mut keys: Vec<SortKey> = Vec::new();
     for raw in s.split(',') {
@@ -226,7 +229,8 @@ pub fn parse_sortby(s: &str, sortables: &[&str]) -> Result<Vec<SortKey>, DataSer
                 "sortby: empty sort term in '{s}' (expected [+|-]<property>, comma-separated)"
             )));
         }
-        // Part 8 pattern `[+|-]?[A-Za-z_].*`.
+        // Every sortable's name starts so; Part 8's own pattern
+        // `^[+-]?[^+\-\s,][^\s,]*$` is wider.
         if !property
             .chars()
             .next()
@@ -236,7 +240,7 @@ pub fn parse_sortby(s: &str, sortables: &[&str]) -> Result<Vec<SortKey>, DataSer
                 "sortby: property '{property}' must start with a letter or underscore"
             )));
         }
-        if !sortables.contains(&property) {
+        if !sortables.iter().any(|s| s.name == property) {
             return Err(invalid(if sortables.is_empty() {
                 "sortby: this collection does not support sorting".to_string()
             } else {

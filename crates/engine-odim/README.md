@@ -58,7 +58,9 @@ available.
   again until there is room. Room goes first to radars already served, then
   to those with the most volumes. A radar whose collection is registered
   keeps its place while its volumes are gone. An explicit reload drops such
-  collections, and the next poll fills their places.
+  collections, and the next poll fills their places. With
+  `forget_sites_after` the server drops one by itself once its radar has
+  been absent that long, and registers it again if it returns.
 - **Lazy polar pixels.** Pixel arrays are decoded per moment on first use
   into a shared byte-bounded cache (`[memory.caches] pvol_pixel`, default
   1024). Each scan pre-decodes the default quantity, or the
@@ -177,12 +179,26 @@ available.
   the base id `{id}`): one Point feature per radar at its antenna, id =
   `NOD`, with `nod`, `name`, `wmo`, `longitude`, `latitude`,
   `antenna_height_m`, `quantities`, `elevation_angles`, `coverage_radius_m`,
-  `latest_volume_time`, `volume_count` and `collection`, and a `related`
+  `beamwidth_h_deg`, `beamwidth_v_deg`, `nyquist_velocities`,
+  `quality_tasks`, `latest_volume_time`, `volume_count` and `collection`, and a `related`
   link to the site collection when Maps, Tiles or EDR serves it. `bbox`
   matches the antenna; `datetime` keeps sites with a volume in the
   interval. The collection's temporal extent runs from the oldest to the
   newest volume of any site. The same site list feeds a nowcast
   collection's `radar_source`.
+- **Beam width, Nyquist velocity and quality processing** in the inventory
+  are what the site's latest volume states, never a typical value:
+  - `beamwidth_h_deg` and `beamwidth_v_deg`: the lowest sweep's half-power
+    widths, from `how/beamwH` and `how/beamwV`, else `how/beamwidth`. Null
+    when the file has none.
+  - `nyquist_velocities`: one `{elevation_angle, nyquist_velocity_ms}` per
+    sweep, lowest first, from `how/NI`. The velocity is null for a sweep
+    without one, as in volumes that hold only reflectivity.
+  - `quality_tasks`: the `how/task` names of the volume's quality groups,
+    such as `se.smhi.detector.beamblockage`. Empty when it has none. The
+    quality fields themselves are not served.
+
+  An attribute at a sweep (`/datasetN/how`) overrides the file's (`/how`).
 
 ## Configuration
 
@@ -236,6 +252,7 @@ max_files = 24
 | `cadence_secs` | — | `odim`, template | Spacing of probed timestamps; required in template mode |
 | `max_sites` | `256` | `odim-volume` | Most radars registered, each a collection; `0` is a load error |
 | `nod_key_pattern` | — | `odim-volume` | Skip a volume whose `NOD` is not the radar its key or path names, for a source spanning several producers. The pattern is the last `/`-separated segments of the key, with `{nod}` exactly once and `*` for any other text in a segment: `"{nod}/*"` for files in their radar's folder, `"{nod}/*/*"` one level deeper, `"*_{nod}_PVOL.h5"` for the file name. ASCII case is ignored; a key of another shape is skipped too. Any other form is a load error |
+| `forget_sites_after` | — | `odim-volume` | ISO 8601 duration of at least a day, such as `"P7D"`: a radar absent from the catalog that long loses its collection and `/health` entry within about 30 s, without a reload. Only time in which the source delivers other radars' volumes counts, at most an hour per new volume time, so an outage of the whole source drops nothing. Set it longer than the longest outage of one radar: past it that radar's URLs answer 404. Unset: kept until a reload |
 | `resampling` | `"nearest"` | `odim-volume` | Map render: `"nearest"` or `"bilinear"` (EDR and 3D Tiles always use nearest) |
 | `prewarm_sweeps` | `1` | `odim-volume` | Lowest sweeps pre-decoded per volume; `0` disables |
 | `prewarm_quantities` | default quantity | `odim-volume` | Quantities pre-decoded at those sweeps, e.g. `["DBZH", "VRADH"]`; one a volume lacks is skipped. `/admin/cache-plan` reports the floor this puts on `[memory.caches] pvol_pixel`, twice the pre-warm set, and a WARN names it when the cache is below |

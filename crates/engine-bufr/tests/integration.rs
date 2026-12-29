@@ -433,7 +433,14 @@ fn features_station_points_bbox_datetime_and_sortby() {
     assert_eq!(page.features[0].id, "0-20000-0-64384");
     assert_eq!(page.number_returned, 2);
     assert_eq!(page.next_offset, Some(2));
-    assert!(e.sortables().contains(&"last_report"));
+    // The Sortables schema declares each property's type as served (#683).
+    for sortable in e.sortables() {
+        let served = f.properties.get(sortable.name).unwrap();
+        assert!(
+            sortable.value_type.admits(served),
+            "{sortable:?}: {served:?}"
+        );
+    }
     assert!(e.spatial_extent().is_some() && e.temporal_extent().is_some());
     assert!(e.data_version() > 0);
 }

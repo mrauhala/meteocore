@@ -49,6 +49,7 @@ fn config(max_files: Option<usize>) -> OdimConfig {
         prewarm_quantities: None,
         max_sites: ds_core::config::DEFAULT_MAX_SITES,
         nod_key_pattern: None,
+        forget_sites_after: None,
     }
 }
 

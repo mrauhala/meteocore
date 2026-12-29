@@ -154,6 +154,22 @@ locations (`EdrEngine::serves_station_series`: CSV, BUFR, PostGIS stations).
   A parameter without a style of its own uses the collection's default.
   A location list has no PNG.
 
+  A vertical profile has two plots. Up to six times are overlaid lines: the
+  value along x, the level along y. More times at one point, on more than
+  one level, are a time-height section: one heatmap panel per parameter,
+  time (UTC) along x, the level along y and the value as colour, in the
+  same styles as a cross-section's panels. In both, pressure and model
+  levels grow downwards and other vertical axes upwards. Each profile is
+  drawn on its own levels, never interpolated: a cell reaches midway to the
+  next level and the next time, so a missing time is covered by its
+  neighbours, and levels a profile does not reach stay white. Without
+  `height` the image grows with the parameters, as a cross-section does. A
+  section whose panels do not fit the `height`, and the profiles of several
+  points, are drawn as lines. The CoverageJSON is one `VerticalProfile`
+  per time either way; where the collection offers `cube`, a `bbox` around
+  one grid cell's centre gives the same series as one `Grid`, one array
+  `[t, z, y, x]` per parameter, with the cell's own values.
+
 ### Location lists
 
 `/locations/{locId}` takes a comma-separated list of ids; `%2C` is a comma

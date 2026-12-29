@@ -1443,8 +1443,10 @@ mod feature_html {
         fn filterables(&self) -> FilterableProperties {
             Arc::new(["name".to_owned(), "population".to_owned()].into())
         }
-        fn sortables(&self) -> &[&'static str] {
-            &["population"]
+        fn sortables(&self) -> &[Sortable] {
+            const POPULATION: Sortable =
+                Sortable::new("population", "Population", SortableType::Integer);
+            &[POPULATION]
         }
         fn label(&self, feature: &Feature) -> Option<String> {
             let name = feature.properties.get("name")?.as_str()?;

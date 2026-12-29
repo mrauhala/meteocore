@@ -614,7 +614,7 @@ resource as currently filtered and paged.
 
 - Common Part 4 Searchable Collections is not declared. Draft OGC 25-046
   also requires `sd` and `resolution`, which are not implemented.
-- There is no sortables resource, CQL2 filtering or collection hierarchy.
+- The collection list has no sortables resource, CQL2 filtering or collection hierarchy.
 - Text search has no ranking, quoting, stemming or language-specific
   tokenizer.
 - The workbench has no HTML views of map images, tiles, WMS or 3D Tiles.

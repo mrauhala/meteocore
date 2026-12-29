@@ -21,8 +21,8 @@ reads them in place.
 - Before serving data, each refresh checks the mapped time and geometry
   columns in the database. Advisory privilege and index findings go to the
   log.
-- Collections on the same `(host, port, database, user, sslmode)` share one
-  connection pool.
+- Collections on the same `(host, port, database, user, sslmode,
+  sslrootcert)` share one connection pool.
 
 | `observations.shape` | Layout | EDR | Features | Tiles | WMS, Maps |
 |---|---|---|---|---|---|
@@ -86,6 +86,36 @@ nothing internal.
 Put the DSN in an environment variable
 (`export OBS_DSN='postgres://meteocore_ro:…@127.0.0.1:5432/weather'`); a
 literal URL in `dsn_env` is rejected unless `MC_ALLOW_INLINE_DB_URL=1`.
+
+### TLS
+
+The DSN's `sslmode` and `sslrootcert` mean what they mean to `psql`. For a
+database reached over a network, use
+`…/weather?sslmode=verify-full&sslrootcert=/etc/meteocore/db-ca.pem`.
+
+| `sslmode` | Encrypted | Server verified |
+|---|---|---|
+| `disable` | never | no |
+| `prefer` (default) | if the server offers TLS and the handshake succeeds | no |
+| `require` | always | no; with `sslrootcert`, as `verify-ca` |
+| `verify-ca` | always | its certificate is signed by a CA in `sslrootcert`, which is required |
+| `verify-full` | always | that, and the certificate names the DSN's host; without `sslrootcert`, or with `sslrootcert=system`, the CAs are the system's |
+
+- `sslrootcert` is a PEM file of one or more CA certificates, read when the
+  pool is built: restart to apply a replaced file.
+- `verify-full` reads the certificate's subject alternative names, never its
+  common name; a host given as an address needs an address entry. The server
+  certificate must be X.509 version 3 and signed by the CA, not the CA
+  certificate itself.
+- A combination that would verify less than it says fails the collection at
+  load with the reason: `verify-ca` without `sslrootcert`, or `sslrootcert`
+  with `disable` or `prefer`. So do `sslmode=allow` and client certificates
+  (`sslcert`, `sslkey`), which are not supported.
+- PostgreSQL has no TLS on a Unix socket, so `require` and stronger fail
+  there; leave `sslmode` out.
+- A database on another host that is not verified logs a warning at load.
+- A failed handshake counts as an unreachable database: the log has the
+  cause, such as `UnknownIssuer` or `NotValidForName`.
 
 ### Station collection
 
@@ -415,8 +445,7 @@ Formats: [api-edr](../api-edr/README.md),
 
 ## Limits
 
-- No native TLS: connections are plaintext and `sslmode=require` fails. Use
-  loopback, a private network, a VPN or an SSH tunnel.
+- TLS without client certificates or revocation lists (see [TLS](#tls)).
 - No interpolation between stations (a
   [`station-grid`](../engine-station-grid/README.md) collection over this
   one grids them), no trajectory, cube or corridor, no vertical axis, no
@@ -433,6 +462,7 @@ MC_TEST_POSTGIS_DSN=postgres://… cargo test -p engine-postgis --test db -- --n
 
 The database tests skip without `MC_TEST_POSTGIS_DSN` (they fail instead
 with `MC_TEST_POSTGIS_REQUIRED=1`, as in CI, which runs them on
-PostgreSQL 17 with PostGIS and TimescaleDB). They need a superuser to create
+PostgreSQL 17 with PostGIS and TimescaleDB). The TLS test also needs
+`MC_TEST_POSTGIS_CA`, the CA of the database's `localhost` certificate. They need a superuser to create
 the extensions and their own schemas of synthetic stations. Contributor rules
 are in [CLAUDE.md](CLAUDE.md).

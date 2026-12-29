@@ -72,11 +72,18 @@ plus:
 ```
 /tiles/tileMatrixSets[/{tileMatrixSetId}]
 /tiles/collections/{id}/tiles[/{tileMatrixSetId}]
+/tiles/collections/{id}/vector/tiles/{tileMatrixSetId}               Vector tileset of a collection with map tiles too
 /tiles/collections/{id}/tiles/{tms}/{z}/{row}/{col}                  Map tile, or MVT with ?f=mvt
 /tiles/collections/{id}/styles/{styleId}/tiles/{tms}/{z}/{row}/{col} Styled map tile
 /tiles/collections/{id}/styles/{styleId}/legend                      Style legend
 ```
 
+- On the per-API service one list, `/tiles/collections/{id}/tiles`, holds a
+  collection's map and vector tilesets. Where it holds both, as for CAP,
+  `…/tiles/{tileMatrixSetId}` is the map tileset and
+  `…/vector/tiles/{tileMatrixSetId}` the vector one, so every list entry has
+  a `self` link to its own metadata (Tiles Req 10 B). Tiles of both kinds stay
+  below `…/tiles`. Elsewhere `…/vector/tiles/…` is a 404.
 - Tile paths are zoom, row (y), column (x). `WebMercatorQuad` (EPSG:3857) and
   `WorldCRS84Quad` (CRS84, 2 × 1 at zoom 0) use 256 × 256 tiles, zooms 0–24.
   A segment that is not a non-negative integer is a 400 naming it.

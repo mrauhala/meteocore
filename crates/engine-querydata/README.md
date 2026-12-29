@@ -41,7 +41,10 @@ Each file is one model run, and the newest run is the default.
 - **Sampling.** Bilinear interpolation between the four surrounding grid
   points, falling back to the nearest point when one of them is missing.
   On a lat/lon grid that spans all 360° of longitude, the first column
-  follows the last, so EDR and maps interpolate across the seam.
+  follows the last, so EDR and maps interpolate across the seam. A regional
+  grid may cross the antimeridian, with its east corner stored past 180° or
+  as a western longitude: positions, areas, trajectories and maps answer on
+  both sides of it (#882).
 - **Map rendering.** A lat/lon grid under geographic (CRS:84, EPSG:4326) or
   Web Mercator output is sampled per pixel, since it needs no projection.
   Every other pairing takes its output-to-grid pixel map from the shared

@@ -50,13 +50,14 @@ pub fn quote_ident(s: &str) -> Result<String, QuoteError> {
 }
 
 /// DSN parameters whose value is shown: none of them is a secret.
-const SHOWN_PARAMS: [&str; 7] = [
+const SHOWN_PARAMS: [&str; 8] = [
     "application_name",
     "connect_timeout",
     "dbname",
     "host",
     "port",
     "sslmode",
+    "sslrootcert",
     "user",
 ];
 

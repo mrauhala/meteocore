@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use deadpool_postgres::{Client, Pool};
+use deadpool_postgres::Client;
 use tokio::sync::OnceCell;
 use tokio::time::{timeout_at, Instant};
 
 use crate::catalog::{AuditClient, AuditError, AUDIT_TIMEOUT};
 use crate::config::PostgisEngineConfig;
+use crate::pool::DbPool;
 use crate::schema::{ObservationSchema, QualifiedTable};
 
 pub(crate) struct PrivilegeAudit {
@@ -22,7 +23,7 @@ pub(crate) struct PrivilegeAudit {
 }
 
 impl PrivilegeAudit {
-    pub(crate) fn new(cfg: &PostgisEngineConfig, pool: &Arc<Pool>) -> Self {
+    pub(crate) fn new(cfg: &PostgisEngineConfig, pool: &Arc<DbPool>) -> Self {
         Self {
             relations: mapped_relations(cfg),
             completed: OnceCell::new(),
@@ -33,7 +34,7 @@ impl PrivilegeAudit {
 
     /// Advisory: callers always keep their own metadata/health result. The
     /// successful OnceCell also prevents concurrent refreshes from re-auditing.
-    pub(crate) async fn check(&self, collection: &str, pool: &Pool) {
+    pub(crate) async fn check(&self, collection: &str, pool: &DbPool) {
         let result = self.completed.get_or_try_init(|| async {
             let report = inspect(pool, &self.relations).await?;
             self.log_warnings(collection, &report);
@@ -88,9 +89,9 @@ impl PrivilegeAudit {
 /// Engines retain the set across incremental reloads; dead pools leave no
 /// permanent registry entries. A rebuilt mapping is audited afresh, while an
 /// identical warning for a shared role/relation is emitted only once.
-fn warnings_for_pool(pool: &Arc<Pool>) -> Arc<Mutex<HashSet<Warning>>> {
+fn warnings_for_pool(pool: &Arc<DbPool>) -> Arc<Mutex<HashSet<Warning>>> {
     type Warnings = Mutex<HashSet<Warning>>;
-    type Entry = (Weak<Pool>, Weak<Warnings>);
+    type Entry = (Weak<DbPool>, Weak<Warnings>);
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Entry>>> = OnceLock::new();
     let mut registry = REGISTRY
         .get_or_init(Mutex::default)
@@ -153,7 +154,7 @@ struct Report {
     relations: Vec<Relation>,
 }
 
-async fn inspect(pool: &Pool, relations: &[QualifiedTable]) -> Result<Report, AuditError> {
+async fn inspect(pool: &DbPool, relations: &[QualifiedTable]) -> Result<Report, AuditError> {
     let deadline = Instant::now() + AUDIT_TIMEOUT;
     let client = timeout_at(deadline, pool.get())
         .await

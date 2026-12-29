@@ -510,6 +510,16 @@ fn paging_filters_and_ids() {
     let t = utc(15, 12);
     let all = features(&engine, &query(instant(t)));
     assert_eq!(all.number_matched, Some(192));
+    // The Sortables schema declares each property's type as served (#683).
+    for feature in &all.features {
+        for sortable in engine.sortables() {
+            let served = feature.properties.get(sortable.name).unwrap();
+            assert!(
+                sortable.value_type.admits(served),
+                "{sortable:?}: {served:?}"
+            );
+        }
+    }
 
     // Pages of the natural order are slices of the whole.
     let mut page_query = query(instant(t));

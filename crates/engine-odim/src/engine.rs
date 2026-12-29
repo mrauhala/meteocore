@@ -694,6 +694,11 @@ pub enum EngineError {
          for any other text (e.g. \"{{nod}}/*\" for files in their radar's folder)"
     )]
     BadNodKeyPattern { pattern: String },
+    #[error(
+        "ODIM `forget_sites_after = \"{value}\"` must be an ISO 8601 duration of at \
+         least a day (e.g. \"P7D\"), so that no ordinary outage drops a radar site"
+    )]
+    BadForgetSitesAfter { value: String },
 }
 
 impl OdimEngine {
@@ -780,11 +785,12 @@ impl OdimEngine {
 
         if config.max_sites != ds_core::config::DEFAULT_MAX_SITES
             || config.nod_key_pattern.is_some()
+            || config.forget_sites_after.is_some()
         {
             tracing::warn!(
-                "[{collection_id}] `max_sites` and `nod_key_pattern` have no effect on an \
-                 `odim` (COMP) collection — they only apply to the `odim-volume` (PVOL) \
-                 engine's radar sites"
+                "[{collection_id}] `max_sites`, `nod_key_pattern` and `forget_sites_after` \
+                 have no effect on an `odim` (COMP) collection — they only apply to the \
+                 `odim-volume` (PVOL) engine's radar sites"
             );
         }
 
@@ -1896,6 +1902,7 @@ mod tests {
             prewarm_quantities: None,
             max_sites: ds_core::config::DEFAULT_MAX_SITES,
             nod_key_pattern: None,
+            forget_sites_after: None,
         }
     }
 
