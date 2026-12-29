@@ -24,9 +24,9 @@ use crate::geojson::{
     encode_path_segment, FeatureIdentity, GeoJsonError, GeoJsonLink, LocationIndex,
 };
 use crate::params::{
-    check_crs, negotiate_edr_format, negotiate_list_format, parse_cube_bbox, parse_datetime,
-    parse_edr_format, parse_instances_query, parse_limit, parse_locations_query, parse_resolution,
-    parse_within_metres, parse_z, plot_dimensions, query_formats, resolve_z_levels,
+    chart_plot_dimensions, check_crs, negotiate_edr_format, negotiate_list_format, parse_cube_bbox,
+    parse_datetime, parse_edr_format, parse_instances_query, parse_limit, parse_locations_query,
+    parse_resolution, parse_within_metres, parse_z, query_formats, resolve_z_levels,
     section_plot_dimensions, split_location_ids, split_position_coords, AreaQueryParams,
     CubeQueryParams, DatetimeSelector, EdrFormat, LocationQueryParams, NegotiatedFormat,
     PositionQueryParams, RadiusQueryParams, TrajectoryQueryParams, ZSelector, CRS84_WKT,
@@ -150,6 +150,10 @@ fn response_budget_error(
     }
 }
 
+/// Sizes a plot of a number of stacked panels from a request's `width` and
+/// `height`, or says why it cannot fit.
+type PlotSize = fn(Option<u32>, Option<u32>, usize) -> Result<(u32, u32), DataServerError>;
+
 /// What a data query's GeoJSON representation needs besides the result: the
 /// engine (to name each station) and the request (for its `links`).
 struct GeoJsonRequest {
@@ -259,9 +263,20 @@ impl GeoJsonRequest {
             facts.push(("Requested time".to_owned(), datetime.clone()));
         }
         // The query's PNG: a cross-section's heatmap, or a series or
-        // profile plot where the result has one.
+        // profile plot where the result has one. One whose panels do not
+        // fit is a 400, not an image: the page leaves it out.
+        let height = pairs
+            .iter()
+            .find(|(k, _)| k == "height")
+            .and_then(|(_, v)| v.parse().ok());
+        let fits =
+            |size: PlotSize| size(None, height, crate::plot_convert::panel_count(result)).is_ok();
         let chart = (self.offered.contains(&EdrFormat::Png)
-            && (query_type == "trajectory" || crate::plot_convert::is_plottable(result)))
+            && if query_type == "trajectory" {
+                fits(section_plot_dimensions)
+            } else {
+                crate::plot_convert::is_plottable(result) && fits(chart_plot_dimensions)
+            })
         .then(|| crate::html::Chart {
             src: self.url(EdrFormat::Png),
             alt: format!("Plot of {}: {title}", plotted_parameters(result)),
@@ -561,8 +576,9 @@ struct PlotRequest {
 
 /// Draw a query's `f=png` plot: a time series of vertical profiles as a
 /// time-height section (#1568), every other plottable result as lines. An
-/// image too low for a section's panels keeps the lines, which it always
-/// answered. `plot` is `None` for a query type that never offers PNG.
+/// image too low for a section's panels keeps the lines, whose panels may be
+/// a little lower; one too low for those too is a 400, never blank. `plot`
+/// is `None` for a query type that never offers PNG.
 fn render_plot_png(
     result: &CoverageResponse,
     plot: Option<&PlotRequest>,
@@ -578,7 +594,8 @@ fn render_plot_png(
         Some((sections, (w, h))) => render_time_height(&sections, w, h),
         None => {
             let panels = coverage_response_to_panels(result).map_err(|e| bad_request(&e))?;
-            let (w, h) = plot_dimensions(width, height);
+            let (w, h) =
+                chart_plot_dimensions(width, height, panels.len()).map_err(|e| bad_request(&e))?;
             render_chart(&panels, w, h)
         }
     }
@@ -1250,7 +1267,10 @@ fn data_format_parameter(formats: &[EdrFormat]) -> serde_json::Value {
             }
             EdrFormat::Png => {
                 "PNG (a vertical-profile / time-series plot; profiles at more than 6 times \
-                 are a time-height section)"
+                 are a time-height section; one panel per parameter, 800 × 600 px unless width \
+                 and height say otherwise; without height, 10 or more parameters grow the image \
+                 to at most 2000 px; panels that cannot fit are a 400: raise height or name \
+                 fewer with parameter-name)"
             }
             EdrFormat::Csv => {
                 "CSV (text/csv;header=present, one row per location, time and parameter: \

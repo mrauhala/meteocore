@@ -292,7 +292,7 @@ with a 404.
 | `f` | see [Output formats](#output-formats); metadata resources take `json` or `html` |
 | `limit` | 1 to 10 000, larger values clamped, anything else a 400. On a data query it keeps the first top-level coverages (absent keeps all); PNG and HTML ignore it. On `/locations` it pages the list; absent returns the complete inventory |
 | `offset` | pages `/locations` and `/instances` (only with `limit`) and `items` |
-| `width`, `height` | PNG size, clamped to 160–2000 × 120–2000 px |
+| `width`, `height` | PNG size, clamped to 160–2000 × 120–2000 px; 800 × 600 by default. A PNG stacks one panel per parameter. Without `height` a line chart keeps 600 px up to 9 parameters and grows by 160 px per parameter from 10; cross-sections and time-height sections grow so from 4. Past 2000 px the panels get lower instead, down to 61 px (line chart) or 64 px (section). A `height` with less for each panel, or more than 32 parameters (31 in a cross-section), is a 400 asking for a larger `height` or fewer in `parameter-name`; a time-height section that does not fit is drawn as lines where those do. The HTML page leaves out a chart that would be that 400 |
 
 `/locations` takes only `limit`, `offset`, `bbox`, `datetime` and `f`. Its
 `datetime` keeps the locations with an observation in the window, which

@@ -499,21 +499,38 @@ fn accept_preference(accept: &str, offered: &[EdrFormat]) -> Option<EdrFormat> {
     best.map(|(_, rank)| offered[rank])
 }
 
-/// Default plot dimensions when `width`/`height` aren't supplied. The actual
-/// safe range is enforced inside `ds_render::render_chart`, so user input
-/// passes through unclamped here — one source of truth for the bounds.
-pub fn plot_dimensions(width: Option<u32>, height: Option<u32>) -> (u32, u32) {
-    (width.unwrap_or(800), height.unwrap_or(600))
-}
+/// The plot size when `width`/`height` aren't supplied. The renderer clamps
+/// what a request names to its safe range.
+const DEFAULT_PLOT_WIDTH: u32 = 800;
+const DEFAULT_PLOT_HEIGHT: u32 = 600;
 
-/// Default height of one stacked panel in a cross-section PNG without
-/// `height`: one panel keeps the 600 px default, more grow the image up to
-/// [`ds_render::HEATMAP_MAX_HEIGHT_PX`].
-pub const SECTION_DEFAULT_PANEL_PX: u32 = 160;
+/// Height of one stacked panel in a PNG that grows with its panel count
+/// because the request names no `height`.
+pub const DEFAULT_PANEL_PX: u32 = 160;
+
+/// The `(width, height)` of a line chart stacking one panel per parameter.
+/// Without `height` the image keeps the 600 px default while each panel can
+/// draw in it, up to nine; more grow it as a cross-section's do, so a chart
+/// of every parameter shows its data. What cannot fit is a 400, as in
+/// [`section_plot_dimensions`], never a blank image.
+pub fn chart_plot_dimensions(
+    width: Option<u32>,
+    height: Option<u32>,
+    panels: usize,
+) -> Result<(u32, u32), DataServerError> {
+    let min_panel = ds_render::CHART_MIN_PANEL_PX;
+    let default_height = if panels <= (DEFAULT_PLOT_HEIGHT / min_panel) as usize {
+        DEFAULT_PLOT_HEIGHT
+    } else {
+        grown_height(panels)
+    };
+    let height = height.unwrap_or(default_height);
+    stacked_plot_dimensions(width, height, panels, min_panel, "plot")
+}
 
 /// The `(width, height)` of a cross-section PNG stacking one heatmap panel
 /// per parameter. Without `height` the image grows with the panel count
-/// (600 px, or [`SECTION_DEFAULT_PANEL_PX`] per panel, up to
+/// (600 px, or [`DEFAULT_PANEL_PX`] per panel, up to
 /// [`ds_render::HEATMAP_MAX_HEIGHT_PX`]), so a volume's every parameter
 /// fits by default. A requested `height` too small for the panels, or more
 /// panels than the tallest image holds, is a 400 naming `height` and
@@ -523,32 +540,50 @@ pub fn section_plot_dimensions(
     height: Option<u32>,
     panels: usize,
 ) -> Result<(u32, u32), DataServerError> {
-    use ds_render::{HEATMAP_MAX_HEIGHT_PX, HEATMAP_MIN_PANEL_PX};
-    let (width, default_height) = plot_dimensions(width, None);
-    let panels = u32::try_from(panels).unwrap_or(u32::MAX);
-    let height = height.unwrap_or_else(|| {
-        default_height
-            .max(panels.saturating_mul(SECTION_DEFAULT_PANEL_PX))
-            .min(HEATMAP_MAX_HEIGHT_PX)
-    });
-    let need = panels.saturating_mul(HEATMAP_MIN_PANEL_PX);
+    let height = height.unwrap_or_else(|| grown_height(panels));
+    let min_panel = ds_render::HEATMAP_MIN_PANEL_PX;
+    stacked_plot_dimensions(width, height, panels, min_panel, "cross-section")
+}
+
+/// [`DEFAULT_PANEL_PX`] per panel, at least the default height and at most
+/// the tallest image.
+fn grown_height(panels: usize) -> u32 {
+    u32::try_from(panels)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(DEFAULT_PANEL_PX)
+        .clamp(DEFAULT_PLOT_HEIGHT, ds_render::HEATMAP_MAX_HEIGHT_PX)
+}
+
+/// The size of a PNG of `panels` stacked panels of at least `min_panel` px
+/// each, or the 400 naming what to change.
+fn stacked_plot_dimensions(
+    width: Option<u32>,
+    height: u32,
+    panels: usize,
+    min_panel: u32,
+    kind: &str,
+) -> Result<(u32, u32), DataServerError> {
+    use ds_render::HEATMAP_MAX_HEIGHT_PX;
+    let need = u32::try_from(panels)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(min_panel);
     if need > HEATMAP_MAX_HEIGHT_PX {
         return Err(DataServerError::InvalidParameter(format!(
-            "{panels} parameters do not fit one PNG cross-section: at most {} panels of \
-             {HEATMAP_MIN_PANEL_PX}px fit its {HEATMAP_MAX_HEIGHT_PX}px maximum height; \
+            "{panels} parameters do not fit one PNG {kind}: at most {} panels of \
+             {min_panel}px fit its {HEATMAP_MAX_HEIGHT_PX}px maximum height; \
              name fewer with parameter-name",
-            HEATMAP_MAX_HEIGHT_PX / HEATMAP_MIN_PANEL_PX
+            HEATMAP_MAX_HEIGHT_PX / min_panel
         )));
     }
     // The renderer clamps the height to 120..=2000 px before checking.
     if height.clamp(120, HEATMAP_MAX_HEIGHT_PX) < need {
         return Err(DataServerError::InvalidParameter(format!(
             "height {height}px is too small for {panels} parameter panels, which need at \
-             least {need}px ({HEATMAP_MIN_PANEL_PX}px each): raise height or name fewer \
+             least {need}px ({min_panel}px each): raise height or name fewer \
              with parameter-name"
         )));
     }
-    Ok((width, height))
+    Ok((width.unwrap_or(DEFAULT_PLOT_WIDTH), height))
 }
 
 /// Largest `limit` honoured, the maximum of EDR 1.2
@@ -2708,6 +2743,30 @@ mod tests {
         );
         for (height, panels) in [(Some(600), 16), (Some(100), 2), (None, 32)] {
             let err = section_plot_dimensions(None, height, panels).unwrap_err();
+            assert!(
+                matches!(&err, DataServerError::InvalidParameter(m) if m.contains("parameter-name")),
+                "{height:?} × {panels}: {err:?}"
+            );
+        }
+    }
+
+    /// A line chart keeps the 600 px default while its panels draw in it,
+    /// then grows; a named height is kept as long as every panel draws.
+    #[test]
+    fn chart_plot_dimensions_grow_and_reject() {
+        for (height, panels, size) in [
+            (None, 1, (800, 600)),
+            (None, 9, (800, 600)),
+            (None, 10, (800, 1600)),
+            (None, 32, (800, 2000)),
+            (Some(100), 1, (800, 100)),
+            (Some(549), 9, (800, 549)),
+            (Some(9999), 32, (800, 9999)),
+        ] {
+            assert_eq!(chart_plot_dimensions(None, height, panels).unwrap(), size);
+        }
+        for (height, panels) in [(Some(600), 10), (Some(100), 2), (None, 33)] {
+            let err = chart_plot_dimensions(None, height, panels).unwrap_err();
             assert!(
                 matches!(&err, DataServerError::InvalidParameter(m) if m.contains("parameter-name")),
                 "{height:?} × {panels}: {err:?}"

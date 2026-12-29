@@ -291,7 +291,17 @@ fn text_width(text: &str, scale: i32) -> i32 {
     text.chars().count() as i32 * (GLYPH_W as i32 + 1) * scale
 }
 
-/// Render `panels` (stacked vertically) to PNG bytes.
+/// The space above and below a line panel's plot frame.
+const CHART_MARGIN_TOP: i32 = 26;
+const CHART_MARGIN_BOTTOM: i32 = 30;
+
+/// The smallest height, in pixels, of one stacked [`render_chart`] panel:
+/// its margins plus the lowest frame it draws a line in. Lower than
+/// [`HEATMAP_MIN_PANEL_PX`], since charts this low have always been drawn.
+pub const CHART_MIN_PANEL_PX: u32 = (CHART_MARGIN_TOP + CHART_MARGIN_BOTTOM) as u32 + 5;
+
+/// Render `panels` (stacked vertically) to PNG bytes. An image without
+/// [`CHART_MIN_PANEL_PX`] for each panel is an error, never a blank image.
 pub fn render_chart(panels: &[Panel], width: u32, height: u32) -> Result<Vec<u8>, DataServerError> {
     if panels.is_empty() {
         return Err(DataServerError::Render("no panels to plot".into()));
@@ -299,7 +309,8 @@ pub fn render_chart(panels: &[Panel], width: u32, height: u32) -> Result<Vec<u8>
     // Bound the worst-case canvas: this runs synchronously on the request
     // worker, so cap the buffer well below the WMS raster sizes.
     let width = width.clamp(160, 2000);
-    let height = height.clamp(120, 2000);
+    let height = height.clamp(120, HEATMAP_MAX_HEIGHT_PX);
+    check_panel_height(panels.len(), height, CHART_MIN_PANEL_PX)?;
     let mut cv = Canvas::new(width, height);
 
     let n = panels.len() as i32;
@@ -318,9 +329,24 @@ pub fn render_chart(panels: &[Panel], width: u32, height: u32) -> Result<Vec<u8>
 /// height clamp, or [`render_heatmap`] fails.
 pub const HEATMAP_MIN_PANEL_PX: u32 = 64;
 
-/// The largest image height [`render_heatmap`] draws; a taller request is
-/// clamped to it.
+/// The largest image height [`render_heatmap`] and [`render_chart`] draw; a
+/// taller request is clamped to it.
 pub const HEATMAP_MAX_HEIGHT_PX: u32 = 2000;
+
+/// An error when an image `height` px high has less than `min_panel` px for
+/// each of `panels` stacked panels: a lower panel would silently skip
+/// drawing and leave an all-white PNG.
+fn check_panel_height(panels: usize, height: u32, min_panel: u32) -> Result<(), DataServerError> {
+    let need = panels as u64 * u64::from(min_panel);
+    if u64::from(height) < need {
+        return Err(DataServerError::Render(format!(
+            "image height {height}px is too small for {panels} stacked panel(s) \
+             (need ≥ {need}px); raise `height` or filter to one parameter with \
+             `parameter-name`"
+        )));
+    }
+    Ok(())
+}
 
 /// Render one or more [`Heatmap`]s (stacked vertically) to PNG bytes —
 /// the EDR cross-section (`Section`) plot. Each heatmap is colour-mapped
@@ -356,24 +382,10 @@ fn render_stacked<T>(
     }
     let width = width.clamp(160, 2000);
     let height = height.clamp(120, HEATMAP_MAX_HEIGHT_PX);
-
-    // Each stacked panel needs room for its top/bottom margins plus a few
-    // plot rows; below that the panel would silently skip
-    // drawing and return an all-white PNG. Fail loudly with an actionable
-    // message instead (raise `height` or filter to one parameter).
-    const MIN_PANEL_PX: u32 = HEATMAP_MIN_PANEL_PX;
-    let n = panels.len() as u32;
-    if height < n * MIN_PANEL_PX {
-        return Err(DataServerError::Render(format!(
-            "image height {height}px is too small for {n} stacked panel(s) \
-             (need ≥ {}px); raise `height` or filter to one parameter with \
-             `parameter-name`",
-            n * MIN_PANEL_PX
-        )));
-    }
+    check_panel_height(panels.len(), height, HEATMAP_MIN_PANEL_PX)?;
     let mut cv = Canvas::new(width, height);
 
-    let n = n as i32;
+    let n = panels.len() as i32;
     let panel_h = cv.h / n;
     for (i, panel) in panels.iter().enumerate() {
         let top = i as i32 * panel_h;
@@ -846,8 +858,8 @@ fn draw_panel(cv: &mut Canvas, panel: &Panel, top: i32, panel_h: i32) {
     // Margins carve the plot frame out of the panel's slice.
     let m_left = 58;
     let m_right = 12;
-    let m_top = 26;
-    let m_bottom = 30;
+    let m_top = CHART_MARGIN_TOP;
+    let m_bottom = CHART_MARGIN_BOTTOM;
 
     let x0 = m_left;
     let x1 = cv.w - m_right;
@@ -1311,6 +1323,33 @@ mod tests {
     fn multi_panel_stacks() {
         let png = render_chart(&[sample_panel(), sample_panel()], 500, 600).unwrap();
         assert_eq!(decode_dims(&png), (500, 600));
+    }
+
+    /// Ten or more panels in the default 600 px were an all-white image:
+    /// every panel skipped itself. Each panel now draws its line, or the
+    /// chart is an error.
+    #[test]
+    fn every_stacked_panel_draws_its_line_or_the_chart_is_an_error() {
+        const LINE: [u8; 3] = SERIES_COLORS[0];
+        for (n, height) in [(1, 120), (9, 600), (9, 549), (12, 732), (32, 2000)] {
+            let panels = vec![sample_panel(); n as usize];
+            let png = render_chart(&panels, 800, height).unwrap();
+            assert_eq!(decode_dims(&png), (800, height));
+            let at = decode_pixels(&png);
+            let band = height / n;
+            for panel in 0..n {
+                let drawn = (panel * band..(panel + 1) * band)
+                    // Left of the legend, whose swatch has the line's colour.
+                    .flat_map(|y| (59..700).map(move |x| (x, y)))
+                    .any(|(x, y)| at(x, y) == LINE);
+                assert!(drawn, "panel {panel} of {n} at {height}px");
+            }
+        }
+        for (n, height) in [(10, 600), (9, 548), (12, 731), (33, 2000), (33, 9999)] {
+            let panels = vec![sample_panel(); n];
+            let err = render_chart(&panels, 800, height).unwrap_err().to_string();
+            assert!(err.contains("too small"), "{n} at {height}px: {err}");
+        }
     }
 
     #[test]

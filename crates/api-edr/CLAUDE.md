@@ -352,6 +352,12 @@ and never under an instance.
   cross-section. A section that does not fit the `height` falls back to the
   lines, not to the cross-section's 400: those requests were always
   answered.
+- Size a line chart with `params::chart_plot_dimensions`, never a fixed
+  default: a panel under `ds_render::CHART_MIN_PANEL_PX` draws nothing, and
+  ten parameters in 600 px were a blank image. Up to nine keep 600 px (their
+  bytes are unchanged); more grow it, and a misfit is the cross-section's
+  400. The HTML data page embeds its chart only when the same function says
+  it fits, by `plot_convert::panel_count`.
 - `f=png` time-series plots are why this crate (alone among API crates)
   depends on ds-render.
 - A location with no data in the requested window returns `LocationNotFound`
