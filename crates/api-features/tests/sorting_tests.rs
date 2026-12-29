@@ -159,6 +159,7 @@ fn collection(id: &str) -> CollectionConfig {
         engine_type: "geojson".to_string(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

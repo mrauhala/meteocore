@@ -958,7 +958,7 @@ pub async fn collection(
                 api: "features",
             },
             &metadata,
-            config.license.as_ref(),
+            api_common::workbench::Credits::of(config),
             Some(&items_overview(engine.as_ref())),
             &api_common::workbench::Services::default(),
         ))

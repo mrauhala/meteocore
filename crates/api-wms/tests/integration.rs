@@ -90,6 +90,7 @@ fn build_empty_router() -> axum::Router {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -322,6 +323,7 @@ fn build_failing_router() -> axum::Router {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -586,6 +588,7 @@ fn build_populated_state_with_wms(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms,
@@ -990,6 +993,7 @@ fn build_counting_router_versioned(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -1273,6 +1277,7 @@ fn build_snapping_router_with(
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -1922,6 +1927,7 @@ fn site_collection_config(id: &str) -> CollectionConfig {
         engine_type: "odim-volume".to_string(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,
@@ -2218,6 +2224,68 @@ fn capabilities_list_layers_in_collection_id_order() {
     assert_eq!(names, expected, "layers must follow the collection ids");
 }
 
+/// #325: the data provider leads the `<Attribution>`, whose title names the
+/// license after it; its page is the `<OnlineResource>`, else the license's.
+/// A license alone reads as it did before.
+#[test]
+fn attribution_credits_the_provider_and_names_the_license() {
+    let provider = |url: Option<&str>| ds_core::config::AttributionConfig {
+        title: "Met & Co".into(),
+        url: url.map(|u| u.into()),
+    };
+    let license = ds_core::config::LicenseConfig {
+        title: "CC-BY-4.0".into(),
+        url: None,
+        media_type: None,
+    };
+    let resource =
+        |href: &str| format!("<OnlineResource xlink:type=\"simple\" xlink:href=\"{href}\"/>");
+    let spdx = resource("https://spdx.org/licenses/CC-BY-4.0.html");
+    let page = resource("https://met.example/");
+    for (attribution, license, expected) in [
+        (
+            None,
+            Some(&license),
+            format!("<Title>CC-BY-4.0</Title>{spdx}"),
+        ),
+        (
+            Some(provider(Some("https://met.example/"))),
+            Some(&license),
+            format!("<Title>Met &amp; Co — CC-BY-4.0</Title>{page}"),
+        ),
+        (
+            Some(provider(None)),
+            Some(&license),
+            format!("<Title>Met &amp; Co — CC-BY-4.0</Title>{spdx}"),
+        ),
+        (
+            Some(provider(None)),
+            None,
+            "<Title>Met &amp; Co</Title>".to_string(),
+        ),
+    ] {
+        let mut config = site_collection_config("radar-fivih");
+        config.attribution = attribution;
+        config.license = license.cloned();
+        let engines: HashMap<String, Arc<dyn MapEngine>> = HashMap::from([(
+            "radar-fivih".to_string(),
+            Arc::new(SiteMockMapEngine) as Arc<dyn MapEngine>,
+        )]);
+        let xml = api_wms::capabilities::get_capabilities_xml(
+            &engines,
+            &HashMap::from([("radar-fivih".to_string(), config)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            "",
+        );
+        let xml = String::from_utf8(xml).expect("capabilities XML is UTF-8");
+        assert!(
+            xml.contains(&format!("<Attribution>{expected}</Attribution>")),
+            "expected {expected} in:\n{xml}"
+        );
+    }
+}
+
 /// Per-collection keywords surface as a `<KeywordList>` and the license as an
 /// `<Attribution>` in the capabilities XML (on the parent layer of a
 /// multi-param collection). Element order follows the WMS 1.3.0 schema.
@@ -2312,6 +2380,7 @@ fn capabilities_single_param_layer_emits_keywords_and_attribution() {
                 url: Some("https://example/lic".into()),
                 media_type: None,
             }),
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2680,6 +2749,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2769,6 +2839,7 @@ fn capabilities_emit_reference_time_dimension_for_forecast() {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -2850,6 +2921,7 @@ fn capabilities_omit_reference_time_dimension_for_non_forecast() {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -3225,6 +3297,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -3424,6 +3497,7 @@ fn build_advancing_router() -> AdvancingFixture {
             engine_type: "geotiff".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -5406,6 +5480,7 @@ mod per_parameter_times {
             engine_type: "grib".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -6354,6 +6429,7 @@ mod composites {
             engine_type: "satellite".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,
@@ -7170,6 +7246,7 @@ fn archive_capabilities() -> String {
             engine_type: "zarr".to_string(),
             keywords: Vec::new(),
             license: None,
+            attribution: None,
             geotiff: None,
             querydata: None,
             wms: None,

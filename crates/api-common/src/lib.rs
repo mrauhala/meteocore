@@ -450,7 +450,7 @@ pub fn collections_response(
                 .iter()
                 .map(|&i| workbench::CollectionView {
                     metadata: &entries[i].metadata,
-                    license: entries[i].config.license.as_ref(),
+                    credits: workbench::Credits::of(entries[i].config),
                 })
                 .collect();
             Html(workbench::collections_html(
@@ -500,6 +500,7 @@ fn rejected_search(surface: workbench::Surface<'_>, rejected: RejectedSearch) ->
 ///
 /// The collection's WIS2 topics become its `themes`, and each WCMP2 record
 /// describing it a `describedby` link into `discovery`'s catalogue (#1356).
+/// Its data provider is `attribution` with `attributionMediaType` (#325).
 pub fn collection_metadata(
     config: &CollectionConfig,
     discovery: &Discovery,
@@ -539,6 +540,11 @@ pub fn collection_metadata(
     });
     if !config.keywords.is_empty() {
         metadata["keywords"] = json!(config.keywords);
+    }
+    if let Some(attribution) = &config.attribution {
+        let (text, media_type) = attribution.markup();
+        metadata["attribution"] = json!(text);
+        metadata["attributionMediaType"] = json!(media_type);
     }
     let themes = ds_core::discovery::themes(&ds_core::discovery::topics(config));
     if !themes.is_empty() {
@@ -1084,6 +1090,33 @@ mod tests {
         ));
         assert_eq!(pdf["href"], "https://x/terms.pdf");
         assert_eq!(pdf["type"], "application/pdf");
+    }
+
+    /// The data provider (#325) is Common Part 2's `attribution`, typed as
+    /// HTML when it links to the provider's page and plain text otherwise;
+    /// a collection without one, licensed or not, has neither member.
+    #[test]
+    fn a_data_provider_is_the_attribution_member() {
+        let metadata = |attribution: Value| {
+            let config = serde_json::from_value(json!({
+                "id": "c", "title": "C", "description": "",
+                "license": {"title": "CC-BY-4.0"}, "attribution": attribution
+            }))
+            .unwrap();
+            collection_metadata(&config, &Discovery::default(), json!({}), vec![])
+        };
+        let linked = metadata(json!({"title": "Met & Co", "url": "https://met.example/"}));
+        assert_eq!(
+            linked["attribution"],
+            "<a href=\"https://met.example/\">Met &amp; Co</a>"
+        );
+        assert_eq!(linked["attributionMediaType"], "text/html");
+        let plain = metadata(json!({"title": "Met & Co"}));
+        assert_eq!(plain["attribution"], "Met & Co");
+        assert_eq!(plain["attributionMediaType"], "text/plain");
+        let none = metadata(Value::Null);
+        assert!(none.get("attribution").is_none() && none.get("attributionMediaType").is_none());
+        assert_eq!(none["links"], linked["links"]);
     }
 
     /// A collection's WIS2 topic is one `themes` concept (#1356), and its

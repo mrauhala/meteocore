@@ -151,6 +151,7 @@ fn collection(dir: &Path, api: &str) -> CollectionConfig {
         engine_type: "grib".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

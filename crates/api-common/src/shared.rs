@@ -844,7 +844,7 @@ async fn collection(
                     api: WORKSPACE,
                 },
                 &merged.metadata,
-                merged.config.license.as_ref(),
+                workbench::Credits::of(&merged.config),
                 merged.items.as_ref(),
                 &services,
             ))

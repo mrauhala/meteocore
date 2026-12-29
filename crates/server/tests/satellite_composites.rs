@@ -109,6 +109,7 @@ fn collection(dir: &Path, apis: &[&str]) -> CollectionConfig {
         engine_type: "satellite".into(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,

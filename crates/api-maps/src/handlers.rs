@@ -1118,7 +1118,7 @@ pub async fn collection(
                     api: "maps",
                 },
                 &metadata,
-                config.license.as_ref(),
+                api_common::workbench::Credits::of(config),
             ))
             .into_response()
         }

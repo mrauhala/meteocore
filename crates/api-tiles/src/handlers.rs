@@ -1381,7 +1381,7 @@ pub async fn collection(
                 api: "tiles",
             },
             &metadata,
-            sources.config.license.as_ref(),
+            api_common::workbench::Credits::of(sources.config),
         ))
         .into_response(),
     }))

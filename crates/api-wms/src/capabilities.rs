@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ds_core::config::{CollectionConfig, LicenseConfig};
+use ds_core::config::CollectionConfig;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::map_engine::{default_request_time, CompositeDef, MapEngine, RasterInfo};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
@@ -298,8 +298,8 @@ fn write_parent_layer(
     // CRS, bbox, time on parent — inherited by children
     write_layer_metadata(writer, info, &axes);
 
-    // Attribution (license) after Dimension, before nested child Layers.
-    write_attribution(writer, config.license.as_ref());
+    // Attribution (provider, license) after Dimension, before nested child Layers.
+    write_attribution(writer, config);
 
     // Child layers — one per parameter. When the collection carries a
     // `layer_subtitle` (e.g. a radar site place name), prepend it to the child
@@ -535,8 +535,8 @@ fn write_layer(
     // For nested child layers, parent already has CRS/bbox/time.
     if param_title.is_none() {
         write_layer_metadata(writer, info, axes);
-        // Attribution (license) after Dimension, before Style.
-        write_attribution(writer, config.license.as_ref());
+        // Attribution (provider, license) after Dimension, before Style.
+        write_attribution(writer, config);
     } else {
         axes.write_time(writer);
         axes.write_reference_time(writer);
@@ -750,17 +750,26 @@ fn write_keyword_list(writer: &mut Writer<Vec<u8>>, keywords: &[String]) {
     let _ = writer.write_event(Event::End(BytesEnd::new("KeywordList")));
 }
 
-/// Write an `<Attribution>` carrying the collection's license (nothing when the
-/// collection has no license). Per the WMS 1.3.0 schema this belongs after the
-/// `<Dimension>` elements and before `<Style>` in a `<Layer>`. The license name
-/// is the `<Title>`; a resolvable URL becomes the `<OnlineResource>`.
-fn write_attribution(writer: &mut Writer<Vec<u8>>, license: Option<&LicenseConfig>) {
-    let Some(license) = license else {
-        return;
+/// Write an `<Attribution>` crediting the collection's data provider (#325)
+/// and naming its license, nothing when it has neither. Per the WMS 1.3.0
+/// schema this belongs after the `<Dimension>` elements and before `<Style>`
+/// in a `<Layer>`. WMS has no element for a license, so the `<Title>` carries
+/// both, `provider — license`; the one `<OnlineResource>` is the provider's
+/// page, else the license's.
+fn write_attribution(writer: &mut Writer<Vec<u8>>, config: &CollectionConfig) {
+    let (attribution, license) = (config.attribution.as_ref(), config.license.as_ref());
+    let title = match (attribution, license) {
+        (Some(provider), Some(license)) => format!("{} — {}", provider.title, license.title),
+        (Some(provider), None) => provider.title.clone(),
+        (None, Some(license)) => license.title.clone(),
+        (None, None) => return,
     };
     let _ = writer.write_event(Event::Start(BytesStart::new("Attribution")));
-    write_text_element(writer, "Title", &license.title);
-    if let Some(url) = license.resolved_url() {
+    write_text_element(writer, "Title", &title);
+    let url = attribution
+        .and_then(|provider| provider.url.as_deref().map(str::to_string))
+        .or_else(|| license.and_then(|license| license.resolved_url()));
+    if let Some(url) = url {
         let mut or = BytesStart::new("OnlineResource");
         or.push_attribute(("xlink:type", "simple"));
         or.push_attribute(("xlink:href", url.as_str()));
