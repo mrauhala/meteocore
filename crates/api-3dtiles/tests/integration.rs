@@ -1718,7 +1718,7 @@ impl VolumeEngine for SlowVoxels {
 }
 
 /// A voxel computation is admitted as points and meshes are: while it waits
-/// for a content slot it holds a place in the shared bounded render queue,
+/// for a content slot it holds a place in the bounded 3D content queue,
 /// and the 30 s volume deadline ends the wait with a 503 and ends the flight
 /// with it, so nothing computes later for a request nobody waits for. On a
 /// paused clock, so the deadline passes without real waiting.
@@ -1738,12 +1738,15 @@ async fn a_queued_voxel_computation_ends_at_the_volume_deadline() {
     // It waits in the bounded queue, not outside it. The queue is
     // process-wide, so other tests' waiters may count too.
     for _ in 0..10_000 {
-        if ds_executor::metrics().queued > 0 {
+        if ds_executor::volume_queue_metrics().queued > 0 {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(ds_executor::metrics().queued > 0, "no place in the queue");
+    assert!(
+        ds_executor::volume_queue_metrics().queued > 0,
+        "no place in the queue"
+    );
     let (status, _, headers) = tokio::time::timeout(std::time::Duration::from_secs(120), request)
         .await
         .expect("a queued voxel computation waits no longer than its deadline")

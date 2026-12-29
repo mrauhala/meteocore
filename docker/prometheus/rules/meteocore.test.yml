@@ -731,9 +731,10 @@ tests:
               description: "100% of GetMap responses for gone on a:8000 over the past 30 minutes are the red error tile of a refused request or of data that was gone, and over half have been for an hour. One client's bad requests rarely do this; a source refused in most views does, such as a GeoTIFF without overviews over its source pixel cap. The server log has the render errors."
 
   # 1000 requests a minute on each instance.
-  #   a: queue 3, GeoTIFF decode 4, Zarr read 2 and satellite read 2
-  #     rejections (1.1 %). Summed as four counters; collapsed onto one
-  #     label set, the budgets would count once (0.7 %).
+  #   a: one rejection each from the render queue, the 3D content queue and
+  #     the Features responses, GeoTIFF decode 4, Zarr read 2 and satellite
+  #     read 2 (1.1 %). Summed as six counters; without any one of them the
+  #     share is at most 1 %.
   #   b: deadline expiries 8 and their memory waits 8 (0.8 %); the memory
   #     waits are the same requests and must not count twice (1.6 %).
   - name: RequestsShed
@@ -744,7 +745,11 @@ tests:
       - series: 'http_requests_total{job="meteocore", instance="a:8000", api="wms", method="GET", path="/wms", status="503"}'
         values: '0+11x30'
       - series: 'render_queue_rejected_total{job="meteocore", instance="a:8000"}'
-        values: '0+3x30'
+        values: '0+1x30'
+      - series: 'tiles3d_queue_rejected_total{job="meteocore", instance="a:8000"}'
+        values: '0+1x30'
+      - series: 'features_response_rejected_total{job="meteocore", instance="a:8000"}'
+        values: '0+1x30'
       - series: 'geotiff_decode_rejected_total{job="meteocore", instance="a:8000"}'
         values: '0+4x30'
       - series: 'zarr_read_rejected_total{job="meteocore", instance="a:8000"}'

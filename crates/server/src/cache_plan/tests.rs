@@ -243,13 +243,7 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
     log(&state, Occasion::Boot);
     assert_eq!(sizes(&snapshot(&state)), before, "the plan resized a cache");
     let report = memory_plan::last().expect("planned at boot");
-    let response = crate::admin::metrics_handler(State(state.clone()))
-        .await
-        .into_response();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let metrics = String::from_utf8(body.to_vec()).unwrap();
+    let metrics = String::from_utf8(crate::admin::encode_metrics(&state)).unwrap();
     let rows = snapshot(&state);
     let row = |id: &str, collection: Option<&str>| {
         rows.iter()
@@ -311,6 +305,7 @@ async fn every_cache_and_budget_on_metrics_is_in_the_plan() {
         "zarr_object_cache",
         "render_budget",
         "edr_response",
+        "features_response",
         "geotiff_decode",
         "zarr_read",
         "netcdf_read",

@@ -624,7 +624,10 @@ own cap, the 503 `ResponseLimit`. The HTML page lays out the `CoverageJson` body
 and the JSON cannot drift: change member order in `CoverageJson`
 only, where it is the order the `Value` builder it replaced wrote, byte for
 byte under the server build's serde_json `preserve_order`. Not counted:
-PNG plots, `items`, metadata and the engine result. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
+PNG plots, metadata and the engine result. `items` builds its features as
+`Value`s, so it reserves what they and their text hold first, from
+api-features' `Footprint` (#1610), and writes the page once with
+`api_features::response_budget::encode`. `/metrics` exports `edr_response_{reserved,capacity}_bytes` and
 `edr_response_rejected_total`. Pinned by `response_budget::tests`,
 `coverage_tests::the_body_streams_in_the_document_order` and
 `performance_tests`' `large_bodies_over_the_whole_response_budget_are_400` and

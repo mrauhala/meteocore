@@ -361,6 +361,10 @@ fn unreachable_caches_follow_the_config() {
     assert_eq!(process("render_budget"), None);
     assert_eq!(process("edr_response"), None);
     assert_eq!(
+        process("features_response").as_deref(),
+        Some("no features collection")
+    );
+    assert_eq!(
         process("tiles3d_content_cache").as_deref(),
         Some("no 3dtiles collection")
     );

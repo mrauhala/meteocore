@@ -181,8 +181,9 @@ These run in CI; WebGL/render verification remains a separate check.
 
 Point, mesh and voxel computations all use `ds-executor` admission
 (`RenderJob::acquire_volume`, run with `RenderJob::run`) over the content
-pool: slots come from that pool, waiters count against the process-wide
-bounded render queue (a full queue sheds at once), and a 30 s deadline covers
+pool: slots come from that pool, waiters count against the 3D content
+queue, bounded and apart from the raster render queue (#1610; a full queue
+sheds at once), and a 30 s deadline covers
 the queue wait, the engine read (entered as the `ds_core::deadline` the
 voxel-grid cache fill waits under) and the encode. The raster 3 s default does
 not apply to these larger products. Never take a bare content-pool permit:

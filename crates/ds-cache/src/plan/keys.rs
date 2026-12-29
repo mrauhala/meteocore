@@ -101,6 +101,7 @@ pub const KEYS: &[Key] = &[
         env "MC_3DTILES_CONTENT_CACHE_MB"),
     key!(Cache "vector_tile" => "vector_tile_cache"),
     key!(Budget "edr_response" => "edr_response", env "MC_EDR_RESPONSE_MEMORY_MB"),
+    key!(Budget "features_response" => "features_response", env "MC_FEATURES_RESPONSE_MEMORY_MB"),
     key!(Budget "geotiff_decode" => "geotiff_decode", env "MC_GEOTIFF_DECODE_MEMORY_MB"),
     key!(Budget "netcdf_read" => "netcdf_read", env "MC_NETCDF_READ_MEMORY_MB"),
     key!(Budget "pvol_read" => "pvol_read", env "MC_PVOL_READ_MEMORY_MB"),

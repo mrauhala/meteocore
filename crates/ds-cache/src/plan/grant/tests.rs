@@ -166,6 +166,12 @@ fn process_wide(absent: &[&str]) -> (Vec<CacheInput>, Vec<BudgetInput>) {
         budget("render_budget", Scope::Process, SizeSource::Default, 1024),
         budget("edr_response", Scope::Process, SizeSource::Default, 512),
         budget(
+            "features_response",
+            Scope::Process,
+            SizeSource::Default,
+            512,
+        ),
+        budget(
             "geotiff_decode",
             engine("geotiff"),
             SizeSource::Default,
@@ -200,6 +206,7 @@ fn process_wide(absent: &[&str]) -> (Vec<CacheInput>, Vec<BudgetInput>) {
             ("station_frame_cache", _) => !absent("csv"),
             ("metatile_cache" | "rendered_cache" | "render_budget", _) => !absent("wms"),
             ("edr_response", _) => !absent("edr"),
+            ("features_response", _) => !absent("features"),
             (_, Scope::Engine(engine)) => !absent(engine),
             _ => true,
         }
@@ -267,6 +274,7 @@ fn a_small_vm_plans_floors_plus_a_share() {
         "mvt",
         "csv",
         "edr",
+        "features",
         "odim",
         "odim-volume",
         "satellite",
@@ -647,6 +655,7 @@ fn read_budgets_stay_at_most_their_size_today() {
     assert_eq!(mb(&plan, "render_budget"), 4096);
     for (id, mb_today) in [
         ("edr_response", 512),
+        ("features_response", 512),
         ("station_grid_compute", 512),
         ("pvol_read", 1024),
         ("zarr_read", 1024),

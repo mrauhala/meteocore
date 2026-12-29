@@ -750,6 +750,7 @@ pub(crate) fn unreachable(
             matches!(c.engine_type.as_str(), "csv" | "bufr") && serves(c, &["wms", "maps", "tiles"])
         }),
         ("edr_response", _) => none("no edr collection", &|c| serves(c, &["edr"])),
+        ("features_response", _) => none("no features collection", &|c| serves(c, &["features"])),
         (_, Scope::Engine(engine)) => none(&format!("no {engine} collection"), &|c| {
             c.engine_type == *engine
         }),

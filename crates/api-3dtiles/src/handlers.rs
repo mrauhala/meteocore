@@ -172,10 +172,9 @@ impl Resolution {
 /// load. Process lifetime (like `RENDER_SLOTS`) so a reload can't double it;
 /// the server passes it in as [`TilesState3d::content_semaphore`].
 pub static CONTENT_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
-    let n = std::thread::available_parallelism()
-        .map(|c| (c.get() / 4).max(2))
-        .unwrap_or(2);
-    Arc::new(tokio::sync::Semaphore::new(n))
+    Arc::new(tokio::sync::Semaphore::new(
+        ds_executor::content_concurrency(),
+    ))
 });
 
 /// The blue→red **height** colour ramp for the echo-top product (stops at height
@@ -1179,7 +1178,7 @@ pub async fn get_voxel_content(
         .get_or_compute(key, move |admitted| async move {
             // Admitted as points and meshes are: a slot of the 3D content
             // pool (never a raster render slot, see `CONTENT_SLOTS`), a
-            // place in the shared bounded render queue while it waits for
+            // place in the bounded 3D content queue while it waits for
             // one, and the 30 s volume deadline over the wait, the resample
             // and the encode. The flight outlives its HTTP waiters, so the
             // queue bound and the deadline are what end work nobody reads.

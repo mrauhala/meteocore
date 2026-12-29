@@ -120,7 +120,7 @@ fn data_response(content_type: &'static str, body: impl Into<axum::body::Bytes>)
 /// (#1500), a query past its deadline the 504. Any other failure (`None`,
 /// a body that could not be built, or a size cap only `/locations` has and
 /// maps itself) is a 500, after `log`.
-fn response_budget_error(
+pub(crate) fn response_budget_error(
     failure: Option<crate::response_budget::Failure>,
     log: impl FnOnce(),
 ) -> HandlerError {

@@ -411,8 +411,8 @@ only CSV, BUFR and ODIM PVOL sites can answer; other engines answer a 400.
   samples the point; a larger grid over a projected or curvilinear source
   places its cells through the map's coarse coordinate map, within 0.2
   source pixels of the exact place.
-- **Response memory.** Every CoverageJSON, GeoJSON, CSV and HTML body and
-  every `/locations` list is admitted by one process-wide budget,
+- **Response memory.** Every CoverageJSON, GeoJSON, CSV and HTML body, every
+  `items` page and every `/locations` list is admitted by one process-wide budget,
   `[memory.caches] edr_response` (default 512 MiB). A body is charged for
   each buffer before it is allocated: CoverageJSON is serialised straight
   into it, CSV is counted first, and an HTML page is admitted once, before

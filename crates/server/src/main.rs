@@ -705,6 +705,7 @@ async fn serve(cli: CliArgs) {
         engine_handles: RwLock::new(result.engines_by_id),
         wind_handles: RwLock::new(result.wind_by_id),
         delivery_delays: Default::default(),
+        metrics_body: Default::default(),
         startup: startup::StartupLoad::loading(config.server.startup_readiness_grace_secs),
     });
     admin::update_health_gauges(

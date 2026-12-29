@@ -187,6 +187,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "chrono",
+ "ds-cache",
  "ds-core",
  "ds-executor",
  "form_urlencoded",
@@ -1389,6 +1390,7 @@ dependencies = [
 name = "ds-executor"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "ds-cache",
  "ds-core",
  "thiserror",
