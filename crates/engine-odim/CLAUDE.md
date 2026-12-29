@@ -722,7 +722,8 @@ not guarantee monotonic improvement. This baseline does not enable #642.
   painted orphan lines). Trails paint at the reserved `CELLS_TRACK_SENTINEL`
   value, which `ds_render::OverlayColorMap` (wrapping whatever colormap
   CELLS resolves to) renders as the neutral `CELLS_TRACK_COLOR` (dark grey)
-  so trails stay visually distinct from dBZ-coloured outlines.
+  so trails stay visually distinct from dBZ-coloured outlines. The view
+  states both in `MapEngine::layer_overlay` (#410), which the server reads.
 - Styling: outlines inherit the collection colormap (dBZ) or an explicit
   `[[wms.parameters]] name = "CELLS"`. `time` selects the scan (TIME
   animation works); `z` is ignored. 3D Tiles `representation=cells` +

@@ -60,6 +60,8 @@ const $fallbackText = document.getElementById("fallbackText");
 const $fallbackList = document.getElementById("fallbackList");
 const $legend = document.getElementById("legend");
 const $legendTitle = $legend.querySelector(".ltitle");
+const $legendScale = $legend.querySelector(".lwrap");
+const $legendShells = $legend.querySelector(".lshells");
 const $legendBar = $legend.querySelector(".lbar");
 const $legendTicks = $legend.querySelector(".lticks");
 const $timebar = document.getElementById("timebar");
@@ -79,16 +81,17 @@ const setStatus = (msg, err) => { $status.textContent = msg; $status.title = msg
 // voxel grid, so they take the low/med/high Resolution selector; the point
 // cloud is native-res and hides it. `voxels` is the CesiumJS VoxelPrimitive
 // ray-march (its own load path, not a tileset of tiles).
-// `legend` = coloured by the quantity's ramp (points + voxels show the colour
-// scale; isosurface is coloured per-shell threshold, echo-top a height ramp →
-// no legend). `reflectivityOnly`: the server seals the grid products at the
+// `legend` = what the colours encode, as the collection doc's `color_axes`
+// says (#385): the quantity's `scale` (points, voxels), the quantity's colour at
+// each threshold (`shells`), or the `height` of an echo-top column.
+// `reflectivityOnly`: the server seals the grid products at the
 // −32 dBZ no-echo floor whatever the quantity, which reads as data for a
 // velocity, so they are offered for reflectivity only.
 const REP_META = {
-  points:     { label: "Point cloud", numLabel: "min",       numDefault: "5",        mesh: false, voxel: false, legend: true  },
-  isosurface: { label: "Isosurface",  numLabel: "shells",    numDefault: "20,35,50", mesh: true,  voxel: false, legend: false, multi: true, reflectivityOnly: true },
-  echotop:    { label: "Echo top",    numLabel: "threshold", numDefault: "18",       mesh: true,  voxel: false, legend: false, reflectivityOnly: true },
-  voxels:     { label: "Voxels",      numLabel: "min",       numDefault: "5",        mesh: true,  voxel: true,  legend: true,  reflectivityOnly: true },
+  points:     { label: "Point cloud", numLabel: "min",       numDefault: "5",        mesh: false, voxel: false, legend: "scale" },
+  isosurface: { label: "Isosurface",  numLabel: "shells",    numDefault: "20,35,50", mesh: true,  voxel: false, legend: "shells", multi: true, reflectivityOnly: true },
+  echotop:    { label: "Echo top",    numLabel: "threshold", numDefault: "18",       mesh: true,  voxel: false, legend: "height", reflectivityOnly: true },
+  voxels:     { label: "Voxels",      numLabel: "min",       numDefault: "5",        mesh: true,  voxel: true,  legend: "scale",  reflectivityOnly: true },
 };
 
 // ── CesiumJS ───────────────────────────────────────────────────────────────
@@ -226,6 +229,7 @@ let pointsFetchFloor = null; // the min_value the point-cloud frames were fetche
 let pointsStyleMin = null;   // the min currently applied to point styles (client-side filter)
 let legendData = null;    // colour-scale legend {title,unit,min,max,stops} of the active quantity
 let collectionLegend = null; // the collection doc's top-level legend (servers without per-quantity legends)
+let heightLegend = null; // the echo-top height legend (null on a server that predates it)
 let quantities = new Map(); // quantity id → {id,label,unit,legend,min_value} from the collection doc
 let voxelPrimitive = null; // active Cesium VoxelPrimitive (the `voxels` representation)
 let metadataToken = 0;
@@ -332,6 +336,7 @@ async function loadCollectionMeta(reframe) {
     if (token !== metadataToken || id !== $coll.value) return;
     metaCollection = id;
     collectionLegend = data.legend || null;
+    heightLegend = data.color_axes?.echotop?.legend || null;
     // The volume time axis (ascending). Default to the latest frame so the static
     // initial view matches the no-`datetime` default (latest volume); play loops.
     times = Array.isArray(data.times) ? data.times : [];
@@ -382,7 +387,7 @@ function applyView(view, reps) {
   syncNumField();
   const rep = $rep.value || "points";
   const linked = rep === "isosurface" || rep === "echotop" ? view.threshold : view.min_value;
-  if (linked !== null && linked !== undefined) $num.value = linked;
+  if (linked !== null && linked !== undefined) { $num.value = linked; buildLegend(); }
   if (view.datetime) {
     const want = Date.parse(view.datetime);
     const i = times.slice(-MAX_FRAMES).findIndex(t => Date.parse(t) === want);
@@ -445,7 +450,7 @@ function syncRepOptions() {
 // filter) for every other quantity. `keepValue` (a quantity change) keeps
 // what the field holds when the unit stays the same, so a filter typed for
 // DBZH still applies to TH. Show the Resolution selector only for the
-// (resampled) mesh products, and the quantity's legend for the coloured ones.
+// (resampled) mesh products, and the view's legend.
 let numUnit = null; // the unit the field's value is in
 function syncNumField(keepValue = false) {
   const rep = $rep.value || "points";
@@ -470,19 +475,37 @@ function numDefault(rep, q) {
   return meta.numDefault;
 }
 
-// Build the colour-scale legend from the active quantity's `legend` (a sampled
-// gradient of the ramp its points are painted with). A vertical bar, low value
-// at the bottom, with tick labels at round values across the range.
+// Build the legend of the active view. A scale (the quantity's sampled ramp, or
+// the echo-top height ramp) is a vertical bar, low value at the bottom, with
+// tick labels at round values across the range; an isosurface gets one swatch
+// per shell.
 function buildLegend() {
-  const lg = legendData;
   const meta = REP_META[$rep.value || "points"] || REP_META.points;
+  const lg = meta.legend === "height" ? heightLegend : legendData;
   // Only `#rrggbb[aa]` colours reach the CSS value below, as in the
   // workbench's map (#1608).
   const stops = ((lg && lg.stops) || []).filter(s => /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(s.color));
-  if (!viewer || !meta.legend || !stops.length
+  const shells = meta.legend === "shells" ? shellThresholds($num.value) : null;
+  if (!viewer || !stops.length || (shells && !shells.length)
       || !Number.isFinite(lg.min) || !Number.isFinite(lg.max)) { $legend.hidden = true; return; }
   $legend.hidden = false;
+  $legendScale.hidden = !!shells;
+  $legendShells.hidden = !shells;
   $legendTitle.textContent = (lg.title || "") + (lg.unit ? ` (${lg.unit})` : "");
+  if (shells) {
+    $legendShells.textContent = "";
+    for (const value of shells.reverse()) { // strongest on top, as on the scale
+      const row = document.createElement("div"), swatch = document.createElement("span"), label = document.createElement("span");
+      row.className = "lshell";
+      swatch.className = "lswatch";
+      swatch.style.background = colorAt(stops, value);
+      label.textContent = `shell at ${value}${lg.unit ? " " + lg.unit : ""}`;
+      row.appendChild(swatch);
+      row.appendChild(label);
+      $legendShells.appendChild(row);
+    }
+    return;
+  }
   const span = (lg.max - lg.min) || 1;
   const frac = (v) => Math.max(0, Math.min(1, (v - lg.min) / span));
   // CSS gradient bottom→top, each stop placed at its value's fraction.
@@ -496,6 +519,29 @@ function buildLegend() {
     el.textContent = String(val);
     $legendTicks.appendChild(el);
   }
+}
+
+// The shells the server draws for the field: ascending, without repeats, its
+// default when empty; none for a list it refuses.
+const DEFAULT_SHELL = 20; // ISOSURFACE_DEFAULT_THRESHOLD in handlers.rs
+const MAX_SHELLS = 5;     // MAX_ISOSURFACE_SHELLS in handlers.rs
+function shellThresholds(text) {
+  if (!text.trim()) return [DEFAULT_SHELL];
+  const values = text.split(",").map(part => part.trim() ? Number(part) : NaN);
+  if (!values.every(Number.isFinite)) return [];
+  const unique = [...new Set(values)].sort((a, b) => a - b);
+  return unique.length <= MAX_SHELLS ? unique : [];
+}
+
+// The ramp's colour at `value`, between the two nearest stops as the bar draws
+// it, and its end colour past an end.
+function colorAt(stops, value) {
+  const rgb = s => [1, 3, 5].map(i => parseInt(s.color.slice(i, i + 2), 16));
+  const above = stops.findIndex(s => s.value >= value);
+  const hi = stops[above < 0 ? stops.length - 1 : above], lo = stops[above < 0 ? stops.length - 1 : Math.max(0, above - 1)];
+  const t = hi.value > lo.value ? Math.max(0, (value - lo.value) / (hi.value - lo.value)) : 0;
+  const from = rgb(lo), to = rgb(hi);
+  return `rgb(${from.map((c, i) => Math.round(c + (to[i] - c) * t)).join(",")})`;
 }
 
 // Round tick values across [min, max], ~7 or fewer: a 1/2/2.5/5 × 10ⁿ step, so
@@ -723,10 +769,45 @@ function drainFrameLoads() {
   }
 }
 
+// CesiumJS requests tile content from its render loop, and a browser stops
+// animation frames for a window that is hidden, minimised or fully covered: the
+// content is then never asked for (#518). Watch for that while frames load.
+// `paused` is true while the page is hidden, or once PAUSED_CHECKS checks in a
+// row saw no animation frame. Checks are counted, not elapsed time, so a busy
+// main thread, which delays the checks too, does not read as paused. Each
+// function in `changed` is called when `paused` flips. Ends with `signal`.
+const DRAW_CHECK_MS = 500;
+const PAUSED_CHECKS = 4;
+const PAUSED_STATUS = "paused: the browser is not drawing this window; bring the viewer to the front to load";
+function watchDrawing(signal) {
+  const watch = { paused: document.hidden, changed: new Set(), stop: null };
+  let missed = 0, frame = 0;
+  const update = () => {
+    const paused = document.hidden || missed >= PAUSED_CHECKS;
+    if (paused === watch.paused) return;
+    watch.paused = paused;
+    for (const fn of [...watch.changed]) fn();
+  };
+  const drawn = () => { frame = requestAnimationFrame(drawn); missed = 0; update(); };
+  const timer = setInterval(() => { missed++; update(); }, DRAW_CHECK_MS);
+  watch.stop = () => {
+    clearInterval(timer);
+    cancelAnimationFrame(frame);
+    document.removeEventListener("visibilitychange", update);
+    signal.removeEventListener("abort", watch.stop);
+  };
+  document.addEventListener("visibilitychange", update);
+  signal.addEventListener("abort", watch.stop, { once: true });
+  frame = requestAnimationFrame(drawn);
+  return watch;
+}
+
 // These API tilesets have one root content tile. `tilesLoaded` / metadata
 // readiness can be true when offscreen with NO content, so wait for tileLoad.
 // Resolve only from the event; scene/cache mutations happen after traversal.
-function waitForFrameContent(ts, signal) {
+// The timeout runs only while the window is drawn, and starts over when drawing
+// resumes: content CesiumJS could not request yet has not failed.
+function waitForFrameContent(ts, signal, watch) {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(frameAbort()); return; }
     if (isFrameReady(ts)) { resolve(); return; }
@@ -734,6 +815,7 @@ function waitForFrameContent(ts, signal) {
     const cleanup = () => {
       removeLoaded(); removeFailed();
       signal.removeEventListener("abort", aborted);
+      watch.changed.delete(arm);
       clearTimeout(timer);
     };
     const loaded = (tile) => { if (tile === ts.root) { cleanup(); resolve(); } };
@@ -742,7 +824,12 @@ function waitForFrameContent(ts, signal) {
     const removeLoaded = ts.tileLoad.addEventListener(loaded);
     const removeFailed = ts.tileFailed.addEventListener(failed);
     signal.addEventListener("abort", aborted, { once: true });
-    timer = setTimeout(() => failed({ message: "Tile content load timed out" }), FRAME_LOAD_TIMEOUT_MS);
+    const arm = () => {
+      clearTimeout(timer);
+      if (!watch.paused) timer = setTimeout(() => failed({ message: "Tile content load timed out" }), FRAME_LOAD_TIMEOUT_MS);
+    };
+    watch.changed.add(arm);
+    arm();
   });
 }
 
@@ -803,11 +890,13 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
   const pending = [];
   if (!frames[frameIdx]) pending.push(frameIdx);
   for (let i = frames.length - 1; i >= 0; i--) if (i !== frameIdx && !frames[i]) pending.push(i);
+  const watch = pending.length ? watchDrawing(signal) : null;
   const progress = () => {
+    if (watch.paused) { setStatus(PAUSED_STATUS); return; }
     const done = frames.filter(isFrameReady).length;
     setStatus(`loading ${done}/${frameTimes.length} frames${capped} · ${statusLine()}`);
   };
-  if (pending.length) progress();
+  if (watch) { watch.changed.add(progress); progress(); }
 
   // Reframe the camera as soon as the active frame exists (cached, or first to
   // load) — don't hold the view hostage to the background fill.
@@ -844,7 +933,7 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
             // Track readiness through public content events, including eviction.
             tile.tileLoad.addEventListener(root => { if (root === tile.root) readyFrames.add(tile); });
             tile.tileUnload.addEventListener(root => { if (root === tile.root) readyFrames.delete(tile); });
-            const ready = waitForFrameContent(tile, signal);
+            const ready = waitForFrameContent(tile, signal, watch);
             viewer.scene.primitives.add(tile);
             // The initial camera must see the radar before Cesium will request
             // content. Reframe from metadata, without advertising it as playable.
@@ -876,6 +965,7 @@ async function loadFrames(reframe = false, resumePlayback = false, refresh = fal
     }
   };
   await Promise.all(Array.from({ length: Math.min(PRELOAD_CONCURRENCY, pending.length) }, () => worker()));
+  watch?.stop();
   if (token !== loadToken) return;
 
   if (!frames.some(isFrameReady)) setStatus("no data for this selection", true);
@@ -934,8 +1024,11 @@ function filterLabel() {
   return Number.isFinite(m) ? `≥ ${m}${unit ? " " + unit : ""}` : "";
 }
 
-// #rrggbb → "vec3(r,g,b)" (0..1) for GLSL.
+// #rrggbb[aa] → "vec3(r,g,b)" (0..1) for GLSL. Anything else throws: it would
+// put a literal "NaN" into the shader, which then fails to compile and leaves
+// the volume black without a message.
 function hexToGlslVec3(hex) {
+  if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex)) throw new Error("invalid legend colour: " + hex);
   const r = parseInt(hex.slice(1, 3), 16) / 255;
   const g = parseInt(hex.slice(3, 5), 16) / 255;
   const b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -989,10 +1082,16 @@ function voxelShader(quantity, legend, min) {
 }
 
 // The voxel floor updates the transfer-function shader live (no reload):
-// rebuild the customShader with the new threshold and reassign it.
+// rebuild the customShader with the new threshold and reassign it. A shader
+// that cannot be built is reported and counts as handled: reloading the volume
+// would only fail the same way.
 function voxelClientFilter() {
   if (($rep.value || "points") !== "voxels" || currentRep !== "voxels" || !voxelPrimitive) return false;
-  try { voxelPrimitive.customShader = voxelShader($qty.value, legendData, voxelMin()); } catch (e) { console.error(e); return false; }
+  try { voxelPrimitive.customShader = voxelShader($qty.value, legendData, voxelMin()); } catch (e) {
+    console.error(e);
+    setStatus("voxels unavailable — " + e.message, true);
+    return true;
+  }
   viewer.scene.requestRender();
   updateStatus(filterLabel());
   return true;
@@ -1047,6 +1146,7 @@ function pointsClientFilter() {
 
 function onNumCommit() {
   syncUrl();
+  buildLegend(); // an isosurface's swatches follow its shells
   // Points (client restyle) and voxels (shader rebuild) handle the field live →
   // nothing to fetch; everything else (mesh threshold/resolution) re-fetches.
   if (pointsClientFilter() || voxelClientFilter()) return;

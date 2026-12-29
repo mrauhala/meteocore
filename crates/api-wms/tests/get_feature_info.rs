@@ -409,7 +409,7 @@ fn router_with(engine: Arc<Nwp>, nwp2: Arc<Nwp>) -> axum::Router {
         styles,
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     })))
@@ -2124,7 +2124,7 @@ fn layers_router(sat: Arc<Sat>, alerts: Arc<Alerts>) -> axum::Router {
         styles,
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     })))

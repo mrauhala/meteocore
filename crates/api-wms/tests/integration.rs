@@ -163,7 +163,7 @@ fn build_empty_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -375,7 +375,7 @@ fn build_failing_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -639,7 +639,7 @@ fn build_populated_state_with_wms(
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }))
@@ -951,7 +951,7 @@ fn build_counting_router(
     metatile_mb: u64,
 ) -> (
     axum::Router,
-    Arc<ds_render::TilePixelCache>,
+    Arc<ds_render::MetaTileCache>,
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let (router, tile_cache, calls, _) = build_counting_router_versioned(metatile_mb);
@@ -964,7 +964,7 @@ fn build_counting_router_versioned(
     metatile_mb: u64,
 ) -> (
     axum::Router,
-    Arc<ds_render::TilePixelCache>,
+    Arc<ds_render::MetaTileCache>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<std::sync::atomic::AtomicU64>,
 ) {
@@ -1036,7 +1036,7 @@ fn build_counting_router_versioned(
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(metatile_mb));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(metatile_mb));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -1319,7 +1319,7 @@ fn build_snapping_router_with(
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -2733,7 +2733,7 @@ fn build_forecast_router_with_engine(engine: Arc<dyn MapEngine>) -> axum::Router
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -3270,7 +3270,7 @@ fn build_run_swap_router(initial_runs: &[&str]) -> RunSwapRouter {
     );
     styles_map.insert("data".to_string(), layer_styles);
 
-    let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+    let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
     let state = Arc::new(ArcSwap::from_pointee(WmsState {
         engines,
         collections,
@@ -3477,7 +3477,7 @@ fn build_advancing_router() -> AdvancingFixture {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4226,7 +4226,7 @@ fn build_param_layer_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4480,7 +4480,7 @@ async fn every_advertised_legend_url_answers_with_its_legend() {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: BASE.to_string(),
         trust_proxy_headers: Default::default(),
     }));
@@ -4623,7 +4623,7 @@ mod default_parameter_styles {
     struct Fixture {
         app: axum::Router,
         calls: Arc<AtomicUsize>,
-        tile_cache: Arc<ds_render::TilePixelCache>,
+        tile_cache: Arc<ds_render::MetaTileCache>,
     }
 
     fn fixture() -> Fixture {
@@ -4639,7 +4639,7 @@ mod default_parameter_styles {
         let mut config = site_collection_config("nwp");
         config.title = "Forecast".to_string();
         config.engine_type = "grib".to_string();
-        let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+        let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
         let state = Arc::new(ArcSwap::from_pointee(WmsState {
             engines: HashMap::from([("nwp".to_string(), engine)]),
             collections: HashMap::from([("nwp".to_string(), config)]),
@@ -5453,7 +5453,7 @@ mod per_parameter_times {
             point_engines: HashMap::new(),
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             rendered_cache: Arc::new(RenderedCache::new(16)),
-            tile_cache: Arc::new(ds_render::TilePixelCache::new(64)),
+            tile_cache: Arc::new(ds_render::MetaTileCache::new(64)),
             base_url: String::new(),
             trust_proxy_headers: Default::default(),
         }));
@@ -6343,7 +6343,7 @@ mod composites {
         }
     }
 
-    fn router(engine: Arc<Engine>) -> (axum::Router, Arc<ds_render::TilePixelCache>) {
+    fn router(engine: Arc<Engine>) -> (axum::Router, Arc<ds_render::MetaTileCache>) {
         let engine: Arc<dyn MapEngine> = engine;
         let config = CollectionConfig {
             id: "sat".to_string(),
@@ -6393,7 +6393,7 @@ mod composites {
         };
         let mut viridis = style.clone();
         viridis.name = "viridis".into();
-        let tile_cache = Arc::new(ds_render::TilePixelCache::new(64));
+        let tile_cache = Arc::new(ds_render::MetaTileCache::new(64));
         let state = Arc::new(ArcSwap::from_pointee(WmsState {
             engines: HashMap::from([("sat".to_string(), engine)]),
             collections: HashMap::from([("sat".to_string(), config)]),

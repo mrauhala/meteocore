@@ -123,7 +123,7 @@ fn app_on(metatile_cache_mb: u64, slots: Arc<tokio::sync::Semaphore>) -> axum::R
         styles,
         render_semaphore: slots,
         rendered_cache: Arc::new(RenderedCache::new(0)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(metatile_cache_mb)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(metatile_cache_mb)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     })))

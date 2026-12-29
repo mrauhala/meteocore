@@ -45,6 +45,11 @@ pub fn default_point_colormap() -> Arc<dyn ColorMap> {
     ))
 }
 
+/// A legend stop's `#rrggbb`; alpha is dropped.
+pub(crate) fn hex_rgb(c: [u8; 4]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
 /// Sample `colormap` into `(value, "#rrggbb")` stops across `[min, max]` for the
 /// viewer legend. RGB only — `.pnts` colours are opaque, so alpha is dropped.
 /// A non-finite or empty range yields no stops (the viewer then hides the bar).
@@ -66,7 +71,7 @@ fn legend_stops(colormap: &dyn ColorMap, min: f64, max: f64, n: usize) -> Vec<Va
             json!({
                 // Rounded for display, with enough digits for a 0–1 range.
                 "value": (v * 1000.0).round() / 1000.0,
-                "color": format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]),
+                "color": hex_rgb(c),
             })
         })
         .collect()

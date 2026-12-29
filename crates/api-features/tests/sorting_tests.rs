@@ -16,7 +16,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use api_features::handlers::FeaturesState;
-use api_features::params::parse_sortby;
+use api_features::params::{items_query_pairs, parse_sortby};
 use ds_core::config::CollectionConfig;
 use ds_core::error::DataServerError;
 use ds_core::feature::*;
@@ -232,46 +232,66 @@ const SORTABLES: &[Sortable] = &[
 ];
 
 #[test]
-fn parses_directions_including_plus_decoded_as_space() {
-    assert_eq!(
-        parse_sortby("score", SORTABLES).unwrap(),
-        vec![SortKey::ascending("score")]
-    );
-    assert_eq!(
-        parse_sortby("-score", SORTABLES).unwrap(),
-        vec![SortKey::descending("score")]
-    );
-    assert_eq!(
-        parse_sortby("+score", SORTABLES).unwrap(),
-        vec![SortKey::ascending("score")]
-    );
-    // A literal '+' in a query string decodes to a space before it reaches
-    // us. Rejecting this would break the spec's own `%2B`-free example.
-    assert_eq!(
-        parse_sortby(" score", SORTABLES).unwrap(),
-        vec![SortKey::ascending("score")]
-    );
+fn parses_directions() {
+    for (value, expected) in [
+        ("score", SortKey::ascending("score")),
+        ("+score", SortKey::ascending("score")),
+        ("-score", SortKey::descending("score")),
+    ] {
+        assert_eq!(parse_sortby(value, SORTABLES).unwrap(), [expected]);
+    }
 }
 
+/// Outside Part 8's `^[+-]?[^+\-\s,][^\s,]*$`: whitespace of any kind and
+/// anywhere, and a second sign. The message names the item and the form.
 #[test]
-fn whitespace_around_terms_does_not_swallow_the_direction() {
-    // `sortby=score, -size` (a space after the comma, or `%20` from a client
-    // that encodes it) must still read as descending. Reading the direction
-    // marker before trimming saw the space, took the ascending branch, and
-    // rejected "-size" as a malformed property name.
+fn rejects_spaces_and_second_signs() {
+    for (value, item, problem) in [
+        (" score", " score", "contains a space"),
+        ("score ", "score ", "contains a space"),
+        ("sc ore", "sc ore", "contains a space"),
+        ("- score", "- score", "contains a space"),
+        ("score, -size", " -size", "contains a space"),
+        ("score\t", "score\t", "contains a space"),
+        ("\u{a0}score", "\u{a0}score", "contains a space"),
+        ("++score", "++score", "more than one sign"),
+        ("+-score", "+-score", "more than one sign"),
+        ("size,-+score", "-+score", "more than one sign"),
+    ] {
+        let err = parse_sortby(value, SORTABLES).unwrap_err().to_string();
+        assert!(err.contains(&format!("'{item}'")), "{value:?}: {err}");
+        assert!(err.contains(problem), "{value:?}: {err}");
+        assert!(err.contains("without spaces"), "{value:?}: {err}");
+    }
+}
+
+/// `sortby` keeps the `+` of the wire apart from `%20`; every other
+/// parameter is decoded as a web form's.
+#[test]
+fn query_pairs_keep_the_plus_of_sortby_alone() {
+    let decoded = |raw: &str| items_query_pairs(Some(raw));
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    for (raw, value) in [
+        ("sortby=+score", "+score"),
+        ("sortby=%2Bscore", "+score"),
+        ("sortby=%2bscore%2c-size", "+score,-size"),
+        ("sortby=%20score", " score"),
+        ("sort%62y=+score", "+score"),
+        ("sortby", ""),
+    ] {
+        assert_eq!(decoded(raw), [pair("sortby", value)], "{raw}");
+    }
     assert_eq!(
-        parse_sortby("score, -size", SORTABLES).unwrap(),
-        vec![SortKey::ascending("score"), SortKey::descending("size")]
+        decoded("name=a+b%2Bc&&sortby=+x&name=%C3%A4&q=1=2"),
+        [
+            pair("name", "a b+c"),
+            pair("sortby", "+x"),
+            pair("name", "ä"),
+            pair("q", "1=2"),
+        ]
     );
-    assert_eq!(
-        parse_sortby("  -score  ", SORTABLES).unwrap(),
-        vec![SortKey::descending("score")]
-    );
-    // A decoded `+` is still just a leading space, and still ascending.
-    assert_eq!(
-        parse_sortby("score, +size", SORTABLES).unwrap(),
-        vec![SortKey::ascending("score"), SortKey::ascending("size")]
-    );
+    assert!(items_query_pairs(None).is_empty());
+    assert!(decoded("").is_empty());
 }
 
 #[tokio::test]
@@ -317,8 +337,11 @@ fn rejects_unknown_and_empty_terms() {
     assert!(parse_sortby("", SORTABLES).is_err());
     assert!(parse_sortby("score,", SORTABLES).is_err());
     assert!(parse_sortby("score,,score", SORTABLES).is_err());
-    // Part 8 pattern: a property starts with a letter or underscore.
-    assert!(parse_sortby("1score", SORTABLES).is_err());
+    // These fit Part 8's pattern; no sortable has the name.
+    for name in ["1score", "sc+ore", "score+", "sc-ore"] {
+        let err = parse_sortby(name, SORTABLES).unwrap_err().to_string();
+        assert!(err.contains(&format!("property '{name}'")), "{err}");
+    }
 }
 
 /// Part 8's schema allows a property twice, so it is no 400: the first
@@ -444,12 +467,9 @@ async fn pagination_links_preserve_every_query_axis() {
             href.contains("datetime=2026-08-21T14:00:00Z"),
             "datetime missing: {href}"
         );
-        // An ascending term must never be emitted as `+`, which would decode
-        // back to a space when the client follows the link.
-        assert!(
-            !href.contains("sortby=+"),
-            "'+' would decode to a space: {href}"
-        );
+        // An ascending term is emitted bare, not as a `+` a form decoder on
+        // the way would turn into a space.
+        assert!(!href.contains("sortby=+"), "{href}");
         assert!(!href.contains(' '), "raw space in a URL: {href}");
     }
 }
@@ -460,23 +480,96 @@ async fn multi_key_sort_end_to_end() {
     assert_eq!(ids(&body), ["top", "mid", "low", "nul"]);
 }
 
-/// Spaces around a name are outside Part 8's schema and accepted on purpose
-/// (#683): a space after a comma, or a `+` sent unencoded.
+/// Every form of the ascending sign Part 8 allows, on the wire (#683).
 #[tokio::test]
-async fn a_padded_sortby_sorts_as_the_bare_one() {
-    for (padded, bare) in [
+async fn a_plus_sorts_ascending_encoded_or_not() {
+    for (sent, bare) in [
         ("+score", "score"),
-        ("%20-score%20", "-score"),
-        ("-score,%20size", "-score,size"),
-        ("size,+-score", "size,-score"),
+        ("%2Bscore", "score"),
+        ("%2bscore", "score"),
+        ("-score,+size", "-score,size"),
+        ("+size,-score", "size,-score"),
+        ("%2Bsize%2C%2Dscore", "size,-score"),
     ] {
-        let (status, body) = get(&format!("/collections/sortable/items?sortby={padded}")).await;
-        assert_eq!(status, StatusCode::OK, "{padded}: {body}");
+        let (status, body) = get(&format!("/collections/sortable/items?sortby={sent}")).await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {body}");
         let (_, expected) = get(&format!("/collections/sortable/items?sortby={bare}")).await;
-        assert_eq!(ids(&body), ids(&expected), "{padded}");
+        assert_eq!(ids(&body), ids(&expected), "{sent}");
     }
-    let (_, body) = get("/collections/sortable/items?sortby=%20-score%20").await;
-    assert_eq!(ids(&body), ["top", "mid", "low", "nul"]);
+    let (_, body) = get("/collections/sortable/items?sortby=+score").await;
+    assert_eq!(ids(&body), ["low", "mid", "top", "nul"]);
+}
+
+/// `/req/sorting/sortby-response` B: a value outside the schema is a 400,
+/// a real space included, and the message says what is wrong (#683).
+#[tokio::test]
+async fn a_sortby_with_a_space_or_a_second_sign_is_a_400() {
+    for (value, problem) in [
+        ("score,%20-size", "contains a space"),
+        ("%20score", "contains a space"),
+        ("score%20", "contains a space"),
+        ("+%20score", "contains a space"),
+        ("-%20score", "contains a space"),
+        ("sc%20ore", "contains a space"),
+        ("score%09", "contains a space"),
+        ("++score", "more than one sign"),
+        // A form encoder's `score, -size`.
+        ("score,+-size", "more than one sign"),
+        ("-%2Bscore", "more than one sign"),
+        ("sc+ore", "unknown sort property 'sc+ore'"),
+        ("score+", "unknown sort property 'score+'"),
+    ] {
+        let (status, body) = get(&format!("/collections/sortable/items?sortby={value}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {body}");
+        let description = body["description"].as_str().unwrap();
+        assert!(description.contains(problem), "{value}: {description}");
+    }
+}
+
+/// `next` and `prev` of a request that sent a `+` lead on in the same order.
+#[tokio::test]
+async fn paging_links_round_trip_a_plus() {
+    let href = |page: &Value, rel: &str| {
+        let links = page["links"].as_array().unwrap();
+        let link = links.iter().find(|l| l["rel"] == rel).unwrap();
+        let href = link["href"].as_str().unwrap();
+        href.split_once("/features").unwrap().1.to_owned()
+    };
+    for (sent, first, second) in [
+        ("+score", ["low", "mid"], ["top", "nul"]),
+        ("%2Bscore,-size", ["low", "mid"], ["top", "nul"]),
+        ("-score,+size", ["top", "mid"], ["low", "nul"]),
+    ] {
+        let url = format!("/collections/sortable/items?sortby={sent}&limit=2");
+        let (_, page) = get(&url).await;
+        assert_eq!(ids(&page), first, "{sent}");
+        let (status, next) = get(&href(&page, "next")).await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {next}");
+        assert_eq!(ids(&next), second, "{sent}");
+        let (status, prev) = get(&href(&next, "prev")).await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {prev}");
+        assert_eq!(ids(&prev), first, "{sent}");
+        let (status, this) = get(&href(&page, "self")).await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {this}");
+        assert_eq!(ids(&this), first, "{sent}");
+    }
+}
+
+/// The HTML page of a rejected `sortby` marks the field, and its links ask
+/// for the rejected value again: a space must not become a `+`, a sign.
+#[tokio::test]
+async fn the_html_page_of_a_rejected_space_does_not_link_to_a_plus() {
+    let uri = "/collections/sortable/items?sortby=%20score&f=html";
+    let res = build_router()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(html.contains("aria-errormessage=\"sortby-error\""));
+    assert!(html.contains("sortby=%20score"), "{html}");
+    assert!(!html.contains("sortby=+score"), "{html}");
 }
 
 /// The invalid values of Part 8's abstract test `sortby-invalid`.
@@ -860,11 +953,10 @@ async fn sortables_turns_down_what_it_does_not_take() {
     }
 }
 
-/// `/features` declares the Schemas and Sortables classes, whose requirements
-/// it meets. Part 8's are not declared: `sortby` accepts spaces around a name
-/// on purpose, where `/req/sorting/sortby-response` B asks for a 400.
+/// `/features` declares the Schemas and Sortables classes and Part 8's two,
+/// whose requirements it meets.
 #[tokio::test]
-async fn conformance_declares_sortables_but_not_part_8() {
+async fn conformance_declares_sortables_and_part_8() {
     let (_, doc) = get("/conformance").await;
     let classes: Vec<&str> = doc["conformsTo"]
         .as_array()
@@ -876,7 +968,10 @@ async fn conformance_declares_sortables_but_not_part_8() {
         let uri = format!("http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/{class}");
         assert!(classes.contains(&uri.as_str()), "{uri}");
     }
-    assert!(!classes.iter().any(|c| c.contains("ogcapi-features-8")));
+    for class in ["sorting", "features-sorting"] {
+        let uri = format!("http://www.opengis.net/spec/ogcapi-features-8/1.0/conf/{class}");
+        assert!(classes.contains(&uri.as_str()), "{uri}");
+    }
 }
 
 #[tokio::test]
