@@ -859,6 +859,16 @@ impl RasterInfo {
     }
 }
 
+/// A reserved value a map layer paints marks at, and the RGBA colour they are
+/// drawn in ([`MapEngine::layer_overlay`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerOverlay {
+    /// Matched by exact `f64` equality: the engine paints this very constant.
+    /// Finite, and outside the range of the layer's own values.
+    pub sentinel: f64,
+    pub color: [u8; 4],
+}
+
 /// Trait for serving raster data as map images.
 ///
 /// Separate from `EdrEngine` (EDR) and `FeatureEngine` (Features).
@@ -1303,6 +1313,18 @@ pub trait MapEngine: Send + Sync {
     fn layer_shows_values(&self, parameter: &str) -> bool {
         let _ = parameter;
         true
+    }
+
+    /// The marks the layer of `parameter`, one of [`RasterInfo::parameters`],
+    /// paints at a reserved value among its own values, and the colour they
+    /// are drawn in, such as the track trails of a radar site's storm-cell
+    /// overlay (#410). The server wraps every style of that layer so the
+    /// value draws in that colour instead of through the style's palette.
+    ///
+    /// Default `None`. **O(1)**, no I/O.
+    fn layer_overlay(&self, parameter: &str) -> Option<LayerOverlay> {
+        let _ = parameter;
+        None
     }
 
     /// Whether the layer of `parameter` draws features, such as alert

@@ -80,10 +80,11 @@ fn echo_top_index(grid: &VoxelGrid, threshold: f64, i_r: usize, i_a: usize) -> O
 /// colour edges, so it is lightly smoothed over radius and azimuth (#384). Only
 /// columns with a top take part: a column without one stays without, and its
 /// neighbours average only each other, so clear air neither gains a top nor
-/// pulls a storm's edge down. A lone peak is lowered towards its neighbours; the
-/// result always stays within the heights around it.
+/// pulls a storm's edge down. The result stays within the heights around a cell,
+/// so a lone peak is lowered: the one pass keeps a quarter of its height above
+/// flat surroundings (half per axis). A second pass would keep a seventh.
 fn echo_tops(grid: &VoxelGrid, threshold: f64) -> Vec<f32> {
-    const SMOOTH_PASSES: usize = 2;
+    const SMOOTH_PASSES: usize = 1;
     let [n_r, n_a, _] = grid.dims;
     let mut tops = Vec::with_capacity(n_r * n_a);
     for i_r in 0..n_r {
@@ -694,6 +695,17 @@ mod tests {
         }
         let step = (tops[12 + 1] - tops[12 + 2]).abs();
         assert!(step < 0.1 * (high - low), "step still {step} cells");
+    }
+
+    #[test]
+    fn a_lone_peak_keeps_a_quarter_of_its_excess() {
+        let grid = grid_with_tops([7, 12, 12], |i_r, i_a| {
+            Some(if (i_r, i_a) == (3, 6) { 10 } else { 2 })
+        });
+        let raw = |i_r, i_a| echo_top_index(&grid, 20.0, i_r, i_a).unwrap() as f32;
+        let (peak, around) = (raw(3, 6), raw(0, 0));
+        let kept = (echo_tops(&grid, 20.0)[3 * 12 + 6] - around) / (peak - around);
+        assert!((kept - 0.25).abs() < 1e-5, "kept {kept}");
     }
 
     #[test]

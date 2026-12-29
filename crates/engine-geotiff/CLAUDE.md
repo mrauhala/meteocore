@@ -358,7 +358,7 @@ engine-zarr.
   Local keys are `(path, mtime, size, inode, ifd, chunk)` — inode included
   because mtime+size alone miss a same-size same-second atomic rename
   (#253) — so a replacement can't serve stale pixels. Remote keys are
-  `(path, TileCache namespace, layout generation, band, ifd, chunk)`: the
+  `(path, SourceTileCache namespace, layout generation, band, ifd, chunk)`: the
   generation as in the compressed cache, per engine, one band only (a
   2-band OPERA Float32 tile is 1 MB). Remote reads are deliberately NOT single-flight: a fill includes
   the range fetch, and a fetch-pool worker must not wait on another
@@ -417,7 +417,7 @@ engine-zarr.
   restart pre-warms as before. A collection not read within
   `prewarm::read_window` (max(2 × poll, 30 min)) warms only
   `select_timestamp(None)`'s frame when it is fresh, and
-  `TileCache::keep_only` drops every other object's tiles, because an LRU
+  `SourceTileCache::keep_only` drops every other object's tiles, because an LRU
   never shrinks on its own. The switch logs once at INFO.
 - A render cut off by its deadline keeps every tile it already fetched:
   each tile is cached as it lands and only in-flight reads are dropped, so
@@ -430,7 +430,7 @@ engine-zarr.
   demand, in `refresh_raster_info` under `demand_lock`, only when it
   changes: `prewarm::frame_keep` over the newest frame's loaded header,
   the levels `plan_frame` takes within `frame_cap` of the cache's
-  configured size (`TileCache::configured`, set at build and by
+  configured size (`SourceTileCache::configured`, set at build and by
   `apply_cache_sizes`, never the capacity elastic memory moved; one home,
   `levels_within`), each tile weighed as the cache weighs it
   (`cache::tile_weight`), at most `KEEP_MAX_BYTES` (32 MiB); after a day
@@ -807,7 +807,7 @@ the catalog's order.
 
 A job builds its frame's whole answer (an area's resampled cells), never
 keeping a decoded window past it, and owns what it reads (`frames::Frame`,
-the `Arc<TileCache>`, an `Arc` of the area plan): it is a task of its own. The
+the `Arc<SourceTileCache>`, an `Arc` of the area plan): it is a task of its own. The
 error rules above are applied inside the job, so a fatal error stops new
 reads and the running ones drain; `note_frames_health` runs for the window
 once the reads end, before an error returns. Pinned by `frame_read_tests`

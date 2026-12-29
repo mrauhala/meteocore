@@ -400,7 +400,7 @@ parent layer). They have no `StyleInfo`: `composite_layer` in
 - **Rendering**: the direct path composes with
   `ds_render::render_composite_tiles_rgba`; the meta-tile path with
   `ds_render::assemble_metatiled_composite`, which caches the composed RGBA
-  256×256 tiles in the same `TilePixelCache` as colormapped ones.
+  256×256 tiles in the same `MetaTileCache` as colormapped ones.
   `TRANSPARENT`/`BGCOLOR` are applied at the one encode, as for parameter
   layers.
 - **Admission**: `RenderJob::acquire_raster_planes` with one plane per band;

@@ -96,7 +96,7 @@ any `bbox` or `datetime`. The search rules are in
 | Part 4 Create, Replace, Update, Delete | no | read-only |
 | Part 5 Schemas (Common Part 3) `schemas`, `sortables` | yes | `/collections/{id}/sortables`, on every collection; see [Sortables](#sortables). The shared root serves the resource without declaring the classes: they ask for the link on all collections, and it also lists collections without features |
 | Part 5 `returnables-and-receivables`, `queryables` | no | no `/schema`, no `/queryables` |
-| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | no | every requirement but one is met; see [Sorting and Part 8](#sorting-and-part-8) |
+| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | yes | `sortby` on `/items`; see [Sorting and Part 8](#sorting-and-part-8). Not declared by the shared root, as `sorting` depends on Part 5 `sortables` |
 
 `/conformance` also lists OGC API - Common Part 1 (`core`, `landing-page`,
 `oas30`) and Part 2 (`collections`, `json`, `html`). Common Part 4
@@ -113,7 +113,7 @@ any `bbox` or `datetime`. The search rules are in
 | `limit` | default 100; a value outside 1–1000 is clamped. A value that is not a non-negative integer is a 400, and so is a page too large for the server's response memory (`[memory.caches] features_response`, about two million vertices by default), whose message asks for a smaller `limit` |
 | `offset` | default 0; a value that is not a non-negative integer is a 400. On a collection paged by cursor, a value other than 0 is a 400 |
 | `cursor` | only on a collection paged by cursor (PostGIS `events`): where the page starts, the value of the previous page's `next` link, opaque. Elsewhere a 400. A cursor the engine did not write is a 400 |
-| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. Spaces around a name are ignored, so `sortby=name, -time` works and a `+` decoded to a space counts as ascending. A property listed again changes nothing: its first occurrence decides |
+| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. A space anywhere (`%20`) is a 400; a `+` is the ascending sign, encoded as `%2B` or not. A property listed again changes nothing: its first occurrence decides |
 | `crs` | response CRS, one of the collection's `crs` values; default CRS84. HTML takes CRS84 only |
 | `f` | `json` or `html` (also `application/json`, `text/html`), case-insensitive. Feature routes also take `application/geo+json` (send `+` as `%2B`). Overrides `Accept` |
 | `properties` | not supported: a 400 |
@@ -157,20 +157,34 @@ the value is unknown; those sort last.
 
 ### Sorting and Part 8
 
-`sortby` accepts every value Part 8's schema allows, and more: spaces around a
-name are trimmed. So `sortby=name, -time` works, and so does `sortby=+name`
-sent without encoding the `+`, which arrives as a space. This is deliberate
-(#683). An empty item or an unknown name is a 400.
+`sortby` accepts exactly the values Part 8's schema allows (#683). Each item
+matches `^[+-]?[^+\-\s,][^\s,]*$` and names one of the collection's sortables;
+anything else is a 400 saying what is wrong.
 
-That leniency is why the Part 8 classes are not declared. The state against
-the draft of 2026-12-28:
+| Sent | Answer |
+|---|---|
+| `sortby=name`, `sortby=-name` | ascending, descending |
+| `sortby=+name`, `sortby=%2Bname` | ascending |
+| `sortby=name,%20-time`, `sortby=%20name`, `sortby=name%20` | 400: contains a space |
+| `sortby=++name`, `sortby=name,+-time` | 400: more than one sign |
+| `sortby=na+me` | 400: no sortable is called `na+me` |
+| `sortby=`, `sortby=name,,time` | 400: empty sort term |
+
+A web form's decoder turns both `+` and `%20` into a space, so `sortby` is
+read from the raw query: in its value a `+` stays a `+`. A client whose
+encoder writes spaces as `+` therefore sends `name, -time` as `name,+-time`,
+the 400 of two signs: leave the space out. In every other parameter `+` is
+still a space.
+
+`/features` declares both Part 8 classes. The state against the draft of
+2026-12-28:
 
 | Requirement | Met | How |
 |---|---|---|
 | `/req/sorting/sortby-definition` A: the `sortby` parameter | yes | its schema, `style` and `explode` are in `/api` verbatim |
 | `/req/sorting/sortby-definition` B: ascending by default | yes | |
 | `/req/sorting/sortby-response` A: ordered by the keys and directions given | yes | before paging, and paging links repeat `sortby` |
-| `/req/sorting/sortby-response` B: a value outside the schema is a 400 | no | spaces around a name are accepted |
+| `/req/sorting/sortby-response` B: a value outside the schema is a 400 | yes | spaces and second signs included |
 | `/req/sorting/default-sort-order`, `/req/features-sorting/default-sort-order` | not applicable | no collection declares a default order |
 | `/rec/sorting/stable-order` | yes | ties break on feature id |
 | `/req/features-sorting/sortby-param`: `sortby` on `/items` | yes | |

@@ -722,3 +722,22 @@ fn the_header_read_and_the_full_download_take_the_background_budget() {
         assert_eq!(stalled.stalled(), if by_range { 1 } else { 2 });
     }
 }
+
+/// A connection that fails says why, which reqwest's own message leaves to
+/// its sources (#16), and shows no query string of the asset's URL (#1609).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_is_named_as_the_cause() {
+    // A port nothing listens on: bound, then released.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.tif?sig=s3cret", listener.local_addr().unwrap());
+    drop(listener);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let error = match TiffMetadata::from_http_header_read(&http, &url, 1 << 20).await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("read from a closed port"),
+    };
+    assert!(
+        error.contains("os error") && !error.contains("s3cret"),
+        "{error}"
+    );
+}

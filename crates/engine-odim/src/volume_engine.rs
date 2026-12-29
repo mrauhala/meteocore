@@ -64,7 +64,9 @@ use ds_core::feature::{
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::geodetic_to_ecef;
-use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues};
+use ds_core::map_engine::{
+    LayerOverlay, MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues,
+};
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
     ParameterDescriptions, QueryResult, VerticalCoord,
@@ -6794,6 +6796,11 @@ impl MapEngine for PolarVolumeSiteView {
         parameter != crate::cells::CELLS_PARAMETER
     }
 
+    /// The CELLS overlay draws its track trails at a reserved value (#410).
+    fn layer_overlay(&self, parameter: &str) -> Option<LayerOverlay> {
+        (parameter == crate::cells::CELLS_PARAMETER).then_some(crate::cells::CELLS_OVERLAY)
+    }
+
     /// The CELLS overlay draws storm cells, which WMS GetFeatureInfo picks
     /// (#1100).
     fn layer_picks_features(&self, parameter: &str) -> bool {
@@ -13150,10 +13157,22 @@ mod tests {
         // Every map layer the position query answers shows its values; the
         // CELLS overlay, which it does not, is no WMS GetFeatureInfo layer
         // (#1064).
-        for name in names {
+        for &name in &names {
             assert_eq!(
                 MapEngine::layer_shows_values(&view, name),
                 EdrEngine::get_parameters(&view).iter().any(|p| p == name),
+                "{name}"
+            );
+        }
+
+        // Only the CELLS overlay paints track trails (#410).
+        for name in names {
+            assert_eq!(
+                MapEngine::layer_overlay(&view, name).map(|o| (o.sentinel, o.color)),
+                (name == crate::cells::CELLS_PARAMETER).then_some((
+                    crate::cells::CELLS_TRACK_SENTINEL,
+                    crate::cells::CELLS_TRACK_COLOR,
+                )),
                 "{name}"
             );
         }

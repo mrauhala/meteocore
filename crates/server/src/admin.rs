@@ -3462,7 +3462,7 @@ fn count_rebuilt(
 #[derive(Default)]
 pub struct ReusableCaches {
     pub rendered: Option<Arc<ds_render::RenderedCache>>,
-    pub tile: Option<Arc<ds_render::TilePixelCache>>,
+    pub tile: Option<Arc<ds_render::MetaTileCache>>,
     pub vector: Option<Arc<ds_mvt::VectorTileCache>>,
     /// The caches whose size the memory plan sets (#1312).
     pub plan_sized: PlanSized,
@@ -4247,6 +4247,7 @@ fn load_collections_scoped(
                     style_ctx,
                     &mut styles_cache,
                     collection,
+                    $engine.as_ref(),
                     &layer_params,
                     &bundle_index,
                 );
@@ -4617,6 +4618,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -4637,6 +4639,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -4654,6 +4657,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -4671,6 +4675,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -4781,6 +4786,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -4798,6 +4804,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -4810,6 +4817,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -4822,6 +4830,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -4971,6 +4980,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             collection,
+                            map_engine.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -4988,6 +4998,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             collection,
+                            map_engine.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5000,6 +5011,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             collection,
+                            map_engine.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5012,6 +5024,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             collection,
+                            map_engine.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5118,6 +5131,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5136,6 +5150,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5148,6 +5163,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5160,6 +5176,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5249,6 +5266,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5269,6 +5287,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5284,6 +5303,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5299,6 +5319,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5399,6 +5420,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5416,6 +5438,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5428,6 +5451,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5440,6 +5464,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        map_engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5523,6 +5548,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5544,6 +5570,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5559,6 +5586,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5574,6 +5602,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &raster_params,
                         &bundle_index,
                     ));
@@ -5797,6 +5826,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             &site_cfg,
+                            view.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5817,6 +5847,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             &site_cfg,
+                            view.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5831,6 +5862,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             &site_cfg,
+                            view.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5845,6 +5877,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             &site_cfg,
+                            view.as_ref(),
                             &raster_params,
                             &bundle_index,
                         ));
@@ -5874,6 +5907,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             &site_cfg,
+                            view.as_ref(),
                             &raster_params,
                             &bundle_index,
                         );
@@ -6043,6 +6077,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -6058,6 +6093,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -6078,6 +6114,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &[],
                         &bundle_index,
                     ));
@@ -6368,6 +6405,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &layer_params,
                         &bundle_index,
                     );
@@ -6388,6 +6426,7 @@ fn load_collections_scoped(
                             style_ctx,
                             &mut styles_cache,
                             collection,
+                            engine.as_ref(),
                             &[],
                             &bundle_index,
                         ));
@@ -6420,6 +6459,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &layer_params,
                         &bundle_index,
                     ));
@@ -6435,6 +6475,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &layer_params,
                         &bundle_index,
                     ));
@@ -6450,6 +6491,7 @@ fn load_collections_scoped(
                         style_ctx,
                         &mut styles_cache,
                         collection,
+                        engine.as_ref(),
                         &layer_params,
                         &bundle_index,
                     ));
@@ -6729,6 +6771,7 @@ fn load_collections_scoped(
                 style_ctx,
                 &mut styles_cache,
                 collection,
+                engine.as_ref(),
                 &[],
                 &bundle_index,
             ));
@@ -6744,6 +6787,7 @@ fn load_collections_scoped(
                 style_ctx,
                 &mut styles_cache,
                 collection,
+                engine.as_ref(),
                 &[],
                 &bundle_index,
             ));
@@ -6759,6 +6803,7 @@ fn load_collections_scoped(
                 style_ctx,
                 &mut styles_cache,
                 collection,
+                engine.as_ref(),
                 &[],
                 &bundle_index,
             ));
@@ -6884,6 +6929,7 @@ fn load_collections_scoped(
                 style_ctx,
                 &mut styles_cache,
                 collection,
+                engine.as_ref(),
                 &parameters,
                 &bundle_index,
             )
@@ -7054,6 +7100,7 @@ fn load_collections_scoped(
                 style_ctx,
                 &mut styles_cache,
                 collection,
+                engine.as_ref(),
                 &parameters,
                 &bundle_index,
             )
@@ -7206,7 +7253,7 @@ fn load_collections_scoped(
                 live,
                 metatile_cache_mb,
             );
-            Arc::new(ds_render::TilePixelCache::new(metatile_cache_mb))
+            Arc::new(ds_render::MetaTileCache::new(metatile_cache_mb))
         }
     };
     // Vector-tile (MVT) cache is independent of the raster cache because the
@@ -7708,12 +7755,14 @@ fn root_layer_default(
 /// key plus one "{id}/{param}" key per parameter, resolved through the
 /// shared StyleContext. Cached so the WMS, Maps and Tiles registries (and
 /// EDR) share identical StyleInfo instances instead of re-resolving per
-/// API (previously 3×). The ODIM CELLS overlay wrap is injected here —
-/// engine-specific logic that stays out of ds-render (#410).
+/// API (previously 3×). A layer whose engine paints marks at a reserved
+/// value ([`ds_core::map_engine::MapEngine::layer_overlay`], the ODIM CELLS
+/// track trails) gets every style wrapped to draw them (#410).
 fn collection_layer_styles(
     ctx: &ds_render::StyleContext,
     cache: &mut HashMap<String, HashMap<String, HashMap<String, ds_render::StyleInfo>>>,
     collection: &CollectionConfig,
+    engine: &dyn ds_core::map_engine::MapEngine,
     param_names: &[ds_core::map_engine::ParameterInfo],
     bundles: &HashMap<&str, &StyleBundle>,
 ) -> HashMap<String, HashMap<String, ds_render::StyleInfo>> {
@@ -7721,22 +7770,15 @@ fn collection_layer_styles(
         return hit.clone();
     }
     let bundle = resolve_bundle(collection, bundles);
-    // The derived storm-cell overlay (#367) paints cell outlines at their
-    // dBZ value and track trails at a reserved sentinel; wrap whatever
-    // colormap CELLS resolves to so the sentinel renders one neutral
-    // colour. Scoped to `odim-volume` — without the engine-type gate a
-    // non-ODIM collection with a band coincidentally named `CELLS` would
-    // get -9999.0 hijacked to grey (#410 removes this via an OverlaySpec).
-    let wrap = |short: &str, cmap: Arc<dyn ds_render::ColorMap>| -> Arc<dyn ds_render::ColorMap> {
-        if collection.engine_type == "odim-volume" && short == engine_odim::cells::CELLS_PARAMETER {
-            Arc::new(ds_render::OverlayColorMap::new(
-                cmap,
-                engine_odim::cells::CELLS_TRACK_SENTINEL,
-                engine_odim::cells::CELLS_TRACK_COLOR,
-            ))
-        } else {
-            cmap
-        }
+    let wrap = |parameter: &str, colormap: Arc<dyn ds_render::ColorMap>| match engine
+        .layer_overlay(parameter)
+    {
+        Some(overlay) => Arc::new(ds_render::OverlayColorMap::new(
+            colormap,
+            overlay.sentinel,
+            overlay.color,
+        )) as Arc<dyn ds_render::ColorMap>,
+        None => colormap,
     };
     let mut layers = HashMap::new();
     match ctx.collection_styles(collection, bundle) {
@@ -12034,6 +12076,57 @@ mod tests {
     /// Resolve a collection's full style-layer map through a fresh
     /// [`ds_render::StyleContext`] + empty cache — the test-side stand-in for
     /// the per-load resolution `load_collections` performs.
+    /// An engine whose styles are resolved and nothing drawn: what it says
+    /// of itself, and the overlay each of its layers paints, if any.
+    struct Undrawn {
+        info: ds_core::map_engine::RasterInfo,
+        overlay: Option<ds_core::map_engine::LayerOverlay>,
+    }
+
+    impl Undrawn {
+        /// A model's fields: no overlay.
+        fn of(parameters: &[ds_core::map_engine::ParameterInfo]) -> Self {
+            Self {
+                info: ds_core::map_engine::RasterInfo {
+                    native_crs: "CRS:84".into(),
+                    spatial_extent: None,
+                    times: Vec::new(),
+                    parameter: "msl".into(),
+                    unit: "hPa".into(),
+                    parameters: parameters.to_vec(),
+                    vertical: None,
+                    grid_size: None,
+                    layer_subtitle: None,
+                    reference_times: Vec::new(),
+                    native_grid: None,
+                },
+                overlay: None,
+            }
+        }
+    }
+
+    impl ds_core::map_engine::MapEngine for Undrawn {
+        fn get_raster_tile(
+            &self,
+            _: [f64; 4],
+            _: u32,
+            _: u32,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: &ds_core::map_engine::OutputCrs,
+            _: Option<&str>,
+            _: Option<f64>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<ds_core::map_engine::RasterTile, ds_core::error::DataServerError> {
+            unreachable!("styles never render")
+        }
+        fn raster_info(&self) -> ds_core::map_engine::RasterInfo {
+            self.info.clone()
+        }
+        fn layer_overlay(&self, _: &str) -> Option<ds_core::map_engine::LayerOverlay> {
+            self.overlay
+        }
+    }
+
     fn layer_styles(
         collection: &CollectionConfig,
         param_names: &[ds_core::map_engine::ParameterInfo],
@@ -12041,7 +12134,8 @@ mod tests {
     ) -> HashMap<String, HashMap<String, ds_render::StyleInfo>> {
         let ctx = ds_render::StyleContext::with_builtins();
         let mut cache = HashMap::new();
-        collection_layer_styles(&ctx, &mut cache, collection, param_names, bundles)
+        let engine = Undrawn::of(param_names);
+        collection_layer_styles(&ctx, &mut cache, collection, &engine, param_names, bundles)
     }
 
     // --- nowcast second-pass wiring (#522) ---
@@ -17107,66 +17201,62 @@ colormap = "grayscale"
         assert!(t2m.contains_key("global"));
     }
 
+    /// A layer whose engine reports an overlay (#410) draws the reserved
+    /// value in the overlay's colour, in every style; one whose engine
+    /// reports none keeps its palette, whatever the parameter is called.
     #[test]
-    fn odim_volume_cells_layer_gets_track_overlay_wrap() {
-        // The derived storm-cell overlay (#367): for an odim-volume
-        // collection, the CELLS parameter layer's colormaps must render the
-        // reserved track sentinel as the fixed neutral colour.
+    fn styles_draw_the_overlay_the_engine_reports() {
+        use ds_core::map_engine::{LayerOverlay, ParameterInfo};
         let collection: CollectionConfig = toml::from_str(
             r#"
-id = "pvol-fivih"
-title = "Vihti"
-description = "Vihti PVOL"
-engine_type = "odim-volume"
-
-[odim]
-
-[wms]
-colormap = "radar_dbz"
-"#,
-        )
-        .unwrap();
-        let index: HashMap<&str, &StyleBundle> = HashMap::new();
-        let params = vec![ds_core::map_engine::ParameterInfo {
-            name: engine_odim::cells::CELLS_PARAMETER.to_string(),
-            title: "Storm cells".to_string(),
-            unit: "dBZ".into(),
-        }];
-        let layers = layer_styles(&collection, &params, &index);
-        let cells_default = &layers["pvol-fivih/CELLS"]["default"];
-        assert_eq!(
-            cells_default
-                .colormap
-                .color(Some(engine_odim::cells::CELLS_TRACK_SENTINEL)),
-            engine_odim::cells::CELLS_TRACK_COLOR,
-            "CELLS layer must render the track sentinel as the overlay colour"
-        );
-
-        // A non-ODIM collection with a band coincidentally named CELLS must
-        // NOT get the overlay wrap (#410 gate).
-        let plain: CollectionConfig = toml::from_str(
-            r#"
-id = "qd"
-title = "QD"
-description = "QD"
+id = "c"
+title = "C"
+description = "C"
 engine_type = "querydata"
 
 [querydata]
 
 [wms]
 colormap = "radar_dbz"
+
+[[wms.styles]]
+name = "gray"
+colormap = "grayscale"
 "#,
         )
         .unwrap();
-        let layers = layer_styles(&plain, &params, &index);
-        let cells_default = &layers["qd/CELLS"]["default"];
-        assert_ne!(
-            cells_default
-                .colormap
-                .color(Some(engine_odim::cells::CELLS_TRACK_SENTINEL)),
-            engine_odim::cells::CELLS_TRACK_COLOR,
-            "non-ODIM engines must not hijack the sentinel value"
-        );
+        let params = [ParameterInfo {
+            name: engine_odim::cells::CELLS_PARAMETER.to_string(),
+            title: "Storm cells".to_string(),
+            unit: "dBZ".into(),
+        }];
+        let overlay = LayerOverlay {
+            sentinel: -9999.0,
+            color: [1, 2, 3, 255],
+        };
+        for reported in [Some(overlay), None] {
+            let engine = Undrawn {
+                overlay: reported,
+                ..Undrawn::of(&params)
+            };
+            let layers = collection_layer_styles(
+                &ds_render::StyleContext::with_builtins(),
+                &mut HashMap::new(),
+                &collection,
+                &engine,
+                &params,
+                &HashMap::new(),
+            );
+            for style in ["default", "gray"] {
+                let colormap = &layers["c/CELLS"][style].colormap;
+                assert_eq!(
+                    colormap.color(Some(overlay.sentinel)) == overlay.color,
+                    reported.is_some(),
+                    "{style}, {reported:?}"
+                );
+                assert_ne!(colormap.color(Some(40.0)), overlay.color, "{style}");
+            }
+        }
     }
 
     #[test]
@@ -17287,6 +17377,19 @@ max = 30.0
             (vrad.palette.name.as_str(), vrad.min, vrad.max),
             ("viridis", -30.0, 30.0)
         );
+        // The site's storm-cell layer draws its track trails in their own
+        // colour (#410), and no other layer does.
+        for (layer, trails) in [("CELLS", true), ("DBZH", false), ("VRAD", false)] {
+            let style = &result.wms_state.styles[&format!("{site}/{layer}")]["default"];
+            assert_eq!(
+                style
+                    .colormap
+                    .color(Some(engine_odim::cells::CELLS_TRACK_SENTINEL))
+                    == engine_odim::cells::CELLS_TRACK_COLOR,
+                trails,
+                "{layer}"
+            );
+        }
     }
 
     /// A PVOL site's 3D Tiles document (#1137): each quantity is drawn with
@@ -17523,46 +17626,17 @@ max = 30.0
     /// of that name is kept, and station symbol layers get none.
     #[test]
     fn root_layers_of_one_parameter_offer_built_in_contours() {
-        use ds_core::map_engine::{MapEngine, ParameterInfo, RasterInfo};
-        struct Info(RasterInfo);
-        impl MapEngine for Info {
-            fn get_raster_tile(
-                &self,
-                _: [f64; 4],
-                _: u32,
-                _: u32,
-                _: Option<chrono::DateTime<chrono::Utc>>,
-                _: &ds_core::map_engine::OutputCrs,
-                _: Option<&str>,
-                _: Option<f64>,
-                _: Option<chrono::DateTime<chrono::Utc>>,
-            ) -> Result<ds_core::map_engine::RasterTile, ds_core::error::DataServerError>
-            {
-                unreachable!("styles never render")
-            }
-            fn raster_info(&self) -> RasterInfo {
-                self.0.clone()
-            }
-        }
-        let info = |parameters: &[(&str, &str)]| RasterInfo {
-            native_crs: "CRS:84".into(),
-            spatial_extent: None,
-            times: Vec::new(),
-            parameter: "msl".into(),
-            unit: "hPa".into(),
-            parameters: parameters
+        use ds_core::map_engine::{MapEngine, ParameterInfo};
+        let engine = |parameters: &[(&str, &str)]| {
+            let parameters: Vec<_> = parameters
                 .iter()
                 .map(|(name, unit)| ParameterInfo {
                     name: name.to_string(),
                     title: name.to_string(),
                     unit: unit.to_string(),
                 })
-                .collect(),
-            vertical: None,
-            grid_size: None,
-            layer_subtitle: None,
-            reference_times: Vec::new(),
-            native_grid: None,
+                .collect();
+            Undrawn::of(&parameters)
         };
         let collection = |id: &str, engine_type: &str, extra: &str| -> CollectionConfig {
             toml::from_str(&format!(
@@ -17573,11 +17647,11 @@ max = 30.0
         };
         let named = "[wms]\ncolormap = \"pressure\"\n[[wms.styles]]\nname = \"contours\"\n\
                      contour = { interval = 1.0 }\n";
-        let cases: [(&str, &str, &str, RasterInfo); 4] = [
-            ("one", "geotiff", "", info(&[])),
-            ("many", "grib", "", info(&[("msl", "hPa"), ("2t", "K")])),
-            ("named", "geotiff", named, info(&[])),
-            ("obs", "csv", "", info(&[])),
+        let cases: [(&str, &str, &str, Undrawn); 4] = [
+            ("one", "geotiff", "", engine(&[])),
+            ("many", "grib", "", engine(&[("msl", "hPa"), ("2t", "K")])),
+            ("named", "geotiff", named, engine(&[])),
+            ("obs", "csv", "", engine(&[])),
         ];
         let ctx = ds_render::StyleContext::with_builtins();
         let bundles = HashMap::new();
@@ -17585,16 +17659,17 @@ max = 30.0
         let mut collections = HashMap::new();
         let mut cache = HashMap::new();
         let mut styles = HashMap::new();
-        for (id, engine_type, extra, info) in cases {
+        for (id, engine_type, extra, engine) in cases {
             let config = collection(id, engine_type, extra);
             styles.extend(collection_layer_styles(
                 &ctx,
                 &mut cache,
                 &config,
-                &info.parameters,
+                &engine,
+                &engine.info.parameters,
                 &bundles,
             ));
-            engines.insert(id.to_string(), Arc::new(Info(info)));
+            engines.insert(id.to_string(), Arc::new(engine));
             collections.insert(id.to_string(), config);
         }
         let (mut maps, mut tiles) = (styles.clone(), styles.clone());
@@ -17623,11 +17698,13 @@ max = 30.0
         }
         // A station collection's parameter layers get none either.
         let obs = collection("obs-params", "csv", "");
+        let obs_engine = engine(&[("msl", "hPa")]);
         let layers = collection_layer_styles(
             &ctx,
             &mut cache,
             &obs,
-            &info(&[("msl", "hPa")]).parameters,
+            &obs_engine,
+            &obs_engine.info.parameters,
             &bundles,
         );
         assert!(!layers["obs-params/msl"].contains_key(ds_render::CONTOUR_STYLE));

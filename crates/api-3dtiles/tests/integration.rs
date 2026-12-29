@@ -693,6 +693,53 @@ async fn collections_list_and_doc() {
     assert_eq!(q["legend"], v["legend"]);
 }
 
+/// The collection document says what each representation's colours encode
+/// (#385): the quantity, or for echo tops the height, with its own legend.
+#[tokio::test]
+async fn collection_doc_names_the_colour_axis_of_each_representation() {
+    let (_, body, _) = get("/collections/radar-fivih").await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let axes = v["color_axes"].as_object().unwrap();
+    let mut described: Vec<&str> = axes.keys().map(String::as_str).collect();
+    let mut served: Vec<&str> = v["representations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    described.sort_unstable();
+    served.sort_unstable();
+    assert_eq!(described, served, "one entry per served representation");
+    for rep in ["points", "isosurface", "voxels"] {
+        assert_eq!(axes[rep]["axis"], "quantity", "{rep}");
+        assert!(axes[rep].get("legend").is_none(), "{rep}");
+    }
+    assert!(axes.values().all(|a| a["description"].is_string()));
+    assert_eq!(axes["echotop"]["axis"], "height");
+    let lg = &axes["echotop"]["legend"];
+    assert_eq!(lg["title"], "Echo-top height");
+    assert_eq!(lg["unit"], "km");
+    assert_eq!(
+        (lg["min"].as_f64(), lg["max"].as_f64()),
+        (Some(0.0), Some(15.0))
+    );
+    let stops = lg["stops"].as_array().unwrap();
+    assert_eq!(
+        stops[0],
+        serde_json::json!({ "value": 0.0, "color": "#2846c8" })
+    );
+    assert_eq!(
+        stops[5],
+        serde_json::json!({ "value": 15.0, "color": "#dc2828" })
+    );
+
+    // The list leaves it to the collection's own document, as the
+    // per-quantity legends.
+    let (_, body, _) = get("/collections").await;
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(list["collections"][0].get("color_axes").is_none());
+}
+
 #[tokio::test]
 async fn voxels_not_advertised_without_coverage() {
     // A site whose engine supports voxels but has no scanned volume yet
