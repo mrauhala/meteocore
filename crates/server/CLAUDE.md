@@ -397,8 +397,16 @@ logged as `""` when absent, like `query`, which is cut to
 `MAX_LOGGED_QUERY_LEN` (1024) bytes and then marked with `…` (#586). The referer drops everything from
 the first `?` or `#`, since the query and fragment can carry tokens. Both stay
 log-body fields: `docker/alloy/config.alloy` must never promote them to Loki
-labels (unbounded cardinality). The client IP is deliberately not logged
-pending a privacy decision (#995).
+labels (unbounded cardinality), nor `client_network`.
+
+The client's address is never logged (owner's decision, #995); do not add an
+option for it. `[server] log_client_network` (default off, re-read on reload)
+adds `client_network`, its /24 or /48 (`ds_core::proxy::client_network`).
+`client_network_middleware`, outside `with_request_layers`, resolves it and
+passes on only the network. The client is the one `proxy::client_address`
+reads from the trusted family, always the **last** element, since proxies
+append to `X-Forwarded-For` (unlike `X-Forwarded-Host`, which they overwrite);
+else the `ConnectInfo` peer. Off, the line has no such field.
 
 ## Secrets in logs and `Debug` output (#1609)
 
@@ -540,9 +548,9 @@ client takes it, so a slow EDR query, a large map or MCP's SSE streams
 (`legacy_session_mode`, 15 s SSE pings) are never cut by them. The tests
 drive `serve_connection` over `tokio::io::duplex` on paused time, so they
 run the production limits: a pipe small enough that a response fills it,
-and a client that stops reading, or reads just inside the timeout. Nothing
-reads `ConnectInfo`; a handler that needs the peer address gets an
-extension inserted in `serve_connection`. A reverse proxy in front keeps
+and a client that stops reading, or reads just inside the timeout. `serve_connection`
+gives each request its peer address as `ConnectInfo`, which only
+`client_network_middleware` reads. A reverse proxy in front keeps
 its own header, idle and response timeouts.
 
 ## Operations listener (`[server] ops_listen`, #586)

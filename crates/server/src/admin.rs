@@ -8514,6 +8514,8 @@ pub struct AcceptedLoad {
     styles: ds_render::StyleContext,
     base_url: String,
     trust_proxy_headers: ds_core::proxy::TrustedProxyHeaders,
+    /// `[server] log_client_network` (#995).
+    log_client_network: bool,
     /// `[discovery]`: outside the collections' configs, so a change to it
     /// alone redescribes every collection and rebuilds no engine (#1356).
     discovery: ds_core::discovery::Discovery,
@@ -8549,6 +8551,7 @@ impl AcceptedLoad {
             styles,
             base_url: config.server.base_url(),
             trust_proxy_headers: config.server.trust_proxy_headers,
+            log_client_network: config.server.log_client_network,
             discovery: config.discovery(learned),
             render_cache_sizes: crate::memory_caches::RenderCacheSizes::of(config, &cache_settings),
             cache_settings,
@@ -12057,6 +12060,59 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
     })
 }
 
+/// The network of a request's client, as [`request_logging_middleware`]
+/// logs it (#995): all that leaves [`client_network_middleware`].
+#[derive(Clone)]
+struct ClientNetwork(String);
+
+/// The network of the client of a request with `headers` that came from
+/// `peer`: the client the trusted proxy names, else the peer. Empty when
+/// that gives no IP address.
+fn request_client_network(
+    trust: ds_core::proxy::TrustedProxyHeaders,
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> String {
+    let named = ds_core::proxy::client_address(trust, |name| {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap_or(""))
+            .collect()
+    });
+    named
+        .unwrap_or(peer)
+        .map(ds_core::proxy::client_network)
+        .unwrap_or_default()
+}
+
+/// Hands the request log the client's network when `[server]
+/// log_client_network` is on (#995), as the last accepted load has it, so a
+/// reload that turns it off takes effect at once. Goes outside
+/// [`with_request_layers`]. The full address is dropped here.
+pub async fn client_network_middleware(
+    State(state): State<AdminState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let trust = state
+        .accepted_load
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|load| load.log_client_network)
+        .map(|load| load.trust_proxy_headers);
+    if let Some(trust) = trust {
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        let network = request_client_network(trust, req.headers(), peer);
+        req.extensions_mut().insert(ClientNetwork(network));
+    }
+    next.run(req).await
+}
+
 /// Middleware that emits one structured INFO log line per HTTP request.
 ///
 /// Fields: request_id, method, path, route (template), api, collection,
@@ -12065,7 +12121,8 @@ fn logged_header(headers: &HeaderMap, name: header::HeaderName, clean: fn(&str) 
 /// query string and fragment), status, duration_ms, result_size (bytes from
 /// Content-Length header if present), and on an error response `error`.
 /// `user_agent` and `referer` are cut to [`MAX_LOGGED_HEADER_LEN`] bytes and
-/// are empty when the header is absent. A request no route matched has
+/// are empty when the header is absent. `client_network` is there only with
+/// `[server] log_client_network` ([`client_network_middleware`]). A request no route matched has
 /// `query_type` `unmatched`, but `mcp` on the MCP endpoint's path.
 pub async fn request_logging_middleware(
     matched_path: Option<MatchedPath>,
@@ -12078,6 +12135,9 @@ pub async fn request_logging_middleware(
     let query = logged_query(req.uri().query());
     let user_agent = logged_header(req.headers(), header::USER_AGENT, |ua| ua);
     let referer = logged_header(req.headers(), header::REFERER, strip_referer_query);
+    // `None` leaves the field out of the line.
+    let client_network = req.extensions().get::<ClientNetwork>().cloned();
+    let client_network = client_network.as_ref().map(|network| network.0.as_str());
     let matched = matched_path.as_ref().map(|p| p.as_str().to_string());
     let request_id = req
         .extensions()
@@ -12132,6 +12192,7 @@ pub async fn request_logging_middleware(
                 query = query.as_str(),
                 user_agent = user_agent.as_str(),
                 referer = referer.as_str(),
+                client_network = client_network,
                 status = status,
                 duration_ms = duration_str,
                 result_size = result_size,
@@ -15409,6 +15470,27 @@ prewarm_sweeps = 0
         );
         assert_eq!(line["referer"], "https://example.org/preview/map");
         assert_eq!(line["collection"], "obs");
+    }
+
+    /// #995: the peer unless the trusted proxy names a client; a header no
+    /// one trusts changes nothing, and no host part is kept.
+    #[test]
+    fn the_logged_client_is_the_trusted_proxys_or_the_peer() {
+        use ds_core::proxy::TrustedProxyHeaders::{Off, XForwarded};
+        let peer = Some("10.1.2.3".parse().unwrap());
+        let headers = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-forwarded-for", value.parse().unwrap());
+            }
+            headers
+        };
+        let network = super::request_client_network;
+        let named = headers(Some("198.51.100.9, 203.0.113.77"));
+        assert_eq!(network(Off, &named, peer), "10.1.2.0/24");
+        assert_eq!(network(XForwarded, &named, peer), "203.0.113.0/24");
+        assert_eq!(network(XForwarded, &headers(None), peer), "10.1.2.0/24");
+        assert_eq!(network(XForwarded, &headers(Some("unknown")), peer), "");
     }
 
     /// The query string and fragment of the referring page can carry

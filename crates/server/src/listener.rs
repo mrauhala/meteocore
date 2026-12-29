@@ -39,13 +39,14 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use http_body::Body as _;
 use hyper::body::Incoming;
@@ -240,14 +241,15 @@ pub(crate) async fn serve<S, F>(
             },
             _ = signal_tx.closed() => break,
         };
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             // axum's accept loop: a failed accept is logged and retried.
-            (stream, _addr) = axum::serve::Listener::accept(&mut listener) => stream,
+            accepted = axum::serve::Listener::accept(&mut listener) => accepted,
             _ = signal_tx.closed() => break,
         };
         let connection = serve_connection(
             builder.clone(),
             stream,
+            peer,
             app.clone(),
             limits,
             signal_tx.clone(),
@@ -265,10 +267,12 @@ pub(crate) async fn serve<S, F>(
 }
 
 /// Drive one connection until it closes, starting a graceful shutdown when
-/// the listener's signal fires.
+/// the listener's signal fires. Each request carries `peer`, the
+/// connection's remote address, as axum's `ConnectInfo` extension.
 async fn serve_connection<I, S>(
     builder: auto::Builder<TokioExecutor>,
     io: I,
+    peer: SocketAddr,
     app: S,
     limits: ConnectionLimits,
     signal_tx: watch::Sender<()>,
@@ -279,9 +283,11 @@ async fn serve_connection<I, S>(
     S::Future: Send + 'static,
 {
     let body_read = limits.body_read;
-    let service = TowerToHyperService::new(app.map_request(move |request: Request<Incoming>| {
-        request.map(|body| request_body(body, body_read))
-    }));
+    let service =
+        TowerToHyperService::new(app.map_request(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            request.map(|body| request_body(body, body_read))
+        }));
     let io = TokioIo::new(WriteStall::new(
         ProtocolDeadline::new(io, limits.header_read),
         limits.write_stall,
@@ -613,7 +619,17 @@ mod tests {
         let task = tokio::spawn(async move {
             // Dropping the receiver would shut the connection down.
             let _signal_rx = signal_rx;
-            serve_connection(builder(limits), server, app(), limits, signal_tx, close_rx).await;
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            serve_connection(
+                builder(limits),
+                server,
+                peer,
+                app(),
+                limits,
+                signal_tx,
+                close_rx,
+            )
+            .await;
         });
         (client, task)
     }

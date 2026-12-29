@@ -297,6 +297,14 @@ pub struct ServerSettings {
     /// headers, otherwise a client could spoof them.
     #[serde(default)]
     pub trust_proxy_headers: crate::proxy::TrustedProxyHeaders,
+    /// Log each request's client address cut to its network (#995): an IPv4
+    /// address to its /24, an IPv6 address to its /48
+    /// ([`crate::proxy::client_network`]). The full address is never logged.
+    /// It is the one the trusted proxy names (`trust_proxy_headers`), else
+    /// the connection's peer. Default `false`: the request log has no such
+    /// field. Re-read on reload.
+    #[serde(default)]
+    pub log_client_network: bool,
     /// Render CPU slots shared by WMS, Maps, Tiles and 3D Tiles (#209).
     /// Default (`None`): 2× available CPUs, min 8. Lower it for CPU-bound
     /// deployments, raise it when renders mostly wait on remote reads.
@@ -362,6 +370,7 @@ impl std::fmt::Debug for ServerSettings {
             watch_collections_dir,
             watch_debounce_ms,
             trust_proxy_headers,
+            log_client_network,
             render_concurrency,
             startup_concurrency,
             startup_readiness_grace_secs,
@@ -380,6 +389,7 @@ impl std::fmt::Debug for ServerSettings {
             .field("watch_collections_dir", watch_collections_dir)
             .field("watch_debounce_ms", watch_debounce_ms)
             .field("trust_proxy_headers", trust_proxy_headers)
+            .field("log_client_network", log_client_network)
             .field("render_concurrency", render_concurrency)
             .field("startup_concurrency", startup_concurrency)
             .field("startup_readiness_grace_secs", startup_readiness_grace_secs)
@@ -449,6 +459,7 @@ impl ServerConfig {
                 watch_collections_dir: false,
                 watch_debounce_ms: default_watch_debounce_ms(),
                 trust_proxy_headers: Default::default(),
+                log_client_network: false,
                 render_concurrency: None,
                 startup_concurrency: default_startup_concurrency(),
                 startup_readiness_grace_secs: default_startup_readiness_grace_secs(),

@@ -28,6 +28,8 @@
 //! URL: resolution simply falls through to the next source, ultimately the
 //! static fallback, and an invalid prefix is dropped.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
 /// The forwarding headers a deployment's proxy manages, and so the only ones
 /// honoured: `[server] trust_proxy_headers` (#1609).
 ///
@@ -180,6 +182,70 @@ pub fn resolve_base_url<'h>(
         (Some(origin), None) => origin,
         (None, Some(prefix)) => format!("{}{prefix}", origin_of(fallback)),
         (None, None) => fallback.to_string(),
+    }
+}
+
+/// The client address the trusted proxy names for a request (#995).
+///
+/// - `None`: no header of the trusted family names a client, always so with
+///   [`TrustedProxyHeaders::Off`]. The connection's peer is then the client.
+/// - `Some(None)`: a header does, but gives no IP address, such as RFC 7239's
+///   `unknown` or an obfuscated name.
+///
+/// A proxy *appends* its client to a list the request already carried, so
+/// both headers count by their **last** element across all lines, the one the
+/// closest proxy wrote: `for=` of `Forwarded`, else of `X-Forwarded-For`.
+/// Everything before it can be the client's own. Behind a chain of proxies
+/// it is therefore the address the last proxy saw, unless that one passes on
+/// the header of the proxy before it. `header` is as for
+/// [`resolve_base_url`].
+pub fn client_address<'h>(
+    trust: TrustedProxyHeaders,
+    header: impl Fn(&str) -> Vec<&'h str>,
+) -> Option<Option<IpAddr>> {
+    let last = |name: &str| {
+        let line = header(name).last().copied()?;
+        Some(line.split(',').next_back().unwrap_or_default().trim())
+    };
+    let forwarded = trust
+        .forwarded()
+        .then(|| last("forwarded"))
+        .flatten()
+        .and_then(|element| {
+            element.split(';').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("for")
+                    .then(|| unquote(value.trim()))
+            })
+        });
+    let node = forwarded.or_else(|| trust.x_forwarded().then(|| last("x-forwarded-for"))?)?;
+    Some(node_address(node))
+}
+
+/// The IP address of a proxy header's node: bare, or with a port, where an
+/// IPv6 address is in brackets.
+fn node_address(node: &str) -> Option<IpAddr> {
+    let bracketed = || node.strip_prefix('[')?.strip_suffix(']')?.parse().ok();
+    node.parse()
+        .ok()
+        .or_else(|| node.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| bracketed().map(IpAddr::V6))
+}
+
+/// The network of a client address, all the request log keeps of it (#995):
+/// `203.0.113.0/24` or `2001:db8:1::/48`. An IPv4 address mapped into IPv6,
+/// as a dual-stack socket reports it, is an IPv4 address.
+pub fn client_network(address: IpAddr) -> String {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{}/24", Ipv4Addr::new(a, b, c, 0))
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            format!("{}/48", Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
+        }
     }
 }
 
@@ -432,6 +498,62 @@ mod tests {
     /// [`sanitize_prefix`] of a header sent on one line.
     fn one(value: &str) -> Option<&str> {
         sanitize_prefix(&[value])
+    }
+
+    /// #995: the client is the last element the trusted family lists, the
+    /// one the proxy appended; what the client sent itself is before it.
+    #[test]
+    fn the_client_address_is_the_closest_proxys_word() {
+        use TrustedProxyHeaders::{Any, Forwarded, Off, XForwarded};
+        let forged = vec![
+            ("x-forwarded-for", "198.51.100.9, 203.0.113.7"),
+            ("forwarded", "for=198.51.100.9"),
+            (
+                "forwarded",
+                "for=192.0.2.1, For=\"[2001:db8:1:2::3]:4711\";proto=https",
+            ),
+        ];
+        let client = |trust, lines: &[(&'static str, &'static str)]| {
+            client_address(trust, |name| {
+                let named = lines.iter().filter(|(n, _)| *n == name);
+                named.map(|(_, value)| *value).collect()
+            })
+        };
+        let ip = |s: &str| Some(Some(s.parse().unwrap()));
+        assert_eq!(client(Off, &forged), None);
+        assert_eq!(client(XForwarded, &forged), ip("203.0.113.7"));
+        assert_eq!(client(Forwarded, &forged), ip("2001:db8:1:2::3"));
+        assert_eq!(client(Any, &forged), ip("2001:db8:1:2::3"));
+        // The family that is not trusted never counts.
+        assert_eq!(client(Forwarded, &forged[..1]), None);
+        assert_eq!(client(XForwarded, &forged[1..]), None);
+        // `Forwarded` without `for` leaves `true` the other family.
+        let host = [("forwarded", "host=a"), ("x-forwarded-for", "203.0.113.7")];
+        assert_eq!(client(Any, &host), ip("203.0.113.7"));
+        for (value, address) in [
+            ("203.0.113.7:4711", Some("203.0.113.7")),
+            ("2001:db8::1", Some("2001:db8::1")),
+            ("[2001:db8::1]", Some("2001:db8::1")),
+            ("[2001:db8::1]:443", Some("2001:db8::1")),
+            ("203.0.113.7, unknown", None),
+            ("_hidden", None),
+            ("", None),
+        ] {
+            let want = Some(address.map(|a| a.parse().unwrap()));
+            assert_eq!(client(XForwarded, &[("x-forwarded-for", value)]), want);
+        }
+    }
+
+    #[test]
+    fn a_client_network_keeps_no_host_part() {
+        for (address, network) in [
+            ("203.0.113.77", "203.0.113.0/24"),
+            ("::ffff:203.0.113.77", "203.0.113.0/24"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1::/48"),
+            ("::1", "::/48"),
+        ] {
+            assert_eq!(client_network(address.parse().unwrap()), network);
+        }
     }
 
     #[test]
