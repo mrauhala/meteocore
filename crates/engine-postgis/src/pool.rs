@@ -663,11 +663,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, RegistryError::Tls(TlsError::RootCert(_))));
         let shown = error.to_string();
-        assert!(shown.contains("sslrootcert"), "{shown}");
-        assert!(
-            !shown.contains("s3cret") && !shown.contains("/nonexistent"),
-            "{shown}"
-        );
+        assert!(shown.contains("sslrootcert"));
+        // Neither the password nor the path: `/health` shows the error.
+        assert!(!shown.contains("s3cret") && !shown.contains("/nonexistent"));
     }
 
     #[test]
