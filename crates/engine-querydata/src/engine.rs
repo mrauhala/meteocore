@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +22,7 @@ use ds_core::temp_files;
 use ds_core::trajectory::{GridSpacing, TrajectoryAxes, TrajectoryPath, TrajectoryPlan};
 use ds_core::wind::{GridAxes, ParameterFacts, VectorFrame, WindFacts, WindRole, WindSource};
 
-use crate::parse::{ParamInfo, QueryData};
+use crate::parse::{is_compressed, FileVersion, ParamInfo, QueryData};
 use crate::units;
 
 /// The precision of every EDR range (#1341): QueryData stores each value as
@@ -44,6 +45,12 @@ impl RunEntry {
         Self { data, path, times }
     }
 }
+
+/// The compressed files whose content did not load, at the version tried. A
+/// plain file that does not parse costs a poll its header; a compressed one
+/// costs unpacking it, up to gigabytes every poll, so it is tried again only
+/// once it changes (#39).
+type Refused = HashMap<PathBuf, FileVersion>;
 
 /// The retained model runs, keyed by origin (analysis / forecast reference)
 /// time, ascending — so `values().next_back()` is the latest run. Swapped
@@ -119,6 +126,9 @@ pub struct QueryDataEngine {
     poll_interval: Duration,
     /// How many recent runs to retain (>= 1).
     max_runs: usize,
+    /// Compressed files that did not load, and must change to be tried
+    /// again ([`Refused`]). Only the load and the poll loop lock it.
+    refused: Mutex<Refused>,
     /// Edge-triggered stop signal for `poll_loop` (shared lifecycle, #481).
     shutdown: Shutdown,
     /// When the engine loaded or a poll last found a loadable run set
@@ -141,10 +151,12 @@ impl QueryDataEngine {
     ) -> Result<Self, DataServerError> {
         let max_runs = max_runs.max(1);
         let files = list_sqd_files(data_dir);
+        let mut refused = Refused::new();
         let runset = build_runset(
             &files,
             max_runs,
             &RunSet::default(),
+            &mut refused,
             wms_parameter,
             collection_id,
         );
@@ -162,6 +174,7 @@ impl QueryDataEngine {
             collection_id: collection_id.to_string(),
             poll_interval: Duration::from_secs(poll_interval_secs.max(1)),
             max_runs,
+            refused: Mutex::new(refused),
             shutdown: Shutdown::new(),
             polled_at: Mutex::new(Some(Utc::now())),
         })
@@ -193,6 +206,7 @@ impl QueryDataEngine {
             &files,
             self.max_runs,
             &prev,
+            &mut self.refused.lock().unwrap_or_else(|e| e.into_inner()),
             self.wms_parameter.as_deref(),
             &self.collection_id,
         );
@@ -876,7 +890,9 @@ impl MapEngine for QueryDataEngine {
 // Free functions (operate on QueryData snapshots, not &self)
 // ============================================================================
 
-/// List `.sqd` files in a directory, sorted ascending by filename (lexicographic
+/// List `.sqd` and gzip-compressed `.sqd.gz` files in a directory, a
+/// compressed one only while its plain file is not beside it (`gzip` keeps
+/// both until it is done), sorted ascending by filename (lexicographic
 /// ≈ chronological for the usual `…YYYYMMDDHHMM.sqd` naming, so the last entry is
 /// the latest run). Returns empty on a directory read error.
 ///
@@ -896,14 +912,31 @@ fn list_sqd_files(dir: &Path) -> Vec<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
-            p.extension()
+            let plain = plain_path(p);
+            plain
+                .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sqd"))
                 && p.file_name()
                     .is_some_and(|name| !temp_files::is_temporary(&name.to_string_lossy()))
         })
         .collect();
     entries.sort();
+    let plain: HashSet<PathBuf> = entries
+        .iter()
+        .filter(|p| !is_compressed(p))
+        .cloned()
+        .collect();
+    entries.retain(|p| !is_compressed(p) || !plain.contains(plain_path(p).as_ref()));
     entries
+}
+
+/// `path` without the `.gz` of a compressed run.
+fn plain_path(path: &Path) -> Cow<'_, Path> {
+    if is_compressed(path) {
+        Cow::Owned(path.with_extension(""))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// The map parameter index `wms_parameter` names in `data`, else the first.
@@ -1017,10 +1050,14 @@ fn raster_info_of(
 /// order could thus be windowed wrong; that's an accepted limitation of the
 /// naming-convention assumption (the BTreeMap still keys by origin time, and a
 /// same-origin collision is logged below).
+///
+/// A compressed file whose content does not load is kept in `refused` and
+/// skipped until it changes.
 fn build_runset(
     files: &[PathBuf],
     max_runs: usize,
     prev: &RunSet,
+    refused: &mut Refused,
     wms_parameter: Option<&str>,
     collection_id: &str,
 ) -> RunSet {
@@ -1031,6 +1068,7 @@ fn build_runset(
         prev.runs.values().map(|e| (e.path.as_path(), e)).collect();
 
     let mut runs: BTreeMap<DateTime<Utc>, RunEntry> = BTreeMap::new();
+    refused.retain(|path, _| window.contains(path));
     for path in window {
         let reused = by_path
             .get(path.as_path())
@@ -1042,15 +1080,25 @@ fn build_runset(
                 times: existing.times.clone(),
             }
         } else {
-            match load_file(path, collection_id) {
+            // Read before the file, so a file changed meanwhile is tried again.
+            let version = std::fs::metadata(path).ok().as_ref().map(FileVersion::of);
+            if version.is_some() && refused.get(path) == version.as_ref() {
+                continue;
+            }
+            refused.remove(path);
+            match QueryData::open(path) {
                 Ok(data) => {
                     let data = Arc::new(data);
                     log_loaded(collection_id, path, &data);
                     RunEntry::new(data, path.clone())
                 }
                 Err(e) => {
-                    // `e` already carries the `[collection_id]` prefix.
-                    tracing::error!("{e}");
+                    tracing::error!("[{collection_id}] Failed to load {}: {e}", path.display());
+                    if let Some(version) =
+                        version.filter(|_| is_compressed(path) && e.is_in_the_file())
+                    {
+                        refused.insert(path.clone(), version);
+                    }
                     continue;
                 }
             }
@@ -1141,15 +1189,6 @@ fn description(param: &ParamInfo) -> ParameterDescription {
         observed_property: param.name.clone(),
         standard_name: None,
     }
-}
-
-fn load_file(path: &Path, collection_id: &str) -> Result<QueryData, DataServerError> {
-    QueryData::open(path).map_err(|e| {
-        DataServerError::Engine(format!(
-            "[{collection_id}] Failed to load {}: {e}",
-            path.display()
-        ))
-    })
 }
 
 fn log_loaded(collection_id: &str, path: &Path, data: &QueryData) {
@@ -2618,6 +2657,8 @@ mod empty_tests;
 mod footprint_tests;
 #[cfg(test)]
 mod global_tests;
+#[cfg(test)]
+mod gzip_tests;
 #[cfg(test)]
 mod moisture_tests;
 #[cfg(test)]
