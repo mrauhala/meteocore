@@ -157,24 +157,17 @@ struct MeshBuilder {
     indices: Vec<u32>,    // 3 per triangle, wound to match the outward normal
     /// Position bit-pattern → vertex index (exact match — see struct doc).
     vertex_ids: std::collections::HashMap<[u32; 3], u32>,
-    triangles: usize,
-    /// Triangle budget for THIS builder — [`MAX_TRIANGLES`] minus what earlier
-    /// shells in the same encode already used, so the cap bounds the whole
-    /// `.glb`, not each shell independently.
-    budget: usize,
     min: [f32; 3],
     max: [f32; 3],
 }
 
 impl MeshBuilder {
-    fn new(budget: usize) -> Self {
+    fn new() -> Self {
         Self {
             positions: Vec::new(),
             normal_acc: Vec::new(),
             indices: Vec::new(),
             vertex_ids: std::collections::HashMap::new(),
-            triangles: 0,
-            budget,
             min: [f32::INFINITY; 3],
             max: [f32::NEG_INFINITY; 3],
         }
@@ -210,11 +203,12 @@ impl MeshBuilder {
     /// here the winding is flipped to match outward, and the **unnormalized**
     /// (= area-weighted) outward face normal is accumulated onto each corner
     /// vertex for the smooth-shading pass. Skips degenerate (zero-area)
-    /// triangles so no `NaN` reaches the accumulators. Errors with
-    /// [`Tiles3dError::TooLarge`] past the builder's `budget`
-    /// (≤ [`MAX_TRIANGLES`]).
+    /// triangles so no `NaN` reaches the accumulators. `budget` is
+    /// the number of triangles the whole `.glb` may still take, shared by every
+    /// shell of the encode; errors with [`Tiles3dError::TooLarge`] once spent.
     fn push(
         &mut self,
+        budget: &mut usize,
         p0: [f32; 3],
         p1: [f32; 3],
         p2: [f32; 3],
@@ -255,10 +249,9 @@ impl MeshBuilder {
             (p0, p1, p2)
         };
 
-        self.triangles += 1;
-        if self.triangles > self.budget {
-            return Err(Tiles3dError::TooLarge("isosurface triangles"));
-        }
+        *budget = budget
+            .checked_sub(1)
+            .ok_or(Tiles3dError::TooLarge("isosurface triangles"))?;
         for p in [a, b, c] {
             let i = self.vertex(p);
             self.indices.push(i);
@@ -360,8 +353,10 @@ fn crossing(
 
 /// Mesh one tetrahedron (`tet` = 4 cube-corner indices) at the current isovalue,
 /// pushing 0–2 triangles into `mesh`. Skips the tet if any corner is `NaN`.
+#[allow(clippy::too_many_arguments)]
 fn march_tet(
     mesh: &mut MeshBuilder,
+    budget: &mut usize,
     grid: &VoxelGrid,
     rtc: [f64; 3],
     threshold: f64,
@@ -430,6 +425,7 @@ fn march_tet(
                 (outside[0], &inside)
             };
             mesh.push(
+                budget,
                 cross(odd, rest[0]),
                 cross(odd, rest[1]),
                 cross(odd, rest[2]),
@@ -450,11 +446,133 @@ fn march_tet(
             let q1 = cross(b, c);
             let q2 = cross(b, d);
             let q3 = cross(a, d);
-            mesh.push(q0, q1, q2, out_ref)?;
-            mesh.push(q0, q2, q3, out_ref)
+            mesh.push(budget, q0, q1, q2, out_ref)?;
+            mesh.push(budget, q0, q2, q3, out_ref)
         }
         _ => unreachable!("a tetrahedron has exactly 4 corners"),
     }
+}
+
+/// The scalar field the shells are marched on: the grid's values sealed with
+/// `background`, if any, and lightly smoothed (#381).
+///
+/// Radar echo is cellular (each cell a local reflectivity maximum), so a shell
+/// extracted from the raw grid inherits the cell lattice as stair-steps along
+/// the contour — worst at range, where 1° azimuth bins are km-wide. 2 passes
+/// (sigma ≈ 1 cell) round the contour without erasing storm-core structure (the
+/// voxel ray-march uses 4 — see `crate::smoothing` — but a mesh shows its
+/// lattice less than a volume seen from inside).
+///
+/// `NaN` handling follows the sealing decision: with a `background` the field
+/// is sealed FIRST and the dense blur runs over finite values only; without
+/// one, the NaN-aware blur keeps unmeasured cells `NaN` (still skipped by the
+/// march) and never bleeds them into real echo — the open-boundary semantics
+/// (#360) survive the smoothing. One blur, shared by every shell.
+fn smoothed_field(grid: &VoxelGrid, background: Option<f64>) -> Vec<f32> {
+    const SMOOTH_PASSES: usize = 2;
+    match background {
+        Some(bg) => {
+            let sealed = grid
+                .values
+                .iter()
+                .map(|&v| if v.is_finite() { v } else { bg as f32 })
+                .collect();
+            crate::smoothing::smooth_grid(sealed, grid.dims, SMOOTH_PASSES)
+        }
+        None => {
+            crate::smoothing::smooth_grid_nan_aware(grid.values.clone(), grid.dims, SMOOTH_PASSES)
+        }
+    }
+}
+
+/// The height cells of one column that reach `threshold`, as
+/// `(lowest, highest)`, or `None` when none does. `NaN` never does.
+fn cells_reaching(column: &[f32], threshold: f64) -> Option<(usize, usize)> {
+    let reaches = |v: &f32| f64::from(*v) >= threshold;
+    let lowest = column.iter().position(reaches)?;
+    let highest = column.iter().rposition(reaches)?;
+    Some((lowest, highest))
+}
+
+/// March every shell over `field` (the sealed or `NaN`-aware smoothed grid
+/// values) in **one** traversal of the cubes (#516), one mesh per shell in
+/// `shells` order.
+///
+/// The cubes a shell crosses are visited in the order a traversal of its own
+/// would visit them, so its vertex and triangle order, and thus the `.glb`
+/// bytes, do not depend on the other shells. `budget` bounds the triangles of
+/// all shells together.
+///
+/// A surface needs a corner at or above the threshold, so the cubes between
+/// four columns that all stay below the lowest threshold are never visited, nor
+/// are those above or below the cells that reach it (#386). A typical shell
+/// fills a small part of the cylinder, so this skips most of the grid.
+fn march_shells(
+    grid: &VoxelGrid,
+    rtc: [f64; 3],
+    field: &[f32],
+    shells: &[IsoShell],
+    mut budget: usize,
+) -> Result<Vec<(MeshBuilder, [u8; 4])>, Tiles3dError> {
+    let [n_r, n_a, n_h] = grid.dims;
+    let mut meshes: Vec<(MeshBuilder, [u8; 4])> = shells
+        .iter()
+        .map(|s| (MeshBuilder::new(), s.color))
+        .collect();
+    if n_h < 2 {
+        return Ok(meshes); // no cubes (and `chunks_exact` takes no zero)
+    }
+    let lowest_threshold = shells
+        .iter()
+        .map(|s| s.threshold)
+        .fold(f64::INFINITY, f64::min);
+    let reaching: Vec<Option<(usize, usize)>> = field
+        .chunks_exact(n_h)
+        .map(|column| cells_reaching(column, lowest_threshold))
+        .collect();
+
+    // The angular seam (i_a = n_a−1 → 0) is not wrapped in v1, so a
+    // one-cell-wide gap remains at azimuth 0; acceptable for a visualisation
+    // shell (a closed radar volume is rarely intersected exactly there).
+    for i_r in 0..n_r.saturating_sub(1) {
+        for i_a in 0..n_a.saturating_sub(1) {
+            let column = i_r * n_a + i_a;
+            let Some((low, high)) = [column, column + 1, column + n_a, column + n_a + 1]
+                .iter()
+                .filter_map(|&c| reaching[c])
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            else {
+                continue;
+            };
+            // Cube `i_h` has its corners in cells `i_h` and `i_h + 1`.
+            for i_h in low.saturating_sub(1)..=high.min(n_h - 2) {
+                let mut cvals = [0.0_f64; 8];
+                let mut cidx = [[0.0_f64; 3]; 8];
+                let (mut cube_min, mut cube_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (c, off) in CORNER.iter().enumerate() {
+                    let (ir, ia, ih) = (i_r + off[0], i_a + off[1], i_h + off[2]);
+                    // A `NaN` here means unmeasured with no seal: `min`/`max`
+                    // ignore it, and `march_tet` skips the tets touching it.
+                    let v = f64::from(field[grid.index(ir, ia, ih)]);
+                    cube_min = cube_min.min(v);
+                    cube_max = cube_max.max(v);
+                    cvals[c] = v;
+                    cidx[c] = [ir as f64, ia as f64, ih as f64];
+                }
+                for (shell, (mesh, _)) in shells.iter().zip(&mut meshes) {
+                    let threshold = shell.threshold;
+                    // Wholly inside or wholly outside this shell: no surface.
+                    if cube_max < threshold || cube_min >= threshold {
+                        continue;
+                    }
+                    for tet in TETS {
+                        march_tet(mesh, &mut budget, grid, rtc, threshold, &cvals, &cidx, tet)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(meshes)
 }
 
 /// Encode a [`VoxelGrid`] as a 3D Tiles **isosurface** at `threshold` (in the
@@ -513,8 +631,9 @@ pub fn encode_isosurface_glb(
 /// back-to-front translucency sort ties — and nested shells share nearly the
 /// same bounding-sphere centre, so it does — primitive order is the tie-break,
 /// and inner-before-outer blends correctly from outside (CesiumJS render-
-/// verified). The scalar field is smoothed **once** and re-marched per shell,
-/// so extra shells cost only the march, not another blur.
+/// verified). The scalar field is smoothed **once** and all shells are marched in
+/// one traversal of the grid (#516), so an extra shell costs only its own
+/// surface.
 ///
 /// A shell whose threshold is above all data is **skipped** (a weak storm has
 /// no 50 dBZ core — the outer shells still render); only when *every* shell is
@@ -560,70 +679,11 @@ pub fn encode_isosurfaces_glb(
     if rtc.iter().any(|c| !c.is_finite()) {
         return Err(Tiles3dError::NonFinite("rtc_center"));
     }
-    let [n_r, n_a, n_h] = grid.dims;
-
-    // Smooth the scalar field before marching (#381). Radar echo is cellular
-    // (each cell a local reflectivity maximum), so a shell extracted from the
-    // raw grid inherits the cell lattice as stair-steps along the contour —
-    // worst at range, where 1° azimuth bins are km-wide. 2 passes (sigma ≈ 1
-    // cell) round the contour without erasing storm-core structure (the voxel
-    // ray-march uses 4 — see `crate::smoothing` — but a mesh shows its lattice
-    // less than a volume seen from inside). `NaN` handling follows the sealing
-    // decision: with a `background` the field is sealed FIRST and the dense
-    // blur runs over finite values only; without one, the NaN-aware blur keeps
-    // unmeasured cells `NaN` (still skipped below) and never bleeds them into
-    // real echo — the open-boundary semantics (#360) survive the smoothing.
-    // One blur, shared by every shell — only the march repeats per threshold.
-    const SMOOTH_PASSES: usize = 2;
-    let field: Vec<f32> = match background {
-        Some(bg) => {
-            let sealed = grid
-                .values
-                .iter()
-                .map(|&v| if v.is_finite() { v } else { bg as f32 })
-                .collect();
-            crate::smoothing::smooth_grid(sealed, grid.dims, SMOOTH_PASSES)
-        }
-        None => {
-            crate::smoothing::smooth_grid_nan_aware(grid.values.clone(), grid.dims, SMOOTH_PASSES)
-        }
-    };
-
-    let mut meshes: Vec<(MeshBuilder, [u8; 4])> = Vec::with_capacity(shells.len());
-    let mut used = 0usize; // triangles emitted by earlier shells (shared cap)
-    for shell in &shells {
-        let mut mesh = MeshBuilder::new(MAX_TRIANGLES - used);
-        // Iterate cubes. The angular seam (i_a = n_a−1 → 0) is not wrapped in
-        // v1, so a one-cell-wide gap remains at azimuth 0; acceptable for a
-        // visualisation shell (a closed radar volume is rarely intersected
-        // exactly there).
-        for i_r in 0..n_r.saturating_sub(1) {
-            for i_a in 0..n_a.saturating_sub(1) {
-                for i_h in 0..n_h.saturating_sub(1) {
-                    let mut cvals = [0.0_f64; 8];
-                    let mut cidx = [[0.0_f64; 3]; 8];
-                    for (c, off) in CORNER.iter().enumerate() {
-                        let (ir, ia, ih) = (i_r + off[0], i_a + off[1], i_h + off[2]);
-                        // Sealed + smoothed (or NaN-aware-smoothed) value; a
-                        // remaining NaN means unmeasured with no seal → tet
-                        // skipped.
-                        cvals[c] = field[grid.index(ir, ia, ih)] as f64;
-                        cidx[c] = [ir as f64, ia as f64, ih as f64];
-                    }
-                    for tet in TETS {
-                        march_tet(&mut mesh, grid, rtc, shell.threshold, &cvals, &cidx, tet)?;
-                    }
-                }
-            }
-        }
-        used += mesh.triangles;
-        // A shell with no surface (threshold above all data) is skipped, not an
-        // error — a weak storm has no 50 dBZ core but its 20/35 shells render.
-        if mesh.triangles > 0 {
-            meshes.push((mesh, shell.color));
-        }
-    }
-
+    let field = smoothed_field(grid, background);
+    let mut meshes = march_shells(grid, rtc, &field, &shells, MAX_TRIANGLES)?;
+    // A shell with no surface (threshold above all data) is skipped, not an
+    // error — a weak storm has no 50 dBZ core but its 20/35 shells render.
+    meshes.retain(|(mesh, _)| !mesh.indices.is_empty());
     if meshes.is_empty() {
         return Err(Tiles3dError::Empty);
     }
@@ -1302,5 +1362,135 @@ mod tests {
             ),
             Err(Tiles3dError::NonFinite("rtc_center"))
         ));
+    }
+
+    /// Smooth blobs of several strengths over clear air, with unmeasured gaps:
+    /// a cone of silence, a missing sector and single cells inside the echo.
+    fn storm_grid() -> VoxelGrid {
+        let mut grid = ramp_grid(24, 36, 14);
+        let blobs = [
+            (6.0, 8.0, 3.0, 62.0, 4.0),
+            (15.0, 20.0, 6.0, 48.0, 5.0),
+            (20.0, 33.0, 12.0, 38.0, 3.0), // reaches the top of the grid
+            (10.0, 28.0, 0.0, 30.0, 2.5),  // sits on its floor
+        ];
+        for i_r in 0..24 {
+            for i_a in 0..36 {
+                for i_h in 0..14 {
+                    let (r, a, h) = (i_r as f64, i_a as f64, i_h as f64);
+                    let echo = blobs
+                        .iter()
+                        .map(|&(br, ba, bh, peak, size)| {
+                            let d2 = (r - br).powi(2) + (a - ba).powi(2) + (h - bh).powi(2);
+                            (peak + 32.0) * (-d2 / (2.0 * size * size)).exp() - 32.0
+                        })
+                        .fold(-32.0, f64::max);
+                    let unmeasured = h > 3.0 * r + 4.0
+                        || (i_a == 18 && i_r > 12)
+                        || (i_r * 7 + i_a * 5 + i_h) % 97 == 0;
+                    let cell = VoxelGrid::index_of([24, 36, 14], i_r, i_a, i_h);
+                    grid.values[cell] = if unmeasured { f32::NAN } else { echo as f32 };
+                }
+            }
+        }
+        grid
+    }
+
+    /// The marcher before #516: a full traversal per shell, nothing skipped.
+    fn march_each_shell_alone(
+        grid: &VoxelGrid,
+        field: &[f32],
+        shells: &[IsoShell],
+    ) -> Vec<(MeshBuilder, [u8; 4])> {
+        let rtc = geodetic_to_ecef(grid.origin_lon, grid.origin_lat, grid.origin_height);
+        let [n_r, n_a, n_h] = grid.dims;
+        let mut budget = usize::MAX;
+        let mut meshes = Vec::new();
+        for shell in shells {
+            let mut mesh = MeshBuilder::new();
+            for i_r in 0..n_r - 1 {
+                for i_a in 0..n_a - 1 {
+                    for i_h in 0..n_h - 1 {
+                        let corners = CORNER.map(|[r, a, h]| [i_r + r, i_a + a, i_h + h]);
+                        let cvals = corners.map(|[r, a, h]| f64::from(field[grid.index(r, a, h)]));
+                        let cidx = corners.map(|corner| corner.map(|i| i as f64));
+                        for tet in TETS {
+                            let t = shell.threshold;
+                            march_tet(&mut mesh, &mut budget, grid, rtc, t, &cvals, &cidx, tet)
+                                .expect("unbounded budget");
+                        }
+                    }
+                }
+            }
+            meshes.push((mesh, shell.color));
+        }
+        meshes
+    }
+
+    fn shells_at(thresholds: &[f64]) -> Vec<IsoShell> {
+        thresholds
+            .iter()
+            .map(|&threshold| IsoShell {
+                threshold,
+                color: [threshold as u8, 0, 0, 200],
+            })
+            .collect()
+    }
+
+    /// The content cache's ETags hash these bytes, so the single traversal and
+    /// its skipped cubes must give exactly what marching each shell over the
+    /// whole grid gave (#516, #386).
+    #[test]
+    fn one_traversal_gives_the_bytes_of_one_per_shell() {
+        let grid = storm_grid();
+        for background in [Some(-32.0), None] {
+            let field = smoothed_field(&grid, background);
+            for thresholds in [
+                &[20.0][..],
+                &[50.0, 35.0, 20.0],
+                &[45.0, 35.0, 20.0, 5.0, -20.0],
+            ] {
+                let shells = shells_at(thresholds);
+                let expected = march_each_shell_alone(&grid, &field, &shells);
+                for (mesh, _) in &expected {
+                    assert!(!mesh.indices.is_empty(), "every shell has a surface");
+                }
+                let glb = encode_isosurfaces_glb(&grid, &shells, background).expect("encode");
+                assert!(
+                    glb == build_glb(&expected).expect("build"),
+                    "{thresholds:?} with background {background:?}"
+                );
+            }
+        }
+    }
+
+    /// The triangle cap bounds all shells together, whichever spends it.
+    #[test]
+    fn triangle_budget_is_shared_by_the_shells() {
+        let grid = storm_grid();
+        let rtc = geodetic_to_ecef(grid.origin_lon, grid.origin_lat, grid.origin_height);
+        let field = smoothed_field(&grid, Some(-32.0));
+        let shells = shells_at(&[35.0, 20.0]);
+        let total: usize = march_each_shell_alone(&grid, &field, &shells)
+            .iter()
+            .map(|(mesh, _)| mesh.indices.len() / 3)
+            .sum();
+        assert!(march_shells(&grid, rtc, &field, &shells, total).is_ok());
+        assert!(matches!(
+            march_shells(&grid, rtc, &field, &shells, total - 1),
+            Err(Tiles3dError::TooLarge(_))
+        ));
+    }
+
+    /// A grid one cell thick along any axis has no cubes, so no surface.
+    #[test]
+    fn a_grid_without_cubes_is_empty() {
+        for (n_r, n_a, n_h) in [(1, 8, 5), (4, 1, 5), (4, 8, 1), (4, 8, 0)] {
+            let grid = ramp_grid(n_r, n_a, n_h);
+            assert!(matches!(
+                encode_isosurface_glb(&grid, 0.5, [255; 4], None),
+                Err(Tiles3dError::Empty)
+            ));
+        }
     }
 }

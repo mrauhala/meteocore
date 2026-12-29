@@ -48,8 +48,8 @@ struct Fixture {
     vertical: Option<VerticalDimension>,
     /// Render parameters, each with its own time axis if it has one (#819).
     parameters: Vec<(ParameterInfo, Option<Vec<DateTime<Utc>>>)>,
-    /// `RasterInfo.native_crs`: `"CRS:84"`, or `"projected"` as engine-netcdf
-    /// and engine-querydata label a CF projected grid.
+    /// `RasterInfo.native_crs`: `"CRS:84"`, or `"LCC"` as every engine
+    /// labels a Lambert grid (`Crs::label`).
     native_crs: &'static str,
     /// `RasterInfo.native_grid` (#1237).
     native_grid: Option<NativeGrid>,
@@ -261,7 +261,8 @@ fn catalog() -> Catalog {
         let mut config: CollectionConfig = serde_json::from_value(json!({
             "id": id, "title": if id == "f-wind" { "Wind" } else { "Radar & hail" },
             "description": format!("Discovery fixture {id}"), "keywords": ["weather"],
-            "license": {"title": "CC-BY-4.0"}, "apis": ["edr", "maps", "tiles", "features"]
+            "license": {"title": "CC-BY-4.0"},
+            "attribution": {"title": "Met & Co", "url": "https://met.example/"}, "apis": ["edr", "maps", "tiles", "features"]
         }))
         .unwrap();
         // One collection classified for discovery (#1356).
@@ -1349,6 +1350,12 @@ async fn metadata_and_search_use_the_same_temporal_extent() {
             .unwrap();
         assert_eq!(old, &detail);
         assert_eq!(detail["keywords"], json!(["weather"]));
+        // The data provider (#325), Common Part 2's member on every surface.
+        assert_eq!(
+            detail["attribution"], "<a href=\"https://met.example/\">Met &amp; Co</a>",
+            "{surface}"
+        );
+        assert_eq!(detail["attributionMediaType"], "text/html", "{surface}");
         assert_eq!(
             link(&detail, "license"),
             "https://spdx.org/licenses/CC-BY-4.0.html"
@@ -1516,6 +1523,22 @@ async fn landing_pages_advertise_short_and_registered_relations() {
         let doc = get_json(&app, &prefix).await;
         let (status, _, html) = get(&app, &format!("{prefix}?f=html"), None).await;
         assert_eq!(status, StatusCode::OK, "{surface}: {html}");
+        // The JSON names its HTML form, as the HTML names the JSON (#307).
+        let alternate: Vec<_> = doc["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["rel"] == "alternate")
+            .collect();
+        assert_eq!(alternate.len(), 1, "{surface}");
+        assert_eq!(alternate[0]["type"], "text/html", "{surface}");
+        let href = alternate[0]["href"].as_str().unwrap();
+        // `nest` here serves the root without its slash only; the server, both.
+        let (path, query) = href.split_once("/?").unwrap();
+        let (status, headers, page) = get(&app, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{surface}: {href}");
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(page, html, "{surface}: {href}");
         for (short, registered) in [
             ("conformance", api_common::rel::CONFORMANCE),
             ("data", api_common::rel::DATA),
@@ -2064,6 +2087,20 @@ async fn shared_root_serves_items_only_for_feature_collections() {
     );
     let conformance = get_json(&app, "/base/conformance").await;
     assert!(!conformance.to_string().contains("/conf/sortables"));
+    // Part 8 Sorting depends on that class, so it is not declared either; a
+    // `sortby` is read by its rules all the same. The fixture sorts on
+    // nothing, so a conforming value gets as far as that.
+    assert!(!conformance.to_string().contains("ogcapi-features-8"));
+    for (value, problem) in [
+        ("+name", "does not support sorting"),
+        ("%2Bname", "does not support sorting"),
+        ("%20name", "contains a space"),
+    ] {
+        let url = format!("/base/collections/c-match/items?sortby={value}");
+        let (status, _, body) = get(&app, &url, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert!(body.contains(problem), "{value}: {body}");
+    }
     let listed = get_json(&app, "/base/collections").await;
     let feature_collections = listed["collections"]
         .as_array()
@@ -2223,7 +2260,7 @@ async fn shared_root_extent_precedence_matches_discovery() {
 }
 
 /// A map collection on a projected grid (engine-netcdf's MEPS, #1067:
-/// `native_crs = "projected"`, 949 × 1069 cells of 2.5 km on a Lambert
+/// `native_crs = "LCC"`, 949 × 1069 cells of 2.5 km on a Lambert
 /// conformal conic) advertises neither a `storageCrs` nor a standard
 /// `grid`, which would be in degrees without one; its grid is the
 /// `meteocore:nativeGrid` member, CRS as WKT2 (#1237). A grid whose source
@@ -2264,7 +2301,7 @@ async fn native_grids_are_described_without_changing_storage_crs() {
         [2500.0, 5000.0],
     );
     for (id, native_crs, native_grid) in [
-        ("g-projected", "projected", meps),
+        ("g-projected", "LCC", meps),
         ("g-tm35fin", "EPSG:3067", tm35fin),
     ] {
         let mut config = configs["c-match"].clone();

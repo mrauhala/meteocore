@@ -10,8 +10,9 @@
 
 /// `(human name, canonical unit)` for an ODIM quantity code, or `None` when the
 /// code is not in the table. The unit is the physical unit the quantity is
-/// expressed in after ODIM `gain`/`offset` are applied; an empty string marks a
-/// dimensionless quantity (e.g. correlation coefficient, quality index).
+/// expressed in after ODIM `gain`/`offset` are applied: `1` for a
+/// dimensionless one (correlation coefficient, quality index; Metocean
+/// Requirement 7 B, #273), empty for class codes, which measure nothing.
 pub fn quantity_info(quantity: &str) -> Option<(&'static str, &'static str)> {
     Some(match quantity {
         "TH" => ("Total reflectivity (horizontal)", "dBZ"),
@@ -20,12 +21,12 @@ pub fn quantity_info(quantity: &str) -> Option<(&'static str, &'static str)> {
         "DBZV" => ("Reflectivity (vertical)", "dBZ"),
         "DBZ" => ("Reflectivity", "dBZ"),
         "ZDR" => ("Differential reflectivity", "dB"),
-        "RHOHV" => ("Correlation coefficient", ""), // unitless, 0–1
+        "RHOHV" => ("Correlation coefficient", "1"), // 0–1
         "LDR" => ("Linear depolarization ratio", "dB"),
         "PHIDP" => ("Differential phase", "deg"),
         "KDP" => ("Specific differential phase", "deg/km"),
-        "SQIH" => ("Signal quality index (horizontal)", ""),
-        "SQIV" => ("Signal quality index (vertical)", ""),
+        "SQIH" => ("Signal quality index (horizontal)", "1"),
+        "SQIV" => ("Signal quality index (vertical)", "1"),
         "SNRH" => ("Signal-to-noise ratio (horizontal)", "dB"),
         "SNRV" => ("Signal-to-noise ratio (vertical)", "dB"),
         "VRADH" => ("Radial velocity (horizontal)", "m/s"),
@@ -35,7 +36,7 @@ pub fn quantity_info(quantity: &str) -> Option<(&'static str, &'static str)> {
         "WRADV" => ("Spectral width (vertical)", "m/s"),
         "WRAD" => ("Spectral width", "m/s"),
         "HCLASS" => ("Hydrometeor class", ""), // integer class codes
-        "QIND" => ("Quality index", ""),
+        "QIND" => ("Quality index", "1"),
         "RATE" => ("Precipitation rate", "mm/h"),
         "ACRR" => ("Accumulated precipitation", "mm"),
         "HGHT" => ("Height", "km"),
@@ -55,7 +56,7 @@ pub fn quantity_label(quantity: &str) -> String {
 }
 
 /// Canonical unit for a quantity, or `""` when the code is unknown or the
-/// quantity is dimensionless.
+/// quantity is a class code.
 pub fn quantity_unit(quantity: &str) -> &'static str {
     quantity_info(quantity).map(|(_, unit)| unit).unwrap_or("")
 }
@@ -76,9 +77,22 @@ mod tests {
     }
 
     #[test]
-    fn dimensionless_quantity_has_empty_unit() {
+    fn dimensionless_quantities_have_unit_one() {
         assert_eq!(quantity_label("RHOHV"), "RHOHV — Correlation coefficient");
-        assert_eq!(quantity_unit("RHOHV"), "");
+        let styles = ds_render::defaults::ParameterDefaults::default();
+        for quantity in ["RHOHV", "SQIH", "SQIV", "QIND"] {
+            assert_eq!(quantity_unit(quantity), "1", "{quantity}");
+            // Unit `1` also names cloud and humidity fractions; no such
+            // default style may reach a radar moment.
+            let (label, unit) = (quantity_label(quantity), quantity_unit(quantity));
+            assert_eq!(
+                styles.match_default(quantity, &label, Some(unit)),
+                styles.match_default(quantity, &label, None),
+                "{quantity}"
+            );
+        }
+        // Class codes are not a measurement.
+        assert_eq!(quantity_unit("HCLASS"), "");
     }
 
     #[test]

@@ -39,12 +39,20 @@
         container: 'map',
         style: {
             version: 8,
-            sources: {},
+            sources: { graticule: { type: 'geojson', data: graticule(15) } },
             layers: [
                 {
                     id: 'background',
                     type: 'background',
                     paint: { 'background-color': '#0f172a' }
+                },
+                // No basemap: the lines show that an empty map is a map
+                // (#577). Every collection's layers are added above them.
+                {
+                    id: 'graticule',
+                    type: 'line',
+                    source: 'graticule',
+                    paint: { 'line-color': '#94a3b8', 'line-opacity': 0.16, 'line-width': 1 }
                 }
             ]
         },
@@ -57,6 +65,7 @@
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
 
     const statusEl = document.getElementById('status');
+    const mapEmptyEl = document.getElementById('map-empty');
     const listEl = document.getElementById('collections');
     const sidebarEl = document.getElementById('sidebar');
     const sheetToggle = document.getElementById('sheet-toggle');
@@ -121,11 +130,42 @@
                     ? rendered + ' of ' + total + ' ' + noun + ' (paginated)'
                     : total + ' ' + noun + ' available';
 
+        const emptyText = emptyMapText(collections, total);
+        mapEmptyEl.hidden = emptyText === null;
+        mapEmptyEl.textContent = emptyText || '';
+
         if (collections.length === 0) return;
 
         collections.forEach(function (c) {
             listEl.appendChild(buildCollectionCard(c));
         });
+    }
+
+    // What the map says when nothing in the list can draw on it (#577), or
+    // null when some collection can. `collections` can be one page of `total`.
+    function emptyMapText(collections, total) {
+        if (total === 0) return 'This server has no collections, so there is nothing to show on the map.';
+        if (collections.some(hasMapLayer)) return null;
+        const none = collections.length < total
+            ? 'None of the ' + collections.length + ' collections listed here, of ' + total + ', has a map layer.'
+            : 'No collection has a map layer.';
+        const add = ' A collection is drawn here when its configuration lists "tiles" in apis.';
+        return none + add + (collections.some(positionQueryPath)
+            ? ' Switch one on in the list to read its values with a map click.'
+            : '');
+    }
+
+    // Meridians and parallels every `step` degrees as GeoJSON lines, to the
+    // Web Mercator limit. No meridian at 180°, where -180° is drawn.
+    function graticule(step) {
+        const lines = [];
+        for (let lon = -180; lon < 180; lon += step) lines.push([[lon, -85], [lon, 85]]);
+        for (let lat = step - 90; lat < 90; lat += step) lines.push([[-180, lat], [180, lat]]);
+        return {
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'MultiLineString', coordinates: lines }
+        };
     }
 
     // Schedule `fn` to run once the map style is ready to accept

@@ -82,6 +82,7 @@ fn make_collection(id: &str) -> CollectionConfig {
         engine_type: "geotiff".to_string(),
         keywords: Vec::new(),
         license: None,
+        attribution: None,
         geotiff: None,
         querydata: None,
         wms: None,
@@ -146,7 +147,7 @@ fn build_wms_router() -> axum::Router {
         point_engines: HashMap::new(),
         render_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         rendered_cache: Arc::new(RenderedCache::new(16)),
-        tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+        tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
         base_url: String::new(),
         trust_proxy_headers: Default::default(),
     }));
@@ -587,7 +588,7 @@ mod load_shedding {
             point_engines: HashMap::new(),
             render_semaphore: Arc::new(tokio::sync::Semaphore::new(0)), // 0 permits!
             rendered_cache: Arc::new(RenderedCache::new(16)),
-            tile_cache: Arc::new(ds_render::TilePixelCache::new(16)),
+            tile_cache: Arc::new(ds_render::MetaTileCache::new(16)),
             base_url: String::new(),
             trust_proxy_headers: Default::default(),
         }));

@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::{SubsecRound, Utc};
 use serde_json::{json, Map, Value};
 
-use api_common::{collection_url, JsonError, JsonQuery, Mount};
+use api_common::{bad_request_msg, collection_url, with_vary, JsonError, JsonQuery, Mount};
 
 use ds_core::config::CollectionConfig;
 use ds_core::discovery::Discovery;
@@ -18,8 +18,8 @@ use ds_core::feature_engine::FeatureEngine;
 
 use crate::crs::{FeatureCrs, ResponseCrs};
 use crate::params::{
-    parse_bbox_values, parse_datetime_param, parse_sortby, ItemQueryParams, ItemsQueryParams,
-    DEFAULT_LIMIT, MAX_LIMIT,
+    items_query_pairs, parse_bbox_values, parse_datetime_param, parse_sortby, ItemQueryParams,
+    ItemsQueryParams, DEFAULT_LIMIT, MAX_LIMIT,
 };
 use crate::response::{
     feature_page_to_geojson, feature_to_geojson, preserved_query, Annotations, PageLinks,
@@ -67,11 +67,13 @@ pub const CONFORMANCE: &[&str] = &[
 /// Part 5, which is Common Part 3). `/req/sortables/link` asks for the link
 /// on **all** Collection resources; the shared root also lists collections
 /// without features, which have nothing to sort, so it serves the resource
-/// and the link but not the claim. Part 8 Sorting is not declared: see
-/// "Sorting and Part 8" in the README.
+/// and the link but not the claim. Part 8 Sorting depends on that class, so
+/// it is `/features`' own claim too: "Sorting and Part 8" in the README.
 const PER_API_CONFORMANCE: &[&str] = &[
     "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/schemas",
     "http://www.opengis.net/spec/ogcapi-common-3/1.0/conf/sortables",
+    "http://www.opengis.net/spec/ogcapi-features-8/1.0/conf/sorting",
+    "http://www.opengis.net/spec/ogcapi-features-8/1.0/conf/features-sorting",
 ];
 
 /// Resolve the absolute base URL for the current request, honouring reverse-proxy
@@ -218,18 +220,9 @@ fn engine_failure(e: &ds_core::error::DataServerError, route: &str) -> Response 
     .into_response()
 }
 
-/// A 400 from a plain message (used for `?f=` content negotiation errors).
-fn bad_request_msg(msg: &str) -> HandlerError {
-    JsonError(
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "code": "BadRequest", "description": msg })),
-    )
-}
-
 /// Resolve the requested representation from `?f=` + the `Accept` header.
 fn negotiate(f: Option<&str>, headers: &HeaderMap) -> Result<ds_core::html::Wanted, HandlerError> {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    ds_core::html::negotiate(f, accept).map_err(|e| bad_request_msg(&e.to_string()))
+    api_common::negotiate(f, headers).map_err(|e| bad_request_msg(&e.to_string()))
 }
 
 /// Feature clients also use the GeoJSON media type as the format identifier.
@@ -249,16 +242,6 @@ fn negotiate_feature(
         }
     });
     negotiate(normalized, headers)
-}
-
-/// Tag a content-negotiated response with `Vary: Accept` so shared caches
-/// don't serve the JSON body to a client that asked for HTML (or vice versa).
-fn with_vary(mut resp: Response) -> Response {
-    // `append` (not `insert`) so a `Vary` set upstream (e.g. compression's
-    // `Vary: Accept-Encoding`) isn't clobbered.
-    resp.headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept"));
-    resp
 }
 
 /// The response CRS from `crs` (Part 2). The HTML view draws its map and
@@ -349,10 +332,11 @@ pub async fn landing_page(
     ];
     Ok(with_vary(match wanted {
         Wanted::Json => {
-            let json_links: Vec<_> = links
+            let mut json_links: Vec<_> = links
                 .iter()
                 .map(|(h, r, t, ti)| json!({ "href": h, "rel": r, "type": t, "title": ti }))
                 .collect();
+            json_links.push(api_common::html_landing_link(&format!("{root}/")));
             Json(json!({ "title": title, "description": description, "links": json_links }))
                 .into_response()
         }
@@ -712,7 +696,7 @@ pub(crate) fn openapi_components(name: ComponentName) -> Value {
                 },
                 "style": "form",
                 "explode": false,
-                "description": "Comma-separated sort properties, '-' for descending ('+' or no prefix for ascending). Valid properties are collection-specific; an unsupported one is rejected with 400."
+                "description": "Comma-separated sort properties, '-' for descending ('+' or no prefix for ascending), without spaces. An unencoded '+' is a sign, not a space. Valid properties are collection-specific; an unsupported one is rejected with 400."
             }),
         ),
     ]
@@ -956,7 +940,7 @@ pub async fn collection(
                 api: "features",
             },
             &metadata,
-            config.license.as_ref(),
+            api_common::workbench::Credits::of(config),
             Some(&items_overview(engine.as_ref())),
             &api_common::workbench::Services::default(),
         ))
@@ -1026,11 +1010,12 @@ fn annotations<'a>(
 
 pub async fn items(
     Path(id): Path<String>,
-    Query(pairs): Query<Vec<(String, String)>>,
+    RawQuery(raw_query): RawQuery,
     State(state): State<AppState>,
     Extension(mount): Extension<Mount>,
     headers: HeaderMap,
 ) -> Result<Response, HandlerError> {
+    let pairs = items_query_pairs(raw_query.as_deref());
     let state = state.load_full();
     let base = &request_base_url(&state, &headers);
     let root = &mount.root(base);
@@ -1353,7 +1338,8 @@ fn rejected_items(
     for (key, value) in pairs.iter().filter(|(key, _)| key != "f") {
         query.append_pair(key, value);
     }
-    let query = query.finish();
+    // The serializer's `+` is always a space; in `sortby` a `+` is a sign.
+    let query = query.finish().replace('+', "%20");
     let items = format!("{}/items", collection_url(root, id));
     let href = if query.is_empty() {
         items

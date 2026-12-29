@@ -128,7 +128,7 @@ fn meps_runs_and_variables_are_advertised() {
     let engine = meps();
     let info = engine.raster_info();
     // Projected: no CRS84 storage CRS nor a Common grid of degrees.
-    assert_eq!(info.native_crs, "projected");
+    assert_eq!(info.native_crs, "LCC");
     assert_eq!(info.grid_size, Some([10, 11]));
     assert_eq!(
         info.reference_times,

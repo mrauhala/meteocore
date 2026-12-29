@@ -162,9 +162,13 @@ pub struct PolarVolume {
     /// Length of the file the volume was read from, in bytes.
     pub(crate) file_len: u64,
     /// That file as the source listed it when a scan read it: what tells a
-    /// later listing whether a volume left out of the catalog is still that
-    /// file (#1398). `None` until a scan sets it, as parsing cannot know it.
+    /// later listing whether the volume, kept (#294) or left out of the
+    /// catalog (#1398), is still that file, and part of its cache ids. `None` until a scan sets it, as parsing cannot know it.
     pub(crate) version: Option<ds_storage::ObjectVersion>,
+    /// 0 for a file as this engine first read it; otherwise a value of the
+    /// version that replaced it in place (#294), which the caches of rendered
+    /// output key on.
+    pub(crate) revision: u64,
 }
 
 impl HeapSize for RadarSite {
@@ -355,6 +359,7 @@ pub fn read_polar_volume(bytes: &Bytes) -> Result<PolarVolume, ReadError> {
         sweeps,
         file_len: bytes.len() as u64,
         version: None,
+        revision: 0,
     })
 }
 

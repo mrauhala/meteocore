@@ -135,8 +135,10 @@ available.
 
 - **Parameters** are the bare ODIM quantity codes (`DBZH`, `VRADH`, `ZDR`,
   …), the union over the newest volume's sweeps. Labels and units come from
-  the table in [`src/quantities.rs`](src/quantities.rs); an unknown code is
-  served without a unit. The default quantity (bare WMS layer, no
+  the table in [`src/quantities.rs`](src/quantities.rs); a
+  dimensionless quantity (`RHOHV`, `SQIH`, `SQIV`, `QIND`) has unit `1`, its
+  values as stored, and an unknown code or a class code (`HCLASS`) has no
+  unit. The default quantity (bare WMS layer, no
   `parameter-name`, no 3D Tiles `quantity`) is `DBZH`, else `TH`, else the
   first alphabetically. `[[wms.parameters]]` entries named by the bare
   quantity on the source style that moment at every site.
@@ -286,6 +288,13 @@ discovery), `radar-fi-volume-s3-h5` (polar volumes on public S3). The
   `max_files` until it reads, leaves the listing or new volumes fill the slot.
   Other radars stay whole. A local file that fails to read only skips to the
   next.
+- Write volumes under a temporary name and rename them, or give each its own
+  name. A volume rewritten in place under one name is read again by the next
+  poll that lists its new size, modification time or ETag. Until then, and
+  while it does not parse, maps and queries keep the old volume's geometry,
+  so moments not yet cached can come out empty. Its frames are then served
+  with a short `Cache-Control`, not `immutable`; copies a browser already
+  holds stay until they expire.
 - `max_files` counts files per radar, so a radar that splits a volume over
   several files keeps fewer volumes than `max_files`.
 - A sweep's `rstart` is read in kilometres from files up to ODIM_H5 V2.3 and
@@ -315,7 +324,9 @@ cargo test -p engine-odim
 - Unit tests use synthetic volumes, `testdata/pvol-cold-batch.h5` (a small
   two-sweep volume from `testdata/make_pvol_cold_batch.py`),
   `testdata/pvol-rstart.h5` (a V2.3 volume with a nonzero `rstart`, from
-  `testdata/make_pvol_rstart.py`) and
+  `testdata/make_pvol_rstart.py`),
+  `testdata/odim-f32-composite.h5` (a composite stored as float32, from
+  `testdata/make_odim_f32_composite.py`) and
   `testdata/odim-dmi-fixture.h5` (a DMI composite, whose chunked dataset
   the byte-range tests read). The byte-range tests also decode every
   moment of the uncommitted FMI, SMHI and DMI volumes from its ranges when

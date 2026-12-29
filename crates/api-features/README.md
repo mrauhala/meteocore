@@ -96,7 +96,7 @@ any `bbox` or `datetime`. The search rules are in
 | Part 4 Create, Replace, Update, Delete | no | read-only |
 | Part 5 Schemas (Common Part 3) `schemas`, `sortables` | yes | `/collections/{id}/sortables`, on every collection; see [Sortables](#sortables). The shared root serves the resource without declaring the classes: they ask for the link on all collections, and it also lists collections without features |
 | Part 5 `returnables-and-receivables`, `queryables` | no | no `/schema`, no `/queryables` |
-| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | no | every requirement but one is met; see [Sorting and Part 8](#sorting-and-part-8) |
+| Part 8 Sorting (draft 24-030) `sorting`, `features-sorting` | yes | `sortby` on `/items`; see [Sorting and Part 8](#sorting-and-part-8). Not declared by the shared root, as `sorting` depends on Part 5 `sortables` |
 
 `/conformance` also lists OGC API - Common Part 1 (`core`, `landing-page`,
 `oas30`) and Part 2 (`collections`, `json`, `html`). Common Part 4
@@ -113,7 +113,7 @@ any `bbox` or `datetime`. The search rules are in
 | `limit` | default 100; a value outside 1–1000 is clamped. A value that is not a non-negative integer is a 400, and so is a page too large for the server's response memory (`[memory.caches] features_response`, about two million vertices by default), whose message asks for a smaller `limit` |
 | `offset` | default 0; a value that is not a non-negative integer is a 400. On a collection paged by cursor, a value other than 0 is a 400 |
 | `cursor` | only on a collection paged by cursor (PostGIS `events`): where the page starts, the value of the previous page's `next` link, opaque. Elsewhere a 400. A cursor the engine did not write is a 400 |
-| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. Spaces around a name are ignored, so `sortby=name, -time` works and a `+` decoded to a space counts as ascending. A property listed again changes nothing: its first occurrence decides |
+| `sortby` | `[+\|-]property,…`. Every property must be in the engine's `sortables`, else a 400 naming the valid ones. A space anywhere (`%20`) is a 400; a `+` is the ascending sign, encoded as `%2B` or not. A property listed again changes nothing: its first occurrence decides |
 | `crs` | response CRS, one of the collection's `crs` values; default CRS84. HTML takes CRS84 only |
 | `f` | `json` or `html` (also `application/json`, `text/html`), case-insensitive. Feature routes also take `application/geo+json` (send `+` as `%2B`). Overrides `Accept` |
 | `properties` | not supported: a 400 |
@@ -157,20 +157,34 @@ the value is unknown; those sort last.
 
 ### Sorting and Part 8
 
-`sortby` accepts every value Part 8's schema allows, and more: spaces around a
-name are trimmed. So `sortby=name, -time` works, and so does `sortby=+name`
-sent without encoding the `+`, which arrives as a space. This is deliberate
-(#683). An empty item or an unknown name is a 400.
+`sortby` accepts exactly the values Part 8's schema allows (#683). Each item
+matches `^[+-]?[^+\-\s,][^\s,]*$` and names one of the collection's sortables;
+anything else is a 400 saying what is wrong.
 
-That leniency is why the Part 8 classes are not declared. The state against
-the draft of 2026-12-28:
+| Sent | Answer |
+|---|---|
+| `sortby=name`, `sortby=-name` | ascending, descending |
+| `sortby=+name`, `sortby=%2Bname` | ascending |
+| `sortby=name,%20-time`, `sortby=%20name`, `sortby=name%20` | 400: contains a space |
+| `sortby=++name`, `sortby=name,+-time` | 400: more than one sign |
+| `sortby=na+me` | 400: no sortable is called `na+me` |
+| `sortby=`, `sortby=name,,time` | 400: empty sort term |
+
+A web form's decoder turns both `+` and `%20` into a space, so `sortby` is
+read from the raw query: in its value a `+` stays a `+`. A client whose
+encoder writes spaces as `+` therefore sends `name, -time` as `name,+-time`,
+the 400 of two signs: leave the space out. In every other parameter `+` is
+still a space.
+
+`/features` declares both Part 8 classes. The state against the draft of
+2026-12-28:
 
 | Requirement | Met | How |
 |---|---|---|
 | `/req/sorting/sortby-definition` A: the `sortby` parameter | yes | its schema, `style` and `explode` are in `/api` verbatim |
 | `/req/sorting/sortby-definition` B: ascending by default | yes | |
 | `/req/sorting/sortby-response` A: ordered by the keys and directions given | yes | before paging, and paging links repeat `sortby` |
-| `/req/sorting/sortby-response` B: a value outside the schema is a 400 | no | spaces around a name are accepted |
+| `/req/sorting/sortby-response` B: a value outside the schema is a 400 | yes | spaces and second signs included |
 | `/req/sorting/default-sort-order`, `/req/features-sorting/default-sort-order` | not applicable | no collection declares a default order |
 | `/rec/sorting/stable-order` | yes | ties break on feature id |
 | `/req/features-sorting/sortby-param`: `sortby` on `/items` | yes | |
@@ -326,7 +340,7 @@ api-tiles vector-tile cache key.
 |---|---|---|---|---|---|---|---|
 | CSV | one station (Point), in first-observation order | point inside the box | stations with an observation in the interval | 400 | `name`, `latitude`, `longitude` | bounding box of every row / first to last observation | 0 (static) |
 | GeoJSON | each feature of the file | geometry intersects the box | 400: no time dimension | 400 | every property name in the loaded file | yes / – | the file's modification time |
-| CAP | one alert area (Polygon, MultiPolygon or null) | area's bounding box intersects the box; null geometry excluded | alert active window intersects the interval | 400 | the standard CAP alert, info and area properties and derived ones (always), plus producer parameter and `eventCode:` names from loaded alerts | yes / earliest window start to latest window end, extended to the catalog time; none when every window is open | changes with the alert set |
+| CAP | one alert area (Polygon, MultiPolygon or null) | area's bounding box intersects the box; null geometry excluded | alert active window intersects the interval, a window with no end being open (below). Without `datetime`: every loaded alert, expired and future ones included | 400 | the standard CAP alert, info and area properties and derived ones (always), plus producer parameter and `eventCode:` names from loaded alerts | yes / earliest window start to latest window end, extended to the catalog time; none when every window is open | changes with the alert set |
 | PostGIS stations | one station (Point) from the cached station list | point inside the box | 400: no time dimension | 400 | configured `stations.property_cols` (always), plus names the loaded rows carry | yes / – | changes per metadata refresh |
 | PostGIS events | one event (Point, or null for a degenerate geometry), read from the table per request, newest first, paged by cursor | point inside the box, edges included | events whose time is in the interval. Without `datetime`: the `default_datetime` window ending now, as EDR | 400 | 400: none | `extent_bbox` / first to latest event, per metadata refresh | changes per metadata refresh |
 | BUFR | one station (Point) | point inside the box | stations with a report in the interval | `last_report`, `first_report`, `report_count`, `name` | `name`, `wigos_station_identifier`, `elevation`, `first_report`, `last_report`, `report_count` | yes / oldest to newest report | changes per snapshot |
@@ -341,6 +355,15 @@ api-tiles vector-tile cache key.
   `quality_tasks`, `latest_volume_time`, `volume_count`, `collection`. The
   property `nyquist_velocities`, a list of records, is served but is not a
   filter.
+- CAP (#956): an alert without `<expires>` has no end unless the
+  collection sets `default_ttl`, so it matches every `datetime` from its
+  start on for as long as it is loaded. Without `datetime`, `/items` lists every loaded
+  alert, while the CAP map layer draws only those active now. For those, ask
+  with the current time as `datetime`. How long an alert stays loaded
+  depends on the source: a directory or feed keeps it while it lists the
+  document, a WIS2 subscription for `retention_grace` after its end, or
+  after seven days from receipt when it has none
+  ([engine-cap](../engine-cap/README.md)).
 - Nowcast sorts on `significance`, `significance_rank`, `max_dbz`,
   `area_km2`, `track_age`, `speed_ms`, `bearing_deg`,
   `intensity_trend_dbz_min`, `net_displacement_km`, `path_straightness` and

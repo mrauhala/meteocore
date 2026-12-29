@@ -4,7 +4,7 @@
 //! allocator; `metatile_view` has the same assembly on the server's.
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use ds_core::map_engine::OutputCrs;
-use ds_render::{assemble_metatiled, BuiltinColormap, LutColorMap, MetaTilePixels, TilePixelCache};
+use ds_render::{assemble_metatiled, BuiltinColormap, LutColorMap, MetaTileCache, MetaTilePixels};
 use std::hint::black_box;
 
 mod support;
@@ -16,7 +16,7 @@ fn bench_assembly(c: &mut Criterion) {
     let mut group = c.benchmark_group("metatile_assembly_warm");
     for (width, height) in [(1280u32, 720u32), (2560, 1440)] {
         let bbox = view_bbox(width, height);
-        let cache = TilePixelCache::new(256);
+        let cache = MetaTileCache::new(256);
         let assemble = || {
             let pixels = assemble_metatiled(
                 bbox,

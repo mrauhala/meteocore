@@ -6,7 +6,7 @@
 //! trip, so the first view of a new frame costs about that many round trips
 //! one after another (`docs/performance/cog-first-frame.md`). The poll that
 //! discovers a frame therefore reads its encoded tiles into the engine's
-//! compressed [`TileCache`], coarsest level first and within a per-frame
+//! compressed [`SourceTileCache`], coarsest level first and within a per-frame
 //! byte cap, and the first view only decodes.
 //!
 //! Only the compressed cache is filled. Decoding a whole OPERA frame would
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt;
 
-use crate::cache::TileCache;
+use crate::cache::SourceTileCache;
 use crate::decode_budget::{Budget, BUDGET};
 use crate::range_batch;
 use crate::reader::{self, DataSource, RemoteTileInfo, TiffMetadata};
@@ -292,7 +292,7 @@ pub(crate) fn plan_frame(
     metadata: &TiffMetadata,
     source: &Arc<DataSource>,
     band_index: usize,
-    cache: &TileCache,
+    cache: &SourceTileCache,
     cap: usize,
 ) -> Option<FramePlan> {
     let (levels, capped_levels) = levels_within(metadata, source, band_index, cap)?;
@@ -384,7 +384,7 @@ enum ReadResult {
 /// go to its blocking pool.
 pub(crate) async fn warm(
     plans: &[FramePlan],
-    cache: &TileCache,
+    cache: &SourceTileCache,
     budget: Duration,
     stop: impl Fn() -> bool,
 ) -> Outcome {
@@ -395,7 +395,7 @@ pub(crate) async fn warm(
 /// per read for requests to leave room in it.
 pub(crate) async fn warm_with(
     plans: &[FramePlan],
-    cache: &TileCache,
+    cache: &SourceTileCache,
     decode: &Arc<Budget>,
     busy_wait: Duration,
     budget: Duration,
@@ -456,7 +456,7 @@ pub(crate) async fn warm_with(
 async fn warm_read(
     plan: &FramePlan,
     read: &Read,
-    cache: &TileCache,
+    cache: &SourceTileCache,
     decode: &Arc<Budget>,
     busy_wait: Duration,
     handle: tokio::runtime::Handle,

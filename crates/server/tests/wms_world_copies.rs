@@ -25,7 +25,7 @@ use tower::ServiceExt;
 
 use ds_core::config::CollectionConfig;
 use ds_core::map_engine::MapEngine;
-use ds_render::{ColorStop, LutColorMap, RenderedCache, StyleInfo, TilePixelCache};
+use ds_render::{ColorStop, LutColorMap, MetaTileCache, RenderedCache, StyleInfo};
 use engine_netcdf::NetcdfEngine;
 use engine_querydata::QueryDataEngine;
 
@@ -85,7 +85,7 @@ fn style(min: f64, max: f64) -> HashMap<String, StyleInfo> {
 /// off, so every GetMap assembles its view from `tiles`.
 struct Wms {
     app: axum::Router,
-    tiles: Arc<TilePixelCache>,
+    tiles: Arc<MetaTileCache>,
 }
 
 fn wms(
@@ -99,7 +99,7 @@ fn wms(
         "id": id, "title": id, "description": id, "engine_type": engine_type, "apis": ["wms"],
     }))
     .unwrap();
-    let tiles = Arc::new(TilePixelCache::new(64));
+    let tiles = Arc::new(MetaTileCache::new(64));
     let app = api_wms::router(Arc::new(ArcSwap::from_pointee(api_wms::WmsState {
         engines: HashMap::from([(id.to_string(), engine)]),
         point_engines: HashMap::new(),

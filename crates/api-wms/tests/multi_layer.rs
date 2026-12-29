@@ -274,7 +274,7 @@ fn style(name: &str, colour: [u8; 4]) -> StyleInfo {
 struct Fixture {
     app: axum::Router,
     engines: HashMap<&'static str, Arc<Region>>,
-    tile_cache: Arc<ds_render::TilePixelCache>,
+    tile_cache: Arc<ds_render::MetaTileCache>,
 }
 
 impl Fixture {
@@ -325,7 +325,7 @@ impl Fixture {
             }
             styles.insert(id.to_string(), layer_styles);
         }
-        let tile_cache = Arc::new(ds_render::TilePixelCache::new(metatile_cache_mb));
+        let tile_cache = Arc::new(ds_render::MetaTileCache::new(metatile_cache_mb));
         let app = api_wms::router(Arc::new(ArcSwap::from_pointee(WmsState {
             engines: engines
                 .iter()
@@ -992,7 +992,7 @@ async fn a_single_layer_image_is_unchanged() {
         &colormap,
         ImageFormat::Png,
         Some([255, 255, 255]),
-        &ds_render::TilePixelCache::new(16),
+        &ds_render::MetaTileCache::new(16),
         |bbox, w, h, output| {
             engine.get_raster_tile(bbox, w, h, Some(at(T0)), output, None, None, None)
         },

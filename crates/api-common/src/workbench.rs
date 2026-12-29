@@ -6,7 +6,7 @@ use ds_core::collection_search::{
     sortby_value, CollectionParameter, CollectionSortKey, CollectionSortProperty, SearchParams,
     SearchQueryParams, MAX_SEARCH_TERMS,
 };
-use ds_core::config::LicenseConfig;
+use ds_core::config::{AttributionConfig, CollectionConfig, LicenseConfig};
 use ds_core::html::{escape, LinkView, FAVICON};
 use serde_json::{json, Value};
 
@@ -123,7 +123,9 @@ pub fn with_format(href: &str, format: &str) -> String {
     out.append_pair("f", format);
     format!(
         "{path}?{}{}",
-        out.finish(),
+        // The serializer's `+` is always a space; items `sortby` reads a
+        // `+` as its ascending sign (#683).
+        out.finish().replace('+', "%20"),
         if fragment.is_empty() {
             String::new()
         } else {
@@ -1501,12 +1503,26 @@ pub struct EdrService<'a> {
     pub queries: &'a [String],
 }
 
-pub fn collection_html(
-    surface: Surface<'_>,
-    doc: &Value,
-    license: Option<&LicenseConfig>,
-) -> String {
-    collection_page(surface, doc, license, None, &Services::default())
+/// Who a collection's data is credited to and under what terms, from its
+/// config: a page names both even where the JSON has no link for them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Credits<'a> {
+    /// The data provider (`[attribution]`, #325).
+    pub attribution: Option<&'a AttributionConfig>,
+    pub license: Option<&'a LicenseConfig>,
+}
+
+impl<'a> Credits<'a> {
+    pub fn of(config: &'a CollectionConfig) -> Self {
+        Self {
+            attribution: config.attribution.as_ref(),
+            license: config.license.as_ref(),
+        }
+    }
+}
+
+pub fn collection_html(surface: Surface<'_>, doc: &Value, credits: Credits<'_>) -> String {
+    collection_page(surface, doc, credits, None, &Services::default())
 }
 
 /// A chip row of item properties on the Overview, each opening the items
@@ -1540,7 +1556,7 @@ fn item_field_chips(items: &str, label: &str, kind: &str, names: &[String]) -> S
 pub fn collection_page(
     surface: Surface<'_>,
     doc: &Value,
-    license: Option<&LicenseConfig>,
+    credits: Credits<'_>,
     overview: Option<&ItemsOverview>,
     services: &Services<'_>,
 ) -> String {
@@ -1598,9 +1614,15 @@ pub fn collection_page(
         let modes: Vec<&str> = [tiles_href.map(|_| "tiles"), map_href.map(|_| "maps"), wms.map(|_| "wms"), vector_href.map(|_| "vector")].into_iter().flatten().collect();
         // A time axis to choose from: an interval with at least one bound.
         let temporal = doc["extent"]["temporal"]["interval"][0].as_array().is_some_and(|bounds| bounds.iter().any(Value::is_string));
-        // The map's attribution names the collection's licence (#1220).
-        let license = license.map(|license| json!({"title":license.title,"href":license.resolved_url()}));
+        // The map's attribution names the collection's licence (#1220) and
+        // its data provider (#325).
+        let license = credits.license.map(|license| json!({"title":license.title,"href":license.resolved_url()}));
         json!({"styles":styles,"modes":modes,"vector":vector_href.map(|href| json!({"href":href,"layer":id})),"wms":wms.map(|href| json!({"href":href,"layer":id})),"parameter_names":map_parameters(&doc["parameter_names"]),"axis":map_axis(&doc["extent"]["temporal"]),"temporal":temporal,"vertical":doc["extent"]["vertical"],"license":license})
+    }).map(|mut request| {
+        if let Some(provider) = credits.attribution {
+            request["attribution"] = json!({"title":provider.title,"href":provider.url.as_deref()});
+        }
+        request
     });
     // Every API serving the collection (#1228): its chip by the title and
     // its entry in the request guide. Its kind (`dataType`/`itemType`) is
@@ -1632,7 +1654,7 @@ pub fn collection_page(
         format!("<div class=\"row-line heading-keywords\"><span class=\"row-label\">Keywords</span><span class=\"chip-row\">{keywords}</span></div>")
     };
     let discovery = discovery_rows(doc, &catalog, "row-line heading-keywords");
-    let mut body=format!("<a class=\"back-link\" data-back-scope=\"{}\" href=\"{}\">← Back to collections</a><div class=\"detail-heading\"><div class=\"chip-row\" aria-label=\"Available through\">{api_chips}</div><h1>{}</h1><div class=\"mono\">{}</div><p>{}</p>{items_note}{keywords}{discovery}{}</div><nav class=\"detail-tabs\" aria-label=\"Collection views\"><a data-collection-tab=\"overview\" class=\"active\" href=\"#overview\">Overview</a>",escape(&catalog),escape(&with_format(&catalog,"html")),escape(title),escape(id),escape(doc["description"].as_str().unwrap_or_default()),license_html(license));
+    let mut body=format!("<a class=\"back-link\" data-back-scope=\"{}\" href=\"{}\">← Back to collections</a><div class=\"detail-heading\"><div class=\"chip-row\" aria-label=\"Available through\">{api_chips}</div><h1>{}</h1><div class=\"mono\">{}</div><p>{}</p>{items_note}{keywords}{discovery}{}</div><nav class=\"detail-tabs\" aria-label=\"Collection views\"><a data-collection-tab=\"overview\" class=\"active\" href=\"#overview\">Overview</a>",escape(&catalog),escape(&with_format(&catalog,"html")),escape(title),escape(id),escape(doc["description"].as_str().unwrap_or_default()),credits_html(credits));
     let items = links
         .and_then(|ls| ls.iter().find(|l| l["rel"] == "items"))
         .and_then(|l| l["href"].as_str());
@@ -1719,7 +1741,7 @@ pub fn collection_page(
         .flat_map(|access| access.endpoints.iter())
         .map(|(_, href)| metadata::resource_key(href))
         .collect();
-    let license_href = license.and_then(|license| license.resolved_url());
+    let license_href = credits.license.and_then(|license| license.resolved_url());
     let resource_links: Vec<&Value> = links
         .into_iter()
         .flatten()
@@ -2472,10 +2494,9 @@ pub fn input(name: &str, value: &str, help: &str, kind: &str, enhanced: bool) ->
 
 pub struct CollectionView<'a> {
     pub metadata: &'a Value,
-    pub license: Option<&'a LicenseConfig>,
+    pub credits: Credits<'a>,
 }
 
-// A free-text license may have no JSON link, but must remain visible in HTML.
 /// A collection's WIS2 topics (#1356) as a row of chips, each a catalog
 /// search at `catalog` for the topic, then the WCMP2 records describing it
 /// as a row of links; each row has `class`. Empty without either.
@@ -2522,16 +2543,29 @@ fn discovery_rows(doc: &Value, catalog: &str, class: &str) -> String {
     row("WIS2 topic", &topics) + &row(records_label, &records.concat())
 }
 
-fn license_html(license: Option<&LicenseConfig>) -> String {
-    license
-        .map(|license| {
-            let text = license
-                .resolved_url()
-                .map(|url| plain_anchor(&url, &license.title))
-                .unwrap_or_else(|| escape(&license.title));
-            format!("<p class=\"license\">License: {text}</p>")
-        })
-        .unwrap_or_default()
+/// The line crediting the data provider (#325) and naming the licence. A
+/// free-text licence may have no JSON link, but must remain visible in HTML.
+/// Empty without either.
+fn credits_html(credits: Credits<'_>) -> String {
+    let named = |label: &str, title: &str, url: Option<&str>| {
+        let text = url.map_or_else(|| escape(title), |url| plain_anchor(url, title));
+        format!("{label}: {text}")
+    };
+    let parts: Vec<String> = credits
+        .attribution
+        .map(|provider| named("Data", &provider.title, provider.url.as_deref()))
+        .into_iter()
+        .chain(
+            credits
+                .license
+                .map(|license| named("License", &license.title, license.resolved_url().as_deref())),
+        )
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"license\">{}</p>", parts.join(" · "))
+    }
 }
 
 pub fn query_edit(href: &str, key: &str, value: Option<&str>) -> String {
@@ -3262,7 +3296,7 @@ pub fn collections_html(
         // The title is the row's only link to the collection page: the
         // arrow repeats it for pointers and is skipped by the keyboard.
         let discovery = discovery_rows(doc, &page_url, "row-line");
-        body.push_str(&format!("<article class=\"collection-row\"><div class=\"collection-icon\">{}</div><div class=\"collection-main\"><h3>{}</h3><span class=\"mono\">{}</span>{description}{}{keywords}{discovery}<div class=\"row-foot\">{}{}</div></div><a class=\"row-arrow\" href=\"{}\" tabindex=\"-1\" aria-hidden=\"true\">{}</a></article>",icon(symbol),anchor(&href,title,""),escape(id),collection_facts(doc),license_html(view.license),entry_details(doc),escape(&href),icon("arrow")));
+        body.push_str(&format!("<article class=\"collection-row\"><div class=\"collection-icon\">{}</div><div class=\"collection-main\"><h3>{}</h3><span class=\"mono\">{}</span>{description}{}{keywords}{discovery}<div class=\"row-foot\">{}{}</div></div><a class=\"row-arrow\" href=\"{}\" tabindex=\"-1\" aria-hidden=\"true\">{}</a></article>",icon(symbol),anchor(&href,title,""),escape(id),collection_facts(doc),credits_html(view.credits),entry_details(doc),escape(&href),icon("arrow")));
     }
     body.push_str("</div><div class=\"pagination\">");
     body.push_str("<label class=\"per-page enhanced\">Per page<select data-page-size>");
@@ -3518,8 +3552,63 @@ mod tests {
         }
     }
 
+    /// #325: the data provider is credited before the licence, on the page,
+    /// in a catalog row and in the map's own attribution; a licence alone
+    /// gives the same markup as before.
+    #[test]
+    fn the_data_provider_is_credited_beside_the_licence() {
+        let config = |attribution: Value| -> CollectionConfig {
+            serde_json::from_value(json!({
+                "id": "c", "title": "C", "description": "",
+                "license": {"title": "CC-BY-4.0"}, "attribution": attribution
+            }))
+            .unwrap()
+        };
+        let license = "License: <a href=\"https://spdx.org/licenses/CC-BY-4.0.html\">CC-BY-4.0</a>";
+        let doc = json!({"id": "c", "links": [
+            {"rel": "self", "href": "https://x/collections/c"},
+            {"rel": rel::MAP, "href": "https://x/collections/c/map"}]});
+        let linked = config(json!({"title": "Met <Co>", "url": "https://met.example/"}));
+        let plain = config(json!({"title": "Met <Co>"}));
+        let alone = config(Value::Null);
+        for (config, line, map) in [
+            (
+                &linked,
+                format!(
+                    "<p class=\"license\">Data: <a href=\"https://met.example/\">Met &lt;Co&gt;</a> · {license}</p>"
+                ),
+                json!({"title": "Met <Co>", "href": "https://met.example/"}),
+            ),
+            (
+                &plain,
+                format!("<p class=\"license\">Data: Met &lt;Co&gt; · {license}</p>"),
+                json!({"title": "Met <Co>", "href": null}),
+            ),
+            (
+                &alone,
+                format!("<p class=\"license\">{license}</p>"),
+                Value::Null,
+            ),
+        ] {
+            let html = collection_html(SHARED_X, &doc, Credits::of(config));
+            assert!(html.contains(&line), "{line}");
+            let request = &map_data(&html)["mapRequest"];
+            assert_eq!(request["attribution"], map);
+            assert_eq!(request.get("attribution").is_some(), !map.is_null());
+            assert_eq!(credits_html(Credits::of(config)), line);
+        }
+        assert_eq!(credits_html(Credits::default()), "");
+    }
+
+    fn licensed(license: &LicenseConfig) -> Credits<'_> {
+        Credits {
+            license: Some(license),
+            ..Credits::default()
+        }
+    }
+
     /// Render a collection page for an API at its per-API mount below `base`.
-    fn collection(base: &str, api: &str, doc: &Value, license: Option<&LicenseConfig>) -> String {
+    fn collection(base: &str, api: &str, doc: &Value, credits: Credits<'_>) -> String {
         let root = format!("{base}/{api}");
         collection_html(
             Surface {
@@ -3528,7 +3617,7 @@ mod tests {
                 api,
             },
             doc,
-            license,
+            credits,
         )
     }
 
@@ -3568,7 +3657,7 @@ mod tests {
         assert!(html.contains("<p>Check <code>datetime</code> and search again.</p>"));
         // The JSON switch is the same search, as JSON.
         assert!(html.contains(
-            "https://example.test/proxy/maps/collections?q=radar&amp;datetime=yesterday+%3Cb%3E&amp;limit=5&amp;f=json"
+            "https://example.test/proxy/maps/collections?q=radar&amp;datetime=yesterday%20%3Cb%3E&amp;limit=5&amp;f=json"
         ));
         // A parameter without a field of its own is named above them.
         let html = rejected_collections_html(
@@ -3815,11 +3904,11 @@ mod tests {
         let views = [
             CollectionView {
                 metadata: &rich,
-                license: None,
+                credits: Credits::default(),
             },
             CollectionView {
                 metadata: &bare,
-                license: None,
+                credits: Credits::default(),
             },
         ];
         let html = collections_html(MAPS_PROXY, &query, &search, 2, &views, &[], &json!([]));
@@ -4096,7 +4185,7 @@ mod tests {
                 "{facts}"
             );
             for api in ["edr", "maps", "tiles"] {
-                let html = collection("https://example.test", api, &doc, None);
+                let html = collection("https://example.test", api, &doc, Credits::default());
                 let overview = html.split("id=\"metadata\"").next().unwrap();
                 // The Extent box's vertical row (#1228): its range and
                 // its levels in their unit.
@@ -4118,7 +4207,7 @@ mod tests {
             json!({"id":"single","links":[{"rel":rel::MAP,"href":"/maps/collections/single/map"}]});
         assert!(collection_facts(&doc).contains(&format!("<dt>Vertical</dt><dd>{EMPTY_SLOT}</dd>")));
         // The script contains the selector name, so assert the actual element.
-        assert!(!collection("", "maps", &doc, None).contains("id=\"map-level\""));
+        assert!(!collection("", "maps", &doc, Credits::default()).contains("id=\"map-level\""));
         let malicious = json!({"interval":[[0,1]],"values":[0,"<script>","NaN",1],"unit":"<img onerror=alert(1)>"});
         assert!(!vertical_facts(&malicious).unwrap().contains("<img"));
         assert!(vertical_facts(&malicious).unwrap().contains("&lt;img"));
@@ -4138,7 +4227,7 @@ mod tests {
             url: None,
             media_type: None,
         };
-        let html = collection(base, "maps", &doc, Some(&license));
+        let html = collection(base, "maps", &doc, licensed(&license));
         let crumbs = html
             .split("id=\"breadcrumbs\"")
             .nth(1)
@@ -4183,7 +4272,7 @@ mod tests {
              href=\"https://gdc.example.org/collections/wis2-discovery-metadata/items/urn:wmo:md:x:y\">\
              urn:wmo:md:x:&lt;y&gt;</a></div>";
 
-        let page = collection("https://example.test", "edr", &doc, None);
+        let page = collection("https://example.test", "edr", &doc, Credits::default());
         let heading = page
             .split("<div class=\"detail-heading\">")
             .nth(1)
@@ -4210,7 +4299,7 @@ mod tests {
         let search = query.parse().unwrap();
         let views = [CollectionView {
             metadata: &doc,
-            license: None,
+            credits: Credits::default(),
         }];
         let html = collections_html(MAPS_PROXY, &query, &search, 1, &views, &[], &json!([]));
         let row = html
@@ -4234,7 +4323,7 @@ mod tests {
         };
         let several =
             json!({"id": "obs", "links": [link("urn:wmo:md:a:x"), link("urn:wmo:md:b:y")]});
-        let page = collection("https://example.test", "edr", &several, None);
+        let page = collection("https://example.test", "edr", &several, Credits::default());
         assert!(
             page.contains(
                 "<span class=\"row-label\">Discovery records</span>\
@@ -4244,7 +4333,12 @@ mod tests {
             "{page}"
         );
         // A collection with neither has neither row.
-        let bare = collection("https://example.test", "edr", &json!({"id": "c"}), None);
+        let bare = collection(
+            "https://example.test",
+            "edr",
+            &json!({"id": "c"}),
+            Credits::default(),
+        );
         assert!(!bare.contains(">WIS2 topic<") && !bare.contains(">Discovery record<"));
     }
 
@@ -4293,7 +4387,7 @@ mod tests {
             {"rel":"self","href":format!("{base}/maps/collections/a")},
             {"rel":rel::MAP,"href":format!("{base}/maps/collections/a/map")}
         ],"styles":[{"title":"Rain & snow","links":[{"rel":rel::MAP,"href":format!("{base}/maps/collections/a/styles/rain/map")}]},{"title":"Unsafe","links":[{"rel":rel::MAP,"href":"javascript:alert(1)"}]}]});
-        let html = collection(base, "maps", &doc, None);
+        let html = collection(base, "maps", &doc, Credits::default());
         let data = html
             .split("id=\"map-data\" hidden>")
             .nth(1)
@@ -4317,13 +4411,17 @@ mod tests {
             "id=\"json-link\" href=\"{base}/maps/collections/a?f=json\""
         )));
         // The preview follows the advertised map link, whichever API serves the page.
-        assert!(collection(base, "features", &doc, None).contains("id=\"map-controls\""));
+        assert!(
+            collection(base, "features", &doc, Credits::default()).contains("id=\"map-controls\"")
+        );
         let mut no_map = doc.clone();
         no_map["links"]
             .as_array_mut()
             .unwrap()
             .retain(|l| l["rel"] != rel::MAP);
-        assert!(!collection(base, "maps", &no_map, None).contains("id=\"map-controls\""));
+        assert!(
+            !collection(base, "maps", &no_map, Credits::default()).contains("id=\"map-controls\"")
+        );
     }
 
     #[test]
@@ -4340,7 +4438,7 @@ mod tests {
                 api: "features",
             },
             &doc,
-            None,
+            Credits::default(),
         );
         assert!(html.contains("value=\"https://example.test/relocated/features/?f=html\" selected"));
         // Other superseded per-API services are not offered (#789).
@@ -4456,7 +4554,7 @@ mod tests {
             wms: Some("https://x/wms".into()),
             tiles_3d: Some("https://x/3dtiles/collections/a".into()),
         };
-        let html = collection_page(SHARED_X, &doc, None, None, &services);
+        let html = collection_page(SHARED_X, &doc, Credits::default(), None, &services);
         let entries = guide_entries(&html);
         let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
@@ -4573,7 +4671,7 @@ mod tests {
                 }),
                 ..Services::default()
             };
-            let html = collection_page(SHARED_X, &doc, None, None, &services);
+            let html = collection_page(SHARED_X, &doc, Credits::default(), None, &services);
             let entries = guide_entries(&html);
             assert_eq!(entries.len(), 1);
             guide_examples(&entries[0].1)
@@ -4618,7 +4716,13 @@ mod tests {
     fn request_guide_escapes_every_value() {
         let doc = json!({"id":"r&d <x>","extent":{"spatial":{"bbox":[[20,60,30,70]]}},
             "links":[{"rel":"self","href":"https://x/collections/r%26d%20%3Cx%3E"}]});
-        let html = collection_page(SHARED_X, &doc, None, None, &wms_at("https://x/wms?map=a&b"));
+        let html = collection_page(
+            SHARED_X,
+            &doc,
+            Credits::default(),
+            None,
+            &wms_at("https://x/wms?map=a&b"),
+        );
         let wms = &guide_entries(&html)[0].1;
         assert!(!html.contains("<x>"), "{html}");
         assert!(wms.contains("the collection is the layer r&amp;d &lt;x&gt;, and a parameter of it the layer r&amp;d &lt;x&gt;/&lt;parameter&gt;."), "{wms}");
@@ -4676,7 +4780,7 @@ mod tests {
             {"rel":rel::MAP,"href":"https://x/collections/a/map"},
             {"rel":rel::TILESETS_VECTOR,"href":"https://x/collections/a/tiles"},
             {"rel":"items","href":"https://x/collections/a/items","type":"application/geo+json"}]});
-        let html = collection_html(SHARED_X, &all, None);
+        let html = collection_html(SHARED_X, &all, Credits::default());
         assert_eq!(
             heading_chips(&html),
             [
@@ -4703,7 +4807,13 @@ mod tests {
             wms: Some("https://x/wms".into()),
             tiles_3d: Some("https://x/3dtiles/collections/a".into()),
         };
-        let chips = heading_chips(&collection_page(SHARED_X, &all, None, None, &services));
+        let chips = heading_chips(&collection_page(
+            SHARED_X,
+            &all,
+            Credits::default(),
+            None,
+            &services,
+        ));
         assert_eq!(
             chips[3..],
             [
@@ -4725,7 +4835,7 @@ mod tests {
         let chips = labels(heading_chips(&collection_page(
             SHARED_X,
             &all,
-            None,
+            Credits::default(),
             None,
             &wms_at("https://x/wms"),
         )));
@@ -4733,11 +4843,15 @@ mod tests {
         let features = json!({"id":"b","itemType":"feature","links":[
             {"rel":"items","href":"https://x/collections/b/items","type":"application/geo+json"}]});
         assert_eq!(
-            labels(heading_chips(&collection_html(SHARED_X, &features, None))),
+            labels(heading_chips(&collection_html(
+                SHARED_X,
+                &features,
+                Credits::default()
+            ))),
             ["Features"]
         );
         // The kind is a detail row, not a second "feature" chip.
-        let html = collection_html(SHARED_X, &features, None);
+        let html = collection_html(SHARED_X, &features, Credits::default());
         let row = html
             .split("aria-label=\"Available through\">")
             .nth(1)
@@ -4750,14 +4864,14 @@ mod tests {
         // the queries hang off; without hrefs, at the page's own.
         let edr = json!({"id":"c","links":[{"rel":"self","href":"https://x/edr/collections/c"}],"data_queries":{"position":{}}});
         assert_eq!(
-            heading_chips(&collection_html(SHARED_X, &edr, None)),
+            heading_chips(&collection_html(SHARED_X, &edr, Credits::default())),
             [(
                 "EDR".to_owned(),
                 "https://x/edr/collections/c?f=html".to_owned()
             )]
         );
         // Nothing serving it: the serving API still labels the page.
-        let html = collection_html(SHARED_X, &json!({"id":"d","links":[]}), None);
+        let html = collection_html(SHARED_X, &json!({"id":"d","links":[]}), Credits::default());
         assert!(heading_chips(&html).is_empty());
         assert!(html.contains(&format!(
             "aria-label=\"Available through\"><span class=\"chip teal\">{}</span>",
@@ -4784,7 +4898,7 @@ mod tests {
             "styles":[{"id":"severity","title":"Severity","links":[
                 {"rel":rel::MAP,"href":"https://x/collections/cap/styles/severity/map"},
                 {"rel":rel::TILESETS_MAP,"href":"https://x/collections/cap/styles/severity/map/tiles"}]}]});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         let switch = html
             .split("<fieldset class=\"map-mode map-choice enhanced\">")
             .nth(1)
@@ -4834,7 +4948,7 @@ mod tests {
         // One mechanism: no switch. Map tiles alone still get a preview.
         let mut maps_only = doc.clone();
         maps_only["links"].as_array_mut().unwrap().truncate(2);
-        let html = collection_html(shared, &maps_only, None);
+        let html = collection_html(shared, &maps_only, Credits::default());
         assert!(html.contains("id=\"map-controls\""));
         assert!(html.contains("data-mode=\"maps\""));
         assert!(!html.contains("<fieldset class=\"map-mode"));
@@ -4842,7 +4956,7 @@ mod tests {
         tiles_only["links"].as_array_mut().unwrap().remove(1);
         tiles_only["links"].as_array_mut().unwrap().truncate(2);
         tiles_only["styles"] = json!([]);
-        let html = collection_html(shared, &tiles_only, None);
+        let html = collection_html(shared, &tiles_only, Credits::default());
         assert!(html.contains("id=\"map-controls\""));
         assert!(html.contains("data-mode=\"tiles\""));
         assert!(!html.contains("<fieldset class=\"map-mode"));
@@ -4897,7 +5011,7 @@ mod tests {
                 "r":{"type":"Parameter","label":"Relative humidity","unit":{"symbol":"%"}},
                 "gh":{"type":"Parameter","observedProperty":{"label":{"en":"Temperature"}}},
                 "<x>":{"type":"Parameter"}}});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         // In the document's order, which depends on serde_json's features.
         let mut parameters = map_data(&html)["mapRequest"]["parameter_names"]
             .as_array()
@@ -4931,7 +5045,7 @@ mod tests {
         // One parameter: nothing to choose.
         let mut single = doc.clone();
         single["parameter_names"] = json!({"t": doc["parameter_names"]["t"]});
-        let html = collection_html(shared, &single, None);
+        let html = collection_html(shared, &single, Credits::default());
         assert_eq!(
             map_data(&html)["mapRequest"]["parameter_names"]
                 .as_array()
@@ -4954,14 +5068,14 @@ mod tests {
         };
         let mut doc = json!({"id":"radar","links":[{"rel":"self","href":"https://x/collections/radar"},
             {"rel":rel::MAP,"href":"https://x/collections/radar/map"}]});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert_eq!(map_data(&html)["mapRequest"]["temporal"], false);
         assert!(!map_controls(&html).contains("id=\"map-time\""));
         assert!(!map_controls(&html).contains("map-time-field"));
 
         // An interval without a grid: a date/time input.
         doc["extent"] = json!({"temporal":{"interval":[["2026-10-17T00:00:00Z",null]]}});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert_eq!(map_data(&html)["mapRequest"]["temporal"], true);
         assert!(map_controls(&html)
             .contains("<input id=\"map-time\" name=\"datetime\" type=\"datetime-local\""));
@@ -4973,7 +5087,7 @@ mod tests {
         // option per step, and the time bar under the map for the script.
         doc["extent"]["temporal"] = json!({"interval":[["2026-10-17T17:00:00Z","2026-10-17T17:10:30Z"]],
             "grid":{"cellsCount":2,"coordinates":["2026-10-17T17:00:00Z","2026-10-17T17:10:30Z"]}});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         let controls = map_controls(&html);
         assert!(controls.contains("<div class=\"map-time-field\"><label for=\"map-time\">Time · UTC</label><input id=\"map-time\" name=\"datetime\" type=\"datetime-local\" min=\"2026-10-17T17:00:00\" max=\"2026-10-17T17:10:30\" step=\"1\" aria-describedby=\"map-help\"></div>"), "{controls}");
         assert!(!controls.contains("<option value=\"2026-10-17T17:00:00Z\""));
@@ -4991,7 +5105,7 @@ mod tests {
         // A regular grid steps the input by its step.
         doc["extent"]["temporal"] = json!({"interval":[["2026-10-17T00:00:00Z","2026-10-17T23:55:00Z"]],
             "grid":{"cellsCount":288,"resolution":"PT5M"}});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert!(map_controls(&html)
             .contains(" min=\"2026-10-17T00:00:00\" max=\"2026-10-17T23:55:00\" step=\"300\""));
         assert!(html.contains("The time bar plays the 288 advertised times."));
@@ -5015,7 +5129,7 @@ mod tests {
         let doc = json!({"id":"radar","extent":{"spatial":{"bbox":[[20,60,30,70]]}},
             "links":[{"rel":"self","href":"https://x/collections/radar"},
                 {"rel":rel::MAP,"href":"https://x/collections/radar/map"}]});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert!(html.contains(&format!("data-fallback=\"{MAP_EXTENT_FALLBACK}\"")));
         assert!(html.contains(&format!(
             "<p id=\"map-status\" role=\"status\">The map needs JavaScript and WebGL. {MAP_EXTENT_FALLBACK}</p>"
@@ -5025,7 +5139,7 @@ mod tests {
         // the sentence names the section that does, and that section exists.
         let mut bare = doc.clone();
         bare.as_object_mut().unwrap().remove("extent");
-        let bare_html = collection_html(shared, &bare, None);
+        let bare_html = collection_html(shared, &bare, Credits::default());
         assert!(bare_html.contains(&format!("data-fallback=\"{MAP_REQUEST_FALLBACK}\"")));
         assert!(!bare_html.contains(MAP_EXTENT_FALLBACK));
         assert!(bare_html.contains("<h2>Request data from this collection</h2>"));
@@ -5048,7 +5162,7 @@ mod tests {
         let vector = json!({"id":"regions","extent":{"spatial":{"bbox":[[20,60,30,70]]}},
             "links":[{"rel":"self","href":"https://x/collections/regions"},
                 {"rel":rel::TILESETS_VECTOR,"href":"https://x/collections/regions/tiles"}]});
-        let html = collection_html(shared, &vector, None);
+        let html = collection_html(shared, &vector, Credits::default());
         assert!(map_controls(&html)
             .starts_with("<div id=\"map-controls\" class=\"map-card map-layer open\" hidden>"));
         // Vector tiles have no legend.
@@ -5090,7 +5204,7 @@ mod tests {
                 "r":{"type":"Parameter","label":"Relative humidity","unit":{"symbol":"%"}}},
             "styles":[{"id":"warm","title":"Warm","links":[
                 {"rel":rel::MAP,"href":"https://x/collections/nwp/styles/warm/map"}]}]});
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert!(!html.contains("Update map"));
         let controls = map_controls(&html);
         let (form, switch) = controls.split_once("</form>").unwrap();
@@ -5141,7 +5255,7 @@ mod tests {
         // One style: nothing to choose, so no style select is shown.
         let mut single = doc.clone();
         single.as_object_mut().unwrap().remove("styles");
-        let html = collection_html(shared, &single, None);
+        let html = collection_html(shared, &single, Credits::default());
         assert!(map_controls(&html)
             .contains("<label class=\"enhanced\" hidden>Style<select id=\"map-style\""));
         assert_eq!(map_controls(&html).matches(" formaction=").count(), 0);
@@ -5168,7 +5282,13 @@ mod tests {
                     "extent":{"temporal":{"interval":[["2026-10-17T00:05:00Z","2026-10-17T00:15:00Z"]],
                         "grid":{"cellsCount":2,"resolution":"PT10M","firstCoordinate":"2026-10-17T00:05:00Z"}}}},
                 "vis":{"type":"Parameter","label":"Visible"}}});
-        let html = collection_page(shared, &doc, None, None, &wms_at("https://x/wms"));
+        let html = collection_page(
+            shared,
+            &doc,
+            Credits::default(),
+            None,
+            &wms_at("https://x/wms"),
+        );
         let request = &map_data(&html)["mapRequest"];
         assert_eq!(request["modes"], json!(["tiles", "maps", "wms"]));
         assert_eq!(
@@ -5199,7 +5319,7 @@ mod tests {
         assert!(switch.contains("value=\"tiles\" checked"));
 
         // Without WMS, or for vector tiles alone, there is no WMS mode.
-        let html = collection_html(shared, &doc, None);
+        let html = collection_html(shared, &doc, Credits::default());
         assert!(map_data(&html)["mapRequest"]["wms"].is_null());
         assert_eq!(
             map_data(&html)["mapRequest"]["modes"],
@@ -5207,7 +5327,13 @@ mod tests {
         );
         let vector = json!({"id":"regions","links":[{"rel":"self","href":"https://x/collections/regions"},
             {"rel":rel::TILESETS_VECTOR,"href":"https://x/collections/regions/tiles"}]});
-        let html = collection_page(shared, &vector, None, None, &wms_at("https://x/wms"));
+        let html = collection_page(
+            shared,
+            &vector,
+            Credits::default(),
+            None,
+            &wms_at("https://x/wms"),
+        );
         assert_eq!(map_data(&html)["mapRequest"]["modes"], json!(["vector"]));
     }
 
@@ -5229,11 +5355,11 @@ mod tests {
                 api: crate::shared::WORKSPACE,
             },
             &doc,
-            None,
+            Credits::default(),
         );
         let pages: Vec<String> = ["edr", "features", "maps", "tiles"]
             .into_iter()
-            .map(|api| collection(base, api, &doc, None))
+            .map(|api| collection(base, api, &doc, Credits::default()))
             .chain([shared])
             .collect();
         for html in &pages {
@@ -5285,7 +5411,7 @@ mod tests {
             url: None,
             media_type: None,
         };
-        let html = collection_page(shared, &doc, Some(&license), None, &Services::default());
+        let html = collection_page(shared, &doc, licensed(&license), None, &Services::default());
         let overview = html.split("<section id=\"overview\"").nth(1).unwrap();
         let map = overview.find("<div class=\"map-section\">").unwrap();
         assert!(map < overview.find("<h2>Extent</h2>").unwrap());
@@ -5338,7 +5464,13 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .retain(|l| l["rel"] != rel::MAP);
-        let html = collection_page(shared, &no_map, None, None, &Services::default());
+        let html = collection_page(
+            shared,
+            &no_map,
+            Credits::default(),
+            None,
+            &Services::default(),
+        );
         assert!(!html.contains("map-section"));
         let coverage = html.split("<h2>Extent</h2>").nth(1).unwrap();
         assert!(coverage
@@ -5365,7 +5497,7 @@ mod tests {
             let doc = json!({"id":"nwp","extent":{"spatial":{"bbox":[[20,60,30,70]]},"vertical":vertical},
                 "links":[{"rel":"self","href":"https://x/collections/nwp"},
                     {"rel":rel::MAP,"href":"https://x/collections/nwp/map"}]});
-            let html = collection_html(shared, &doc, None);
+            let html = collection_html(shared, &doc, Credits::default());
             let rest = html.split("<div id=\"map-ladder\"").nth(1)?;
             let rest = rest.split("</div>").next().unwrap();
             let label = rest
@@ -5452,7 +5584,13 @@ mod tests {
             url: None,
             media_type: None,
         };
-        let html = collection_page(shared, &doc, Some(&license), None, &wms_at("https://x/wms"));
+        let html = collection_page(
+            shared,
+            &doc,
+            licensed(&license),
+            None,
+            &wms_at("https://x/wms"),
+        );
         let start = html.find("<div class=\"map-panel map-raster\">").unwrap();
         let end = start + html[start..].find("<script").unwrap();
         format!("{}\n", &html[start..end])
@@ -5478,7 +5616,13 @@ mod tests {
                     {"rel":rel::MAP,"href":format!("https://x/collections/nwp/styles/contours/map{q}")},
                     {"rel":rel::TILESETS_MAP,"href":format!("https://x/collections/nwp/styles/contours/map/tiles{q}")},
                     {"rel":rel::LEGEND,"href":format!("https://x/collections/nwp/styles/contours/legend{q}")}]}]});
-        let html = collection_page(shared, &doc, None, None, &wms_at("https://x/wms"));
+        let html = collection_page(
+            shared,
+            &doc,
+            Credits::default(),
+            None,
+            &wms_at("https://x/wms"),
+        );
         assert!(
             html.contains(&format!(
                 "<option value=\"https://x/collections/nwp/styles/contours/map{}\" \
@@ -5546,7 +5690,9 @@ mod tests {
                 {"rel":rel::MAP,"href":"https://x/collections/disk/map"}]})
         };
         let geometry = |bbox: Value| {
-            map_data(&collection_html(shared, &doc(bbox), None))["features"][0]["geometry"].clone()
+            map_data(&collection_html(shared, &doc(bbox), Credits::default()))["features"][0]
+                ["geometry"]
+                .clone()
         };
         assert_eq!(
             geometry(json!([60.5, -81.0, -138.5, 81.0])),
@@ -5580,7 +5726,10 @@ mod tests {
             "https://x/edr/collections/c/locations?f=html\"",
             "https://x/edr/collections/c/instances?f=html\"",
         ];
-        for html in [collection_html(edr, &doc, None), collection_facts(&doc)] {
+        for html in [
+            collection_html(edr, &doc, Credits::default()),
+            collection_facts(&doc),
+        ] {
             for href in hrefs {
                 assert!(html.contains(&format!("href=\"{href}")), "{href}: {html}");
             }
@@ -5625,7 +5774,12 @@ mod tests {
     fn shell_and_metadata_escape_content_and_retain_proxy_prefix() {
         let attack = "</script><script>alert(1)</script>";
         let doc = json!({"id":"a","title":attack,"description":attack,"custom":{"nested":attack},"links":[{"rel":"self","href":"https://example.test/prefix/maps/collections/a"},{"rel":"license","href":"javascript:alert(1)","title":attack}]});
-        let html = collection("https://example.test/prefix", "maps", &doc, None);
+        let html = collection(
+            "https://example.test/prefix",
+            "maps",
+            &doc,
+            Credits::default(),
+        );
         assert!(!html.contains(attack));
         assert!(html.contains(&escape(attack)));
         assert!(!html.contains("href=\"javascript:"));
@@ -5658,7 +5812,7 @@ mod tests {
             1,
             &[CollectionView {
                 metadata: &doc,
-                license: None,
+                credits: Credits::default(),
             }],
             &[],
             &page_links,
@@ -5734,7 +5888,7 @@ mod tests {
             root: "https://x/edr",
             api: "edr",
         };
-        let html = collection_html(edr, &doc, None);
+        let html = collection_html(edr, &doc, Credits::default());
         for text in [
             "This collection as HTML",
             "text/html",
@@ -5841,7 +5995,13 @@ mod tests {
             filterables: vec!["name".into(), "a b/c".into()],
             sortables: vec!["volume_count".into()],
         };
-        let html = collection_page(SHARED_X, &doc, None, Some(&overview), &Services::default());
+        let html = collection_page(
+            SHARED_X,
+            &doc,
+            Credits::default(),
+            Some(&overview),
+            &Services::default(),
+        );
         assert!(html.contains("<p>Polar volumes</p><p class=\"items-note\">Radar site inventory: one point per radar.</p>"));
         assert!(html.contains("<span class=\"row-label\">Filter by</span><span class=\"chip-row\"><a class=\"chip\" href=\"https://x/collections/b/items?f=html#filter=name\">name</a><a class=\"chip\" href=\"https://x/collections/b/items?f=html#filter=a%20b%2Fc\">a b/c</a></span>"), "{html}");
         assert!(html.contains("<a class=\"chip\" href=\"https://x/collections/b/items?f=html#sort=volume_count\">volume_count</a>"));
@@ -5849,7 +6009,7 @@ mod tests {
         let html = collection_page(
             SHARED_X,
             &doc,
-            None,
+            Credits::default(),
             Some(&ItemsOverview::default()),
             &Services::default(),
         );
@@ -5862,14 +6022,20 @@ mod tests {
         assert!(!collection_page(
             SHARED_X,
             &no_items,
-            None,
+            Credits::default(),
             Some(&overview),
             &Services::default()
         )
         .contains("class=\"row-line item-fields\""));
         assert_eq!(
-            collection_html(SHARED_X, &doc, None),
-            collection_page(SHARED_X, &doc, None, None, &Services::default())
+            collection_html(SHARED_X, &doc, Credits::default()),
+            collection_page(
+                SHARED_X,
+                &doc,
+                Credits::default(),
+                None,
+                &Services::default()
+            )
         );
     }
 
@@ -5880,7 +6046,7 @@ mod tests {
     #[test]
     fn every_href_of_the_collection_json_is_an_anchor() {
         let doc = rich_collection();
-        let html = collection_html(SHARED_X, &doc, None);
+        let html = collection_html(SHARED_X, &doc, Credits::default());
         let anchors = anchor_hrefs(&html);
         let mut hrefs = Vec::new();
         json_hrefs(&doc, &mut hrefs);
@@ -5934,7 +6100,7 @@ mod tests {
     /// no unit, and shows a parameter's own time axis.
     #[test]
     fn overview_lists_parameters_with_label_and_unit() {
-        let html = collection_html(SHARED_X, &rich_collection(), None);
+        let html = collection_html(SHARED_X, &rich_collection(), Credits::default());
         let overview = html.split("id=\"metadata\"").next().unwrap();
         let table = overview
             .split("id=\"parameters\"")
@@ -5961,7 +6127,7 @@ mod tests {
         // A collection without parameters has no table.
         let mut none = rich_collection();
         none.as_object_mut().unwrap().remove("parameter_names");
-        assert!(!collection_html(SHARED_X, &none, None).contains("id=\"parameters\""));
+        assert!(!collection_html(SHARED_X, &none, Credits::default()).contains("id=\"parameters\""));
     }
 
     /// #1228: the Extent box has a row each for the spatial, temporal and
@@ -6178,7 +6344,11 @@ mod tests {
             "{rows}"
         );
         assert!(metadata::extent_rows(&json!({"id": "e"})).is_none());
-        let html = collection_html(SHARED_X, &json!({"id": "e", "links": []}), None);
+        let html = collection_html(
+            SHARED_X,
+            &json!({"id": "e", "links": []}),
+            Credits::default(),
+        );
         let overview = html.split("id=\"metadata\"").next().unwrap();
         assert!(overview.contains("<h2>Extent</h2></div><div class=\"empty-state\"><p>No extent advertised.</p></div>"), "{overview}");
         assert!(!html.contains("Not available"), "{html}");
@@ -6197,7 +6367,7 @@ mod tests {
             url: Some("https://x/licenses/cc-by".into()),
             media_type: None,
         };
-        let html = collection_html(SHARED_X, &rich_collection(), Some(&license));
+        let html = collection_html(SHARED_X, &rich_collection(), licensed(&license));
         let overview = html
             .split("<section id=\"overview\"")
             .nth(1)
@@ -6242,7 +6412,7 @@ mod tests {
         // Nothing left to list: no empty panel.
         let bare =
             json!({"id": "b", "links": [{"href": "https://x/collections/b", "rel": "self"}]});
-        assert!(!collection_html(SHARED_X, &bare, None).contains("Resource links"));
+        assert!(!collection_html(SHARED_X, &bare, Credits::default()).contains("Resource links"));
     }
 
     /// The stylesheet's rules as (selector list, declarations, inside an

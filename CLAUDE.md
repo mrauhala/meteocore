@@ -760,6 +760,11 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    `MapEngine::layer_shows_values` (O(1)) to return `false` for it.
    Otherwise WMS advertises it `queryable="1"` and answers with nodata or
    a 400 (#1064).
+   **If a layer paints marks at a reserved value** among its own values
+   (the ODIM `CELLS` track trails), override `MapEngine::layer_overlay`
+   (O(1)) with that value and its colour; the server wraps the layer's
+   styles with it. Never name an engine's layer in the style registration
+   (#410).
    **If a layer draws features** (alert areas, cell outlines, strikes),
    override `MapEngine::layer_picks_features` (O(1)) and `pick_features`
    with the SAME selection `get_raster_tile` draws them by (time rule, world
@@ -806,6 +811,10 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    served unit and level, and `ParameterFacts::vertical =
    Some(VerticalKind::Pressure)` for a parameter spanning a pressure axis;
    add the engine type to `config::DERIVE_HUMIDITY_ENGINES` (#898).
+   **Label the grid's CRS with `Crs::label`** in `RasterInfo.native_crs`
+   (#262), never a `match` or string of the engine's own: `native_crs_uri`
+   turns that label into `storageCrs`. A lon-first grid is `CRS:84`, not
+   `EPSG:4326`.
    **If the engine reads a regular grid**, set `RasterInfo.native_grid`
    (`NativeGrid::from_geo_transform`/`from_edges`) once per load or poll.
    Give an EPSG code only when the source states it (a GeoKey, or an exact
@@ -1834,6 +1843,8 @@ Rules:
   keeps it off the base layer; `parameter` and `parameters` are mutually
   exclusive. Style names are unique per collection, so the list is how one
   shared bundle offers a style on every model's temperature layers.
+  A collection drawing one parameter takes a style tagged with another
+  `parameter` off its layer (`admin::drop_foreign_root_styles`, #97).
 - A collection `id` should hold only `A-Z a-z 0-9 - . _ ~` (#1534): any other
   character loads with a WARN, and `/`, a control character, `.` or `..` is a
   load error. Never write an id into a URL or an OpenAPI path key as it is:
@@ -1844,9 +1855,9 @@ Rules:
   files. The optional filesystem watcher and its trust model are documented in
   `crates/server/CLAUDE.md`.
 
-### Collection keywords & license
+### Collection keywords, license & attribution
 
-Two optional per-collection discovery fields (any engine), surfaced across
+Three optional per-collection discovery fields (any engine), surfaced across
 every API from the shared `CollectionConfig`:
 
 - **`keywords`** — flat array of non-empty strings. Emitted as OGC Common
@@ -1862,9 +1873,19 @@ every API from the shared `CollectionConfig`:
   `text/html` or the optional `type` of a configured `url` (EDR 1.2 requires
   a `type` on every link, #964).
 
-Both validated at config load: empty keyword entries, empty license title, a
-non-http(s) license URL, or a license `type` that is not a media type or has
-no `url` are rejected.
+- **`[collections.attribution]`** (#325) — the data provider to credit:
+  `title` required + optional `url`. JSON carries OGC Common Part 2's
+  `attribution` string with `attributionMediaType` (`text/html`, an `<a>` to
+  the `url`, or `text/plain` without one), encoded only by
+  `AttributionConfig::markup`. WMS puts it before the license in the one
+  `<Attribution>` (`provider — license`, `OnlineResource` the provider's
+  page, else the license's), since WMS has no license element. HTML: `Data:
+  …` beside the license, through `workbench::Credits`. The license stays the
+  terms, never the provider's name.
+
+All validated at config load: empty keyword entries, an empty license or
+attribution title, a non-http(s) URL in either, or a license `type` that is
+not a media type or has no `url` are rejected.
 
 ### Collection themes & discovery records (#1356)
 

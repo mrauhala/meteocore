@@ -64,7 +64,9 @@ use ds_core::feature::{
 };
 use ds_core::feature_engine::FeatureEngine;
 use ds_core::geo::geodetic_to_ecef;
-use ds_core::map_engine::{MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues};
+use ds_core::map_engine::{
+    LayerOverlay, MapEngine, OutputCrs, RasterInfo, RasterTile, RasterValues,
+};
 use ds_core::model::{
     CoverageResponse, DomainDescription, Location, LocationSnapshot, NdArray, ParameterDescription,
     ParameterDescriptions, QueryResult, VerticalCoord,
@@ -226,14 +228,13 @@ pub fn resize_pixel_cache(bytes: u64) -> u64 {
 ///
 /// Memory-hygiene note: entries for volumes retired by `max_files` /
 /// `time_window` are only reclaimed by LRU pressure (the key has no
-/// data-version, because a volume file is immutable). On a long-running
+/// age, and a file rewritten in place gets a new key). On a long-running
 /// deployment, bound the source's retention (`max_files` / `time_window`) so
 /// retired-volume grids cycle out instead of crowding the budget.
 const DEFAULT_VOXEL_GRID_CACHE_MB: u64 = 512;
 
-/// Cache key: source-qualified volume file id (see [`pixel_cache_id`]) +
-/// quantity + resolved grid dims. Volumes are immutable once scanned, so the
-/// key needs no data-version.
+/// Cache key: source-qualified, versioned volume file id (see
+/// [`pixel_cache_id`]) + quantity + resolved grid dims.
 type VoxelGridKey = (Arc<str>, Arc<str>, [usize; 3]);
 
 /// Cached resample result: the shared grid plus its echo-cell count (the
@@ -539,6 +540,8 @@ struct LeftOut {
     /// The file as it was listed when read ([`PolarVolume::version`]). `None`
     /// only for a volume that did not come through a scan.
     version: Option<ObjectVersion>,
+    /// Its [`PolarVolume::revision`], which it has again if it returns.
+    revision: u64,
 }
 
 impl LeftOut {
@@ -547,6 +550,7 @@ impl LeftOut {
             nod: nod.to_string(),
             time: entry.volume.time,
             version: entry.volume.version.clone(),
+            revision: entry.volume.revision,
         }
     }
 
@@ -642,20 +646,55 @@ fn source_label(source: &Source) -> String {
     }
 }
 
-/// Globally-unique [`PIXEL_CACHE`] id for a volume file. A `Local` id is
-/// already an absolute path (unique); a remote object key is unique only
-/// *within its bucket*, so a remote id is qualified with `endpoint`+`bucket`.
-/// Without this, two S3-backed PVOL sources with the same key layout but
-/// different buckets collide in the process-global cache and silently serve
-/// each other's pixels (PR #290 review). The bare `file_id` is still used as
-/// the object path for the fetch itself.
-pub(crate) fn pixel_cache_id<'a>(source: &Source, file_id: &'a str) -> std::borrow::Cow<'a, str> {
-    match source {
-        Source::Local { .. } => std::borrow::Cow::Borrowed(file_id),
+/// Globally-unique [`PIXEL_CACHE`] id for one version of a volume file. A
+/// `Local` id is already an absolute path (unique); a remote object key is
+/// unique only *within its bucket*, so a remote id is qualified with
+/// `endpoint`+`bucket`. Without this, two S3-backed PVOL sources with the same
+/// key layout but different buckets collide in the process-global cache and
+/// silently serve each other's pixels (PR #290 review). The bare `file_id` is
+/// still used as the object path for the fetch itself.
+///
+/// `version` is the volume's [`PolarVolume::version`] (#294): a file rewritten
+/// in place gets another id, so neither the old file's arrays nor its
+/// known-bad moments answer for the new one. It comes from the listing, not
+/// from this process, so an unchanged file keeps its id over a reload. `None`
+/// (a volume no scan listed) leaves the id without one.
+pub(crate) fn pixel_cache_id<'a>(
+    source: &Source,
+    file_id: &'a str,
+    version: Option<&ObjectVersion>,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let mut id = match source {
+        Source::Local { .. } => Cow::Borrowed(file_id),
         Source::Remote {
             endpoint, bucket, ..
-        } => std::borrow::Cow::Owned(format!("{endpoint}\u{1f}{bucket}\u{1f}{file_id}")),
+        } => Cow::Owned(format!("{endpoint}\u{1f}{bucket}\u{1f}{file_id}")),
+    };
+    if let Some(version) = version {
+        use std::fmt::Write as _;
+        let modified = version
+            .last_modified
+            .map_or((0, 0), |at| (at.timestamp(), at.timestamp_subsec_nanos()));
+        let e_tag = version.e_tag.as_deref().unwrap_or_default();
+        // Writing to a `String` cannot fail.
+        let _ = write!(
+            id.to_mut(),
+            "\u{1f}{}\u{1f}{}.{:09}\u{1f}{e_tag}",
+            version.size,
+            modified.0,
+            modified.1
+        );
     }
+    id
+}
+
+/// [`PolarVolume::revision`] of a file rewritten as `version`: never 0.
+fn revision_of(version: &ObjectVersion) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (version.size, version.last_modified, &version.e_tag).hash(&mut hasher);
+    hasher.finish().max(1)
 }
 
 /// Capture the current runtime handle for the lazy pixel fetch. Call ONLY
@@ -664,7 +703,7 @@ pub(crate) fn pixel_cache_id<'a>(source: &Source, file_id: &'a str) -> std::borr
 /// dedicated EDR runtime worker paths pass `None` instead. Uses `try_current` (not
 /// `current`) so unit tests that invoke the trait methods outside any runtime
 /// — always with a `Local` source that ignores the handle — don't panic.
-pub(crate) fn blocking_pixel_handle() -> Option<tokio::runtime::Handle> {
+pub(crate) fn spawn_blocking_pixel_handle() -> Option<tokio::runtime::Handle> {
     tokio::runtime::Handle::try_current().ok()
 }
 
@@ -823,28 +862,30 @@ mod file_fetches {
 /// refusal, which is remembered ([`refused`], #1046). A shared read the
 /// deadline cuts off is finished on `finish`'s runtime ([`RemoteRead::wait`]).
 ///
+/// `cache_id` is the file's [`pixel_cache_id`].
+///
 /// The shared read comes back with the bytes: hold it until they are
 /// decoded, so that a request needing the file meanwhile joins it.
 fn fetch_file_bytes<'a>(
     source: &'a Source,
+    cache_id: &str,
     file_id: &'a str,
     handle: Option<&tokio::runtime::Handle>,
     finish: Finish<'_>,
 ) -> Result<(Bytes, Option<RemoteRead<'a>>), PixelReadError> {
-    let cache_id = pixel_cache_id(source, file_id);
-    check_refusal(&cache_id)?;
+    check_refusal(cache_id)?;
     match source {
         Source::Local { .. } => {
             #[cfg(test)]
             file_fetches::record(file_id);
             let bytes = std::fs::read(file_id)
                 .map(Bytes::from)
-                .map_err(|e| local_read_error(file_id, e))?;
+                .map_err(|e| local_read_error(cache_id, file_id, e))?;
             Ok((bytes, None))
         }
         Source::Remote { store, .. } => {
             if let Some(runtime) = shared_read_runtime(handle) {
-                let mut read = RemoteRead::start(store, cache_id.into_owned(), file_id, runtime);
+                let mut read = RemoteRead::start(store, cache_id.to_owned(), file_id, runtime);
                 return Ok((read.wait(handle, finish)?, Some(read)));
             }
             #[cfg(test)]
@@ -856,7 +897,7 @@ fn fetch_file_bytes<'a>(
                 Some(h) => store.get_or_refusal_on(&object, cap, h),
                 None => store.get_or_refusal(&object, cap),
             };
-            Ok((classify_remote_read(&cache_id, file_id, bytes)?, None))
+            Ok((classify_remote_read(cache_id, file_id, bytes)?, None))
         }
     }
 }
@@ -865,13 +906,12 @@ fn fetch_file_bytes<'a>(
 /// a missing file is unusable data; a file this process may not read, or a
 /// directory, is refused for good (#1046); any other failure is the
 /// request's.
-fn local_read_error(file_id: &str, e: std::io::Error) -> PixelReadError {
+fn local_read_error(cache_id: &str, file_id: &str, e: std::io::Error) -> PixelReadError {
     use std::io::ErrorKind;
     match e.kind() {
         ErrorKind::NotFound => PixelReadError::Bad(format!("read `{file_id}`: {e}")),
-        // A local file's cache id is its path (`pixel_cache_id`).
         ErrorKind::PermissionDenied | ErrorKind::IsADirectory | ErrorKind::NotADirectory => {
-            refused(file_id, file_id, e)
+            refused(cache_id, file_id, e)
         }
         _ => PixelReadError::from_storage(file_id, DataServerError::Io(e)),
     }
@@ -894,20 +934,20 @@ fn local_read_error(file_id: &str, e: std::io::Error) -> PixelReadError {
 /// async→sync bridge as for [`fetch_file_bytes`]'s unshared read.
 fn fetch_spans(
     source: &Source,
+    cache_id: &str,
     file_id: &str,
     plan: &ReadPlan,
     handle: Option<&tokio::runtime::Handle>,
     finish: Finish<'_>,
 ) -> Result<Option<Arc<SpanStorage>>, PixelReadError> {
-    let cache_id = pixel_cache_id(source, file_id);
-    check_refusal(&cache_id)?;
+    check_refusal(cache_id)?;
     #[cfg(test)]
     file_fetches::record_ranged(file_id, plan.bytes());
     match source {
         Source::Local { .. } => Ok(span_storage(
             file_id,
             plan,
-            read_local_ranges(file_id, plan)?,
+            read_local_ranges(cache_id, file_id, plan)?,
         )),
         Source::Remote { store, .. } => {
             let object = ds_storage::object_store::path::Path::from(file_id);
@@ -918,7 +958,7 @@ fn fetch_spans(
                     let got = read.wait(handle);
                     if matches!(got, Err(DataServerError::DeadlineExceeded)) {
                         let plan = plan.clone();
-                        finish.hand_off(&cache_id, Unfinished::Ranges { plan, read });
+                        finish.hand_off(cache_id, Unfinished::Ranges { plan, read });
                     }
                     got
                 }
@@ -927,7 +967,7 @@ fn fetch_spans(
                     None => store.get_ranges_or_refusal(&object, &ranges),
                 },
             };
-            classify_ranged_read(&cache_id, file_id, plan, read)
+            classify_ranged_read(cache_id, file_id, plan, read)
         }
     }
 }
@@ -989,12 +1029,17 @@ fn span_storage(
 
 /// [`fetch_spans`] of a local file: `None` when its length is not the one
 /// the spans were recorded from.
-fn read_local_ranges(file_id: &str, plan: &ReadPlan) -> Result<Option<Vec<Bytes>>, PixelReadError> {
+fn read_local_ranges(
+    cache_id: &str,
+    file_id: &str,
+    plan: &ReadPlan,
+) -> Result<Option<Vec<Bytes>>, PixelReadError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(file_id).map_err(|e| local_read_error(file_id, e))?;
+    let mut file =
+        std::fs::File::open(file_id).map_err(|e| local_read_error(cache_id, file_id, e))?;
     let len = file
         .metadata()
-        .map_err(|e| local_read_error(file_id, e))?
+        .map_err(|e| local_read_error(cache_id, file_id, e))?
         .len();
     if len != plan.file_len() {
         return Ok(None);
@@ -1009,7 +1054,7 @@ fn read_local_ranges(file_id: &str, plan: &ReadPlan) -> Result<Option<Vec<Bytes>
         })
         .collect::<std::io::Result<_>>()
         .map(Some)
-        .map_err(|e| local_read_error(file_id, e))
+        .map_err(|e| local_read_error(cache_id, file_id, e))
 }
 
 /// The runtime a remote volume read runs on as a task, so that other
@@ -1776,7 +1821,7 @@ impl<'a> Pixels<'a> {
         fetched: Option<Fetched>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<(MomentPixels, Option<Permit>), DataServerError> {
-        let cache_id = pixel_cache_id(self.source, file_id);
+        let cache_id = pixel_cache_id(self.source, file_id, volume.version.as_ref());
         let (moments, requests): (Vec<_>, Vec<_>) = targets
             .into_iter()
             .map(|(sweep, m)| (m, (m.dataset_path.as_str(), sweep.nrays, sweep.nbins)))
@@ -1835,7 +1880,7 @@ impl<'a> Pixels<'a> {
             };
             if let Some(plan) = plan {
                 let _ranges = reserve(plan.bytes())?;
-                match self.moments_from_spans(file_id, &plan, missing, finish) {
+                match self.moments_from_spans(&cache_id, file_id, &plan, missing, finish) {
                     Ok(Some(pixels)) => return Ok(pixels),
                     Ok(None) => {}
                     Err(e) => return batch_failure(file_id, e),
@@ -1850,7 +1895,7 @@ impl<'a> Pixels<'a> {
             let mut download = None;
             let bytes = match whole {
                 Some(bytes) => bytes,
-                None => fetch_file_bytes(self.source, file_id, self.handle, finish).map(
+                None => fetch_file_bytes(self.source, &cache_id, file_id, self.handle, finish).map(
                     |(bytes, read)| {
                         download = read;
                         bytes
@@ -1913,12 +1958,14 @@ impl<'a> Pixels<'a> {
     /// decode is left out, as from the whole file.
     fn moments_from_spans(
         &self,
+        cache_id: &str,
         file_id: &str,
         plan: &ReadPlan,
         missing: &[MomentRequest<'_>],
         finish: Finish<'_>,
     ) -> Result<Option<Vec<(String, RawPixels)>>, PixelReadError> {
-        let Some(storage) = fetch_spans(self.source, file_id, plan, self.handle, finish)? else {
+        let Some(storage) = fetch_spans(self.source, cache_id, file_id, plan, self.handle, finish)?
+        else {
             return Ok(None);
         };
         decode_spans(file_id, &storage, missing)
@@ -1973,7 +2020,7 @@ impl<'a> Pixels<'a> {
         let Source::Remote { store, .. } = self.source else {
             return ReadAhead::Unneeded;
         };
-        let cache_id = pixel_cache_id(self.source, file_id);
+        let cache_id = pixel_cache_id(self.source, file_id, volume.version.as_ref());
         let (cold, requests): (Vec<&PolarMoment>, Vec<MomentRequest<'_>>) = targets
             .iter()
             .filter(|(_, m)| {
@@ -2099,7 +2146,7 @@ impl<'a> Pixels<'a> {
         }
         // Source-qualified key so two S3 sources can't collide in the global
         // cache (PR #290 review); the bare `file_id` stays the fetch path.
-        let cache_id = pixel_cache_id(self.source, file_id);
+        let cache_id = pixel_cache_id(self.source, file_id, volume.version.as_ref());
         if let Some(p) = PIXEL_CACHE.get(&cache_id, &moment.dataset_path) {
             return Ok(Some(p));
         }
@@ -2136,7 +2183,9 @@ impl<'a> Pixels<'a> {
             // decode holds the whole file.
             let ranged = match &held {
                 Some(_) => Ok(None),
-                None => self.moment_from_spans(file_id, volume, moment, nrays, nbins, finish),
+                None => {
+                    self.moment_from_spans(&cache_id, file_id, volume, moment, nrays, nbins, finish)
+                }
             };
             let decoded = ranged.and_then(|raw| {
                 if let Some(raw) = raw {
@@ -2149,12 +2198,11 @@ impl<'a> Pixels<'a> {
                 let mut download = None;
                 let bytes = match held {
                     Some(bytes) => Ok(bytes),
-                    None => fetch_file_bytes(self.source, file_id, self.handle, finish).map(
-                        |(bytes, read)| {
+                    None => fetch_file_bytes(self.source, &cache_id, file_id, self.handle, finish)
+                        .map(|(bytes, read)| {
                             download = read;
                             bytes
-                        },
-                    ),
+                        }),
                 };
                 bytes.and_then(|bytes| {
                     let mut result = None;
@@ -2200,8 +2248,10 @@ impl<'a> Pixels<'a> {
     /// No sibling is decoded ahead (#994): after a whole-file download the
     /// siblings cost no I/O, after a ranged read each would be another, and
     /// the next `ELEVATION` step is a ranged miss of its own.
+    #[allow(clippy::too_many_arguments)]
     fn moment_from_spans(
         &self,
+        cache_id: &str,
         file_id: &str,
         volume: &PolarVolume,
         moment: &PolarMoment,
@@ -2212,7 +2262,9 @@ impl<'a> Pixels<'a> {
         let Some(plan) = ReadPlan::new(volume, [moment]) else {
             return Ok(None);
         };
-        let Some(storage) = fetch_spans(self.source, file_id, &plan, self.handle, finish)? else {
+        let Some(storage) =
+            fetch_spans(self.source, cache_id, file_id, &plan, self.handle, finish)?
+        else {
             return Ok(None);
         };
         let path = moment.dataset_path.as_str();
@@ -2391,6 +2443,7 @@ fn site_meta_bytes(meta: &SiteMeta) -> usize {
         + size_of::<VolumeInfo>()
         + info.quantities.heap_size()
         + info.times.heap_size()
+        + info.revisions.capacity() * size_of::<(DateTime<Utc>, u64)>()
         + info.default_quantity.heap_size()
         + info.default_unit.heap_size();
     meta.plc.heap_size()
@@ -2453,6 +2506,8 @@ struct PendingFile {
     /// The file as listed: a remote listing's size, `Last-Modified` and ETag,
     /// a local file's size and modification time.
     version: ObjectVersion,
+    /// The [`PolarVolume::revision`] a read of it gives the volume.
+    revision: u64,
 }
 
 /// What a scan's enumeration of its source found.
@@ -2595,14 +2650,20 @@ fn list_and_build(
         std::mem::take(&mut *cache.left_out.lock().unwrap_or_else(|e| e.into_inner()));
     let (mut unread, mut to_read) = (Vec::new(), Vec::new());
     let mut left_out = HashMap::new();
-    for file in listing.pending {
+    for mut file in listing.pending {
         match remembered.remove(&file.id) {
-            Some(volume) if !volume.is_still(&file.version) => to_read.push(file),
+            Some(volume) if !volume.is_still(&file.version) => {
+                file.revision = revision_of(&file.version);
+                to_read.push(file);
+            }
             // Its key cannot confirm it later either: no scan reads it back.
             Some(volume) if !rules.confirms(&file.id, &volume.nod) => {
                 left_out.insert(file.id, volume);
             }
-            Some(volume) => unread.push((file, volume)),
+            Some(volume) => {
+                file.revision = volume.revision;
+                unread.push((file, volume));
+            }
             None => to_read.push(file),
         }
     }
@@ -2901,6 +2962,7 @@ fn enumerate_local(
                 last_modified: metadata.modified().ok().map(DateTime::<Utc>::from),
                 e_tag: None,
             },
+            revision: 0,
         });
     }
     Ok(pending)
@@ -3105,6 +3167,7 @@ fn enumerate_remote(
             id: key.clone(),
             spec: FetchSpec::Remote { key },
             version,
+            revision: 0,
         })
         .collect();
 
@@ -3137,6 +3200,12 @@ fn enumerate_remote(
 /// map is finalised (sorted, capped, metadata-derived) by
 /// [`derive_catalog`].
 ///
+/// A cached parse answers only for the version it was read as (#294): a file
+/// whose listing no longer matches was rewritten in place, and is read again
+/// and replaces it. While that read or parse fails (a file listed half
+/// written, a store that does not answer) the volume held stays served, and
+/// the next scan tries again.
+///
 /// Each pending file is counted in `cache`'s counts (#193): taken from the
 /// parse cache, or read and then parsed, or failed to read or to parse.
 ///
@@ -3152,8 +3221,8 @@ fn build_catalog(
     use ds_storage::object_store::path::Path as ObjectPath;
 
     let counts = &cache.counts;
-    let parse = |id: &str, version: &ObjectVersion, bytes: &Bytes| {
-        let volume = parse_and_cache(collection_id, id, version, bytes, &cache.volumes);
+    let parse = |id: &str, version: &ObjectVersion, revision: u64, bytes: &Bytes| {
+        let volume = parse_and_cache(collection_id, id, version, revision, bytes, &cache.volumes);
         match volume {
             Some(_) => counts.parsed(),
             None => counts.parse_failed(),
@@ -3171,25 +3240,43 @@ fn build_catalog(
     let mut by_site: HashMap<String, Vec<VolumeEntry>> = HashMap::new();
     // Remote keys needing a fetch, gathered for one bounded-concurrent
     // download pass against the scan's single source `store`.
-    let mut remote_fetch: Vec<(FileId, ObjectPath, ObjectVersion)> = Vec::new();
+    let mut remote_fetch: Vec<(FileId, ObjectPath, ObjectVersion, u64)> = Vec::new();
+    // The volumes held of files rewritten since, until their reads replace
+    // them.
+    let mut superseded: HashMap<FileId, Arc<PolarVolume>> = HashMap::new();
     let mut read_failed: Vec<FileId> = Vec::new();
 
-    for PendingFile { id, spec, version } in pending {
+    for file in pending {
+        let PendingFile {
+            id,
+            spec,
+            version,
+            mut revision,
+        } = file;
         // Cache hit — reuse the parsed volume, no fetch.
         let cached = {
             let guard = cache.volumes.lock().unwrap_or_else(|e| e.into_inner());
             guard.get(&id).cloned()
         };
         if let Some(v) = cached {
-            counts.cached();
-            insert_volume(collection_id, &mut by_site, id, v);
-            continue;
+            if v.version
+                .as_ref()
+                .is_some_and(|read| read.matches(&version))
+            {
+                counts.cached();
+                insert_volume(collection_id, &mut by_site, id, v);
+                continue;
+            }
+            tracing::debug!("[{collection_id}] PVOL file `{id}` was rewritten; reading it again");
+            revision = revision_of(&version);
+            superseded.insert(id.clone(), v);
         }
         match spec {
             // Local reads are cheap; do them inline.
             FetchSpec::Local(path) => match std::fs::read(&path).map(Bytes::from) {
                 Ok(bytes) => {
-                    if let Some(v) = parse(&id, &version, &bytes) {
+                    if let Some(v) = parse(&id, &version, revision, &bytes) {
+                        superseded.remove(&id);
                         // Prime the pixel cache from the bytes still in hand
                         // (#472): off-peak the page cache for these files is
                         // routinely reclaimed, so without this the first
@@ -3203,8 +3290,9 @@ fn build_catalog(
                         // the local bootstrap already pays, bounded by
                         // `max_files`/`time_window`). A RELOAD re-parses (the
                         // engine's parse cache is per-engine) but re-warms
-                        // nothing — `PIXEL_CACHE` is process-global and local
-                        // cache ids (bare paths) are reload-stable, so the
+                        // nothing — `PIXEL_CACHE` is process-global and
+                        // cache ids (path and listed version) are
+                        // reload-stable for an unchanged file, so the
                         // `contains` skip inside `prewarm_pixels` no-ops it.
                         prewarm_pixels(source, &id, &v, &bytes, prewarm);
                         if newest_of_site(cells_after, &v) {
@@ -3221,10 +3309,18 @@ fn build_catalog(
             },
             // Defer remote reads to the concurrent batch below.
             FetchSpec::Remote { key } => {
-                remote_fetch.push((id, ObjectPath::from(key.as_str()), version));
+                remote_fetch.push((id, ObjectPath::from(key.as_str()), version, revision));
             }
         }
     }
+
+    let keep_superseded =
+        |by_site: &mut HashMap<String, Vec<VolumeEntry>>,
+         superseded: HashMap<FileId, Arc<PolarVolume>>| {
+            for (id, volume) in superseded {
+                insert_volume(collection_id, by_site, id, volume);
+            }
+        };
 
     // A `Remote` spec can only come from a `Source::Remote` scan, which
     // always passes its store — so this is unreachable in practice; guard
@@ -3239,6 +3335,7 @@ fn build_catalog(
         }
         counts.read_failed(remote_fetch.len());
         read_failed.extend(remote_fetch.into_iter().map(|(id, ..)| id));
+        keep_superseded(&mut by_site, superseded);
         return (by_site, read_failed);
     };
 
@@ -3255,7 +3352,7 @@ fn build_catalog(
     // Background work no request waits on (#1530).
     let store = store.clone().for_background();
     for chunk in remote_fetch.chunks(FETCH_CONCURRENCY) {
-        let paths: Vec<ObjectPath> = chunk.iter().map(|(_, p, _)| p.clone()).collect();
+        let paths: Vec<ObjectPath> = chunk.iter().map(|(_, p, ..)| p.clone()).collect();
         let results = match store.get_many_with_budget(
             &paths,
             FETCH_CONCURRENCY,
@@ -3270,10 +3367,11 @@ fn build_catalog(
                 continue;
             }
         };
-        for ((id, _, version), res) in chunk.iter().zip(results) {
+        for ((id, _, version, revision), res) in chunk.iter().zip(results) {
             match res {
                 Ok(bytes) => {
-                    if let Some(v) = parse(id, version, &bytes) {
+                    if let Some(v) = parse(id, version, *revision, &bytes) {
+                        superseded.remove(id);
                         // Prime the pixel cache from the bytes still in hand
                         // (background runtime), so the first interactive render
                         // of this newly-fetched volume is a cache hit instead
@@ -3295,6 +3393,7 @@ fn build_catalog(
         }
     }
 
+    keep_superseded(&mut by_site, superseded);
     (by_site, read_failed)
 }
 
@@ -3318,22 +3417,30 @@ fn newest_of_site(previous: Option<&Catalog>, volume: &PolarVolume) -> bool {
 /// Each moment also records the byte spans its decode reads
 /// ([`crate::layout::probe`], #1047), from the bytes in hand, so that a cold
 /// pixel miss fetches those ranges rather than the whole file. `version` is
-/// the file as the scan listed it.
+/// the file as the scan listed it, `revision` its [`PolarVolume::revision`].
 fn parse_and_cache(
     collection_id: &str,
     id: &str,
     version: &ObjectVersion,
+    revision: u64,
     bytes: &Bytes,
     cache: &Mutex<HashMap<FileId, Arc<PolarVolume>>>,
 ) -> Option<Arc<PolarVolume>> {
     match read_polar_volume(bytes) {
         Ok(mut v) => {
             v.version = Some(version.clone());
+            v.revision = revision;
             let probed = crate::layout::probe(bytes, &mut v);
             let moments: usize = v.sweeps.iter().map(|s| s.moments.len()).sum();
             if probed < moments {
                 tracing::debug!(
                     "[{collection_id}] PVOL `{id}`: {probed} of {moments} moments range-readable"
+                );
+            }
+            if let Some(unsupported) = unsupported_moments(&v) {
+                tracing::warn!(
+                    "[{collection_id}] PVOL `{id}`: {unsupported} have an unsupported pixel \
+                     type and are served as nodata"
                 );
             }
             let v = Arc::new(v);
@@ -3348,6 +3455,25 @@ fn parse_and_cache(
             None
         }
     }
+}
+
+/// The moments of `volume` whose pixel type no decode accepts
+/// ([`PolarMoment::cell_bytes`] 0), as `N of M moments (QUANTITIES)`, or
+/// `None` when all decode. The scan keeps such a volume, whose other moments
+/// are fine, so [`parse_and_cache`] says it once per parsed file (#295).
+fn unsupported_moments(volume: &PolarVolume) -> Option<String> {
+    let moments = || volume.sweeps.iter().flat_map(|s| &s.moments);
+    let unsupported = || moments().filter(|m| m.cell_bytes == 0);
+    let quantities: std::collections::BTreeSet<&str> =
+        unsupported().map(|m| m.quantity.as_str()).collect();
+    (!quantities.is_empty()).then(|| {
+        format!(
+            "{} of {} moments ({})",
+            unsupported().count(),
+            moments().count(),
+            quantities.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
 }
 
 /// Pre-decode the lowest `n_sweeps` elevation sweeps' moments of a
@@ -3392,7 +3518,7 @@ fn prewarm_pixels(
     if prewarm.sweeps == 0 || PIXEL_CACHE.capacity() == 0 {
         return;
     }
-    let cache_id = pixel_cache_id(source, file_id);
+    let cache_id = pixel_cache_id(source, file_id, volume.version.as_ref());
     let requests: Vec<(&str, usize, usize)> = prewarm_requests(volume, prewarm)
         .into_iter()
         // Skip moments a request (or an earlier scan) already cached, so a
@@ -3517,7 +3643,7 @@ fn prewarm_floor(source: &Source, catalog: &Catalog, prewarm: &Prewarm) -> Cache
     let mut quantities = BTreeSet::new();
     for entry in catalog.by_site.values().flatten() {
         volumes += 1;
-        let cache_id = pixel_cache_id(source, &entry.id);
+        let cache_id = pixel_cache_id(source, &entry.id, entry.volume.version.as_ref());
         for (sweep, moment) in prewarm_moments(&entry.volume, prewarm) {
             let pixels = (sweep.nrays * sweep.nbins) as u64 * u64::from(moment.cell_bytes);
             bytes += crate::pixel_cache::entry_weight(&cache_id, &moment.dataset_path, pixels);
@@ -3856,6 +3982,11 @@ fn derive_site_meta(nod: &str, list: &[VolumeEntry]) -> Option<SiteMeta> {
             .map(|p| (p.name.clone(), p.title.clone()))
             .collect(),
         times: times.clone(),
+        revisions: list
+            .iter()
+            .filter(|e| e.volume.revision != 0)
+            .map(|e| (e.volume.time, e.volume.revision))
+            .collect(),
         default_quantity,
         default_unit,
         region,
@@ -6738,7 +6869,7 @@ impl MapEngine for PolarVolumeSiteView {
         // Runs inside `spawn_blocking` (api-{wms,maps,tiles} dispatch
         // `get_raster_tile` there) — drive any S3 pixel fetch on the runtime
         // handle, since `block_in_place` panics on a `spawn_blocking` thread.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -6787,11 +6918,47 @@ impl MapEngine for PolarVolumeSiteView {
         self.drawn_time(time)
     }
 
+    /// 0 for a frame whose volume file is as first read, which is every
+    /// frame of a source that never rewrites a file. A frame drawn from a
+    /// file rewritten in place (#294) has the file's revision, so neither
+    /// the rendered nor the meta-tile cache answers it with the old file's
+    /// pixels, and it is not served `immutable`. `CELLS` draws its tracking
+    /// window, so any rewritten volume in it counts.
+    fn content_version_for(
+        &self,
+        parameter: Option<&str>,
+        time: Option<DateTime<Utc>>,
+        _reference_time: Option<DateTime<Utc>>,
+        _z: Option<f64>,
+    ) -> u64 {
+        let catalog = self.catalog.load();
+        let Some((_, volumes)) = self.listed(&catalog) else {
+            return 0;
+        };
+        let Some(entry) = select_volume_entry(volumes, time) else {
+            return 0;
+        };
+        if parameter != Some(crate::cells::CELLS_PARAMETER) {
+            return entry.volume.revision;
+        }
+        crate::cells::layer_window(volumes, entry.volume.time)
+            .iter()
+            .fold(0, |version: u64, e| match e.volume.revision {
+                0 => version.rotate_left(1),
+                revision => (version.rotate_left(1) ^ revision).max(1),
+            })
+    }
+
     /// The CELLS overlay (#367) draws tracked storm cells, not a moment: no
     /// position query answers it (#1064); WMS GetFeatureInfo picks its cells
     /// instead (`pick_features`, #1100).
     fn layer_shows_values(&self, parameter: &str) -> bool {
         parameter != crate::cells::CELLS_PARAMETER
+    }
+
+    /// The CELLS overlay draws its track trails at a reserved value (#410).
+    fn layer_overlay(&self, parameter: &str) -> Option<LayerOverlay> {
+        (parameter == crate::cells::CELLS_PARAMETER).then_some(crate::cells::CELLS_OVERLAY)
     }
 
     /// The CELLS overlay draws storm cells, which WMS GetFeatureInfo picks
@@ -7309,14 +7476,16 @@ impl PolarVolumeSiteView {
         dims: [usize; 3],
         handle: Option<&tokio::runtime::Handle>,
     ) -> Result<(Arc<VoxelGrid>, usize), DataServerError> {
-        // A volume file is immutable once scanned, so `(file, quantity, dims)`
-        // fully determines the resample — no data-version in the key. The
+        // One version of a volume file, which its cache id names (#294), and
+        // `(quantity, dims)` fully determine the resample. The
         // 3D Tiles mesh products (isosurface, echo-top, voxels), the storm-
         // cell extractor, and repeated threshold/animation requests all share
         // one cached grid. The empty (`valid == 0`) result is cached too, so
         // the no-echo case is cheap.
         let key: VoxelGridKey = (
-            Arc::from(pixel_cache_id(&self.source, &entry.id).as_ref()),
+            Arc::from(
+                pixel_cache_id(&self.source, &entry.id, entry.volume.version.as_ref()).as_ref(),
+            ),
             Arc::from(quantity),
             dims,
         );
@@ -7401,7 +7570,7 @@ impl VolumeEngine for PolarVolumeSiteView {
         let catalog = self.catalog.load();
         let (entry, quantity) = self.select_entry_and_quantity(&catalog, quantity, time)?;
 
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -7441,7 +7610,7 @@ impl VolumeEngine for PolarVolumeSiteView {
 
         // Every `read_voxel_grid` caller is on a `spawn_blocking` pool by
         // contract, so the remote pixel fetch bridges via the runtime handle.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let (grid, valid) = self.voxel_grid_cached(entry, &quantity, dims, handle.as_ref())?;
 
         // No sampled cell (every cell outside the beam fan / nodata) ⇒ 404,
@@ -7485,7 +7654,7 @@ impl VolumeEngine for PolarVolumeSiteView {
         // Same runtime contract as `read_voxel_grid` (spawn_blocking callers);
         // engine-internal callers on a request worker (the Features path,
         // #367 follow-up) call `cell_product` with `handle: None` directly.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         self.cell_product(query, handle.as_ref())
     }
 }
@@ -7797,7 +7966,7 @@ impl EdrEngine for PolarVolumeSiteView {
         // thread, or for a `datetime` list's instants on a query-runtime
         // worker inside `block_in_place` (#1522). Both may `handle.block_on`,
         // so drive any S3 pixel fetch on the runtime handle.
-        let handle = blocking_pixel_handle();
+        let handle = spawn_blocking_pixel_handle();
         let pix = Pixels {
             moments: None,
             source: &self.source,
@@ -8600,7 +8769,7 @@ mod tests {
         // sharing the process-global PIXEL_CACHE.
         let source = dummy_remote("prewarm-461-bucket");
         let file_id = "prewarm-461/202605191050_fivih_PVOL.h5";
-        let cid = pixel_cache_id(&source, file_id);
+        let cid = pixel_cache_id(&source, file_id, None);
 
         let dbzh_path = |s: &Sweep| {
             s.moments
@@ -8648,7 +8817,7 @@ mod tests {
 
         // n_sweeps = 0 is the disable switch: a fresh id warms nothing.
         let file_id0 = "prewarm-461-zero/202605191050_fivih_PVOL.h5";
-        let cid0 = pixel_cache_id(&source, file_id0);
+        let cid0 = pixel_cache_id(&source, file_id0, None);
         prewarm_pixels(
             &source,
             file_id0,
@@ -8670,7 +8839,7 @@ mod tests {
             time_window: None,
         };
         let local_id = "/prewarm-472-local/202605191050_fivih_PVOL.h5";
-        let local_cid = pixel_cache_id(&local, local_id);
+        let local_cid = pixel_cache_id(&local, local_id, None);
         assert!(!pixel_cache().contains(&local_cid, &lowest));
         prewarm_pixels(
             &local,
@@ -8916,6 +9085,60 @@ mod tests {
         assert_ne!(bare, render(Some("CCORH")));
     }
 
+    /// #295: a moment stored in a type no decode accepts is reported when
+    /// its file is parsed, once, with the rest of the volume kept.
+    #[test]
+    fn the_scan_warns_once_of_an_unsupported_pixel_type() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log_of = |bytes: Vec<u8>| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            let version = ObjectVersion {
+                size: bytes.len() as u64,
+                last_modified: None,
+                e_tag: None,
+            };
+            let volume = tracing::subscriber::with_default(subscriber, || {
+                let cache = Mutex::default();
+                parse_and_cache("radar", "a.h5", &version, &Bytes::from(bytes), &cache)
+            })
+            .expect("the volume is kept");
+            assert_eq!(volume.sweeps.len(), 2);
+            let text = log.0.lock().unwrap().clone();
+            String::from_utf8(text).unwrap()
+        };
+        assert_eq!(log_of(crate::pvol::tests::COLD_BATCH.to_vec()), "");
+
+        // Every moment's u8 type made an 8-byte integer.
+        let mut bytes = crate::pvol::tests::COLD_BATCH.to_vec();
+        const U8: &[u8] = &[0x10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0];
+        const U64: &[u8] = &[0x10, 0, 0, 0, 8, 0, 0, 0, 0, 0, 64, 0];
+        assert_eq!(crate::reader::tests::replace_all(&mut bytes, U8, U64), 4);
+        let log = log_of(bytes);
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains(
+                "[radar] PVOL `a.h5`: 4 of 4 moments (DBZH, VRAD) have an unsupported pixel type"
+            ),
+            "{log}"
+        );
+    }
+
     #[test]
     fn pixel_cache_id_local_is_bare_path() {
         let local = Source::Local {
@@ -8924,9 +9147,38 @@ mod tests {
         };
         // A local id is already an absolute path — used verbatim.
         assert_eq!(
-            pixel_cache_id(&local, "/abs/file.h5").as_ref(),
+            pixel_cache_id(&local, "/abs/file.h5", None).as_ref(),
             "/abs/file.h5"
         );
+    }
+
+    /// #294: a rewritten file has another id; the same listing always the same
+    /// one, so an unchanged file stays warm over a reload.
+    #[test]
+    fn pixel_cache_id_names_the_listed_version() {
+        let version = |size, millis, e_tag: Option<&str>| ObjectVersion {
+            size,
+            last_modified: DateTime::<Utc>::from_timestamp_millis(millis),
+            e_tag: e_tag.map(str::to_string),
+        };
+        let local = Source::Local {
+            data_dir: PathBuf::from("/x"),
+            time_window: None,
+        };
+        for source in [local, dummy_remote("versions-294")] {
+            let id =
+                |v: &ObjectVersion| pixel_cache_id(&source, "/abs/file.h5", Some(v)).into_owned();
+            let listed = version(10, 1_000, Some("a"));
+            assert_eq!(id(&listed), id(&listed.clone()));
+            for other in [
+                version(11, 1_000, Some("a")),
+                version(10, 1_001, Some("a")),
+                version(10, 1_000, Some("b")),
+                version(10, 1_000, None),
+            ] {
+                assert_ne!(id(&listed), id(&other));
+            }
+        }
     }
 
     #[test]
@@ -8936,9 +9188,9 @@ mod tests {
         let key = "2026/06/02/0000_fivih_PVOL.h5";
         // Same object key in two different buckets must NOT collide in the
         // process-global cache (PR #290 review, finding 1).
-        assert_ne!(pixel_cache_id(&a, key), pixel_cache_id(&b, key));
+        assert_ne!(pixel_cache_id(&a, key, None), pixel_cache_id(&b, key, None));
         // Stable for the same source + key.
-        assert_eq!(pixel_cache_id(&a, key), pixel_cache_id(&a, key));
+        assert_eq!(pixel_cache_id(&a, key, None), pixel_cache_id(&a, key, None));
     }
 
     /// The cold-batch fixture written to a fresh temp file, its parsed volume
@@ -9302,7 +9554,7 @@ mod tests {
             source: &source,
             handle: None,
         };
-        let cache_id = pixel_cache_id(&source, &key).into_owned();
+        let cache_id = pixel_cache_id(&source, &key, None).into_owned();
         let sweep = &volume.sweeps[0];
         let moment = &sweep.moments[0];
         {
@@ -9368,7 +9620,7 @@ mod tests {
             .moment(&missing, &volume, moment, sweep.nrays, sweep.nbins)
             .unwrap()
             .is_none());
-        let cache_id = pixel_cache_id(&source, &missing);
+        let cache_id = pixel_cache_id(&source, &missing, None);
         assert!(pixel_cache().is_known_bad(&cache_id, &moment.dataset_path));
     }
 
@@ -9495,7 +9747,7 @@ mod tests {
             .moment(&missing, &volume, moment, sweep.nrays, sweep.nbins)
             .unwrap()
             .is_none());
-        let missing_id = pixel_cache_id(&source, &missing);
+        let missing_id = pixel_cache_id(&source, &missing, None);
         assert!(pixel_cache().is_known_bad(&missing_id, &moment.dataset_path));
         assert_eq!(file_fetches::ranged(&missing), 1);
         assert_eq!(file_fetches::count(&missing), 0);
@@ -9505,7 +9757,7 @@ mod tests {
             let result = pix.moment(&key, &volume, moment, sweep.nrays, sweep.nbins);
             assert!(matches!(result, Err(DataServerError::DeadlineExceeded)));
         }
-        let cache_id = pixel_cache_id(&source, &key);
+        let cache_id = pixel_cache_id(&source, &key, None);
         assert!(!pixel_cache().is_known_bad(&cache_id, &moment.dataset_path));
         assert!(pix
             .moment(&key, &volume, moment, sweep.nrays, sweep.nbins)
@@ -9651,7 +9903,7 @@ mod tests {
             let bytes = Bytes::from(std::fs::read(&path).unwrap());
             let cache = Mutex::new(HashMap::new());
             let version = ObjectVersion::sized(bytes.len() as u64);
-            let volume = parse_and_cache("fixture", &file_id, &version, &bytes, &cache).unwrap();
+            let volume = parse_and_cache("fixture", &file_id, &version, 0, &bytes, &cache).unwrap();
             let mut planned = 0;
             for sweep in &volume.sweeps {
                 for moment in &sweep.moments {
@@ -9791,7 +10043,7 @@ mod tests {
             let _deadline = expired_deadline();
             assert!(matches!(render(), Err(DataServerError::DeadlineExceeded)));
         }
-        let cache_id = pixel_cache_id(&source, &key);
+        let cache_id = pixel_cache_id(&source, &key, None);
         let path = &volume.sweeps[0].moments[0].dataset_path;
         assert!(!pixel_cache().is_known_bad(&cache_id, path));
         render().expect("the retry renders");
@@ -9819,7 +10071,7 @@ mod tests {
 
     fn assert_none_marked_bad(source: &Source, volumes: &[VolumeEntry]) {
         for e in volumes {
-            let cache_id = pixel_cache_id(source, &e.id);
+            let cache_id = pixel_cache_id(source, &e.id, None);
             for s in &e.volume.sweeps {
                 for m in &s.moments {
                     assert!(
@@ -10383,7 +10635,7 @@ mod tests {
                 let results = run_walk(walk, source.clone(), volumes.clone(), runtime, None)
                     .unwrap_or_else(|e| panic!("{walk:?}: {e}"));
                 let gone = &volumes[missing];
-                let cache_id = pixel_cache_id(&source, &gone.id);
+                let cache_id = pixel_cache_id(&source, &gone.id, None);
                 let path = &gone.volume.sweeps[0].moments[0].dataset_path;
                 assert!(
                     pixel_cache().is_known_bad(&cache_id, path),
@@ -10856,7 +11108,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(same_pixels(&pixels[path], &whole));
-            assert!(!pixel_cache().is_known_bad(&pixel_cache_id(&source, &key), path));
+            assert!(!pixel_cache().is_known_bad(&pixel_cache_id(&source, &key, None), path));
             (key, store)
         };
 
@@ -11018,7 +11270,7 @@ mod tests {
         let failing = &volumes[0].id;
         counted.fail_next(failing);
         let runtime = query_runtime().handle();
-        let cache_id = pixel_cache_id(&source, failing).into_owned();
+        let cache_id = pixel_cache_id(&source, failing, None).into_owned();
         let mut other = RemoteRead::start(store, cache_id, failing, runtime.clone());
         assert!(!other.read.joined);
 
@@ -11136,7 +11388,7 @@ mod tests {
     fn a_read_the_deadline_cuts_off_is_finished_for_the_retry() {
         let (source, volumes, store) = counted_remote_volumes(1, SLOW_READ, None);
         let entry = &volumes[0];
-        let cache_id = pixel_cache_id(&source, &entry.id).into_owned();
+        let cache_id = pixel_cache_id(&source, &entry.id, None).into_owned();
         let path = entry.volume.sweeps[0].moments[0].dataset_path.clone();
         let background = test_background_runtime().handle();
         let cut_off = aborts(AbortReason::Deadline);
@@ -11204,7 +11456,7 @@ mod tests {
         let entry = &volumes[0];
         let moment = &entry.volume.sweeps[0].moments[0];
         let plan = ReadPlan::new(&entry.volume, [moment]).expect("a plan");
-        let cache_id = pixel_cache_id(&source, &entry.id).into_owned();
+        let cache_id = pixel_cache_id(&source, &entry.id, None).into_owned();
         let background = test_background_runtime().handle();
         let read = render_read(&source, entry, Some(CUT_OFF), Some(background));
         assert!(
@@ -11229,7 +11481,7 @@ mod tests {
         let (source, volumes, store) = counted_remote_volumes(1, SLOW_READ, None);
         let entry = volumes[0].clone();
         let quantity = entry.volume.sweeps[0].moments[0].quantity.clone();
-        let cache_id = pixel_cache_id(&source, &entry.id).into_owned();
+        let cache_id = pixel_cache_id(&source, &entry.id, None).into_owned();
         let runtime = query_runtime();
         let handle = runtime.handle().clone();
         let batch = move |deadline: Option<Duration>| {
@@ -11305,7 +11557,7 @@ mod tests {
             aborts(AbortReason::Storage) > failed,
             "counted as a storage abort"
         );
-        let cache_id = pixel_cache_id(&source, &key);
+        let cache_id = pixel_cache_id(&source, &key, None);
         assert!(!pixel_cache().is_known_bad(&cache_id, &moment.dataset_path));
         let read = pix.moment(&key, &volume, moment, sweep.nrays, sweep.nbins);
         assert!(read.unwrap().is_some(), "the retry reads");
@@ -11334,7 +11586,7 @@ mod tests {
         };
         store.fail_next(&key);
         assert!(matches!(render(), Err(DataServerError::ResourceExhausted)));
-        let cache_id = pixel_cache_id(&source, &key);
+        let cache_id = pixel_cache_id(&source, &key, None);
         assert!(!pixel_cache().is_known_bad(&cache_id, &moment.dataset_path));
         render().expect("the retry renders");
         assert_eq!(store.gets(&key), 2);
@@ -11357,7 +11609,7 @@ mod tests {
             source: &source,
             handle: None,
         };
-        let cache_id = pixel_cache_id(&source, &key).into_owned();
+        let cache_id = pixel_cache_id(&source, &key, None).into_owned();
         store.forbid(&key, true);
         let read = pix.moment(&key, &volume, moment, sweep.nrays, sweep.nbins);
         assert!(
@@ -11619,6 +11871,7 @@ mod tests {
             sweeps: vec![sweep],
             file_len: 0,
             version: None,
+            revision: 0,
         }
     }
 
@@ -12210,6 +12463,7 @@ mod tests {
             sweeps: vec![sweep],
             file_len: 0,
             version: None,
+            revision: 0,
         };
         // A box NE of the site spanning many azimuths within range.
         let bbox = [
@@ -12302,6 +12556,7 @@ mod tests {
             sweeps: vec![sweep],
             file_len: 0,
             version: None,
+            revision: 0,
         };
         let bbox = [
             site_lon + 0.02,
@@ -12931,7 +13186,7 @@ mod tests {
             .voxel_grid_cached(&volume, "DBZH", dims, None)
             .expect("builds");
         let key: VoxelGridKey = (
-            Arc::from(pixel_cache_id(&view.source, &id).as_ref()),
+            Arc::from(pixel_cache_id(&view.source, &id, None).as_ref()),
             Arc::from("DBZH"),
             dims,
         );
@@ -13150,10 +13405,22 @@ mod tests {
         // Every map layer the position query answers shows its values; the
         // CELLS overlay, which it does not, is no WMS GetFeatureInfo layer
         // (#1064).
-        for name in names {
+        for &name in &names {
             assert_eq!(
                 MapEngine::layer_shows_values(&view, name),
                 EdrEngine::get_parameters(&view).iter().any(|p| p == name),
+                "{name}"
+            );
+        }
+
+        // Only the CELLS overlay paints track trails (#410).
+        for name in names {
+            assert_eq!(
+                MapEngine::layer_overlay(&view, name).map(|o| (o.sentinel, o.color)),
+                (name == crate::cells::CELLS_PARAMETER).then_some((
+                    crate::cells::CELLS_TRACK_SENTINEL,
+                    crate::cells::CELLS_TRACK_COLOR,
+                )),
                 "{name}"
             );
         }
@@ -15419,11 +15686,11 @@ mod tests {
         }
     }
 
-    /// #1398 review: the version remembered is the one the file was read as.
-    /// One rewritten while the catalog kept it stays frozen in the parse
-    /// cache, as ever, but is not taken for unchanged once it is trimmed.
+    /// #294: a kept file rewritten in place is read again by the next scan,
+    /// once, and ranks by its new time. #1398: trimmed, it is known by the
+    /// version it was read as.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_file_rewritten_while_kept_is_read_once_it_is_trimmed() {
+    async fn a_file_rewritten_while_kept_is_read_by_the_next_scan() {
         for remote in [false, true] {
             let rig = ScanRig::new(remote, 2, None);
             rig.write_stamped("sita", 0..2);
@@ -15431,24 +15698,201 @@ mod tests {
             rig.scan();
             assert_eq!(rig.reads(), (3, 0), "remote {remote}");
 
-            // Kept: nothing reads it, so the catalog still has its old time.
+            // Kept as minute 1; its new content is the newest volume.
             rig.rewrite(&stamped("sita", minute(1)), "sita", minute(9));
-            rig.scan_with(&rig.cache);
-            assert_eq!(rig.reads(), (3, 0), "remote {remote}");
+            for _ in 0..2 {
+                let catalog = rig.scan();
+                assert_eq!(rig.reads(), (4, 0), "remote {remote}");
+                assert_eq!(
+                    catalog["sita"],
+                    ["slot.h5".to_string(), stamped("sita", minute(1))],
+                    "remote {remote}"
+                );
+            }
 
-            // Trimmed by two newer volumes, it is known by its old version...
-            rig.write_stamped("sita", [3, 4]);
-            rig.scan_with(&rig.cache);
-            assert_eq!(rig.reads(), (5, 0), "remote {remote}");
-
-            // ...so the next scan reads it, and it ranks by its new time.
-            let catalog = rig.scan();
+            // Trimmed by two newer volumes, it is left unread.
+            rig.write_stamped("sita", [10, 11]);
+            rig.scan();
+            rig.scan();
             assert_eq!(rig.reads(), (6, 0), "remote {remote}");
+        }
+    }
+
+    /// `volume_at` with other data: its base DBZH moment reads 51 for 11, or,
+    /// with `turned`, every sweep has 8 rays of 4 bins for 4 of 8.
+    fn rewritten_volume(nod: &str, time: DateTime<Utc>, turned: bool) -> Vec<u8> {
+        let mut bytes = volume_at(nod, time);
+        let base = bytes.windows(32).position(|w| w == [11; 32]).unwrap();
+        bytes[base..base + 32].fill(51);
+        if turned {
+            let all = |bytes: &[u8], what: &[u8]| -> Vec<usize> {
+                let at = |i: &usize| bytes[*i..].starts_with(what);
+                (0..bytes.len()).filter(at).collect()
+            };
+            let dims = |a: u64, b: u64| [a.to_le_bytes(), b.to_le_bytes()].concat();
+            let shapes = all(&bytes, &dims(4, 8));
+            assert!(shapes.len() >= 4, "a dataspace per moment");
+            for at in shapes {
+                bytes[at..at + 16].copy_from_slice(&dims(8, 4));
+            }
+            for (name, old, new) in [(&b"nrays\0"[..], 4u64, 8u64), (b"nbins\0", 8, 4)] {
+                for at in all(&bytes, name) {
+                    let value = all(&bytes[at..at + 96], &old.to_le_bytes())[0] + at;
+                    bytes[value..value + 8].copy_from_slice(&new.to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// #294: a volume rewritten in place under its own name and time is
+    /// served as it is now, once a scan has listed it: no array, known-bad
+    /// moment, voxel grid or cell set of the old file answers for it, and the
+    /// API caches see another frame. Its geometry may have changed with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_rewritten_in_place_is_drawn_as_it_is_now() {
+        for (remote, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let context = format!("remote {remote}, turned {turned}");
+            let rig = ScanRig::new(remote, 8, None);
+            let name = stamped("sita", minute(5));
+            rig.write_stamped("sita", [0, 5]);
+            let scan = || {
+                scan_source(
+                    "rewrite-294",
+                    &rig.source,
+                    &rig.cache,
+                    &rig.rules,
+                    ScanDepth::Full,
+                    &Prewarm::default_quantity(1),
+                    None,
+                )
+                .unwrap()
+            };
+            let view = PolarVolumeSiteView {
+                catalog: Arc::new(ArcSwap::from_pointee(scan())),
+                source: Arc::new(rig.source.clone()),
+                nod: "sita".to_string(),
+                collection_id: "rewrite-294".to_string(),
+                resampling: ResamplingMethod::default(),
+                _slot: Arc::default(),
+            };
+            let version = |layer, at| view.content_version_for(layer, Some(minute(at)), None, None);
+            // The base sweep's shape and the value every one of its bins has.
+            let base = || {
+                let catalog = view.catalog.load();
+                let entry = catalog.by_site["sita"].last().unwrap();
+                let sweep = &entry.volume.sweeps[0];
+                let moment = &sweep.moments[0];
+                let pix = Pixels {
+                    moments: None,
+                    source: &view.source,
+                    handle: None,
+                };
+                let raw = pix
+                    .moment(&entry.id, &entry.volume, moment, sweep.nrays, sweep.nbins)
+                    .unwrap()?;
+                let (grid, _) = view
+                    .voxel_grid_cached(entry, "DBZH", [8, 8, 8], None)
+                    .unwrap();
+                let value = raw.sample(0, 0, 1.0, 0.0, 255.0, None);
+                Some(((sweep.nrays, sweep.nbins), value, grid))
+            };
+            let before = base().expect(&context);
+            assert_eq!(before.0, (4, 8), "{context}");
+            assert_eq!([version(None, 0), version(None, 5)], [0, 0], "{context}");
+            assert!(view.volume_info().revisions.is_empty(), "{context}");
+
+            std::fs::write(
+                rig.dir.path().join(&name),
+                rewritten_volume("sita", minute(5), turned),
+            )
+            .unwrap();
+            if turned {
+                // A cold read of the new file under the old geometry fails,
+                // and is remembered for the old version only.
+                let catalog = view.catalog.load();
+                let entry = catalog.by_site["sita"].last().unwrap();
+                let id = pixel_cache_id(&view.source, &entry.id, entry.volume.version.as_ref());
+                // VRAD: nothing above read it.
+                let sweep = &entry.volume.sweeps[1];
+                let pix = Pixels {
+                    moments: None,
+                    source: &view.source,
+                    handle: None,
+                };
+                let read = pix.moment(&entry.id, &entry.volume, &sweep.moments[1], 4, 8);
+                assert!(read.unwrap().is_none(), "{context}");
+                assert!(
+                    pixel_cache().is_known_bad(&id, &sweep.moments[1].dataset_path),
+                    "{context}"
+                );
+            }
+
+            view.catalog.store(Arc::new(scan()));
+            let after = base().expect(&context);
+            let shape = if turned { (8, 4) } else { (4, 8) };
+            assert_eq!(after.0, shape, "{context}");
+            assert_ne!(after.1, before.1, "{context}: the array");
+            assert!(!Arc::ptr_eq(&after.2, &before.2), "{context}: the grid");
+            {
+                let catalog = view.catalog.load();
+                let entry = catalog.by_site["sita"].last().unwrap();
+                let sweep = &entry.volume.sweeps[1];
+                let pix = Pixels {
+                    moments: None,
+                    source: &view.source,
+                    handle: None,
+                };
+                let read = pix.moment(
+                    &entry.id,
+                    &entry.volume,
+                    &sweep.moments[1],
+                    sweep.nrays,
+                    sweep.nbins,
+                );
+                assert!(read.unwrap().is_some(), "{context}: known bad no longer");
+            }
+            // Only the rewritten frame, and the CELLS windows it is in.
+            let revision = version(None, 5);
+            assert_ne!(revision, 0, "{context}");
+            assert_eq!(version(None, 0), 0, "{context}");
+            let cells = Some(crate::cells::CELLS_PARAMETER);
+            assert_eq!(version(cells, 0), 0, "{context}");
+            assert_ne!(version(cells, 5), 0, "{context}");
             assert_eq!(
-                catalog["sita"],
-                [stamped("sita", minute(4)), stamped("sita", minute(1))],
-                "remote {remote}"
+                view.volume_info().revisions,
+                [(minute(5), revision)],
+                "{context}"
             );
+
+            // An unchanged file keeps its ids and its frame's version.
+            view.catalog.store(Arc::new(scan()));
+            assert_eq!(version(None, 5), revision, "{context}");
+            assert!(
+                Arc::ptr_eq(&base().unwrap().2, &after.2),
+                "{context}: an unchanged file's grid stays cached"
+            );
+        }
+    }
+
+    /// #294: a rewritten file that does not parse, listed half written say,
+    /// leaves the volume held in the catalog, and the next scan reads it
+    /// again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rewrite_that_does_not_parse_keeps_the_volume_held() {
+        for remote in [false, true] {
+            let rig = ScanRig::new(remote, 8, None);
+            rig.write_stamped("sita", 0..2);
+            let whole = rig.scan();
+            let name = stamped("sita", minute(1));
+            rig.write_broken(&name);
+            for failed in 1..=2 {
+                assert_eq!(rig.scan_with(&rig.cache), whole, "remote {remote}");
+                assert_eq!(rig.reads(), (2, failed), "remote {remote}");
+            }
+            rig.write(&name, "sita", minute(3));
+            assert_eq!(rig.scan(), whole, "remote {remote}");
+            assert_eq!(rig.reads(), (3, 2), "remote {remote}");
         }
     }
 
@@ -15809,11 +16253,13 @@ mod tests {
                 id: name.to_string(),
                 spec: FetchSpec::Local(PathBuf::from(name)),
                 version: ObjectVersion::sized(1),
+                revision: 0,
             };
             let volume = LeftOut {
                 nod: nod.to_string(),
                 time: minute(at),
                 version: None,
+                revision: 0,
             };
             (file, volume)
         };

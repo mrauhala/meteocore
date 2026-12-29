@@ -19,6 +19,10 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
 - Adapters supply metadata and extents from their registry snapshot. Time bounds
   and advertised collection metadata must agree. Preserve EDR's distinct extent
   representation. Do not infer a sampling grid from feature interval endpoints.
+- `negotiate` (`f`, else `Accept`), `with_vary` and `bad_request_msg` at the
+  crate root are the one copy of the JSON-or-HTML negotiation glue (#306): an API
+  maps the `NegotiationError` to its own error type and adds no copy. EDR's
+  data formats have a negotiation of their own.
 - `caching::conditional_get` is the one conditional-GET middleware (EDR,
   Features, the shared root's metadata). Its ETag is weak, `caching::etag`
   (`W/` + FNV-1a): the server's `CompressionLayer` gzips outside the router,
@@ -54,7 +58,7 @@ but not engines or the concrete API crates. Keep framework-free policy in ds-cor
   (`tag_api_kind`). The per-API Maps/Tiles/Features services stay routed but
   are not advertised: not in the landing links (`related_services()` in
   `server/src/main.rs`) nor the workbench switcher (`SUPERSEDED`).
-- Shared metadata owns keywords, license and representation links. API-specific
+- Shared metadata owns keywords, attribution, license and representation links. API-specific
   fields may override id/title for instances; do not override shared links.
 - Conformance declarations are deliberate. Part 4 searchable-collections is absent
   until all mandatory requirements of the recorded draft are implemented/tested.

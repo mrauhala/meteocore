@@ -54,33 +54,19 @@ pub(crate) fn too_many_layers(listed: usize) -> WmsError {
 /// Supported CRS identifiers.
 const SUPPORTED_CRS: &[&str] = &["CRS:84", "EPSG:4326", "EPSG:3857", "EPSG:3067", "EPSG:3035"];
 
-/// Supported output formats for `GetMap` and `GetLegendGraphic`.
-///
-/// Single source of truth: capabilities iterates this slice when emitting
-/// `<Format>` children, and `parse_image_format` mirrors it. If you add a
-/// format here, extend the match in `parse_image_format` to match.
-///
-/// `image/png` auto-selects an 8-bit indexed-palette encoding ("PNG8") when
-/// the rendered image carries ≤256 distinct colours (every colormap layer);
-/// the encoder falls back to 32-bit RGBA above that. Content-type is
-/// `image/png` either way — no second `FORMAT=` value is needed because the
-/// choice is invisible to clients.
-pub const SUPPORTED_FORMATS: &[&str] = &["image/png", "image/jpeg", "image/webp"];
-
 /// Parse a WMS `FORMAT=` query parameter into the corresponding `ImageFormat`.
 ///
 /// `None` (parameter omitted) defaults to PNG, matching the WMS 1.3.0
 /// convention. JPEG and WebP come at their default quality (85, lossless);
-/// GetMap then applies `QUALITY` and the collection's `webp_quality`. Any value outside `SUPPORTED_FORMATS` yields
+/// GetMap then applies `QUALITY` and the collection's `webp_quality`. Any value
+/// outside [`ds_render::ImageFormat::MIME_TYPES`] yields
 /// `WmsError::InvalidFormat`. Used by both `validate_get_map` and the
 /// `GetLegendGraphic` handler so the two paths can't drift.
 pub fn parse_image_format(format: Option<&str>) -> Result<ds_render::ImageFormat, WmsError> {
-    match format {
-        None | Some("image/png") => Ok(ds_render::ImageFormat::Png),
-        Some("image/jpeg") => Ok(ds_render::ImageFormat::JPEG),
-        Some("image/webp") => Ok(ds_render::ImageFormat::WEBP),
-        Some(other) => Err(WmsError::invalid_format(other)),
-    }
+    let Some(format) = format else {
+        return Ok(ds_render::ImageFormat::Png);
+    };
+    ds_render::ImageFormat::from_mime(format).ok_or_else(|| WmsError::invalid_format(format))
 }
 
 /// MIME type selecting the machine-readable legend from `GetLegendGraphic`.
@@ -1146,7 +1132,7 @@ mod tests {
 
     #[test]
     fn parse_image_format_rejects_unknown_with_invalid_format() {
-        // Locks in the fix for #161: any value outside SUPPORTED_FORMATS
+        // Locks in the fix for #161: any value outside MIME_TYPES
         // must return InvalidFormat, not silently fall back to PNG. The
         // pre-fix handler returned PNG for image/gif and any other typo
         // with no error, leaving capabilities-trusting clients confused.
@@ -1632,24 +1618,5 @@ mod tests {
         assert_eq!(legend_size(Some("20"), Some("120")), (20, 120));
         assert_eq!(legend_size(Some("0"), Some("0")), (1, 1));
         assert_eq!(legend_size(Some("9999"), Some("9999")), (512, 1024));
-    }
-
-    /// Adding an entry to `SUPPORTED_FORMATS` without extending the match in
-    /// `parse_image_format` will cause this test to fail — update both
-    /// together. (Introduced to prevent the same capabilities-vs-handler
-    /// drift that caused #161.)
-    #[test]
-    fn parse_image_format_covers_every_supported_format() {
-        for fmt in SUPPORTED_FORMATS {
-            let parsed = parse_image_format(Some(fmt)).unwrap_or_else(|_| {
-                panic!("SUPPORTED_FORMATS entry {fmt:?} not handled by parse_image_format")
-            });
-            assert_eq!(
-                parsed.content_type(),
-                *fmt,
-                "parse_image_format({fmt:?}) → ImageFormat with wrong content_type {}",
-                parsed.content_type()
-            );
-        }
     }
 }
