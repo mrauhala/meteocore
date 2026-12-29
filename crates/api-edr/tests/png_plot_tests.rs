@@ -837,11 +837,18 @@ const SERIES: &str = "/collections/c/position?coords=POINT(25%2060)";
 const LINE: [u8; 3] = [0x1f, 0x77, 0xb4];
 
 /// A chart of ten or more parameters was an all-white 800 × 600 image: its
-/// panels were too low to draw. Without `height` the image now grows; up to
-/// nine parameters keep 600 px, where each still drew.
+/// panels were too low to draw. Without `height` the image has 160 px per
+/// parameter from four, where 600 px left each plot a few pixels.
 #[tokio::test]
 async fn a_default_chart_draws_every_parameter() {
-    for (params, height) in [(1, 600), (9, 600), (10, 1600), (12, 1920), (32, 2000)] {
+    for (params, height) in [
+        (1, 600),
+        (3, 600),
+        (4, 640),
+        (9, 1440),
+        (12, 1920),
+        (32, 2000),
+    ] {
         let (status, ct, body) = request(
             Arc::new(ManySeriesEngine { params }),
             &format!("{SERIES}&f=png"),

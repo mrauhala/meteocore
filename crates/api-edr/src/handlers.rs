@@ -1268,8 +1268,8 @@ fn data_format_parameter(formats: &[EdrFormat]) -> serde_json::Value {
             EdrFormat::Png => {
                 "PNG (a vertical-profile / time-series plot; profiles at more than 6 times \
                  are a time-height section; one panel per parameter, 800 × 600 px unless width \
-                 and height say otherwise; without height, 10 or more parameters grow the image \
-                 to at most 2000 px; panels that cannot fit are a 400: raise height or name \
+                 and height say otherwise; without height, 4 or more parameters grow the image \
+                 by 160 px each to at most 2000 px; panels that cannot fit are a 400: raise height or name \
                  fewer with parameter-name)"
             }
             EdrFormat::Csv => {
