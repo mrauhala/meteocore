@@ -143,6 +143,7 @@ fn whole_tile_render(
                 &[map_read::ReadWindow::new((c0, r0, c1, r1), &window.data)],
                 None,
                 window.nodata,
+                |byte| byte,
                 crs.footprint_pixel_window(bbox, gt.footprint_envelope().unwrap(), size, size),
                 &mut data,
             );

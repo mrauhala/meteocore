@@ -2114,12 +2114,74 @@ fn build_tile_pool(requested: usize, source: &str) -> rayon::ThreadPool {
     }
 }
 
+/// How a source window holds a pixel: `Option<f64>` as EDR answers it, or
+/// for a map `f64` with NaN for nodata, half the bytes (a value is never
+/// NaN: [`raw_sample_to_value`]).
+pub(crate) trait Pixel: Copy {
+    const NODATA: Self;
+    fn of(value: Option<f64>) -> Self;
+}
+
+impl Pixel for Option<f64> {
+    const NODATA: Self = None;
+    #[inline]
+    fn of(value: Option<f64>) -> Self {
+        value
+    }
+}
+
+impl Pixel for f64 {
+    const NODATA: Self = f64::NAN;
+    #[inline]
+    fn of(value: Option<f64>) -> Self {
+        value.unwrap_or(f64::NAN)
+    }
+}
+
+/// Source pixels per output pixel a map render reads without charging
+/// [`BUDGET`]: 128 bytes a pixel of output, whose number the render budget
+/// admitted. A level of a file with overviews holds under twice the output's
+/// pixels on its tighter axis, so a view is 1 to 4 a pixel, and about 9
+/// where its pixels are square in degrees at 68°N. Counted, those views
+/// would take the budget from the tiles, and one another, and be refused
+/// (#1614).
+const UNCHARGED_SOURCE_PER_OUTPUT_PIXEL: usize = 16;
+
+/// Reserve the source windows of a map render, `source` pixels of `bytes`
+/// bytes together for `output` pixels, before any tile of them is read; held
+/// until they are resampled. Only the pixels past
+/// [`UNCHARGED_SOURCE_PER_OUTPUT_PIXEL`] are charged: what no output bounds,
+/// a zoomed-out view of a file without the overview for it, up to
+/// [`MAX_MAP_PIXELS`]. `ResourceExhausted` when they do not fit, as a
+/// tile's are, with nothing fetched or decoded.
+pub(crate) fn reserve_map_windows(
+    source: usize,
+    output: usize,
+    bytes: usize,
+) -> Result<Option<Permit>, DataServerError> {
+    let excess =
+        source.saturating_sub(output.saturating_mul(UNCHARGED_SOURCE_PER_OUTPUT_PIXEL)) as u64;
+    if excess == 0 {
+        return Ok(None);
+    }
+    BUDGET
+        .reserve(excess.saturating_mul(bytes as u64))
+        .map(Some)
+}
+
+/// A map window's pixels, nodata as `None`.
+#[cfg(test)]
+pub(crate) fn boxed(pixels: &[f64]) -> Vec<Option<f64>> {
+    let value = |&v: &f64| (!v.is_nan()).then_some(v);
+    pixels.iter().map(value).collect()
+}
+
 /// Read a bbox from a specific overview level for map rendering.
 ///
 /// Uses the overview's tile layout and geometry. Falls back to full resolution
 /// if the overview doesn't have tile info for remote sources.
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox_overview(
+pub(crate) fn read_bbox_overview(
     source: &DataSource,
     metadata: &TiffMetadata,
     overview: &OverviewLevel,
@@ -2130,7 +2192,7 @@ pub fn read_bbox_overview(
     cache: Option<&crate::cache::TileCache>,
     file_path: &Path,
     band_index: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<f64>, DataServerError> {
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
@@ -2218,7 +2280,7 @@ pub fn read_bbox_overview(
     let scope = source.decoded_cache_scope()?;
     let mut decoder: Option<DecoderWrapper> = None;
 
-    let mut result = vec![None; total_pixels];
+    let mut result = vec![f64::NODATA; total_pixels];
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
@@ -2456,7 +2518,7 @@ pub(crate) fn check_map_pixels(total_pixels: usize) -> Result<(), DataServerErro
 /// Read a bbox for map rendering with a higher pixel limit.
 /// Used by MapEngine::get_raster_tile where output size is already bounded.
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox_map(
+pub(crate) fn read_bbox_map(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2466,7 +2528,7 @@ pub fn read_bbox_map(
     cache: Option<&crate::cache::TileCache>,
     file_path: &Path,
     band_index: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<f64>, DataServerError> {
     let nx = (col_end - col_start) as usize;
     let ny = (row_end - row_start) as usize;
     let total_pixels = nx * ny;
@@ -2488,7 +2550,7 @@ pub fn read_bbox_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn read_bbox(
+pub(crate) fn read_bbox(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2521,7 +2583,7 @@ pub fn read_bbox(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_inner(
+fn read_bbox_inner<T: Pixel>(
     source: &DataSource,
     metadata: &TiffMetadata,
     col_start: u32,
@@ -2533,7 +2595,7 @@ fn read_bbox_inner(
     band_index: usize,
     nx: usize,
     total_pixels: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
     let tile_col_start = col_start / metadata.tile_width;
     let tile_col_end = (col_end - 1) / metadata.tile_width + 1;
     let tile_row_start = row_start / metadata.tile_height;
@@ -2607,7 +2669,7 @@ fn read_bbox_inner(
     // the IFD parse entirely.
     let scope = source.decoded_cache_scope()?;
     let mut decoder: Option<DecoderWrapper> = None;
-    let mut result = vec![None; total_pixels];
+    let mut result = vec![T::NODATA; total_pixels];
 
     for tile_row in tile_row_start..tile_row_end {
         for tile_col in tile_col_start..tile_col_end {
@@ -2934,7 +2996,7 @@ fn read_bbox_tiles(
 /// Uses the shared [`TILE_FETCH_POOL`] (sized by `MC_COG_TILE_CONCURRENCY` /
 /// [`DEFAULT_TILE_CONCURRENCY`]).
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_parallel(
+fn read_bbox_parallel<T: Pixel>(
     store: &ds_storage::DataStore,
     obj_path: &ds_storage::object_store::path::Path,
     health: &ObjectHealth,
@@ -2954,7 +3016,7 @@ fn read_bbox_parallel(
     nx: usize,
     total_pixels: usize,
     ifd_index: u16,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
     // Collect all tile coordinates we need to fetch
     let tile_coords: Vec<(u32, u32)> = (tile_row_start..tile_row_end)
         .flat_map(|tr| (tile_col_start..tile_col_end).map(move |tc| (tr, tc)))
@@ -2998,15 +3060,15 @@ fn read_bbox_parallel(
 
 /// Copy the fetched remote tiles into the source window. Each chunk is the
 /// full padded tile of one band (stride `tile_width`); an all-nodata tile
-/// leaves its pixels `None`.
-fn assemble_remote_tiles(
+/// leaves its pixels nodata.
+fn assemble_remote_tiles<T: Pixel>(
     tiles: &[TileFetchResult],
     metadata: &TiffMetadata,
     (col_start, row_start, col_end, row_end): (u32, u32, u32, u32),
     nx: usize,
     total_pixels: usize,
-) -> Result<Vec<Option<f64>>, DataServerError> {
-    let mut result = vec![None; total_pixels];
+) -> Result<Vec<T>, DataServerError> {
+    let mut result = vec![T::NODATA; total_pixels];
     for (tile_row, tile_col, tile) in tiles {
         if let Some(chunk) = &tile.chunk {
             copy_raw_tile_to_result(
@@ -3031,7 +3093,7 @@ fn assemble_remote_tiles(
 /// Parallel tile fetching for HTTP direct data sources (reqwest).
 /// Mirrors `read_bbox_parallel` but fetches through `read_http_range` instead of object_store.
 #[allow(clippy::too_many_arguments)]
-fn read_bbox_parallel_http(
+fn read_bbox_parallel_http<T: Pixel>(
     http: &Arc<reqwest::Client>,
     url: &str,
     health: &ObjectHealth,
@@ -3051,7 +3113,7 @@ fn read_bbox_parallel_http(
     nx: usize,
     total_pixels: usize,
     ifd_index: u16,
-) -> Result<Vec<Option<f64>>, DataServerError> {
+) -> Result<Vec<T>, DataServerError> {
     let tile_coords: Vec<(u32, u32)> = (tile_row_start..tile_row_end)
         .flat_map(|tr| (tile_col_start..tile_col_end).map(move |tc| (tr, tc)))
         .collect();
@@ -3106,9 +3168,9 @@ fn local_tile_data_width(metadata: &TiffMetadata, tile_col: u32) -> usize {
 /// `Vec<Option<f64>>` up front. A local chunk interleaves every band; a
 /// remote chunk holds only the engine's band (#468).
 #[allow(clippy::too_many_arguments)]
-fn copy_raw_tile_to_result(
+fn copy_raw_tile_to_result<P: Pixel>(
     chunk: &DecodingResult,
-    result: &mut [Option<f64>],
+    result: &mut [P],
     tile_col: u32,
     tile_row: u32,
     metadata: &TiffMetadata,
@@ -3163,10 +3225,10 @@ fn copy_raw_tile_to_result(
 
 /// Monomorphized inner loop of [`copy_raw_tile_to_result`].
 #[allow(clippy::too_many_arguments)]
-fn copy_raw_samples<T>(
+fn copy_raw_samples<T, P: Pixel>(
     data: &[T],
     to_f64: impl Fn(&T) -> f64,
-    result: &mut [Option<f64>],
+    result: &mut [P],
     tile_col: u32,
     tile_row: u32,
     metadata: &TiffMetadata,
@@ -3202,7 +3264,7 @@ fn copy_raw_samples<T>(
             let out_col = (col - col_start) as usize;
             let out_row = (row - row_start) as usize;
             let out_idx = out_row * nx + out_col;
-            result[out_idx] = raw_sample_to_value(to_f64(&data[sample_idx]), metadata);
+            result[out_idx] = P::of(raw_sample_to_value(to_f64(&data[sample_idx]), metadata));
         }
     }
 }
@@ -5637,7 +5699,7 @@ mod tests {
 
         assert_eq!(native.nodata, 255);
         assert_eq!(native.data.len(), boxed.len());
-        for (i, (&raw, boxed_v)) in native.data.iter().zip(&boxed).enumerate() {
+        for (i, (&raw, boxed_v)) in native.data.iter().zip(&super::boxed(&boxed)).enumerate() {
             let native_v = if raw == native.nodata {
                 None
             } else {
@@ -5734,7 +5796,11 @@ mod tests {
             h2 - h1 >= n_tiles,
             "repeat read should be served from the decoded-chunk cache (hits {h1} → {h2})"
         );
-        assert_eq!(first, second, "cached read must be value-identical");
+        assert_eq!(
+            boxed(&first),
+            boxed(&second),
+            "cached read must be value-identical"
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -5763,6 +5829,66 @@ mod tests {
             .unwrap();
         let source = DataSource::remote(store.clone(), obj_path, tile_info);
         (store, source, meta, PathBuf::from(filename))
+    }
+
+    /// #1614: the source windows of a view its output bounds are not
+    /// charged, so however many render at once, and whatever else holds the
+    /// decode budget, a view whose tiles are decoded is drawn: here with no
+    /// budget at all, by as many threads as a 12-core host has render slots.
+    /// What the output does not bound is reserved before anything is
+    /// decoded, and one that does not fit is refused and counted.
+    #[test]
+    fn only_source_windows_the_output_does_not_bound_are_reserved() {
+        if !alone_in_a_process(
+            "reader::tests::only_source_windows_the_output_does_not_bound_are_reserved",
+        ) {
+            return;
+        }
+        use crate::map_read_tests::global;
+        use ds_core::map_engine::{MapEngine, OutputCrs};
+        let render = |engine: &crate::GeoTiffEngine, width, height| {
+            let world = [-180.0, -90.0, 180.0, 90.0];
+            let wgs84 = &OutputCrs::Wgs84;
+            engine.get_raster_tile(world, width, height, None, wgs84, None, None, None)
+        };
+        // With an overview, and nine source pixels to one of output without.
+        let overview = global("window-overview", -180.0, false, true);
+        let full = global("window-full", -180.0, false, false);
+        let views = [(&overview.engine, 192, 96), (&full.engine, 128, 64)];
+        for (engine, width, height) in views {
+            render(engine, width, height).unwrap();
+        }
+        BUDGET.resize(0);
+        std::thread::scope(|scope| {
+            for (engine, width, height) in [views; 12].concat() {
+                scope.spawn(move || render(engine, width, height).unwrap());
+            }
+        });
+        assert_eq!(BUDGET.metrics(), (0, 0, 0));
+
+        // The whole raster, 384 × 192, in 16 × 8 pixels.
+        let excess = (384 * 192 - 16 * 16 * 8) * 8;
+        BUDGET.resize(excess - 1);
+        assert!(matches!(
+            render(&full.engine, 16, 8),
+            Err(DataServerError::ResourceExhausted)
+        ));
+        assert_eq!(BUDGET.metrics(), (0, excess - 1, 1));
+        BUDGET.resize(excess);
+        BUDGET.take_peak();
+        render(&full.engine, 16, 8).unwrap();
+        assert_eq!(BUDGET.take_peak(), excess);
+        assert_eq!(BUDGET.metrics(), (0, excess, 1), "given back");
+
+        // Refused with no tile decoded.
+        let cold = global("window-cold", -180.0, false, false);
+        let misses = crate::decoded_cache::metrics().misses;
+        BUDGET.resize(excess - 1);
+        assert!(render(&cold.engine, 16, 8).is_err());
+        assert_eq!(crate::decoded_cache::metrics().misses, misses);
+        // A byte a pixel on the byte path.
+        let permit = reserve_map_windows(17, 1, 1).unwrap().unwrap();
+        assert_eq!(permit.bytes(), 1);
     }
 
     /// #468: a remote tile decoded once is not decoded — or fetched — again.
@@ -5807,10 +5933,14 @@ mod tests {
             fetched,
             "decoded chunks answer the repeat"
         );
-        assert_eq!(first, second, "cached read must be value-identical");
+        assert_eq!(
+            boxed(&first),
+            boxed(&second),
+            "cached read must be value-identical"
+        );
 
         let other_engine = crate::cache::TileCache::new(0);
-        assert_eq!(read(&other_engine), first);
+        assert_eq!(boxed(&read(&other_engine)), boxed(&first));
         assert!(
             store.bytes_read() > fetched,
             "another engine's namespace must decode its own chunks"

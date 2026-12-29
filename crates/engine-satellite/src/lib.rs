@@ -17,6 +17,7 @@ mod cache;
 mod frame;
 mod mercator;
 mod naming;
+pub mod read_budget;
 mod render;
 mod source;
 
@@ -85,11 +86,13 @@ const MAX_QUERY_PIXELS: u64 = 1024 * 24 * 5424;
 /// The files of one scan: one, or a mosaic's tiles.
 type Scan = Arc<[ObjectPath]>;
 
-/// A scan the catalog serves: its files, and the bytes its frame holds in
+/// A scan the catalog serves: its files, the bytes a read of them reserves
+/// ([`read_budget::scan_bytes`]), and the bytes its frame holds in
 /// [`FRAMES`], measured when it was ingested.
 #[derive(Debug, Clone)]
 struct Held {
     paths: Scan,
+    read_bytes: u64,
     weight: u64,
 }
 
@@ -130,6 +133,8 @@ struct Product {
     naming: Naming,
     /// Packed validity for files that declare none (ISatSS).
     valid_fallback: Option<(i32, i32)>,
+    /// What recognising the grid of a scan inflates besides its files.
+    grid_bytes: u64,
 }
 
 /// A consistent snapshot of what is served, swapped whole by each poll.
@@ -229,6 +234,11 @@ impl SatelliteEngine {
                 // ISatSS writes space as ~0 K and declares no fill or range:
                 // below the packing offset is no measurement.
                 valid_fallback: (config.provider == "isatss").then_some((0, i16::MAX as i32)),
+                grid_bytes: if config.provider == "gmgsi" {
+                    mercator::GMGSI_ARRAY_BYTES
+                } else {
+                    0
+                },
             })
             .collect();
         let source = match (&config.data_path, &config.endpoint, &config.bucket) {
@@ -485,7 +495,9 @@ impl SatelliteEngine {
                     deferred += 1;
                     continue;
                 }
-                match self.ingest(index, scan.time, &scan.paths) {
+                let read_bytes =
+                    read_budget::scan_bytes(scan.bytes, self.products[index].grid_bytes);
+                match self.ingest(index, scan.time, &scan.paths, read_bytes) {
                     Ok(frame) => {
                         if extents[index].is_none() {
                             extents[index] = frame.extent();
@@ -499,6 +511,7 @@ impl SatelliteEngine {
                             scan.time,
                             Held {
                                 paths: scan.paths.clone(),
+                                read_bytes,
                                 weight: frame.weight,
                             },
                         );
@@ -640,8 +653,13 @@ impl SatelliteEngine {
     /// Download one evicted scan again into the cache; whether it is held
     /// now. The scan's single-flight fill is claimed without counting a
     /// miss: a request fetching it at the same moment finishes that
-    /// download, and the poll does not start a second one.
+    /// download, and the poll does not start a second one. Without room in
+    /// [`read_budget::BUDGET`]'s background half now, the scan is left to
+    /// the next poll, before the fill a request could wait on is claimed.
     fn reingest(&self, index: usize, time: DateTime<Utc>, held: &Held) -> bool {
+        let Some(_permit) = read_budget::background(&read_budget::BUDGET, held.read_bytes) else {
+            return false;
+        };
         let key = self.frame_key(index, time);
         let guard = match FRAMES.get_value_or_guard_untracked(&key, Duration::ZERO) {
             CacheEntry::Vacant(guard) => guard,
@@ -688,13 +706,18 @@ impl SatelliteEngine {
         }
     }
 
-    /// Download one scan, parse it and cache it.
+    /// Download one scan, parse it and cache it, once `read_bytes` fit the
+    /// background half of [`read_budget::BUDGET`]; without room the scan
+    /// stays out of the catalog, so the next poll tries it again.
     fn ingest(
         &self,
         index: usize,
         time: DateTime<Utc>,
         scan: &Scan,
+        read_bytes: u64,
     ) -> Result<Arc<Frame>, DataServerError> {
+        let _permit = read_budget::background_wait(&read_budget::BUDGET, read_bytes)
+            .ok_or(DataServerError::ResourceExhausted)?;
         // A new scan is not in the published catalog yet, so no request
         // waits on this download.
         let frame = Arc::new(self.open(index, scan, source::Reader::Ingest)?);
@@ -914,18 +937,22 @@ impl SatelliteEngine {
     /// The scan, from the cache or fetched again after eviction. A request
     /// waits for another's download of it no longer than its deadline
     /// (#1399): `DeadlineExceeded` then, and that download lands for the
-    /// requests after it. Past the deadline it starts none of its own.
+    /// requests after it. Past the deadline it starts none of its own. A
+    /// download reserves the scan's read from [`read_budget::BUDGET`] until
+    /// it is decoded, and is `ResourceExhausted`, a 503, when it does not
+    /// fit (#1614).
     fn frame(
         &self,
         index: usize,
         time: DateTime<Utc>,
-        scan: &Scan,
+        scan: &Held,
     ) -> Result<Arc<Frame>, DataServerError> {
         FRAMES.get_or_insert_with_until(
             &self.frame_key(index, time),
             ds_core::deadline::current(),
             || {
-                self.open(index, scan, source::Reader::Request)
+                let _permit = read_budget::BUDGET.reserve(scan.read_bytes)?;
+                self.open(index, &scan.paths, source::Reader::Request)
                     .map(Arc::new)
             },
             || DataServerError::DeadlineExceeded,
@@ -1168,7 +1195,7 @@ impl EdrEngine for SatelliteEngine {
             let Some(&first) = own.first() else {
                 continue;
             };
-            let probe = self.frame(*index, first, &catalog.frames[*index][&first].paths)?;
+            let probe = self.frame(*index, first, &catalog.frames[*index][&first])?;
             pixels = pixels.saturating_add(probe.block_pixels().saturating_mul(own.len() as u64));
         }
         Self::check_decode_budget(pixels)?;
@@ -1179,7 +1206,7 @@ impl EdrEngine for SatelliteEngine {
             let mut values = vec![None; times.len()];
             for time in own {
                 ds_core::deadline::check()?;
-                let frame = self.frame(index, time, &catalog.frames[index][&time].paths)?;
+                let frame = self.frame(index, time, &catalog.frames[index][&time])?;
                 let (c, r) = frame.gt.world_to_pixel_f64(lon, lat);
                 let Some((col, row)) = frame.pixel(false, c, r) else {
                     continue;
@@ -1255,7 +1282,7 @@ impl EdrEngine for SatelliteEngine {
             let Some(&first) = own.first() else {
                 continue;
             };
-            let probe = self.frame(*index, first, &catalog.frames[*index][&first].paths)?;
+            let probe = self.frame(*index, first, &catalog.frames[*index][&first])?;
             let blocks: u64 = probe
                 .windows([b.west, b.south, b.east, b.north])
                 .iter()
@@ -1283,7 +1310,7 @@ impl EdrEngine for SatelliteEngine {
             let mut values = vec![None; times.len() * ny * nx];
             for time in own {
                 ds_core::deadline::check()?;
-                let frame = self.frame(index, time, &catalog.frames[index][&time].paths)?;
+                let frame = self.frame(index, time, &catalog.frames[index][&time])?;
                 let gt = &frame.gt;
                 // Output cells → source pixels on a coarse grid (the
                 // geostationary forward transform is the expensive step).

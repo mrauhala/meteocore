@@ -221,7 +221,8 @@ MeteoAlarm warnings topic.
   those left keep their last good copy until the next poll. One render draws at most 50 000 areas, keeping the most severe.
 - Per-document budget: a document is rejected whole, as one that does not
   parse is, past 10 000 areas, 10 000 polygons and circles, 1 000 000
-  vertices (a circle counts as 65), an identifier or sender over 1 KiB, or
+  vertices (a circle counts as 65), an identifier or sender over 1 KiB,
+  elements nested deeper than 64 levels, or
   when the copies of its alert and info text into every area would exceed
   both 8 MiB and 32 times its parsed size.
 

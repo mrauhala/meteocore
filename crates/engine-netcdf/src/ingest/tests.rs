@@ -1148,3 +1148,32 @@ fn an_oversized_curvilinear_grid_is_refused_unread() {
         19 * 28 * (16 + 12 + 3 * 4)
     );
 }
+
+/// A coordinate over `MAX_COORDINATE_BYTES` is refused from the file's
+/// metadata alone, not one byte of it read or allocated (#1614): the
+/// fixture's `time` and `x` state 24 MB each and hold no value, which the
+/// reader would answer with 24 MB of fill values. The file's ingest fails
+/// with that reason.
+#[test]
+fn an_oversized_coordinate_is_refused_unread() {
+    let storage = counting("netcdf-oversized/oversized_axis.nc");
+    let reader = reader(storage.clone());
+    let variables = reader.variables().unwrap().to_vec();
+    storage.take();
+    for name in ["time", "x"] {
+        let var = variables.iter().find(|v| v.name == name).unwrap();
+        let refused = reader.read_all(var).unwrap_err();
+        assert!(
+            refused.contains(name) && refused.contains("24000000 bytes"),
+            "{refused}"
+        );
+    }
+    assert_eq!(storage.take(), (0, 0), "read before refusing");
+    let y = variables.iter().find(|v| v.name == "y").unwrap();
+    assert_eq!(reader.read_all(y).unwrap(), [60.0, 61.0]);
+
+    let refused = inspect(&reader, &Wanted::Listed(&["t2m".into()]), 0)
+        .err()
+        .expect("a file it cannot serve");
+    assert!(refused.to_string().contains("16 MiB"), "{refused}");
+}

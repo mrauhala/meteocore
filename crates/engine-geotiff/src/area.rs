@@ -253,6 +253,7 @@ impl AreaPlan {
                     &[read],
                     None,
                     None,
+                    |value| value,
                     (0, nx as u32 - 1, 0, ny as u32 - 1),
                     &mut cells,
                 );

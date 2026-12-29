@@ -24,7 +24,7 @@ const GLOBAL_PIXEL: f64 = 360.0 / 384.0;
 /// is stored in: float32 `row × 384 + c` with `c` its column counted from
 /// 180°W, bytes `(7c + 3 row) mod 250`. With `overview`, an overview of
 /// 192 × 128 too, its values by the same rule a million on (bytes: 50 on).
-fn global(name: &str, west: f64, bytes: bool, overview: bool) -> Fixture {
+pub(crate) fn global(name: &str, west: f64, bytes: bool, overview: bool) -> Fixture {
     let level = |columns: u32, rows: u32, level: u32| {
         let pixel = 360.0 / f64::from(columns);
         let offset = ((west + 180.0) / pixel).round() as u32;

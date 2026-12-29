@@ -1,0 +1,12 @@
+netcdf wide_row {
+// One row of 20 million pixels: more than the 16 Mi a block may hold (#1614).
+dimensions:
+	y = 4 ;
+	x = 20000000 ;
+variables:
+	short CMI(y, x) ;
+		CMI:units = "K" ;
+		CMI:grid_mapping = "goes_imager_projection" ;
+		CMI:_Storage = "contiguous" ;
+	int goes_imager_projection ;
+}

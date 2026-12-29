@@ -37,6 +37,16 @@ const MAX_MOSAIC_CELLS: u64 = 4_096;
 /// Block height when the variable is not chunked.
 const DEFAULT_BLOCK_ROWS: u32 = 24;
 
+/// Most pixels decoded at once: a block, or a chunk as the file states it,
+/// which is inflated whole whatever is read from it (#1614). GMGSI's 2-D
+/// lat/lon arrays, one chunk of 15 M values each, are the largest read;
+/// a GK2A field's chunk is 1.9 M, a GOES-R strip 0.1 M.
+const MAX_BLOCK_PIXELS: u64 = 1 << 24;
+
+/// Most pixels of a scan's grid: twice a 0.5 km full disk (22 000 × 22 000).
+/// The overview, a sixteenth of it, is held for as long as the scan is.
+const MAX_GRID_PIXELS: u64 = 1 << 30;
+
 /// The stored integer a `float` field's missing value is carried as.
 const FLOAT_MISSING: u16 = u16::MAX;
 
@@ -581,6 +591,17 @@ impl Part {
         let (y_dim, x_dim) = (&dims[leading], &dims[leading + 1]);
         let (y_name, x_name) = (y_dim.name.clone(), x_dim.name.clone());
         let (ny, nx) = (to_u32(y_dim.size)?, to_u32(x_dim.size)?);
+        // Before anything is read, the coordinates included: from here on
+        // the sizes the file states are what is allocated.
+        let chunks = stored_chunks(storage);
+        let (chunk_rows, chunk_cols) = block_shape(chunks(variable), leading, ny, nx)
+            .map_err(|e| format!("variable '{variable}': {e}"))?;
+        let coordinates = text_attr(var.attribute("coordinates").map(|a| &a.value));
+        let names = coordinates.iter().flat_map(|c| c.split_whitespace());
+        for name in names.chain([y_name.as_str(), x_name.as_str()]) {
+            check_chunk(chunks(name).as_deref())
+                .map_err(|e| format!("coordinate '{name}': {e}"))?;
+        }
         let unsigned_attr = text_attr(var.attribute("_Unsigned").map(|a| &a.value))
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let number = |name: &str| var.attribute(name).and_then(|a| a.value.as_f64());
@@ -655,7 +676,6 @@ impl Part {
             }
         };
 
-        let (chunk_rows, chunk_cols) = chunk_shape(storage, variable, leading, ny, nx);
         Ok(Part {
             nc,
             stored,
@@ -688,7 +708,9 @@ impl Part {
             return Err(format!("AMI field '{variable}' is {dtype:?}, not ushort"));
         }
         let (gt, counts) = ami::open(&nc, variable)?;
-        let (chunk_rows, chunk_cols) = chunk_shape(storage, variable, 0, gt.height, gt.width);
+        let chunks = stored_chunks(storage)(variable);
+        let (chunk_rows, chunk_cols) = block_shape(chunks, 0, gt.height, gt.width)
+            .map_err(|e| format!("AMI field '{variable}': {e}"))?;
         Ok(Part {
             nc,
             stored: Stored::UShort,
@@ -709,29 +731,64 @@ impl Part {
     }
 }
 
-/// The extent over `(y, x)` of `variable`'s chunks, after its `leading`
-/// dimensions, clipped to its `ny` × `nx` grid: a block inflates each chunk
-/// once. An unchunked field is read in strips of [`DEFAULT_BLOCK_ROWS`].
-fn chunk_shape(
-    storage: DynStorage,
-    variable: &str,
+/// The chunk shape the file in `storage` states for a variable; `None` for
+/// one that is not chunked, or not there.
+fn stored_chunks(storage: DynStorage) -> impl Fn(&str) -> Option<Vec<u32>> {
+    let h5 = hdf5_reader::Hdf5File::from_storage(storage).ok();
+    move |variable| h5.as_ref()?.dataset(variable).ok()?.chunks()
+}
+
+/// Whether one chunk, inflated whole by any read of it, is within
+/// [`MAX_BLOCK_PIXELS`].
+fn check_chunk(chunks: Option<&[u32]>) -> Result<(), String> {
+    let pixels = chunks
+        .into_iter()
+        .flatten()
+        .fold(1u64, |n, &d| n.saturating_mul(d.into()));
+    if pixels > MAX_BLOCK_PIXELS {
+        return Err(format!(
+            "it is stored in chunks of {pixels} values; at most {MAX_BLOCK_PIXELS} are read at once"
+        ));
+    }
+    Ok(())
+}
+
+/// The block over `(y, x)` a field of `ny` × `nx` pixels is read in: its
+/// `chunks` after the `leading` dimensions, clipped to the grid, so a block
+/// inflates each chunk once. An unchunked field is read in strips of
+/// [`DEFAULT_BLOCK_ROWS`], of fewer rows where it is so wide that they
+/// would pass [`MAX_BLOCK_PIXELS`]. An error for a chunk or an axis that
+/// passes it alone, or a grid over [`MAX_GRID_PIXELS`].
+fn block_shape(
+    chunks: Option<Vec<u32>>,
     leading: usize,
     ny: u32,
     nx: u32,
-) -> (u32, u32) {
-    let chunks = hdf5_reader::Hdf5File::from_storage(storage)
-        .ok()
-        .and_then(|h5| h5.dataset(variable).ok()?.chunks());
+) -> Result<(u32, u32), String> {
+    check_chunk(chunks.as_deref())?;
+    // Its coordinate is read whole, and an unchunked field's row is.
+    let axis = ny.max(nx);
+    if u64::from(axis) > MAX_BLOCK_PIXELS {
+        return Err(format!(
+            "an axis of {axis} pixels is over the {MAX_BLOCK_PIXELS} read at once"
+        ));
+    }
+    if u64::from(ny) * u64::from(nx) > MAX_GRID_PIXELS {
+        return Err(format!(
+            "its grid of {nx} × {ny} is over {MAX_GRID_PIXELS} pixels"
+        ));
+    }
     let chunk = |axis: usize| {
         chunks
             .as_ref()
             .and_then(|c| c.get(leading + axis).copied())
             .filter(|&n| n > 0)
     };
-    (
-        chunk(0).unwrap_or(DEFAULT_BLOCK_ROWS).min(ny),
-        chunk(1).unwrap_or(nx).min(nx),
-    )
+    let cols = chunk(1).unwrap_or(nx).min(nx);
+    // At least one: a row is an axis.
+    let fit = MAX_BLOCK_PIXELS / u64::from(cols.max(1));
+    let rows = chunk(0).unwrap_or(DEFAULT_BLOCK_ROWS.min(fit as u32));
+    Ok((rows.min(ny), cols))
 }
 
 /// The grid of a field with a CF grid mapping and regular 1-D x/y
@@ -862,6 +919,17 @@ fn mosaic(parts: Vec<Part>) -> Result<(Files, GeoTransform, u32, u32), String> {
     if across as u64 * down as u64 > MAX_MOSAIC_CELLS {
         return Err(format!(
             "the tiles of a scan span a lattice of {across} × {down}; at most {MAX_MOSAIC_CELLS} cells"
+        ));
+    }
+    // A tile is a block, decoded whole.
+    let (tile, grid) = (
+        u64::from(w) * u64::from(h),
+        u64::from(across) * u64::from(w) * u64::from(down) * u64::from(h),
+    );
+    if tile > MAX_BLOCK_PIXELS || grid > MAX_GRID_PIXELS {
+        return Err(format!(
+            "a scan of {across} × {down} tiles of {w} × {h} pixels is over the \
+             {MAX_BLOCK_PIXELS} of a tile or the {MAX_GRID_PIXELS} of a grid"
         ));
     }
     let mut tiles: Vec<Option<NcFile>> = (0..across * down).map(|_| None).collect();
@@ -998,7 +1066,8 @@ fn to_u32(size: u64) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cf_attr, float_count, mosaic, Frame, FrameOptions, Packing, Part, OVERVIEW_FACTOR,
+        block_shape, cf_attr, check_chunk, float_count, mosaic, Frame, FrameOptions, Packing, Part,
+        OVERVIEW_FACTOR,
     };
     use ds_core::cf::CfAttr;
     use netcdf_reader::NcAttrValue;
@@ -1094,6 +1163,51 @@ mod tests {
             }
         }
         assert_eq!(blocks.build_overview().unwrap().raw, strips.overview.raw);
+    }
+
+    /// A file stating an axis or a chunk over the block cap is refused from
+    /// its metadata, before its coordinates are read (#1614): the fixtures
+    /// have neither coordinates nor values.
+    #[test]
+    fn a_block_over_the_cap_is_refused() {
+        for (name, why) in [
+            ("wide_row.nc", "an axis of 20000000 pixels"),
+            ("huge_chunk.nc", "chunks of 25000000 values"),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/satellite-oversized")
+                .join(name);
+            let options = FrameOptions {
+                format: super::Format::Cf,
+                variable: "CMI",
+                valid_fallback: None,
+            };
+            let refused = Frame::open(vec![std::fs::read(path).unwrap()], options)
+                .err()
+                .unwrap();
+            assert!(refused.contains(why), "{name}: {refused}");
+        }
+    }
+
+    /// Strips narrow to the rows that fit the cap; chunks are taken whole,
+    /// counted as the file states them, their leading dimensions included.
+    #[test]
+    fn blocks_stay_within_the_cap() {
+        assert_eq!(block_shape(None, 0, 5424, 5424), Ok((24, 5424)));
+        assert_eq!(block_shape(None, 0, 10, 5424), Ok((10, 5424)));
+        assert_eq!(block_shape(None, 0, 100, 4 << 20), Ok((4, 4 << 20)));
+        assert_eq!(block_shape(None, 0, 4, 1 << 24), Ok((1, 1 << 24)));
+        assert!(block_shape(None, 0, 4, (1 << 24) + 1).is_err());
+        let gmgsi = Some(vec![1, 793, 1322]);
+        assert_eq!(block_shape(gmgsi, 1, 3000, 4999), Ok((793, 1322)));
+        assert_eq!(block_shape(Some(vec![1 << 12; 2]), 0, 9, 9), Ok((9, 9)));
+        assert!(block_shape(Some(vec![1 << 13, 1 << 12]), 0, 9, 9).is_err());
+        assert!(block_shape(Some(vec![2, 1 << 12, 1 << 12]), 1, 9, 9).is_err());
+        assert!(block_shape(None, 0, 1 << 24, 1000).is_err(), "a grid");
+        let slim = Some(vec![1, 1000]);
+        assert!(block_shape(slim, 0, 1, 1 << 25).is_err(), "an axis");
+        // The largest arrays read today, GMGSI's lat/lon.
+        assert!(check_chunk(Some(&[3000, 4999])).is_ok());
     }
 
     /// Three real ISatSS tiles around a lattice corner on the limb, the
