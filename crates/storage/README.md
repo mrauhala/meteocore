@@ -265,6 +265,31 @@ for withdrawn ones. Call `poll` where `head` may be called: from the
 background poll runtime. engine-geotiff's local scan settles new files with
 the same `PendingFile` rule, by size alone.
 
+## Files announced
+
+A push feed, such as WIS2 notifications (#1765), can name each file as it is
+published. `announce(key, size, now)` settles it without a HEAD.
+
+- Only a key the prober renders itself counts, so an announcement chooses
+  among the configured files and can name no other.
+- `set_listening(true)` says that every new file is announced from now on. A
+  slot whose sentinel a poll then finds absent has all its files still to
+  come: they are not HEADed until `run_grace` after the first of them. Those
+  of a lead the feed has passed, a later one being whole, are HEADed by the
+  next poll.
+- Any other slot is probed as without a feed: one begun before the caller
+  listened, and every slot after `set_listening(false)`, which an
+  interruption of the feed calls for.
+- `publish_announced` publishes the slots the announcements made whole.
+  `whole_leads()` lists the whole leads of unpublished slots as well as
+  `files()`, for a caller that serves a run step by step.
+- `announce_removal(key)` has the next poll HEAD the file: the server says
+  whether it is gone.
+- An announced file is known by its size only. The first HEAD of it that
+  finds that size fills in the rest, and is no change.
+- `announce` itself tells the caller that a file is new, or of another size.
+  No `ProbeReport` repeats it, for a file of a published slot either.
+
 # THREDDS catalog discovery
 
 A THREDDS Data Server lists each directory in a `catalog.xml`: every file
