@@ -1630,6 +1630,7 @@ dependencies = [
  "ds-poll",
  "ds-render",
  "ds-storage",
+ "ds-wis2",
  "flate2",
  "futures",
  "grib",

@@ -1584,6 +1584,8 @@ impl CollectionConfig {
         if let Some(grib) = &self.grib {
             sources.extend(one("grib 'data_path'", &grib.data_path));
             sources.extend(one("grib 'endpoint'", &grib.endpoint));
+            let wis2 = grib.wis2.iter();
+            sources.extend(wis2.map(|wis2| ("grib.wis2 'broker'", &wis2.broker)));
             if let Some(fallback) = &grib.fallback {
                 sources.extend(one("grib.fallback 'endpoint'", &fallback.endpoint));
             }
@@ -3358,8 +3360,8 @@ fn default_wis2_degrade_after_secs() -> u64 {
 
 /// A WMO WIS2 subscription: which Global Broker to connect to and which
 /// topics to consume. Shared by every engine that ingests data through WIS2
-/// notifications (`[collections.cap.wis2]`, `[collections.bufr.wis2]`); the
-/// client lives in the `ds-wis2` crate.
+/// notifications (`[collections.cap.wis2]`, `[collections.bufr.wis2]`, and
+/// `[collections.grib.wis2]` as [`GribWis2Config`]); the client lives in the `ds-wis2` crate.
 ///
 /// The Global Brokers are public: `everyone` / `everyone` is the documented
 /// read-only account, which is why a literal `password` is acceptable here
@@ -4366,12 +4368,94 @@ impl GribFilesConfig {
     }
 }
 
+/// The WIS2 notifications announcing the files of `[grib.files]`,
+/// `[grib.wis2]` (#1765). The subscription is [`Wis2Config`]'s; a table of
+/// its own, since a notification's file is never downloaded whole here and
+/// an unknown key is an error.
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GribWis2Config {
+    #[serde(default = "default_wis2_broker")]
+    pub broker: SourceUrl,
+    #[serde(default = "default_wis2_username")]
+    pub username: String,
+    #[serde(default = "default_wis2_password")]
+    pub password: String,
+    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
+    pub password_env: Option<String>,
+    pub topics: Vec<String>,
+    #[serde(default, deserialize_with = "de_trimmed_opt_string")]
+    pub client_id_prefix: Option<String>,
+    #[serde(default = "default_wis2_session_expiry_secs")]
+    pub session_expiry_secs: u32,
+    #[serde(default = "default_wis2_keep_alive_secs")]
+    pub keep_alive_secs: u64,
+    #[serde(default = "default_wis2_dedup_window")]
+    pub dedup_window: String,
+    #[serde(default = "default_wis2_degrade_after_secs")]
+    pub degrade_after_secs: u64,
+    /// The other URLs of `data_path`'s directory, each `https://…/`: what
+    /// the notifications' links begin with where that is not `data_path`.
+    /// A link beginning with neither is ignored. The file is read below
+    /// `data_path` whatever its link says.
+    #[serde(default)]
+    pub download_allowlist: Vec<SourceUrl>,
+    /// How long without a notification of one of the source's files before
+    /// the collection is reported `degraded` (ISO 8601 duration). Default:
+    /// [`Self::DEFAULT_STALE_AFTER`]. Set it past the longest pause between
+    /// two runs' uploads.
+    pub stale_after: Option<String>,
+}
+
+/// As [`Wis2Config`]'s: no password (#1609).
+impl std::fmt::Debug for GribWis2Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GribWis2Config")
+            .field("subscription", &self.subscription())
+            .field("stale_after", &self.stale_after)
+            .finish()
+    }
+}
+
+impl GribWis2Config {
+    pub const DEFAULT_STALE_AFTER: &'static str = "PT24H";
+
+    /// The subscription, for the client in `ds-wis2`.
+    pub fn subscription(&self) -> Wis2Config {
+        Wis2Config {
+            broker: self.broker.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            password_env: self.password_env.clone(),
+            topics: self.topics.clone(),
+            client_id_prefix: self.client_id_prefix.clone(),
+            session_expiry_secs: self.session_expiry_secs,
+            keep_alive_secs: self.keep_alive_secs,
+            download_allowlist: self.download_allowlist.clone(),
+            dedup_window: self.dedup_window.clone(),
+            degrade_after_secs: self.degrade_after_secs,
+            ..Wis2Config::default()
+        }
+    }
+
+    /// `stale_after` parsed; an error once validation has passed it is
+    /// impossible.
+    pub fn stale_after(&self) -> Result<chrono::Duration, crate::error::DataServerError> {
+        let value = self.stale_after.as_deref();
+        crate::datetime::parse_iso8601_duration(value.unwrap_or(Self::DEFAULT_STALE_AFTER))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct GribConfig {
     /// Files found by name instead of by index files, `[grib.files]`.
     /// Needs `data_path` and `max_runs`.
     #[serde(default)]
     pub files: Option<GribFilesConfig>,
+    /// Notifications of the files of `[grib.files]`, `[grib.wis2]`: a step
+    /// is served as soon as its files are announced.
+    #[serde(default)]
+    pub wis2: Option<GribWis2Config>,
     /// Expand this source into `{id}-single`, `{id}-pressure`, and/or
     /// `{id}-model`, only for enabled families present in the indexes.
     /// Omitted preserves the existing collection ID and canonical-level view.
@@ -4487,6 +4571,7 @@ impl GribConfig {
     ) -> Self {
         GribConfig {
             files: None,
+            wis2: None,
             level_types: None,
             data_path: Some(data_path.into()),
             endpoint: None,
@@ -4509,6 +4594,18 @@ impl GribConfig {
             run_hours: None,
             index_format,
             filename_contains: None,
+        }
+    }
+
+    /// The ids of the collections a source `id` is served as: its own, or
+    /// one per level family.
+    pub fn collection_ids(&self, id: &str) -> Vec<String> {
+        match &self.level_types {
+            None => vec![id.to_owned()],
+            Some(types) => types
+                .iter()
+                .map(|family| format!("{id}-{}", family.suffix()))
+                .collect(),
         }
     }
 
@@ -4553,6 +4650,36 @@ impl GribConfig {
                 crate::datetime::parse_iso8601_duration(value)
                     .map_err(|e| format!("{key} '{value}': {e}"))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Why `[grib.wis2]` cannot be served as configured, if so.
+    fn check_wis2(
+        &self,
+        id: &str,
+        wis2: &GribWis2Config,
+    ) -> Result<(), crate::error::DataServerError> {
+        let invalid = |why: String| {
+            crate::error::DataServerError::Config(format!("Collection '{id}': [grib.wis2]{why}"))
+        };
+        if self.files.is_none() {
+            return Err(invalid(
+                " announces the files of a [grib.files] table, and there is none".into(),
+            ));
+        }
+        validate_wis2(id, "grib.wis2", &wis2.subscription())?;
+        wis2.stale_after()
+            .map_err(|e| invalid(format!(".stale_after: {e}")))?;
+        let data_path = self.data_path.as_deref().unwrap_or_default();
+        let lower = data_path.to_ascii_lowercase();
+        let http = lower.starts_with("http://") || lower.starts_with("https://");
+        if !http && wis2.download_allowlist.is_empty() {
+            return Err(invalid(
+                " needs 'download_allowlist': no link begins with a 'data_path' that is not \
+                 an http(s) URL"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -6426,6 +6553,10 @@ impl ServerConfig {
                     )));
                 }
 
+                if let Some(wis2) = &grib.wis2 {
+                    grib.check_wis2(id, wis2)?;
+                }
+
                 if let Err(why) = grib.expected_step_hours() {
                     return Err(crate::error::DataServerError::Config(format!(
                         "Collection '{id}': grib expected_steps {why}"
@@ -8175,6 +8306,18 @@ url = "https://creativecommons.org/licenses/by/4.0/"
         config.validate().unwrap();
     }
 
+    /// The shipped WIS2 example loads.
+    #[test]
+    fn the_msc_gdps_wis2_example_is_valid() {
+        let example = include_str!("../../../collections.d/msc-gdps-wis2.toml.disabled");
+        let collection: CollectionConfig = toml::from_str(example).unwrap();
+        let wis2 = collection.grib.as_ref().unwrap().wis2.as_ref().unwrap();
+        assert_eq!(wis2.stale_after().unwrap(), chrono::Duration::hours(18));
+        let mut config = grib_collection("data_path = \"x\"\n");
+        config.collections = vec![collection];
+        config.validate().unwrap();
+    }
+
     #[test]
     fn grib_rejects_no_data_source() {
         let cfg = grib_collection("index_format = \"ecmwf-json\"\n");
@@ -9190,6 +9333,49 @@ description = "Inline"
             let error = load(setting).unwrap_err().to_string();
             assert!(error.contains(&format!("'{key}'")), "{error}");
         }
+    }
+
+    /// `[grib.wis2]` announces the files of `[grib.files]`; an unknown key,
+    /// one of the other engines' included, is an error naming it.
+    #[test]
+    fn grib_wis2_needs_a_files_table_and_links_to_it() {
+        const TOPIC: &str = "topics = [\"cache/a/wis2/ca-eccc-msc/data/core/weather/#\"]\n";
+        const FILES: &str = "[collections.grib.files]\nleads = \"0\"\n\
+            filename_template = \"{parameter}_%Y%m%d{run}_{lead}.grib2\"\n\
+            parameters = [{ file = \"T\" }]\n";
+        let load = |data_path: &str, files: &str, wis2: &str| -> Result<ServerConfig, String> {
+            let text = format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\n[[collections]]\nid = \"g\"\n\
+                 title = \"G\"\ndescription = \"\"\nengine_type = \"grib\"\n[collections.grib]\n\
+                 data_path = \"{data_path}\"\nmax_runs = 1\n{files}[collections.grib.wis2]\n{wis2}"
+            );
+            let config: ServerConfig = toml::from_str(&text).map_err(|e| e.to_string())?;
+            config.validate().map_err(|e| e.to_string())?;
+            Ok(config)
+        };
+        let config = load("https://example.com/", FILES, TOPIC).unwrap();
+        let wis2 = config.collections[0].grib.as_ref().unwrap().wis2.as_ref();
+        let wis2 = wis2.unwrap();
+        assert_eq!(wis2.stale_after().unwrap(), chrono::Duration::hours(24));
+        assert_eq!(wis2.subscription().topics, wis2.topics);
+        assert_eq!(wis2.subscription().broker, Wis2Config::default().broker);
+
+        let refused = |data_path: &str, files: &str, extra: &str, reason: &str| {
+            let why = load(data_path, files, &format!("{TOPIC}{extra}")).unwrap_err();
+            assert!(why.contains(reason), "{extra}: {why}");
+        };
+        let http = "https://example.com/";
+        refused(http, "", "", "there is none");
+        refused("/data", FILES, "", "'download_allowlist'");
+        refused(http, FILES, "stale_after = \"soon\"\n", "stale_after");
+        refused(http, FILES, "warmup = \"PT1H\"\n", "`warmup`");
+        refused(http, FILES, "topic = \"x\"\n", "`topic`");
+        refused(
+            http,
+            FILES,
+            "download_allowlist = [\"http://a.example/\"]\n",
+            "[grib.wis2].download_allowlist",
+        );
     }
 
     #[test]

@@ -1274,7 +1274,8 @@ wcmp2_record = "urn:wmo:md:int-ecmwf:aifs:oper:forecast"
   concept per topic, its `id` the topic path, its `url` the scheme plus `/`
   plus the path, and its `title` the hierarchy's description of the last
   level.
-- A collection fed by a WIS2 subscription (`[cap.wis2]`, `[bufr.wis2]`)
+- A collection fed by a WIS2 subscription (`[cap.wis2]`, `[bufr.wis2]`,
+  `[grib.wis2]`)
   needs no `wis2_topic`: each subscribed topic, without its
   `{cache|origin}/a/wis2/{centre-id}/data/{core|recommended}/` levels and cut
   at its first wildcard, gives a concept, down to the deepest level the

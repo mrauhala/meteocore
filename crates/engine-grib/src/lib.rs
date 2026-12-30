@@ -77,6 +77,9 @@ mod vertical;
 pub mod wgrib2_index;
 #[cfg(test)]
 mod wind_tests;
+mod wis2;
+#[cfg(test)]
+mod wis2_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -884,6 +887,11 @@ impl GribEngine {
 
     /// Run the poll loop. Call from a spawned tokio task.
     pub async fn poll_loop(&self) {
+        if let ScanMode::Files(files) = &self.source.scan_mode {
+            if let Some(wis2) = files.wis2() {
+                return wis2.run(self, files, &self.source.shutdown).await;
+            }
+        }
         let interval = std::time::Duration::from_secs(self.source.config.poll_interval_secs);
         let mut ticker = self.source.shutdown.ticker(interval, FirstTick::Skip);
         while ticker.tick().await {

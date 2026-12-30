@@ -1,0 +1,30 @@
+{
+  "topic": "cache/a/wis2/ca-eccc-msc/data/core/weather/prediction/forecast/short-range/deterministic/limited-area",
+  "message": {
+    "conformsTo": [
+      "http://wis.wmo.int/spec/wnm/1/conf/core"
+    ],
+    "geometry": null,
+    "id": "a7927de3-cbba-492e-a240-9c339d6ec385",
+    "links": [
+      {
+        "href": "https://dd1.weather.gc.ca/20261230/WXO-DD/model_caps/3km/00/017/20261230T00Z_MSC_CAPS_WindSpeed_IsbL-0350_RLatLon0.03_PT017H.grib2",
+        "length": 1106865,
+        "rel": "canonical",
+        "type": "application/grib"
+      }
+    ],
+    "properties": {
+      "cache": false,
+      "data_id": "urn:wmo:md:ca-eccc-msc:25106965-dc25-4399-8ad7-da0f47ce80e8--wis2/ca-eccc-msc/data/core/weather/prediction/forecast/short-range/deterministic/limited-area/20261230T00Z_MSC_CAPS_WindSpeed_IsbL-0350_RLatLon0.03_PT017H.grib2--n43JMZi6",
+      "datetime": null,
+      "integrity": {
+        "method": "sha512",
+        "value": "n43JMZi6Va728v+9czcflAVljXLnxm7oPMXc/TUq22bhpOBsq/j9z9MfvmjUnAV4BoaEM3njv+JGYgjTLcU+2w=="
+      },
+      "metadata_id": "urn:wmo:md:ca-eccc-msc:25106965-dc25-4399-8ad7-da0f47ce80e8",
+      "pubtime": "2026-12-30T06:29:30Z"
+    },
+    "type": "Feature"
+  }
+}

@@ -19,9 +19,13 @@
 //! The catalog is a function of the files found ([`catalog_of`] over
 //! [`FileField`]s), built anew by each scan. A run joins it whole. Renders
 //! and queries read the catalog, and do not know how a file was found.
+//!
+//! With `[grib.wis2]` notifications name the files as they are published
+//! ([`crate::wis2`]): a run then joins the catalog step by step, each step
+//! once all its files are there, and the scans find what was not announced.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use ds_core::config::{GribConfig, GribFilesConfig, GribFilesMesh, GribFilesToken};
@@ -41,6 +45,7 @@ use crate::metadata::{self, MessageMetadata};
 use crate::reader;
 use crate::step::Step;
 use crate::wgrib2_index::StepKind;
+use crate::wis2::Wis2Source;
 use crate::GribEngine;
 
 /// The most requests in flight to one HTTP host, over every collection on
@@ -68,6 +73,8 @@ pub(crate) struct FileSource {
     /// After them come the longitude and the latitude file of `mesh`.
     tokens: Vec<GribFilesToken>,
     mesh: Option<GribFilesMesh>,
+    /// The notifications of its files, `[grib.wis2]`.
+    wis2: Option<Wis2Source>,
     state: Mutex<State>,
 }
 
@@ -145,9 +152,17 @@ impl FileSource {
             run_grace: duration(files.run_grace.as_deref(), DEFAULT_RUN_GRACE)?,
             ..defaults
         };
+        let wis2 = config
+            .wis2
+            .as_ref()
+            .map(|wis2| {
+                Wis2Source::new(wis2, data_path, base, config.collection_ids(collection_id))
+            })
+            .transpose()?;
         let source = Self {
             tokens,
             mesh: files.mesh.clone(),
+            wis2,
             state: Mutex::new(State {
                 prober: TemplateProber::new(spec)?,
                 listings: (remote && files.listings).then(|| Listings::new(collection_id)),
@@ -156,6 +171,20 @@ impl FileSource {
             }),
         };
         Ok((store, source))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wis2(&self) -> Option<&Wis2Source> {
+        self.wis2.as_ref()
+    }
+
+    /// Run `f` on the prober. Never waits for I/O unless a scan runs, which
+    /// the one poll loop calling both rules out.
+    pub(crate) fn with_prober<T>(&self, f: impl FnOnce(&mut TemplateProber) -> T) -> T {
+        f(&mut self.lock().prober)
     }
 
     /// The catalog entry of `file`, a file of the parameter at `index`, at
@@ -294,8 +323,8 @@ impl GribEngine {
         now: DateTime<Utc>,
     ) -> Result<(), DataServerError> {
         let store = self.source.store.clone().for_background();
+        let mut state = files.lock();
         let previous = self.source.catalog.load_full();
-        let mut state = files.state.lock().unwrap_or_else(|e| e.into_inner());
         let rounds = if previous.runs.is_empty() {
             INITIAL_PROBE_ROUNDS
         } else {
@@ -307,13 +336,7 @@ impl GribEngine {
                 self.log_first_scan(&state.prober, round);
             }
             let report = state.poll(&store, now)?;
-            for run in &report.published {
-                tracing::info!(
-                    "Collection '{}': found the {} run",
-                    self.collection_id,
-                    ds_core::instances::format_instance_id(*run)
-                );
-            }
+            self.log_found(&report);
             if report.unreachable() {
                 return Err(DataServerError::Storage(format!(
                     "none of {} files could be looked up",
@@ -324,10 +347,52 @@ impl GribEngine {
                 break;
             }
         }
-        self.log_waiting(&state.prober, started.elapsed());
-        let mut found = state.prober.files();
+        // Announced files are served by the step, before their run is whole.
+        if files.wis2.is_none() || state.prober.whole_leads().is_empty() {
+            self.log_waiting(&state.prober, started.elapsed());
+        }
+        self.publish_files(files, state, &store, now);
+        Ok(())
+    }
+
+    /// Publish the catalog of the files announced since the last scan
+    /// (`[grib.wis2]`), without looking for any.
+    pub(crate) fn publish_announced(&self, files: &FileSource, now: DateTime<Utc>) {
+        let store = self.source.store.clone().for_background();
+        let mut state = files.lock();
+        let report = state.prober.publish_announced(now);
+        self.log_found(&report);
+        self.publish_files(files, state, &store, now);
+    }
+
+    fn log_found(&self, report: &ProbeReport) {
+        for run in &report.published {
+            tracing::info!(
+                "Collection '{}': found the {} run",
+                self.collection_id,
+                ds_core::instances::format_instance_id(*run)
+            );
+        }
+    }
+
+    /// Publish the catalog of the files found, where it differs from the one
+    /// served. A run is served once it is whole; one whose files are
+    /// announced, from its first whole step on.
+    fn publish_files(
+        &self,
+        files: &FileSource,
+        mut guard: MutexGuard<'_, State>,
+        store: &ds_storage::DataStore,
+        now: DateTime<Utc>,
+    ) {
+        let state = &mut *guard;
+        let previous = self.source.catalog.load_full();
+        let mut found = match files.wis2 {
+            Some(_) => state.prober.whole_leads(),
+            None => state.prober.files(),
+        };
         if let Some(mesh) = &files.mesh {
-            self.load_meshes(files, mesh, &store, &found, &mut state.meshes);
+            self.load_meshes(files, mesh, store, &found, state);
             found.retain(|file| {
                 file.parameter
                     .is_some_and(|index| index < files.tokens.len())
@@ -335,7 +400,7 @@ impl GribEngine {
             });
         }
         let rounded = state.rounded();
-        self.read_levels(files, &store, &found, rounded, &mut state.levels);
+        self.read_levels(files, store, &found, rounded, &mut state.levels);
 
         let window = self.source.time_window.as_ref().map(|w| w.to_range(now));
         let fields = found.iter().filter_map(|file| {
@@ -350,15 +415,19 @@ impl GribEngine {
         let mut catalog = catalog_of(fields, |valid| {
             window.is_none_or(|(start, end)| (start..=end).contains(&valid))
         });
-        // The prober publishes a run whole, so none is still publishing.
+        // A run still arriving is kept on top of `max_runs`, so its first
+        // steps do not evict the run that covers the rest of the horizon.
+        let newest = catalog.runs.last_key_value().map(|(&run, _)| run);
+        let arriving = newest.is_some_and(|run| !state.prober.is_published(run));
         if let Some(max_runs) = self.source.config.max_runs {
-            catalog.evict(max_runs, false);
+            catalog.evict(max_runs, arriving);
         }
         catalog.refresh_metadata();
         if catalog.content_version == previous.content_version {
             // Nothing new; a metadata probe that failed is tried again.
+            drop(guard);
             self.probe_new_parameters();
-            return Ok(());
+            return;
         }
         tracing::info!(
             "Collection '{}': catalog updated: {} runs, {} total steps",
@@ -378,10 +447,9 @@ impl GribEngine {
             let used = state.meshes.values().copied().collect();
             self.source.undecodable.meshes.retain(&used);
         }
-        drop(state);
+        drop(guard);
         self.probe_new_parameters();
         self.prewarm_new_steps(&previous);
-        Ok(())
     }
 
     /// Say what a scan with nothing to serve yet is about to look for: with
@@ -442,8 +510,10 @@ impl GribEngine {
         mesh: &GribFilesMesh,
         store: &ds_storage::DataStore,
         found: &[ProbedFile],
-        known: &mut BTreeMap<DateTime<Utc>, MeshId>,
+        state: &mut State,
     ) {
+        let State { prober, meshes, .. } = state;
+        let known = meshes;
         // By run: its longitude and latitude files.
         let mut runs: BTreeMap<DateTime<Utc>, [Option<&ProbedFile>; 2]> = BTreeMap::new();
         for file in found {
@@ -464,6 +534,8 @@ impl GribEngine {
             }
             let loaded = match coordinates {
                 [Some(longitude), Some(latitude)] => self.mesh_of(mesh, store, longitude, latitude),
+                // They have yet to be announced.
+                _ if !prober.is_published(run) => continue,
                 _ => Err(DataServerError::Engine("it has no cell centres".into())),
             };
             match loaded {
