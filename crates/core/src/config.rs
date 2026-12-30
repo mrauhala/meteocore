@@ -4517,6 +4517,10 @@ impl GribConfig {
             return Err("needs 'max_runs', at least 1: each run kept is looked up by name".into());
         }
         let index_settings = [
+            ("endpoint", self.endpoint.is_some()),
+            ("bucket", self.bucket.is_some()),
+            ("azure", self.azure.is_some()),
+            ("fallback", self.fallback.is_some()),
             ("prefix_pattern", self.prefix_pattern.is_some()),
             ("index_suffix", self.index_suffix.is_some()),
             ("data_suffix", self.data_suffix.is_some()),
@@ -9144,6 +9148,43 @@ description = "Inline"
             err.contains("Duplicate collection ID 'radar'"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn grib_files_refuse_the_settings_of_an_indexed_source() {
+        let load = |extra: &str| {
+            let text = format!(
+                r#"
+                [server]
+                host = "127.0.0.1"
+                port = 8000
+                [[collections]]
+                id = "files"
+                title = "Files"
+                description = "Files"
+                engine_type = "grib"
+                [collections.grib]
+                data_path = "https://example.com/"
+                max_runs = 1
+                {extra}
+                [collections.grib.files]
+                filename_template = "{{parameter}}_%Y%m%d{{run}}_{{lead}}.grib2"
+                leads = "0"
+                parameters = [{{ file = "T" }}]
+                "#
+            );
+            toml::from_str::<ServerConfig>(&text).unwrap().validate()
+        };
+        load("").unwrap();
+        for (key, setting) in [
+            ("endpoint", r#"endpoint = "https://example.com""#),
+            ("bucket", r#"bucket = "b""#),
+            ("fallback", r#"fallback = { bucket = "b" }"#),
+            ("index_suffix", r#"index_suffix = ".idx""#),
+        ] {
+            let error = load(setting).unwrap_err().to_string();
+            assert!(error.contains(&format!("'{key}'")), "{error}");
+        }
     }
 
     #[test]

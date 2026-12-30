@@ -358,7 +358,8 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 `[grib.files]` serves a source without index files: one GRIB2 message per
 file, one file per parameter, level and forecast step. `data_path` is the
 base URL (or a local mirror), `run_hours` the runs and `max_runs`, required,
-how many are kept. The settings of an indexed source (`prefix_pattern`,
+how many are kept. The settings of an indexed source (`endpoint`, `bucket`,
+`azure`, `fallback`, `prefix_pattern`,
 `index_*`, `data_suffix`, `filename_contains`, `parameters`,
 `expected_steps`) do not go with it.
 
