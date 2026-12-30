@@ -437,6 +437,10 @@ struct Slot {
     /// every file of it is announced ([`TemplateProber::set_listening`]).
     heard_whole: bool,
     published: bool,
+    /// The files it was published without and which have not settled since:
+    /// the source had none, or only one still settling. Not one whose
+    /// lookup failed, nor one it had and lost.
+    without: BTreeSet<Member>,
     /// When the published slot's sentinel was last re-HEADed.
     checked: Option<DateTime<Utc>>,
 }
@@ -555,6 +559,20 @@ impl TemplateProber {
             .filter(|(_, slot)| slot.published)
             .flat_map(|(&time, slot)| self.settled(time, slot))
             .collect()
+    }
+
+    /// Whether the slot at `time` was published without the file of the
+    /// parameter at `parameter` in [`TemplateSpec::parameters`] at `lead`,
+    /// which has not come since. `false` where that is not known: the slot is
+    /// not published, the file's lookup failed, or it was there and is gone.
+    pub fn published_without(&self, time: DateTime<Utc>, parameter: usize, lead: u32) -> bool {
+        let member = Member {
+            parameter: Some(parameter),
+            lead: Some(lead),
+        };
+        self.slots
+            .get(&time)
+            .is_some_and(|slot| slot.without.contains(&member))
     }
 
     /// Start from the files a prober of the same source listed before a
@@ -1016,6 +1034,9 @@ impl TemplateProber {
         if let (Some(FileState::Settled { version: old, .. }), Some(found)) = (&mut old, &version) {
             announced::complete(old, found);
         }
+        // Looked up at last: a published slot's file no lookup had answered
+        // for.
+        let first_answer = matches!(old, None | Some(FileState::Unanswered));
         let listed = match &old {
             Some(FileState::Settled { version, .. }) if slot.published => Some(version.clone()),
             _ => None,
@@ -1075,6 +1096,15 @@ impl TemplateProber {
                 report.added.push(file(version));
             }
         }
+        match &new {
+            FileState::Settled { .. } => {
+                slot.without.remove(&probe.member);
+            }
+            _ if slot.published && first_answer => {
+                slot.without.insert(probe.member);
+            }
+            _ => {}
+        }
         slot.files.insert(probe.member, new);
     }
 
@@ -1128,6 +1158,11 @@ impl TemplateProber {
                     self.spec.run_grace.num_minutes()
                 );
             }
+            let answered = missing.iter().filter(|member| {
+                let state = slot.files.get(member);
+                matches!(state, Some(FileState::Absent | FileState::Unsettled(_)))
+            });
+            slot.without = answered.copied().collect();
             slot.published = true;
             slot.checked = Some(now);
             published.push(time);
@@ -1760,6 +1795,56 @@ mod tests {
         prober.poll(&store, now).unwrap();
         assert_eq!(prober.files().len(), 9);
         assert!(prober.waiting().is_empty());
+    }
+
+    /// A run published without some files: known of the one the server does
+    /// not have, until it comes; not of one whose lookup failed, until it is
+    /// answered, nor of one that was there and is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_knows_which_files_it_was_published_without() {
+        let parameter = |token: &str| TemplateParameter {
+            token: token.into(),
+            leads: vec![0, 1],
+        };
+        let (meta, store, mut prober) = setup(TemplateSpec {
+            parameters: ["t", "u"].map(parameter).to_vec(),
+            time_window: Some(TimeWindow::parse("-PT4H").unwrap()),
+            run_grace: Duration::minutes(30),
+            ..TemplateSpec::new(
+                "",
+                "%Y%m%d{run}_{parameter}_{lead:1}.grib2",
+                Schedule::Runs { run_hours: vec![6] },
+                "test",
+            )
+        });
+        let run = at(RUN_06);
+        let key = |token: &str, lead| format!("2026101706_{token}_{lead}.grib2");
+        let uploaded = Some(at("2026-10-17T06:10:00Z"));
+        meta.set(&key("t", 0), 100, uploaded);
+        meta.set(&key("t", 1), 100, uploaded);
+        meta.failing.lock().unwrap().insert(key("u", 1));
+        let mut now = at("2026-10-17T07:00:00Z");
+        let mut poll = |after: Duration| {
+            now += after;
+            prober.poll(&store, now).unwrap();
+            let without = |parameter, lead| prober.published_without(run, parameter, lead);
+            let files = prober.files().len();
+            (files, [without(0, 1), without(1, 0), without(1, 1)])
+        };
+        poll(Duration::zero());
+        assert_eq!(poll(Duration::zero()), (0, [false; 3]), "not published");
+        let grace = Duration::minutes(31);
+        assert_eq!(poll(grace), (2, [false, true, false]));
+
+        // The failed lookup is answered, one file comes, one goes.
+        meta.failing.lock().unwrap().clear();
+        meta.set(&key("u", 0), 100, uploaded);
+        meta.remove(&key("t", 1));
+        assert_eq!(poll(SETTLED_RECHECK), (3, [false, false, true]));
+        // `t` at 1 is looked at again once the sentinel has changed.
+        meta.set(&key("t", 0), 120, uploaded);
+        poll(SETTLED_RECHECK);
+        assert_eq!(poll(Duration::minutes(1)), (2, [false, false, true]));
     }
 
     /// A settled file replaced in place: the slow recheck sees the

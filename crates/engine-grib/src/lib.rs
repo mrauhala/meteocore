@@ -1523,6 +1523,7 @@ impl GribEngine {
                     .or_insert_with(|| StepFile {
                         grib_url,
                         messages: Vec::new(),
+                        unpublished: Vec::new(),
                     })
                     .messages
                     .extend(messages);
@@ -2016,7 +2017,7 @@ impl GribEngine {
         param: &str,
         keys: &ParameterKeys,
     ) -> Result<Arc<DecodedGrid>, DataServerError> {
-        let entry = canonical_message(step_file, param, keys.get(param), None)?;
+        let entry = canonical_message(step_file, param, keys.get(param), None)?.unwrap();
         self.fetch_grid_by_entry(step_file.message_url(entry), entry, GridFill::Insert)
     }
 
@@ -2066,12 +2067,13 @@ impl GribEngine {
         })
     }
 
-    /// The message a map field of `run`'s `step_file` draws: `parameter`,
+    /// What a map field of `run`'s `step_file` draws: the message of `parameter`,
     /// else the step's default product ([`map_name`]), at the run's
     /// canonical key moved to the map level ([`Self::map_level`]).
     /// `render_field` and `content_version_for` share it, so a frame's
-    /// cache-key version names the message rendered (#1334). From the
-    /// snapshot, without copying the run's keys.
+    /// cache-key version names the message rendered (#1334), or that the
+    /// source published none (#1776). From the snapshot, without copying
+    /// the run's keys.
     fn map_message<'a>(
         &self,
         catalog: &'a Catalog,
@@ -2079,24 +2081,28 @@ impl GribEngine {
         step_file: &'a StepFile,
         parameter: Option<&'a str>,
         z: Option<f64>,
-    ) -> Result<MapMessage<'a>, DataServerError> {
+    ) -> Result<Drawn<'a>, DataServerError> {
         let name = map_name(step_file, parameter);
         let level = self.map_level(catalog, run.reference_time, name, z)?;
         let key = catalog
             .parameter_keys(&run.reference_time)
             .and_then(|keys| keys.get(name));
         let entry = canonical_message(step_file, name, key, level)?;
-        Ok(MapMessage {
-            name,
-            entry,
-            url: step_file.message_url(entry),
-        })
+        Ok(entry.map_or(Drawn::Unpublished, |entry| {
+            Drawn::Message(MapMessage {
+                name,
+                entry,
+                url: step_file.message_url(entry),
+            })
+        }))
     }
 
     /// One map field of `run`'s `step_file`: `parameter` (else the step's
     /// default product) at the level `map_level` selects: the parameter's
     /// own level in the run nearest the requested one, else its first,
-    /// resampled onto the request in display units.
+    /// resampled onto the request in display units. Nodata where the source
+    /// published no such field ([`Drawn::Unpublished`]); a field that cannot
+    /// be read is an error, never nodata.
     fn render_field(
         &self,
         catalog: &Catalog,
@@ -2105,7 +2111,20 @@ impl GribEngine {
         parameter: Option<&str>,
         field: &MapField<'_>,
     ) -> Result<RasterTile, DataServerError> {
-        let drawn = self.map_message(catalog, run, step_file, parameter, field.z)?;
+        let drawn = match self.map_message(catalog, run, step_file, parameter, field.z)? {
+            Drawn::Message(message) => message,
+            Drawn::Unpublished => {
+                let pixels = field.width as usize * field.height as usize;
+                return Ok(RasterTile {
+                    width: field.width,
+                    height: field.height,
+                    values: RasterValues::F32 {
+                        data: vec![f32::NAN; pixels],
+                        nodata: None,
+                    },
+                });
+            }
+        };
         let grid = self.fetch_grid_by_entry(drawn.url, drawn.entry, GridFill::Insert)?;
 
         // Apply unit conversion so colormap ranges use display units.
@@ -2408,7 +2427,34 @@ struct MapField<'a> {
     z: Option<f64>,
 }
 
-/// The message a map field draws ([`GribEngine::map_message`]).
+/// What a map field draws ([`GribEngine::map_message`]).
+enum Drawn<'a> {
+    Message(MapMessage<'a>),
+    /// Nodata: the source published no such field at the step
+    /// ([`StepFile::unpublished`], #1776).
+    Unpublished,
+}
+
+impl<'a> Drawn<'a> {
+    fn message(self) -> Option<MapMessage<'a>> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Unpublished => None,
+        }
+    }
+
+    /// The cache-key version of the frame. A frame without a field has one
+    /// of its own, so its nodata tiles do not outlive a file that comes
+    /// later.
+    fn content_version(&self) -> u64 {
+        match self {
+            Self::Message(message) => message.content_version(),
+            Self::Unpublished => 1,
+        }
+    }
+}
+
+/// The message a map field draws.
 struct MapMessage<'a> {
     /// The parameter drawn: the requested one, else the step's default.
     name: &'a str,
@@ -2428,7 +2474,8 @@ impl MapMessage<'_> {
     fn content_version(&self) -> u64 {
         let mut hasher = std::hash::DefaultHasher::new();
         (self.url, self.entry.offset, self.entry.size_hint()).hash(&mut hasher);
-        hasher.finish().max(1)
+        // 1 is a frame without a message.
+        hasher.finish().max(2)
     }
 }
 
@@ -2442,7 +2489,8 @@ impl MapMessage<'_> {
 /// the level against the parameter's own levels in the run (`map_level`).
 /// What is still missing here is a fault of the data, an `Engine` error
 /// (#1506): a parameter the run selected for it lacks (`key` `None`), or a
-/// step without the field at that level, an incomplete step file. Retrying
+/// step without the field at that level, an incomplete step file, unless the
+/// source is known not to have published it: `None` (#1776). Retrying
 /// will not draw it, so neither is a 503. WMS draws the error tile its
 /// `WmsErrorTiles` alert counts; Maps and Tiles answer 500.
 fn canonical_message<'a>(
@@ -2450,7 +2498,7 @@ fn canonical_message<'a>(
     param: &str,
     key: Option<&ParameterKey>,
     level: Option<f64>,
-) -> Result<&'a catalog::MessageEntry, DataServerError> {
+) -> Result<Option<&'a catalog::MessageEntry>, DataServerError> {
     let key = key.ok_or_else(|| {
         DataServerError::Engine(format!(
             "Parameter '{param}' is missing from the run selected to draw it ({})",
@@ -2458,17 +2506,18 @@ fn canonical_message<'a>(
         ))
     })?;
     let level = GribEngine::key_level(key, level);
-    step_file
-        .messages
-        .iter()
-        .find(|m| key.matches_at(m, level))
-        .ok_or_else(|| {
-            DataServerError::Engine(format!(
-                "Parameter '{param}' ({} level {level:?}) is missing from its forecast step \
-                 {}: an incomplete step file",
-                key.levtype, step_file.grib_url
-            ))
-        })
+    let entry = step_file.messages.iter().find(|m| key.matches_at(m, level));
+    let unpublished = |absent: &ParameterKey| {
+        absent.param == key.param && absent.levtype == key.levtype && absent.level == level
+    };
+    if entry.is_none() && !step_file.unpublished.iter().any(unpublished) {
+        return Err(DataServerError::Engine(format!(
+            "Parameter '{param}' ({} level {level:?}) is missing from its forecast step \
+             {}: an incomplete step file",
+            key.levtype, step_file.grib_url
+        )));
+    }
+    Ok(entry)
 }
 
 /// The parameter a map of `step_file` draws: `parameter`, else the step's
@@ -3720,6 +3769,7 @@ mod tests {
         let step = StepFile {
             grib_url: "fixture".into(),
             messages: parsed.messages.clone(),
+            unpublished: Vec::new(),
         };
         assert_eq!(
             step.find_message("APCP_acc_6h", None).unwrap().offset,
@@ -3823,6 +3873,7 @@ mod tests {
                         StepFile {
                             grib_url: "fixture".into(),
                             messages,
+                            unpublished: Vec::new(),
                         },
                     )]
                     .into(),
@@ -3929,6 +3980,7 @@ mod tests {
         let mut sf = StepFile {
             grib_url: "synthetic".into(),
             messages: parsed.messages,
+            unpublished: Vec::new(),
         };
         for (i, entry) in sf.messages.iter().enumerate() {
             // Decoded-grid injection isolates catalog/statistic selection from
@@ -3958,6 +4010,7 @@ mod tests {
         let empty_analysis = StepFile {
             grib_url: "analysis".into(),
             messages: vec![],
+            unpublished: Vec::new(),
         };
         let mut catalog = Catalog::new();
         catalog.runs.insert(
@@ -4084,6 +4137,7 @@ mod tests {
             StepFile {
                 grib_url: "unused".into(),
                 messages: Vec::new(),
+                unpublished: Vec::new(),
             }
         }
         let run_a: DateTime<Utc> = "2026-06-07T00:00:00Z".parse().unwrap();

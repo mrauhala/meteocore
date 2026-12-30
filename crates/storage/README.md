@@ -238,6 +238,9 @@ most a file can hold (`sizes_are_bounds`), and a version already known is
 kept while the page agrees with it. `DataStore::get_directories` fetches the
 pages.
 
+`published_without` tells a caller which files a published run lacks because
+the server answered that it has none, apart from those whose lookup failed.
+
 `max_seen_slots` limits the search to the runs the caller keeps: a server
 that keeps a day of runs is not asked for the files of each.
 

@@ -295,6 +295,7 @@ async fn engine(count: usize, delay: Duration, cache_mb: u64) -> (GribEngine, Ve
                 StepFile {
                     grib_url: "f000.grib2".into(),
                     messages: entries.clone(),
+                    unpublished: Vec::new(),
                 },
             )]
             .into_iter()

@@ -788,6 +788,7 @@ fn the_snapshot_round_trips_every_entry() {
                 StepFile {
                     grib_url: sfc.into(),
                     messages,
+                    unpublished: Vec::new(),
                 },
             )]),
         },
@@ -954,6 +955,7 @@ fn snapshot_size_of_an_ecmwf_run() {
             StepFile {
                 grib_url: data.to_string(),
                 messages,
+                unpublished: Vec::new(),
             },
         );
         known.insert(format!("gfs/{name}.idx"), (text.len() as u64, Utc::now()));
@@ -1032,6 +1034,7 @@ fn snapshot_size_of_an_ecmwf_run() {
                 StepFile {
                     grib_url: data.to_string(),
                     messages,
+                    unpublished: Vec::new(),
                 },
             );
             known.insert(format!("{name}.index"), (35_505, Utc::now()));

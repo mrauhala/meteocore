@@ -645,7 +645,9 @@ gh issue create --title "..." --label "bug,priority: high" --milestone "v0.2"
    with nodata in its place: the rendered and meta-tile caches keep every
    `Ok` tile with no TTL, so a gap from a short outage would outlive it
    (#993, #1051). Only a tile or field the source itself declares empty
-   (a COG tile with `byte_count == 0`) or bytes that do not decode are
+   (a COG tile with `byte_count == 0`), a field a `[grib.files]` source
+   answered it does not publish at that step (#1776: `StepFile::unpublished`,
+   with a content version of its own) or bytes that do not decode are
    nodata. A missing object is engine-specific: an ODIM PVOL draws a typed
    `NotFound` as nodata (#993/#996), an ODIM composite answers 503 until the
    next scan drops the entry (#1506). GeoTIFF draws a gone remote object's
