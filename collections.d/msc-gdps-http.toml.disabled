@@ -1,0 +1,91 @@
+# Canadian GEM global forecast (GDPS, 15 km product on a regular 0.15 degree
+# grid), read from the MSC Datamart's HTTP server without index files.
+#
+# DISABLED by default: it reads from dd.weather.gc.ca, a public server. To run:
+#   1. rename to drop `.disabled`
+#   2. cargo run -p server -- --collections=msc-gdps-http
+#
+# The Datamart publishes one GRIB2 message per file: one file per parameter,
+# level and forecast hour, in a directory per day, run and hour. The files are
+# found by name. Each poll makes one HEAD per run in `run_window` that is not
+# out yet; when a run appears, one per file listed below: parameters x levels
+# x leads, 1052 for this file. A run (00 and 12 UTC) appears 3 h 45 min after
+# its time and is uploaded over about 70 minutes, so `run_grace` is longer.
+# At most 8 requests go to the host at once, 4 of them for polls.
+#
+# Fields are JPEG 2000 packed, 1-3 MB each, and fetched when first drawn or
+# queried. A position query decodes every field it reads whole, about 0.2 s of
+# one core each: ask for the parameters and times needed. The message cache
+# keeps what was read.
+id = "msc-gdps-http"
+title = "GDPS Global Forecast (MSC)"
+description = "Global Deterministic Prediction System of Environment and Climate Change Canada, on a regular 0.15 degree grid, read from the MSC Datamart."
+engine_type = "grib"
+apis = ["edr", "wms", "maps", "tiles"]
+keywords = ["forecast", "NWP", "GDPS", "GEM", "Canada", "global"]
+
+[license]
+title = "Environment and Climate Change Canada Data Servers End-use Licence"
+url = "https://eccc-msc.github.io/open-data/licence/readme_en/"
+
+[grib]
+data_path = "https://dd.weather.gc.ca/"
+run_hours = [0, 12]
+max_runs = 1
+poll_interval_secs = 600
+# msc-gdps-http-single and msc-gdps-http-pressure.
+level_types = ["single", "pressure"]
+message_cache_mb = 1024
+
+[grib.files]
+prefix_pattern = "%Y%m%d/WXO-DD/model_gdps/15km/{run}/{lead:3}/"
+filename_template = "%Y%m%dT{run}Z_MSC_GDPS_{parameter}_LatLon0.15_PT{lead:3}H.grib2"
+# Published hourly to 240 h; every third hour is served here.
+leads = "0/240/3"
+run_window = "P1D"
+run_grace = "PT2H"
+
+# `name` is the name served. ECMWF's short names are used here, which the
+# built-in styles and the derived wind, humidity and dew point know.
+[[grib.files.parameters]]
+file = "AirTemp_AGL-2m"
+name = "2t"
+
+[[grib.files.parameters]]
+file = "DewPoint_AGL-2m"
+name = "2d"
+
+[[grib.files.parameters]]
+file = "WindU_AGL-10m"
+name = "10u"
+
+[[grib.files.parameters]]
+file = "WindV_AGL-10m"
+name = "10v"
+
+[[grib.files.parameters]]
+file = "Pressure_MSL"
+name = "msl"
+
+[[grib.files.parameters]]
+file = "TotalCloudCover_Sfc"
+name = "tcc"
+
+# Accumulated since the start of the run, so there is no file at hour 0.
+[[grib.files.parameters]]
+file = "Precip-Accum_Sfc"
+name = "tp"
+leads = "3/240/3"
+
+[[grib.files.parameters]]
+file = "AirTemp_IsbL-{level:4}"
+name = "t"
+levels = [850, 700, 500]
+
+[[grib.files.parameters]]
+file = "GeopotentialHeight_IsbL-{level:4}"
+name = "gh"
+levels = [850, 700, 500]
+
+[wms]
+webp_quality = 80

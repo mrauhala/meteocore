@@ -27,6 +27,7 @@ const ID: &str = "forecast-pressure";
 
 fn grib_config() -> GribConfig {
     GribConfig {
+        files: None,
         level_types: Some(vec![GribLevelType::Pressure]),
         data_path: Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))

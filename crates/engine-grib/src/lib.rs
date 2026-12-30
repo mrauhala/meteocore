@@ -17,6 +17,9 @@ mod display_units_tests;
 mod empty_catalog_tests;
 #[cfg(test)]
 mod field_plan_tests;
+mod files;
+#[cfg(test)]
+mod files_tests;
 #[cfg(test)]
 mod geopotential_tests;
 pub mod index;
@@ -232,6 +235,9 @@ enum ScanMode {
     /// (`""` = root). Named for the *prefix* behavior, not the backend: the
     /// store may be local or remote.
     FixedPrefix { prefix: String },
+    /// A source without index files, `[grib.files]`: one message a file,
+    /// found by name ([`files`]).
+    Files(Box<files::FileSource>),
 }
 
 /// The store of a remote source, S3 `endpoint` and `bucket` or an Azure
@@ -739,7 +745,13 @@ impl GribEngine {
         // (#1560). Mutual exclusivity is enforced at
         // config load (`GribConfig` validation); re-check the presence here so
         // the engine has a clear error if constructed directly.
-        let (store, scan_mode) = if let Some(data_path) = config.data_path.as_deref() {
+        let (store, scan_mode) = if let Some(files) = &config.files {
+            let (store, files) = files::FileSource::new(collection_id, config, files)?;
+            (
+                store.for_collection(collection_id),
+                ScanMode::Files(Box::new(files)),
+            )
+        } else if let Some(data_path) = config.data_path.as_deref() {
             let (store, source_prefix) = ds_storage::build_store(data_path).map_err(|e| {
                 DataServerError::Config(format!(
                     "Collection '{collection_id}': failed to build store for data_path \
@@ -849,7 +861,10 @@ impl GribEngine {
             }),
         };
 
-        if let Some(store) = state {
+        // A snapshot saves reading index files; a source without any has
+        // nothing to restore, and finds its files again by name.
+        let indexed = !matches!(engine.source.scan_mode, ScanMode::Files(_));
+        if let Some(store) = state.filter(|_| indexed) {
             let writer = engine.restore_state(store);
             Arc::get_mut(&mut engine.source)
                 .expect("the source is not shared before the build returns")
@@ -901,6 +916,9 @@ impl GribEngine {
     }
 
     fn scan_at(&self, now: DateTime<Utc>) -> Result<(), DataServerError> {
+        if let ScanMode::Files(files) = &self.source.scan_mode {
+            return self.scan_files(files, now);
+        }
         // A scan's LISTs and index reads are background work (#1530): no
         // request waits on them, so they hold at most half a bucket's
         // permits and leave requests room.
@@ -919,6 +937,7 @@ impl GribEngine {
                 reference_time: now,
                 prefix: prefix.clone(),
             }],
+            ScanMode::Files(_) => Vec::new(),
         };
 
         // Optional filename substring filter. Applied in addition to the
@@ -1894,7 +1913,7 @@ impl GribEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
             match result {
-                Ok(meta) => {
+                Ok(metadata::Header { message: meta, .. }) => {
                     changed |= self.populate_message_metadata(&entry.key(), &meta, entry.step_kind);
                     changed |=
                         self.populate_geometry(file.message_url(entry), entry, meta.geometry);

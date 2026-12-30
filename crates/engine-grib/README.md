@@ -30,6 +30,10 @@ level type) exposes every parameter; each retained run is an EDR instance.
   sidecars are fetched eight at a time; the data file is the index path
   with `index_suffix` replaced by `data_suffix`, and files of one run and
   step are merged.
+- **Files found by name.** Some producers publish one message per file and
+  no sidecars, on a server that cannot be listed: `[grib.files]` below.
+  The poll asks for the files of the newest runs by name (HEAD), and a run
+  is served once every file listed in the configuration is there.
 - **Restarts.** With `[server] state_dir`, the catalog's index files are
   kept in `<state_dir>/<collection id>.grib.state`: gzip-compressed JSON
   of each file's listed size and last-modified time, run, step and
@@ -348,6 +352,43 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 [`derived-wind`](../../testdata/grib-arpege-wind/derived-wind.toml)).
 `server --auto-collections <DIR>` serves `.grib2`/`.grb2` files that have
 `.index` or `.idx` sidecars.
+
+### Files found by name
+
+`[grib.files]` serves a source without index files: one GRIB2 message per
+file, one file per parameter, level and forecast step. `data_path` is the
+base URL (or a local mirror), `run_hours` the runs and `max_runs`, required,
+how many are kept. The settings of an indexed source (`endpoint`, `bucket`,
+`azure`, `fallback`, `prefix_pattern`,
+`index_*`, `data_suffix`, `filename_contains`, `parameters`,
+`expected_steps`) do not go with it.
+
+| Key | Meaning |
+|---|---|
+| `prefix_pattern`, `filename_template` | a file's directory and name: strftime codes of the run's date, `{run}` its two-digit hour, `{lead:3}` the step in hours with three digits (1 to 4), `{parameter}` a parameter's `file` |
+| `leads` | the steps in hours: `"0/78/1,81/120/3"`, ranges as `first/last/every` |
+| `run_window` | how far back runs are looked for; default `P2D` |
+| `min_age` | a file unmodified this long is whole; default `PT10M`. A newer one is once two more polls find it unchanged |
+| `run_grace` | after its first file, how long a run waits for missing ones before it is served without them; default `PT30M`. Set it past the producer's upload time |
+| `[[grib.files.parameters]]` | what is served; nothing else is looked for |
+
+A parameter has `file`, the text `{parameter}` stands for, which may span
+directories; `name`, the name served, default `file`; `levels`, one file
+each, with `{level}` or `{level:4}` in `file`; and `leads` of its own where
+they differ, as for an accumulation with no file at step 0. ECMWF's short
+names as `name` (`2t`, `10u`, `msl`) give the built-in styles and pair the
+derived wind and humidity.
+
+- The level, unit and statistic come from the header of one file per
+  parameter and level, never from the name. A file of several messages, or
+  two entries of one name at one level, is left out with a WARN.
+- A poll makes one HEAD per run not out yet, and one per listed file when a
+  run appears. An HTTP host gets at most 8 requests at once.
+- There is no catalog snapshot: a restart looks the kept runs up again,
+  35 s for the 1052 files of the GDPS example.
+
+[`msc-gdps-http`](../../collections.d/msc-gdps-http.toml.disabled) serves
+the Canadian GDPS from the MSC Datamart this way.
 
 ## Limits
 
