@@ -78,6 +78,17 @@
 //! caller's function instead of a HEAD, with everything above unchanged: a
 //! THREDDS catalog answers for a whole directory in one GET
 //! ([`super::CatalogProber`], #1170).
+//!
+//! # Files announced
+//!
+//! A caller told of new files by a push feed, as WIS2 notifications do
+//! (#1765), hands them over with [`TemplateProber::announce`]: they settle
+//! at once, without a HEAD. The polls then only look for what the feed
+//! missed. See the `announced` module.
+
+mod announced;
+
+pub use announced::Announced;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -327,6 +338,11 @@ pub struct TemplateProber {
     /// The files of a slot, the sentinel first.
     members: Vec<Member>,
     slots: BTreeMap<DateTime<Utc>, Slot>,
+    /// Whether every new file is announced to the caller at present
+    /// ([`Self::set_listening`]).
+    listening: bool,
+    /// The files of each slot announced to, by key.
+    names: announced::Names,
 }
 
 /// Which of a slot's files: its parameter and lead, each `None` for a
@@ -341,8 +357,14 @@ struct Member {
 struct Slot {
     /// The files HEADed. A member not here has not been HEADed yet.
     files: BTreeMap<Member, FileState>,
-    /// When the sentinel was first seen; the grace period starts here.
+    /// When the sentinel was first seen, or a file first announced; the
+    /// grace period starts here.
     sentinel_seen: Option<DateTime<Utc>>,
+    /// A file of it was announced.
+    announced: bool,
+    /// Nothing of it was there when the caller was already listening, so
+    /// every file of it is announced ([`TemplateProber::set_listening`]).
+    heard_whole: bool,
     published: bool,
     /// When the published slot's sentinel was last re-HEADed.
     checked: Option<DateTime<Utc>>,
@@ -394,6 +416,8 @@ impl TemplateProber {
             spec,
             members,
             slots: BTreeMap::new(),
+            listening: false,
+            names: announced::Names::default(),
         })
     }
 
@@ -513,7 +537,7 @@ impl TemplateProber {
     pub fn has_pending_slot(&self) -> bool {
         self.slots
             .values()
-            .any(|slot| !slot.published && slot.is_seen(self.members[0]))
+            .any(|slot| !slot.published && slot.is_begun(self.members[0]))
     }
 
     /// HEAD the settled file `key` again on the next poll, ahead of
@@ -748,14 +772,14 @@ impl TemplateProber {
         // The slots left to look for, by `max_seen_slots`.
         let mut wanted = self.spec.max_seen_slots.map(|max| {
             let mut newest_first = self.slots.values().rev();
-            let newest = newest_first.find(|slot| slot.published || slot.is_seen(sentinel));
+            let newest = newest_first.find(|slot| slot.published || slot.is_begun(sentinel));
             max.saturating_add(usize::from(newest.is_some_and(|slot| !slot.published)))
         });
         for (&time, slot) in self.slots.iter().rev() {
             if wanted == Some(0) {
                 break;
             }
-            if slot.published || slot.is_seen(sentinel) {
+            if slot.published || slot.is_begun(sentinel) {
                 wanted = wanted.map(|wanted| wanted - 1);
             }
             if slot.published {
@@ -763,10 +787,13 @@ impl TemplateProber {
             }
             if !slot.is_seen(sentinel) {
                 push(time, sentinel, Why::Discover);
-                continue;
+                if !slot.announced {
+                    continue;
+                }
             }
+            let awaited = self.awaited(slot, now);
             for &member in &self.members[1..] {
-                if !slot.is_seen(member) {
+                if !slot.is_seen(member) && !awaited.contains(&member) {
                     push(time, member, Why::Discover);
                 }
             }
@@ -824,7 +851,13 @@ impl TemplateProber {
             }
             !oversized
         });
-        let old = slot.files.remove(&probe.member);
+        if sentinel && version.is_none() && self.listening && !slot.announced {
+            slot.heard_whole = true;
+        }
+        let mut old = slot.files.remove(&probe.member);
+        if let (Some(FileState::Settled { version: old, .. }), Some(found)) = (&mut old, &version) {
+            announced::complete(old, found);
+        }
         let listed = match &old {
             Some(FileState::Settled { version, .. }) if slot.published => Some(version.clone()),
             _ => None,
@@ -904,9 +937,7 @@ impl TemplateProber {
             }
             // Partial only once every missing file has been answered, so a
             // HEAD cap still working through a run does not cut it short.
-            let graced = slot
-                .sentinel_seen
-                .is_some_and(|seen| now - seen >= self.spec.run_grace)
+            let graced = slot.is_graced(now, self.spec.run_grace)
                 && missing.iter().all(|member| slot.files.contains_key(member));
             if !missing.is_empty() && !graced {
                 continue;
@@ -1022,6 +1053,16 @@ fn lead_widths(pattern: &str) -> Vec<usize> {
 }
 
 impl Slot {
+    /// Whether its files have begun to appear.
+    fn is_begun(&self, sentinel: Member) -> bool {
+        self.announced || self.is_seen(sentinel)
+    }
+
+    /// Whether `grace` has passed since its first file.
+    fn is_graced(&self, now: DateTime<Utc>, grace: Duration) -> bool {
+        self.sentinel_seen.is_some_and(|seen| now - seen >= grace)
+    }
+
     /// Whether `member`'s file has been seen and not lost since.
     fn is_seen(&self, member: Member) -> bool {
         matches!(
