@@ -179,6 +179,30 @@ unlike GeoTIFF's one band per collection.
   compares the old full-decode probes with header probes using a real global
   ECMWF field and simulated GET latency (`--ignored --nocapture`).
 
+## Files found by name (`[grib.files]`, `files.rs`)
+
+- `ScanMode::Files` replaces the whole index scan: `scan_at` hands over to
+  `scan_files`. `ds_storage`'s `TemplateProber` finds the files; no
+  producer's layout belongs in code, only in the config's templates.
+- The catalog is `catalog_of` over `FileField { run, step, message }`, a
+  pure function of the files known, built anew each scan. That struct is
+  the seam: another way of learning of files (a notification naming a URL)
+  gives `FileField`s and nothing past the catalog changes.
+- An entry is offset 0 and the file's size. `levtype` and `level` come from
+  one header read per configured parameter and level (`level_of`, Code Table
+  4.5), kept for the process. An unnamed surface becomes
+  `surface-type-<n>`, never the ground.
+- `StepKind` is `Instant` for every file: an accumulation since the run's
+  start is one parameter, as ECMWF's `tp` is. The statistic from the header
+  still names it.
+- A run joins whole (`run_grace`), so `max_runs` never keeps an extra one
+  for a publishing run. `max_seen_slots` stops the prober looking for runs
+  that `max_runs` would drop.
+- No index snapshot is written or restored, so `catalog_state::VERSION` is
+  not concerned.
+- A file replaced by one of the same size keeps its cached field, as for an
+  indexed source.
+
 ## Real index files
 
 `real_index_tests.rs` parses and scans index files as published, in
@@ -487,6 +511,15 @@ entries' generation, so a quiet catalog is not rewritten every poll.
 - Size: three runs of 290 ECMWF index files of 164 messages are 1.2 MB
   gzipped (the format notes in `catalog_state.rs`;
   `snapshot_size_of_an_ecmwf_run`, `--ignored --nocapture`).
+
+## JPEG 2000 (template 5.40)
+
+`grib` decodes it with `hayro-jpeg2000` (Rust, `forbid(unsafe_code)`), not
+OpenJPEG: on a 2400 × 1201 GDPS field both take about 0.16 s and give the
+same values. The decoder sizes its buffers by the image the codestream
+declares, so `jpeg2000::check_codestream` first holds that image to the
+encoded values, one component, no subsampling. There are no partial reads:
+a point query decodes the whole field, as a map does.
 
 ## v1 limitations (GFS)
 

@@ -4226,8 +4226,127 @@ fn check_secret_bearing_url(key: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A source whose files are found by name, `[grib.files]`: one GRIB2
+/// message per file, one file per parameter (and level) and forecast step,
+/// without index files. `data_path` is its base and `run_hours` its runs.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GribFilesConfig {
+    /// Directories below `data_path`, as a template: strftime codes of the
+    /// run's date, `{run}` its hour, `{lead:3}` the step in hours in so many
+    /// digits, 1 to 4, and `{parameter}` a parameter's `file`.
+    #[serde(default)]
+    pub prefix_pattern: String,
+    /// The filename, a template as `prefix_pattern`.
+    pub filename_template: String,
+    /// The steps published, in hours: a comma-separated list of hours or
+    /// `first/last/every` ranges, `"0/78/1,81/120/3"`.
+    pub leads: Option<String>,
+    /// How far back runs are looked for (ISO 8601 duration). Default:
+    /// [`Self::DEFAULT_RUN_WINDOW`].
+    pub run_window: Option<String>,
+    /// A file unmodified this long is whole (ISO 8601 duration). Default:
+    /// 10 minutes. A newer one is once two polls find it unchanged.
+    pub min_age: Option<String>,
+    /// How long after its first file a run is served without the files
+    /// still missing (ISO 8601 duration). Default: 30 minutes. Set it past
+    /// the time the producer takes to upload a run.
+    pub run_grace: Option<String>,
+    /// The parameters served; nothing else on the server is looked for.
+    pub parameters: Vec<GribFilesParameter>,
+}
+
+/// One entry of `[[grib.files.parameters]]`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GribFilesParameter {
+    /// What `{parameter}` stands for in its files' names, which may span
+    /// directories. With `levels`, `{level}` in it is a level, `{level:4}`
+    /// one of four digits.
+    pub file: String,
+    /// The name it is served under. Default: `file`.
+    pub name: Option<String>,
+    /// The levels it has a file each of, as the names spell them. The level
+    /// served is the one each message states.
+    pub levels: Option<Vec<u32>>,
+    /// Its steps where they differ from `[grib.files] leads`: an
+    /// accumulation may have none at 0.
+    pub leads: Option<String>,
+}
+
+/// One file name part of [`GribFilesConfig::expanded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GribFilesToken {
+    /// What `{parameter}` stands for.
+    pub token: String,
+    /// The name its field is served under.
+    pub name: String,
+    /// Its steps in hours, ascending.
+    pub leads: Vec<u32>,
+}
+
+impl GribFilesConfig {
+    pub const DEFAULT_RUN_WINDOW: &'static str = "P2D";
+
+    /// Every parameter and level listed, in order; `Err` says what is wrong
+    /// with one.
+    pub fn expanded(&self) -> Result<Vec<GribFilesToken>, String> {
+        let mut tokens = Vec::new();
+        for parameter in &self.parameters {
+            let GribFilesParameter { file, name, .. } = parameter;
+            let name = name.as_ref().unwrap_or(file);
+            if name.trim().is_empty() || name.contains(['{', '}']) {
+                return Err(format!("parameter '{file}' needs a 'name'"));
+            }
+            let leads = parameter.leads.as_ref().or(self.leads.as_ref());
+            let leads = leads
+                .ok_or_else(|| format!("parameter '{file}' has no 'leads', nor has the table"))?;
+            let leads: Vec<u32> = parse_step_schedule(leads)
+                .map_err(|why| format!("leads of '{file}': {why}"))?
+                .into_iter()
+                .collect();
+            let at_level = |level: u32| {
+                let mut token = file.replace("{level}", &level.to_string());
+                for width in 1..=6 {
+                    token =
+                        token.replace(&format!("{{level:{width}}}"), &format!("{level:0width$}"));
+                }
+                token
+            };
+            let files = match &parameter.levels {
+                None => vec![file.clone()],
+                Some(levels) if levels.is_empty() => {
+                    return Err(format!("parameter '{file}' lists no level in 'levels'"))
+                }
+                Some(levels) => levels.iter().map(|&level| at_level(level)).collect(),
+            };
+            for token in files {
+                if token.contains(['{', '}']) || (parameter.levels.is_some() && token == *file) {
+                    return Err(format!(
+                        "parameter '{file}' names {{level}} or {{level:N}}, N of 1 to 6 digits, \
+                         exactly when it lists 'levels'"
+                    ));
+                }
+                tokens.push(GribFilesToken {
+                    token,
+                    name: name.clone(),
+                    leads: leads.clone(),
+                });
+            }
+        }
+        if tokens.is_empty() {
+            return Err("lists no 'parameters'".into());
+        }
+        Ok(tokens)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct GribConfig {
+    /// Files found by name instead of by index files, `[grib.files]`.
+    /// Needs `data_path` and `max_runs`.
+    #[serde(default)]
+    pub files: Option<GribFilesConfig>,
     /// Expand this source into `{id}-single`, `{id}-pressure`, and/or
     /// `{id}-model`, only for enabled families present in the indexes.
     /// Omitted preserves the existing collection ID and canonical-level view.
@@ -4342,6 +4461,7 @@ impl GribConfig {
         index_format: Option<String>,
     ) -> Self {
         GribConfig {
+            files: None,
             level_types: None,
             data_path: Some(data_path.into()),
             endpoint: None,
@@ -4365,6 +4485,46 @@ impl GribConfig {
             index_format,
             filename_contains: None,
         }
+    }
+
+    /// Why `[grib.files]` cannot be served as configured, if so.
+    fn check_files(&self, files: &GribFilesConfig) -> Result<(), String> {
+        files.expanded()?;
+        if self.data_path.is_none() {
+            return Err("needs 'data_path', the URL or directory its files are below".into());
+        }
+        if self.max_runs.is_none_or(|runs| runs == 0) {
+            return Err("needs 'max_runs', at least 1: each run kept is looked up by name".into());
+        }
+        let index_settings = [
+            ("endpoint", self.endpoint.is_some()),
+            ("bucket", self.bucket.is_some()),
+            ("azure", self.azure.is_some()),
+            ("fallback", self.fallback.is_some()),
+            ("prefix_pattern", self.prefix_pattern.is_some()),
+            ("index_suffix", self.index_suffix.is_some()),
+            ("data_suffix", self.data_suffix.is_some()),
+            ("index_format", self.index_format.is_some()),
+            ("filename_contains", self.filename_contains.is_some()),
+            ("expected_steps", self.expected_steps.is_some()),
+            ("parameters", self.parameters.is_some()),
+        ];
+        if let Some((key, _)) = index_settings.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "does not go with [grib] '{key}', of an indexed source"
+            ));
+        }
+        for (key, value) in [
+            ("run_window", &files.run_window),
+            ("min_age", &files.min_age),
+            ("run_grace", &files.run_grace),
+        ] {
+            if let Some(value) = value {
+                crate::datetime::parse_iso8601_duration(value)
+                    .map_err(|e| format!("{key} '{value}': {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// The run hours substituted into a remote `prefix_pattern`'s `{run}`.
@@ -6227,6 +6387,12 @@ impl ServerConfig {
                     return Err(crate::error::DataServerError::Config(format!(
                         "Collection '{id}': grib read_ahead must be at most \
                          {MAX_GRIB_READ_AHEAD} steps (0 turns it off)"
+                    )));
+                }
+
+                if let Some(Err(why)) = grib.files.as_ref().map(|files| grib.check_files(files)) {
+                    return Err(crate::error::DataServerError::Config(format!(
+                        "Collection '{id}': [grib.files] {why}"
                     )));
                 }
 
@@ -8957,6 +9123,43 @@ description = "Inline"
             err.contains("Duplicate collection ID 'radar'"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn grib_files_refuse_the_settings_of_an_indexed_source() {
+        let load = |extra: &str| {
+            let text = format!(
+                r#"
+                [server]
+                host = "127.0.0.1"
+                port = 8000
+                [[collections]]
+                id = "files"
+                title = "Files"
+                description = "Files"
+                engine_type = "grib"
+                [collections.grib]
+                data_path = "https://example.com/"
+                max_runs = 1
+                {extra}
+                [collections.grib.files]
+                filename_template = "{{parameter}}_%Y%m%d{{run}}_{{lead}}.grib2"
+                leads = "0"
+                parameters = [{{ file = "T" }}]
+                "#
+            );
+            toml::from_str::<ServerConfig>(&text).unwrap().validate()
+        };
+        load("").unwrap();
+        for (key, setting) in [
+            ("endpoint", r#"endpoint = "https://example.com""#),
+            ("bucket", r#"bucket = "b""#),
+            ("fallback", r#"fallback = { bucket = "b" }"#),
+            ("index_suffix", r#"index_suffix = ".idx""#),
+        ] {
+            let error = load(setting).unwrap_err().to_string();
+            assert!(error.contains(&format!("'{key}'")), "{error}");
+        }
     }
 
     #[test]

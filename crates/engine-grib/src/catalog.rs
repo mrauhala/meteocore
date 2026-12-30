@@ -63,6 +63,8 @@ fn is_named_single_level(levtype: &str) -> bool {
             | "high_cloud"
             | "equilibrium"
     )
+    // One an index-less source's message states (`files::level_of`).
+    || levtype.starts_with("surface-type-")
 }
 
 fn is_near_surface(levtype: &str, level: Option<u32>) -> bool {
