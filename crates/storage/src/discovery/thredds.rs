@@ -789,6 +789,13 @@ impl CatalogProber {
     ) -> Result<Self, DataServerError> {
         let invalid =
             |why: String| DataServerError::Config(format!("[{}] catalog_url: {why}", spec.label));
+        // A slot's files share one directory here, its catalog's.
+        if !spec.parameters.is_empty() || spec.prefix_pattern.contains("{lead") {
+            return Err(invalid(
+                "a source with a directory per parameter or lead is not read through a catalog"
+                    .into(),
+            ));
+        }
         let shown = redact::url(catalog_url);
         let root = Url::parse(catalog_url).map_err(|e| invalid(format!("`{shown}`: {e}")))?;
         if !matches!(root.scheme(), "http" | "https") || root.host_str().is_none() {
