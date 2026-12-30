@@ -451,6 +451,7 @@ impl GribEngine {
             .flat_map(|&file| {
                 names.iter().filter_map(move |&name| {
                     let drawn = self.map_message(catalog, run, file, name, field.z).ok()?;
+                    let drawn = drawn.message()?;
                     let length = drawn.entry.size_hint()?;
                     let key = MessageKey::new(Path::from(drawn.url).as_ref(), drawn.entry);
                     let resident = cache.is_resident(&key)

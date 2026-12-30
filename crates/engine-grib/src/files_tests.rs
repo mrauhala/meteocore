@@ -593,3 +593,111 @@ fn a_rounded_size_is_checked_against_the_message() {
     let exact = entry(Some(size), None);
     assert!(exact.is_whole(&bytes) && !exact.is_whole(&bytes[1..]));
 }
+
+/// A map at a level the source did not publish for its step is nodata: one
+/// `leads` does not list there, or one the run was published without
+/// (#1776). It is keyed apart from the field, so the file coming later is
+/// drawn. What could not be looked up or read stays an error.
+#[cfg(unix)]
+#[test]
+fn a_level_a_step_was_published_without_draws_nodata() {
+    use ds_core::error::ErrorClass;
+    use ds_core::map_engine::OutputCrs;
+
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let run = run(now);
+    let name = |level: u32, lead: u32| {
+        let run = run.format("%Y%m%d%H");
+        format!("{run}/T-{level}_{lead}.grib2")
+    };
+    let field = |level: u32| parameter_message(0, 0, 0x30, 280.0, [0; 4], 100, level * 100);
+    for level in [850, 700, 500, 300, 200] {
+        write(dir, &name(level, 0), &field(level));
+    }
+    write(dir, &name(850, 3), &field(850));
+    write(dir, &name(700, 3), &field(700));
+    // At step 3 500 hPa is not configured, 300 hPa is not there, and
+    // looking 200 hPa up fails: a link to itself.
+    let looped = dir.join(name(200, 3));
+    std::os::unix::fs::symlink(&looped, &looped).unwrap();
+    let mut config = config(
+        dir,
+        &[run.hour()],
+        serde_json::json!({
+            "prefix_pattern": "%Y%m%d{run}/",
+            "filename_template": "{parameter}_{lead:1}.grib2",
+            "leads": "0,3",
+            "run_window": "PT6H",
+            "run_grace": "PT1M",
+            "parameters": [
+                { "file": "T-{level}", "name": "t", "levels": [850, 700, 300, 200] },
+                { "file": "T-{level}", "name": "t", "levels": [500], "leads": "0" },
+            ],
+        }),
+    );
+    config.level_types = serde_json::from_value(serde_json::json!(["pressure"])).unwrap();
+    let engine = GribEngine::new("files", &config).unwrap();
+    assert!(engine.latest_reference_time().is_none(), "a lookup failed");
+    let now = now + chrono::Duration::minutes(2);
+    engine.scan_at(now).unwrap();
+    let time = Some(run + chrono::Duration::hours(3));
+    let bbox = [0.0, 0.0, 1.0, 1.0];
+    let map = |z: f64| {
+        let views = engine.level_collections();
+        let view = &views[0];
+        // Drawn at the level and step asked for, not at others.
+        assert_eq!(
+            view.resolve_elevation(Some("t"), Some(z), time, None),
+            Some(z)
+        );
+        assert_eq!(view.resolve_parameter_time(Some("t"), time, None), time);
+        let version = view.content_version_for(Some("t"), time, None, Some(z));
+        let one = view.get_raster_tile(
+            bbox,
+            2,
+            2,
+            time,
+            &OutputCrs::Wgs84,
+            Some("t"),
+            Some(z),
+            None,
+        );
+        let several =
+            view.get_raster_tiles(bbox, 2, 2, time, &OutputCrs::Wgs84, &["t"], Some(z), None);
+        assert_eq!(one.is_ok(), several.is_ok());
+        (version, one.map(|tile| tile.values.value_at(0)))
+    };
+    let value = |z| map(z).1.unwrap();
+    assert!(value(850.0).is_some());
+    assert_eq!(value(500.0), None, "not configured there");
+    assert_eq!(value(300.0), None, "published without it");
+    let error = map(200.0).1.unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Internal, "{error}");
+
+    // A file that was published and cannot be read.
+    {
+        let past = std::time::Instant::now();
+        let _expired = ds_core::deadline::enter(Some(past));
+        let error = map(700.0).1.unwrap_err();
+        assert_eq!(error.class(), ErrorClass::DeadlineExceeded, "{error}");
+    }
+    std::fs::remove_file(dir.join(name(700, 3))).unwrap();
+    map(700.0).1.unwrap_err();
+    engine.scan_at(now).unwrap();
+    map(700.0).1.unwrap_err();
+
+    // The late files come: their frames get other keys and are drawn.
+    let before = [200.0, 300.0, 500.0].map(|z| map(z).0);
+    std::fs::remove_file(&looped).unwrap();
+    write(dir, &name(300, 3), &field(300));
+    let later = now + ds_storage::discovery::SETTLED_RECHECK;
+    engine.scan_at(later).unwrap();
+    assert!(value(300.0).is_some());
+    assert_eq!(value(200.0), None, "looked up now, and not there");
+    let after = [200.0, 300.0, 500.0].map(|z| map(z).0);
+    assert_ne!(before[0], after[0]);
+    assert_ne!(before[1], after[1]);
+    assert_eq!(before[2], after[2]);
+}

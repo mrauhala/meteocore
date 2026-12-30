@@ -260,6 +260,8 @@ fn key_of(view: &GribEngine, step: u32, parameter: &str) -> MessageKey {
             Some(parameter),
             Some(150.0),
         )
+        .unwrap()
+        .message()
         .unwrap();
     MessageKey::new(Path::from(drawn.url).as_ref(), drawn.entry)
 }
@@ -719,6 +721,8 @@ fn a_frame_reads_ahead_only_later_steps_that_neither_cache_holds() {
                 Some("q"),
                 Some(150.0),
             )
+            .unwrap()
+            .message()
             .unwrap();
         let path = ObjectPath::from(drawn.url);
         let grid = crate::reader::read_message(&owner.source.store, &path, drawn.entry).unwrap();

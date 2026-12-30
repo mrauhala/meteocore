@@ -75,7 +75,21 @@ fn is_near_surface(levtype: &str, level: Option<u32>) -> bool {
     }
 }
 
+fn level_type(levtype: &str, level: Option<u32>) -> Option<GribLevelType> {
+    match levtype {
+        "hag" => Some(GribLevelType::Single),
+        named if is_named_single_level(named) => Some(GribLevelType::Single),
+        "pl" if level.is_some() => Some(GribLevelType::Pressure),
+        "ml" if level.is_some() => Some(GribLevelType::Model),
+        _ => None,
+    }
+}
+
 impl ParameterKey {
+    fn level_type(&self) -> Option<GribLevelType> {
+        level_type(&self.levtype, self.level)
+    }
+
     pub fn matches(&self, message: &MessageEntry) -> bool {
         self.matches_at(message, self.level)
     }
@@ -145,13 +159,7 @@ impl MessageEntry {
     }
 
     pub fn level_type(&self) -> Option<GribLevelType> {
-        match self.levtype.as_str() {
-            "hag" => Some(GribLevelType::Single),
-            named if is_named_single_level(named) => Some(GribLevelType::Single),
-            "pl" if self.level.is_some() => Some(GribLevelType::Pressure),
-            "ml" if self.level.is_some() => Some(GribLevelType::Model),
-            _ => None,
-        }
+        level_type(&self.levtype, self.level)
     }
 
     pub fn key(&self) -> ParameterKey {
@@ -230,6 +238,12 @@ pub struct StepFile {
     pub grib_url: String,
     /// All GRIB messages in this file, indexed by (param, levtype, level).
     pub messages: Vec<MessageEntry>,
+    /// Fields the source is known not to have published at this step: a map
+    /// draws nodata for one. Only a `[grib.files]` source knows
+    /// (`GribEngine::scan_files`); any other field missing here is a fault
+    /// of the data. Hashed into the catalog's version with the messages, so
+    /// a field that arrives, or is found missing, is a new catalog.
+    pub unpublished: Vec<ParameterKey>,
 }
 
 impl StepFile {
@@ -859,6 +873,12 @@ impl Catalog {
                         StepFile {
                             grib_url: file.grib_url.clone(),
                             messages,
+                            unpublished: file
+                                .unpublished
+                                .iter()
+                                .filter(|key| key.level_type() == Some(family))
+                                .cloned()
+                                .collect(),
                         },
                     );
                 }
@@ -939,6 +959,7 @@ mod tests {
                         StepFile {
                             grib_url: "unused".into(),
                             messages: vec![],
+                            unpublished: Vec::new(),
                         },
                     )
                 })
@@ -961,6 +982,7 @@ mod tests {
         let file = StepFile {
             grib_url: "unused".into(),
             messages: vec![],
+            unpublished: Vec::new(),
         };
         let run = ForecastRun {
             reference_time,
