@@ -36,7 +36,7 @@
 //!
 //! Memory: 20 bytes per lattice node, held as long as the grid (21 MB for
 //! ICON-EU at 0.0625°). Building needs 17 bytes per cell more, and runs on
-//! half the cores: about a second for those 1.07 million nodes on eight. A
+//! half the cores: about a second for those 1.07 million nodes on six. A
 //! field then takes 2 ms.
 //!
 //! [`resample`]: UnstructuredGrid::resample
