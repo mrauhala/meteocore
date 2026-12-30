@@ -210,6 +210,11 @@ unlike GeoTIFF's one band per collection.
 - A scan that leaves nothing to serve says why at WARN (`log_waiting`): the
   files found, missing, failed and not looked for yet, and until when the run
   waits. A file the producer never publishes holds every run for `run_grace`.
+- `note_unpublished` names in `StepFile::unpublished` the fields a step is
+  known not to have: `leads` does not list it, or the run was published
+  without the file (`TemplateProber::published_without`). A failed lookup, a
+  file seen and gone, or one whose level is not read yet is never named, so
+  a map of it stays an error (#1776).
 - No index snapshot is written or restored, so `catalog_state::VERSION` is
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an
@@ -962,7 +967,11 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   missing there is the data's fault, an `Engine` error (#1506): a run
   selected for a parameter that lacks it, or a step without the field at
   the level drawn (an incomplete step file, such as a pressure view's step
-  missing one of the parameter's levels). WMS draws the error tile the
+  missing one of the parameter's levels). Only a step known not to have
+  been published with the field (`StepFile::unpublished`, `[grib.files]`)
+  makes it `Drawn::Unpublished`, a nodata tile, whose content version is not
+  any message's: the tile does not outlive a late file. An index names no
+  such field, so an indexed source keeps the error. WMS draws the error tile the
   `WmsErrorTiles` alert counts (`internal`); Maps and Tiles answer 500. A
   503 would promise that a retry helps. EDR keeps its own rules (null in a
   position series, 400 in an area naming the parameter).

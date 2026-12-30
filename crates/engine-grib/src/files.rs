@@ -24,7 +24,7 @@
 //! ([`crate::wis2`]): a run then joins the catalog step by step, each step
 //! once all its files are there, and the scans find what was not announced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -39,7 +39,7 @@ use ds_storage::discovery::{
 use ds_storage::object_store::path::Path;
 use ds_storage::FetchBudget;
 
-use crate::catalog::{Catalog, ForecastRun, MessageEntry, StepFile, MAX_MESSAGE_LEN};
+use crate::catalog::{Catalog, ForecastRun, MessageEntry, ParameterKey, StepFile, MAX_MESSAGE_LEN};
 use crate::mesh::MeshId;
 use crate::metadata::{self, MessageMetadata};
 use crate::reader;
@@ -306,6 +306,7 @@ pub(crate) fn catalog_of(
         let file = forecast.steps.entry(step).or_insert_with(|| StepFile {
             grib_url: message.source_url.as_deref().unwrap_or_default().into(),
             messages: Vec::new(),
+            unpublished: Vec::new(),
         });
         file.messages.push(message);
     }
@@ -415,6 +416,7 @@ impl GribEngine {
         let mut catalog = catalog_of(fields, |valid| {
             window.is_none_or(|(start, end)| (start..=end).contains(&valid))
         });
+        self.note_unpublished(files, state, &found, &mut catalog);
         // A run still arriving is kept on top of `max_runs`, so its first
         // steps do not evict the run that covers the rest of the horizon.
         let newest = catalog.runs.last_key_value().map(|(&run, _)| run);
@@ -450,6 +452,48 @@ impl GribEngine {
         drop(guard);
         self.probe_new_parameters();
         self.prewarm_new_steps(&previous);
+    }
+
+    /// Name in each step of `catalog` the fields the source is known not to
+    /// have there: `leads` does not list the step for one, or the run was
+    /// published without its file. A field whose file could not be looked
+    /// up, or was there and is gone, is not named: a map of it stays an
+    /// error.
+    fn note_unpublished(
+        &self,
+        files: &FileSource,
+        state: &State,
+        found: &[ProbedFile],
+        catalog: &mut Catalog,
+    ) {
+        let found: HashSet<_> = found
+            .iter()
+            .map(|file| (file.time, file.lead, file.parameter))
+            .collect();
+        for run in catalog.runs.values_mut() {
+            let time = run.reference_time;
+            for (step, file) in &mut run.steps {
+                let Some(lead) = step.whole_hours() else {
+                    continue;
+                };
+                for (&index, level) in &state.levels {
+                    let (Some(token), Ok((levtype, level))) = (files.tokens.get(index), level)
+                    else {
+                        continue;
+                    };
+                    if !found.contains(&(time, Some(lead), Some(index)))
+                        && (!token.leads.contains(&lead)
+                            || state.prober.published_without(time, index, lead))
+                    {
+                        file.unpublished.push(ParameterKey {
+                            param: token.name.clone(),
+                            levtype: levtype.clone(),
+                            level: *level,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Say what a scan with nothing to serve yet is about to look for: with

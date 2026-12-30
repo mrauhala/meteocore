@@ -239,6 +239,9 @@ kept while the page agrees with it; one known by its announced size only
 takes the page's time as well. `DataStore::get_directories` fetches the
 pages.
 
+`published_without` tells a caller which files a published run lacks because
+the server answered that it has none, apart from those whose lookup failed.
+
 `max_seen_slots` limits the search to the runs the caller keeps: a server
 that keeps a day of runs is not asked for the files of each.
 

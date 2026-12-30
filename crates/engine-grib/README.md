@@ -384,8 +384,10 @@ derived wind and humidity.
 - The level, unit and statistic come from the header of one file per
   parameter and level, never from the name. A file of several messages, or
   two entries of one name at one level, is left out with a WARN.
-- Give every level of one `name` the same `leads`. At a step that has only
-  some of them, a map at another level is an error, and EDR answers null.
+- Levels of one `name` may have different `leads`, in entries of their own.
+  At a step that has only some of the levels, a map at another is nodata and
+  EDR answers null. The same goes for a file its run was published without,
+  until it comes. A file that could not be looked up or read is an error.
 - Files are looked up in the server's directory listings (Apache's and
   nginx's "Index of" pages): a poll reads one page per run not out yet, and
   one per directory when a run appears. One HEAD per poll checks a page
