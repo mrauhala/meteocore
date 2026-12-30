@@ -21,6 +21,7 @@ fn a_wait_for_another_message_fetch_ends_at_the_deadline() {
         offset: 0,
         length: Some(bytes.len() as u64),
         step_kind: crate::wgrib2_index::StepKind::Instant,
+        at_most: None,
     };
     let key = MessageKey::new(path.as_ref(), &entry);
     let read = |deadline: Option<Instant>| {

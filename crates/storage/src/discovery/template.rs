@@ -84,7 +84,8 @@
 //! [`TemplateProber::poll_with`] takes each planned key's version from a
 //! caller's function instead of a HEAD, with everything above unchanged: a
 //! THREDDS catalog answers for a whole directory in one GET
-//! ([`super::CatalogProber`], #1170).
+//! ([`super::CatalogProber`], #1170), and a web server's directory listing
+//! for the files of a plain directory ([`super::Listings`]).
 //!
 //! # Files announced
 //!
@@ -302,7 +303,8 @@ pub struct ProbeReport {
     pub heads: usize,
     /// HEADs that failed other than with a 404, logged at WARN.
     pub failed: usize,
-    /// THREDDS catalogs fetched ([`super::CatalogProber`]).
+    /// THREDDS catalogs ([`super::CatalogProber`]) or directory listings
+    /// ([`super::Listings`]) fetched.
     pub catalogs: usize,
     /// Catalogs that could not be fetched or read, logged at WARN.
     pub catalogs_failed: usize,
@@ -740,6 +742,17 @@ impl TemplateProber {
         now: DateTime<Utc>,
         answer: impl FnOnce(&[ObjectPath]) -> Result<Answers, DataServerError>,
     ) -> Result<ProbeReport, DataServerError> {
+        self.poll_known(now, |keys, _| answer(keys))
+    }
+
+    /// [`Self::poll_with`], `answer` told with each key the version its file
+    /// is known by, if any: for answers less exact than a HEAD's, which must
+    /// not make the same file look like another ([`super::Listings`]).
+    pub(super) fn poll_known(
+        &mut self,
+        now: DateTime<Utc>,
+        answer: impl FnOnce(&[ObjectPath], &[Option<ObjectVersion>]) -> Result<Answers, DataServerError>,
+    ) -> Result<ProbeReport, DataServerError> {
         let mut report = ProbeReport::default();
         let window: BTreeSet<DateTime<Utc>> = self.slot_times(now).into_iter().collect();
         let aged: Vec<DateTime<Utc>> = self
@@ -768,7 +781,17 @@ impl TemplateProber {
                 .iter()
                 .map(|probe| ObjectPath::from(probe.key.as_str()))
                 .collect();
-            let answers = answer(&paths)?;
+            let known: Vec<Option<ObjectVersion>> = plan
+                .iter()
+                .map(|probe| {
+                    self.slots
+                        .get(&probe.time)?
+                        .files
+                        .get(&probe.member)?
+                        .version()
+                })
+                .collect();
+            let answers = answer(&paths, &known)?;
             if answers.len() != paths.len() {
                 return Err(DataServerError::Engine(format!(
                     "[{}] {} answers for {} keys",
@@ -1190,6 +1213,17 @@ fn lead_widths(pattern: &str) -> Vec<usize> {
         .filter(|(_, placeholder)| pattern.contains(placeholder))
         .map(|(width, _)| width)
         .collect()
+}
+
+impl FileState {
+    /// The version the file is known by.
+    fn version(&self) -> Option<ObjectVersion> {
+        match self {
+            Self::Absent | Self::Unanswered => None,
+            Self::Unsettled(pending) => Some(pending.version().clone()),
+            Self::Settled { version, .. } => Some(version.clone()),
+        }
+    }
 }
 
 impl Slot {

@@ -689,6 +689,7 @@ async fn a_tail_record_over_the_length_limit_is_never_read() {
             level: None,
             offset,
             length: None,
+            at_most: None,
         };
         let error =
             reader::fetch_message_bytes(&ds_storage::DataStore::new(store.clone()), &path, &entry)

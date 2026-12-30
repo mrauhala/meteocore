@@ -10,7 +10,8 @@ Crates: `ds-core` (traits + types + shared utilities, directory `crates/core`),
 expansion, the filename → timestamp (and `{lead}`) matcher, the catalog scan
 with bounded concurrent prefix LISTs (#816/#817), listing-free template
 probing (`TemplateProber`: `{run}`/`{lead}` keys, sentinel HEADs, settling,
-per-run publication) and the shared `PendingFile` settling rule (#1067);
+per-run publication), answered from Apache/nginx directory pages where a
+server has them (`Listings`, one GET per directory) and the shared `PendingFile` settling rule (#1067);
 `DataStore` adds budgeted and `If-Unmodified-Since` range reads and
 per-host request limits for files read in place; every remote operation
 runs in a `storage{collection, store, path}` span, and an engine names its

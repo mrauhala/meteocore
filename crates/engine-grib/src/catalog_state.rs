@@ -546,6 +546,7 @@ pub(crate) fn decode(
                 level,
                 offset,
                 length,
+                at_most: None,
             });
         }
         runs.insert(index.run);

@@ -12,6 +12,7 @@ fn key(step: usize) -> MessageKey {
         offset: 0,
         length: Some(1),
         step_kind: crate::wgrib2_index::StepKind::Instant,
+        at_most: None,
     };
     MessageKey::new(&format!("gfs.t00z.pgrb2.0p25.f{step:03}"), &entry)
 }

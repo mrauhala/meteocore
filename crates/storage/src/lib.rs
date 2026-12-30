@@ -65,6 +65,21 @@ fn to_u64(range: Range<usize>) -> Range<u64> {
 /// rest would only keep the host refusing.
 const MAX_REFUSED_PROBES: usize = 3;
 
+/// Why a document could not be read.
+enum DocumentError {
+    Store(object_store::Error),
+    Other(String),
+}
+
+impl From<DocumentError> for DataServerError {
+    fn from(error: DocumentError) -> Self {
+        match error {
+            DocumentError::Store(e) => StorageError::from(e).into(),
+            DocumentError::Other(why) => DataServerError::Storage(why),
+        }
+    }
+}
+
 /// How long one whole-object fetch may take overall, object_store's own
 /// retries included. The caller picks it by where it runs (#1011).
 ///
@@ -210,6 +225,18 @@ pub type RangeAnswer = ReadAnswer<Bytes>;
 pub struct DocumentRequest {
     pub path: ObjectPath,
     pub query: Option<String>,
+}
+
+/// What a server answers for a directory ([`DataStore::get_directories`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryPage {
+    /// Its page, which need not be a listing.
+    Page(Bytes),
+    /// There is no such directory (404), or the server says so of one it
+    /// does not list.
+    Missing,
+    /// The server does not show it: any other 4xx, or a redirect.
+    Refused,
 }
 
 /// A document [`DataStore::get_documents_on`] read, and the version its
@@ -1380,20 +1407,78 @@ impl DataStore {
         Ok(results.into_iter().map(|(_, r)| r).collect())
     }
 
+    /// The page an HTTP server answers for each of the directories `paths`,
+    /// asked for with the closing `/` a key cannot carry, in input order:
+    /// a server's automatic index, which [`discovery::autoindex`] reads. As
+    /// [`Self::get_documents`] otherwise.
+    #[allow(clippy::type_complexity)]
+    pub fn get_directories(
+        &self,
+        paths: &[ObjectPath],
+        concurrency: usize,
+        max_bytes: u64,
+        budget: FetchBudget,
+    ) -> Result<Vec<Result<DirectoryPage, DataServerError>>, DataServerError> {
+        use futures::StreamExt;
+
+        let deadline = ds_core::deadline::current();
+        ds_core::deadline::check()?;
+        let gets = futures::stream::iter(paths.iter().map(|path| {
+            let page = async move {
+                match self.stored_document(path, None, true, max_bytes).await {
+                    Ok(Some(document)) => Ok(DirectoryPage::Page(document.bytes)),
+                    Ok(None) => Ok(DirectoryPage::Missing),
+                    Err(DocumentError::Store(e)) if error::will_not_show(&e) => {
+                        Ok(DirectoryPage::Refused)
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            };
+            self.within(budget, deadline, Some(path), page)
+        }))
+        .buffered(concurrency.max(1))
+        .collect::<Vec<_>>();
+        let pages = self.block_on_untimed(gets)?;
+        let total: u64 = pages
+            .iter()
+            .filter_map(|page| match page {
+                Ok(DirectoryPage::Page(bytes)) => Some(bytes.len() as u64),
+                _ => None,
+            })
+            .sum();
+        self.bytes_read.fetch_add(total, Ordering::Relaxed);
+        Ok(pages)
+    }
+
     /// One document of [`Self::documents`]; `None` when it is missing.
     async fn document(
         &self,
         request: &DocumentRequest,
         max_bytes: u64,
     ) -> Result<Option<FetchedDocument>, DataServerError> {
+        let query = request.query.clone();
+        self.stored_document(&request.path, query, false, max_bytes)
+            .await
+            .map_err(DataServerError::from)
+    }
+
+    /// The document at `path`, or the page of that directory; `None` when it
+    /// is missing.
+    async fn stored_document(
+        &self,
+        path: &ObjectPath,
+        query: Option<String>,
+        directory: bool,
+        max_bytes: u64,
+    ) -> Result<Option<FetchedDocument>, DocumentError> {
         use futures::StreamExt;
 
-        let path = &request.path;
-        let storage = |e| DataServerError::from(StorageError::from(e));
+        let asks = query.is_some();
         let mut extensions = object_store::Extensions::new();
         extensions.insert(document::Document {
             max_bytes,
-            query: request.query.clone(),
+            query,
+            directory,
         });
         let options = object_store::GetOptions {
             extensions,
@@ -1402,15 +1487,15 @@ impl DataStore {
         let result = match self.inner.get_opts(path, options).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(e) => return Err(storage(e)),
+            Err(e) => return Err(DocumentError::Store(e)),
         };
-        if request.query.is_some() && result.extensions.get::<document::Sent>().is_none() {
-            return Err(DataServerError::Storage(format!(
+        if asks && result.extensions.get::<document::Sent>().is_none() {
+            return Err(DocumentError::Other(format!(
                 "document `{path}`: this store cannot send a query string"
             )));
         }
         let over = |bytes: u64| {
-            DataServerError::Storage(format!(
+            DocumentError::Other(format!(
                 "document `{path}` is {bytes} bytes or more, over the {max_bytes}-byte limit"
             ))
         };
@@ -1421,7 +1506,7 @@ impl DataStore {
         let mut stream = result.into_stream();
         let mut read = bytes::BytesMut::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(storage)?;
+            let chunk = chunk.map_err(DocumentError::Store)?;
             if (read.len() + chunk.len()) as u64 > max_bytes {
                 return Err(over((read.len() + chunk.len()) as u64));
             }
