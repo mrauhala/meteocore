@@ -71,10 +71,20 @@ impl TemplateProber {
     }
 
     /// Settle the file `key`, `size` bytes long, as announced at `now`.
-    /// Call [`Self::publish_announced`] after the last of a batch.
-    pub fn announce(&mut self, key: &ObjectPath, size: u64, now: DateTime<Utc>) -> Announced {
+    /// Call [`Self::publish_announced`] after the last of a batch. Without a
+    /// size the file is left to the polls, which then look for its slot's.
+    pub fn announce(
+        &mut self,
+        key: &ObjectPath,
+        size: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Announced {
         let Some((time, member)) = self.named(key, now) else {
             return Announced::Other;
+        };
+        let Some(size) = size else {
+            self.slots.entry(time).or_default().heard_whole = false;
+            return Announced::Known;
         };
         if self.spec.max_size.is_some_and(|max| size > max) {
             return Announced::Other;
@@ -92,6 +102,22 @@ impl TemplateProber {
                 Announced::New
             }
         }
+    }
+
+    /// Have the next poll HEAD the settled file `key`, whose removal was
+    /// announced: the server decides whether it is gone. Returns whether
+    /// `key` is a file of the source.
+    pub fn announce_removal(&mut self, key: &ObjectPath, now: DateTime<Utc>) -> bool {
+        let Some((time, member)) = self.named(key, now) else {
+            return false;
+        };
+        let slot = self.slots.get_mut(&time);
+        if let Some(FileState::Settled { recheck, .. }) =
+            slot.and_then(|slot| slot.files.get_mut(&member))
+        {
+            *recheck = true;
+        }
+        true
     }
 
     /// Publish the slots the announcements made whole.
@@ -215,7 +241,7 @@ mod tests {
     }
 
     fn announce(prober: &mut TemplateProber, token: &str, lead: u32, now: &str) -> Announced {
-        prober.announce(&key(token, lead).into(), 100, at(now))
+        prober.announce(&key(token, lead).into(), Some(100), at(now))
     }
 
     fn keys(files: &[ProbedFile]) -> Vec<String> {
@@ -353,7 +379,7 @@ mod tests {
             "etc/passwd",
         ] {
             assert_eq!(
-                prober.announce(&other.into(), 100, now),
+                prober.announce(&other.into(), Some(100), now),
                 Announced::Other,
                 "{other}"
             );
@@ -361,11 +387,40 @@ mod tests {
         assert!(prober.whole_leads().is_empty());
 
         // Announced again at another size, it is another file.
-        prober.announce(&key("T", 0).into(), 100, now);
+        prober.announce(&key("T", 0).into(), Some(100), now);
         assert_eq!(
-            prober.announce(&key("T", 0).into(), 120, now),
+            prober.announce(&key("T", 0).into(), Some(120), now),
             Announced::New
         );
         assert_eq!(prober.whole_leads()[0].version.size, 120);
+    }
+
+    /// A removal announced is checked with the server, which may still hold
+    /// the file; a file announced without its size is looked for.
+    #[test]
+    fn what_an_announcement_cannot_settle_is_left_to_the_next_poll() {
+        let (meta, store, mut prober) = setup();
+        prober.set_listening(true);
+        prober.poll(&store, at("2026-12-30T03:40:00Z")).unwrap();
+        for lead in [0, 3, 6] {
+            announce(&mut prober, "T", lead, "2026-12-30T03:46:00Z");
+            upload(&meta, "T", lead);
+        }
+        meta.take_headed();
+        let now = at("2026-12-30T03:50:00Z");
+        assert!(!prober.announce_removal(&"other".into(), now));
+        assert!(prober.announce_removal(&key("T", 0).into(), now));
+        assert!(prober.announce_removal(&key("T", 3).into(), now));
+        meta.remove(&key("T", 3));
+        prober.poll(&store, now).unwrap();
+        assert_eq!(meta.take_headed(), [key("T", 0), key("T", 3)]);
+        assert_eq!(keys(&prober.whole_leads()), [key("T", 0)]);
+
+        assert_eq!(
+            prober.announce(&key("P", 6).into(), None, now),
+            Announced::Known
+        );
+        prober.poll(&store, at("2026-12-30T04:00:00Z")).unwrap();
+        assert_eq!(meta.take_headed().len(), 3, "T at 3 h, P at 3 and 6 h");
     }
 }

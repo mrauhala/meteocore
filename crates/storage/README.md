@@ -283,6 +283,8 @@ published. `announce(key, size, now)` settles it without a HEAD.
 - `publish_announced` publishes the slots the announcements made whole.
   `whole_leads()` lists the whole leads of unpublished slots as well as
   `files()`, for a caller that serves a run step by step.
+- `announce_removal(key)` has the next poll HEAD the file: the server says
+  whether it is gone.
 - An announced file is known by its size only. The first HEAD of it that
   finds that size fills in the rest, and is no change.
 
