@@ -212,6 +212,27 @@ configured lead, `{lead}` in the filename. MEPS per-lead files are base
 and filename `meps_sfc_{lead}_%Y%m%dT{run}Z.nc`, run hours every 3 hours and
 leads 0 to 66.
 
+A source with one file per parameter as well as per lead lists them in
+`TemplateSpec::parameters`: the path token `{parameter}` stands for, which
+may span directories, and the leads that parameter has files at. The
+placeholders stand in the prefix, the filename or both, and `{lead:3}`
+writes a lead with three digits. A slot then holds every parameter's files,
+is published whole, and still has one sentinel, the first parameter's first
+lead. Two published layouts, both pinned by
+`parameter_layouts_render_the_published_keys`:
+
+| | DWD open data, ICON-EU | MSC Datamart, GDPS |
+|---|---|---|
+| Prefix | `p/{parameter}/r/%Y-%m-%dT{run}:00/s/` | `%Y%m%d/WXO-DD/model_gdps/15km/{run}/{lead:3}/` |
+| Filename | `PT{lead:3}H00M.grib2` | `%Y%m%dT{run}Z_MSC_GDPS_{parameter}_LatLon0.15_PT{lead:3}H.grib2` |
+| Token | `T_2M`, `T/lvt1/100/lv1/85000` | `AirTemp_AGL-2m`, `AirTemp_IsbL-0850` |
+
+`max_seen_slots` limits the search to the runs the caller keeps: a server
+that keeps a day of runs is not asked for the files of each.
+
+A `CatalogProber` takes no parameters: it looks a slot up in one directory's
+catalog.
+
 The prober keeps what it found between polls:
 
 - The first lead is the sentinel. A slot whose sentinel has not been seen

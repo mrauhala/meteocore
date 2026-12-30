@@ -28,7 +28,7 @@
 //!
 //! 5. [`TemplateProber`] — discovery without listing, for HTTP servers
 //!    that cannot be listed: render the keys files would have from a prefix
-//!    and filename template, slot times and leads, HEAD them, settle and
+//!    and filename template, slot times, parameters and leads, HEAD them, settle and
 //!    publish (#287, #1067).
 //! 6. [`PendingFile`] — when a file seen being written has settled, shared
 //!    by the prober and engine-geotiff's local readiness check.
@@ -62,9 +62,9 @@ pub mod thredds;
 
 pub use settle::{PendingFile, STABLE_POLLS};
 pub use template::{
-    Answers, ProbeReport, ProbedFile, RestoredFile, Schedule, Settling, TemplateProber,
-    TemplateSpec, DEFAULT_MAX_HEADS_PER_POLL, DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE,
-    MAX_TEMPLATE_SLOTS, PROBE_CONCURRENCY, SETTLED_RECHECK,
+    Answers, ProbeReport, ProbedFile, RestoredFile, Schedule, Settling, TemplateParameter,
+    TemplateProber, TemplateSpec, DEFAULT_MAX_HEADS_PER_POLL, DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE,
+    MAX_TEMPLATE_SLOTS, PARAMETER_PLACEHOLDER, PROBE_CONCURRENCY, SETTLED_RECHECK,
 };
 pub use thredds::{CatalogProber, FileService};
 
