@@ -40,11 +40,18 @@
 //! A seen-unsettled file is re-HEADed on every poll until it settles.
 //!
 //! A slot is published all at once: when every lead has settled, or
-//! [`TemplateSpec::run_grace`] after its sentinel was first seen, with the
+//! [`TemplateSpec::run_grace`] after its sentinel appeared, with the
 //! leads settled by then and a WARN listing the missing ones (a run with 39
 //! of 67 leads still works). [`TemplateProber::files`] lists the settled
 //! files of published slots only, and every poll's [`ProbeReport`] says
 //! which files joined and left that list.
+//!
+//! The sentinel appeared when a poll first saw it, or, if it was there the
+//! first time it was looked for (a restart), when its `Last-Modified` says:
+//! a run uploaded hours ago that will never be whole is published by the
+//! first polls, not `run_grace` after each restart. That takes an answer for
+//! every file: one whose HEAD failed is waited for from the first sight on.
+//! [`TemplateProber::waiting`] says what an unpublished slot lacks.
 //!
 //! # Replaced files
 //!
@@ -204,8 +211,8 @@ pub struct TemplateSpec {
     pub settling: Settling,
     /// Never re-HEAD a settled file: published files cannot be replaced.
     pub immutable: bool,
-    /// How long after its sentinel was first seen a slot with missing
-    /// leads is published without them.
+    /// How long after its sentinel appeared a slot with missing leads is
+    /// published without them.
     pub run_grace: Duration,
     /// An object larger than this is treated as absent, logged at WARN.
     pub max_size: Option<u64>,
@@ -325,6 +332,61 @@ impl ProbeReport {
     }
 }
 
+/// A slot whose files have begun to appear and which is not published yet
+/// ([`TemplateProber::waiting`]): how many files it has, and what has become
+/// of each. The counts after `files` add up to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingSlot {
+    pub time: DateTime<Utc>,
+    pub files: usize,
+    pub settled: usize,
+    /// Seen, and not known to be whole yet.
+    pub unsettled: usize,
+    /// Looked for and not there.
+    pub missing: usize,
+    /// Could not be looked up.
+    pub failed: usize,
+    /// Not looked for yet: the per-poll cap left them for a later poll.
+    pub deferred: usize,
+    /// The first of the missing, as log lines name a file.
+    pub first_missing: Option<String>,
+    /// When it is published without the files it still lacks, once each has
+    /// been looked for.
+    pub until: DateTime<Utc>,
+}
+
+impl std::fmt::Display for WaitingSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let run = minute(self.time);
+        write!(f, "{run} has {} of {} files", self.settled, self.files)?;
+        if self.missing > 0 {
+            write!(f, ", {} not on the server", self.missing)?;
+            if let Some(first) = &self.first_missing {
+                write!(f, " (first {first})")?;
+            }
+        }
+        for (count, what) in [
+            (self.unsettled, "too new to be known whole"),
+            (self.failed, "that could not be looked up"),
+            (self.deferred, "not looked for yet"),
+        ] {
+            if count > 0 {
+                write!(f, ", {count} {what}")?;
+            }
+        }
+        if self.failed + self.deferred > 0 {
+            return f.write_str("; the next poll looks for those");
+        }
+        let until = minute(self.until);
+        write!(f, "; served once whole, or without the rest from {until}")
+    }
+}
+
+/// `time` as log lines write a slot's.
+fn minute(time: DateTime<Utc>) -> impl std::fmt::Display {
+    time.format("%Y-%m-%dT%H:%MZ")
+}
+
 /// One answer per key to [`TemplateProber::poll_with`]: the version the key
 /// names, `Ok(None)` when nothing is there, `Err` when it could not be told.
 pub type Answers = Vec<Result<Option<ObjectVersion>, DataServerError>>;
@@ -362,6 +424,13 @@ struct Slot {
     sentinel_seen: Option<DateTime<Utc>>,
     /// A file of it was announced.
     announced: bool,
+    /// When the sentinel was uploaded, by its `Last-Modified`, for a slot
+    /// whose files were there before it was first looked for: the first
+    /// poll's time says nothing then about how long they have been.
+    uploaded: Option<DateTime<Utc>>,
+    /// The sentinel was looked for and not there: `sentinel_seen` is when it
+    /// appeared, give or take a poll.
+    awaited: bool,
     /// Nothing of it was there when the caller was already listening, so
     /// every file of it is announced ([`TemplateProber::set_listening`]).
     heard_whole: bool,
@@ -372,8 +441,10 @@ struct Slot {
 
 #[derive(Debug, Clone)]
 enum FileState {
-    /// Not found, or not answered (its HEAD failed).
+    /// Not found.
     Absent,
+    /// Not answered yet: its HEAD failed.
+    Unanswered,
     Unsettled(PendingFile),
     /// `recheck`: re-HEAD on the next poll, because the slot's sentinel
     /// changed.
@@ -540,6 +611,53 @@ impl TemplateProber {
             .any(|slot| !slot.published && slot.is_begun(self.members[0]))
     }
 
+    /// The slots whose files have begun to appear and which are not
+    /// published yet, newest first: for a caller to say what it waits for.
+    pub fn waiting(&self) -> Vec<WaitingSlot> {
+        let slots = self.slots.iter().rev();
+        slots
+            .filter(|(_, slot)| !slot.published && slot.is_begun(self.members[0]))
+            .map(|(&time, slot)| {
+                let mut waiting = WaitingSlot {
+                    time,
+                    files: self.members.len(),
+                    settled: 0,
+                    unsettled: 0,
+                    missing: 0,
+                    failed: 0,
+                    deferred: 0,
+                    first_missing: None,
+                    until: time,
+                };
+                for &member in &self.members {
+                    match slot.files.get(&member) {
+                        Some(FileState::Settled { .. }) => waiting.settled += 1,
+                        Some(FileState::Unsettled(_)) => waiting.unsettled += 1,
+                        Some(FileState::Absent) => {
+                            waiting.missing += 1;
+                            if waiting.first_missing.is_none() {
+                                waiting.first_missing =
+                                    Some(member.describe(&self.spec.parameters));
+                            }
+                        }
+                        Some(FileState::Unanswered) => waiting.failed += 1,
+                        None => waiting.deferred += 1,
+                    }
+                }
+                let answered = waiting.failed + waiting.deferred == 0;
+                if let Some(start) = slot.grace_start(answered) {
+                    waiting.until = start + self.spec.run_grace;
+                }
+                waiting
+            })
+            .collect()
+    }
+
+    /// How many files a slot holds.
+    pub fn slot_len(&self) -> usize {
+        self.members.len()
+    }
+
     /// HEAD the settled file `key` again on the next poll, ahead of
     /// discovery: a reader found that the key no longer names the version
     /// it was listed with (#1067 decision 7), as a conditional read
@@ -577,6 +695,12 @@ impl TemplateProber {
             .keys()
             .map(|&time| self.member_key(time, self.members[0]))
             .collect()
+    }
+
+    /// The first file of the newest slot in the window, as of the last poll.
+    pub fn newest_sentinel(&self) -> Option<String> {
+        let (&time, _) = self.slots.last_key_value()?;
+        Some(self.member_key(time, self.members[0]))
     }
 
     /// Probe once at `now`: forget the slots that left the window, HEAD
@@ -811,7 +935,9 @@ impl TemplateProber {
                         Some(FileState::Settled { recheck: false, .. }) if member == sentinel => {
                             push(time, member, Why::Due)
                         }
-                        None | Some(FileState::Absent) => push(time, member, Why::Due),
+                        None | Some(FileState::Absent | FileState::Unanswered) => {
+                            push(time, member, Why::Due)
+                        }
                         _ => {}
                     }
                 }
@@ -835,9 +961,9 @@ impl TemplateProber {
             return;
         };
         let Ok(found) = answer else {
-            // Logged and counted by `poll_with`. Answered for the grace
-            // period's sake; otherwise as it was.
-            slot.files.entry(probe.member).or_insert(FileState::Absent);
+            // Logged and counted by `poll_with`; the file is as it was.
+            let state = slot.files.entry(probe.member);
+            state.or_insert(FileState::Unanswered);
             return;
         };
         let version = found.filter(|version| {
@@ -851,8 +977,17 @@ impl TemplateProber {
             }
             !oversized
         });
-        if sentinel && version.is_none() && self.listening && !slot.announced {
-            slot.heard_whole = true;
+        if sentinel {
+            match &version {
+                None => {
+                    slot.awaited = true;
+                    slot.heard_whole |= self.listening && !slot.announced;
+                }
+                Some(version) if !slot.awaited && slot.sentinel_seen.is_none() => {
+                    slot.uploaded = version.last_modified;
+                }
+                Some(_) => {}
+            }
         }
         let mut old = slot.files.remove(&probe.member);
         if let (Some(FileState::Settled { version: old, .. }), Some(found)) = (&mut old, &version) {
@@ -937,8 +1072,13 @@ impl TemplateProber {
             }
             // Partial only once every missing file has been answered, so a
             // HEAD cap still working through a run does not cut it short.
-            let graced = slot.is_graced(now, self.spec.run_grace)
-                && missing.iter().all(|member| slot.files.contains_key(member));
+            let asked = missing.iter().all(|member| slot.files.contains_key(member));
+            let answered = asked
+                && !missing
+                    .iter()
+                    .any(|member| matches!(slot.files.get(member), Some(FileState::Unanswered)));
+            let start = slot.grace_start(answered);
+            let graced = asked && start.is_some_and(|start| now - start >= self.spec.run_grace);
             if !missing.is_empty() && !graced {
                 continue;
             }
@@ -1058,7 +1198,17 @@ impl Slot {
         self.announced || self.is_seen(sentinel)
     }
 
-    /// Whether `grace` has passed since its first file.
+    /// When its grace period began: at its first file. The upload of one
+    /// that was there from the start counts only when every file has been
+    /// `answered` for: otherwise a first poll cut short by a busy server
+    /// would publish an old slot with the few files it got to.
+    fn grace_start(&self, answered: bool) -> Option<DateTime<Utc>> {
+        let uploaded = self.uploaded.filter(|_| answered);
+        self.sentinel_seen
+            .map(|seen| uploaded.map_or(seen, |uploaded| seen.min(uploaded)))
+    }
+
+    /// Whether `grace` has passed since its first file was seen.
     fn is_graced(&self, now: DateTime<Utc>, grace: Duration) -> bool {
         self.sentinel_seen.is_some_and(|seen| now - seen >= grace)
     }
@@ -1511,6 +1661,73 @@ mod tests {
         assert_eq!(prober.files().len(), 40);
     }
 
+    /// A run uploaded before the prober started (a restart) counts its grace
+    /// from the upload, not from the first poll: one whose grace is over is
+    /// published at once without the files the source never had. A run seen
+    /// to appear counts from then, whatever its files' `Last-Modified`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_older_than_its_grace_is_published_by_the_first_polls() {
+        let spec = TemplateSpec {
+            time_window: Some(TimeWindow::parse("-PT4H").unwrap()),
+            ..meps_spec(67)
+        };
+        let now = at("2026-10-17T08:00:00Z");
+        let (meta, store, mut prober) = setup(spec.clone());
+        upload(&meta, RUN_06, 0..39, 100, "2026-10-17T07:29:00Z");
+        prober.poll(&store, now).unwrap();
+        let report = prober.poll(&store, now).unwrap();
+        assert_eq!(report.published, [at(RUN_06)]);
+        assert_eq!(prober.files().len(), 39);
+
+        // Still within its grace: it waits, for the rest of it only.
+        let (meta, store, mut prober) = setup(spec.clone());
+        upload(&meta, RUN_06, 0..39, 100, "2026-10-17T07:45:00Z");
+        prober.poll(&store, now).unwrap();
+        prober.poll(&store, now).unwrap();
+        assert!(prober.files().is_empty());
+        let waiting = prober.waiting();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].time, at(RUN_06));
+        assert_eq!((waiting[0].files, waiting[0].settled), (67, 39));
+        assert_eq!((waiting[0].missing, waiting[0].failed), (28, 0));
+        assert_eq!(waiting[0].until, at("2026-10-17T08:15:00Z"));
+        prober.poll(&store, at("2026-10-17T08:15:00Z")).unwrap();
+        assert_eq!(prober.files().len(), 39);
+
+        // Copied to the server just now with the producer's old times.
+        let (meta, store, mut prober) = setup(spec);
+        prober.poll(&store, now).unwrap();
+        upload(&meta, RUN_06, 0..39, 100, "2026-10-17T07:00:00Z");
+        prober.poll(&store, now).unwrap();
+        prober.poll(&store, now).unwrap();
+        assert!(prober.files().is_empty());
+        prober.poll(&store, now + DEFAULT_RUN_GRACE).unwrap();
+        assert_eq!(prober.files().len(), 39);
+    }
+
+    /// Files that could not be looked up are not files the source lacks: an
+    /// old run waits for them, until the grace from its first sight is over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_run_waits_for_files_that_could_not_be_looked_up() {
+        let (meta, store, mut prober) = setup(TemplateSpec {
+            time_window: Some(TimeWindow::parse("-PT4H").unwrap()),
+            ..meps_spec(10)
+        });
+        upload(&meta, RUN_06, 0..9, 100, "2026-10-17T07:00:00Z");
+        meta.failing.lock().unwrap().insert(meps_key(RUN_06, 5));
+        let now = at("2026-10-17T08:00:00Z");
+        prober.poll(&store, now).unwrap();
+        prober.poll(&store, now).unwrap();
+        assert!(prober.files().is_empty());
+        let waiting = &prober.waiting()[0];
+        assert_eq!((waiting.missing, waiting.failed), (1, 1));
+        assert_eq!(waiting.until, now + DEFAULT_RUN_GRACE);
+        meta.failing.lock().unwrap().clear();
+        prober.poll(&store, now).unwrap();
+        assert_eq!(prober.files().len(), 9);
+        assert!(prober.waiting().is_empty());
+    }
+
     /// A settled file replaced in place: the slow recheck sees the
     /// sentinel's new size, withdraws it and re-HEADs the run's other files,
     /// which withdraws a lead whose `Last-Modified` moved. Both come back as
@@ -1784,9 +2001,10 @@ mod tests {
         let now = at("2026-10-17T09:30:00Z");
         let old = Some(at("2026-10-17T07:00:00Z"));
         // 06 is being uploaded, 03 and 00 are out.
-        for (hour, leads) in [(6, 0..2), (3, 0..3), (0, 0..3)] {
+        let recent = Some(at("2026-10-17T09:15:00Z"));
+        for (hour, leads, uploaded) in [(6, 0..2, recent), (3, 0..3, old), (0, 0..3, old)] {
             for lead in leads {
-                meta.set(&key(hour, lead), 100, old);
+                meta.set(&key(hour, lead), 100, uploaded);
             }
         }
         // The sentinels of 09, 06, 03 and 00.
@@ -1801,7 +2019,7 @@ mod tests {
         assert!(!headed.contains(&key(0, 1)), "{headed:?}");
 
         // With 06 whole, no older run is asked for.
-        meta.set(&key(6, 2), 100, old);
+        meta.set(&key(6, 2), 100, recent);
         let report = prober.poll(&store, now).unwrap();
         assert_eq!(report.published, [at(RUN_06)]);
         meta.take_headed();

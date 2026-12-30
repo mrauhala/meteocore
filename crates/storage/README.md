@@ -244,7 +244,11 @@ The prober keeps what it found between polls:
 - A slot is published all at once, when every lead has settled or
   `run_grace` after its sentinel appeared. A partial slot is published with
   the leads that have settled, with a WARN listing the missing ones; they
-  are looked for again with the recheck below.
+  are looked for again with the recheck below. A sentinel there the first
+  time it is looked for, as after a restart, appeared when its
+  `Last-Modified` says, so an old slot that will never be whole is published
+  by the first polls, once every file has had an answer. `waiting` says what
+  an unpublished slot lacks.
 - Unless the source is `immutable`, every 30 minutes a published slot's
   sentinel is re-HEADed. A sentinel that changed or vanished has every file
   of its slot re-HEADed on the next poll. A file whose version changed is

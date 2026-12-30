@@ -369,7 +369,7 @@ how many are kept. The settings of an indexed source (`endpoint`, `bucket`,
 | `leads` | the steps in hours: `"0/78/1,81/120/3"`, ranges as `first/last/every` |
 | `run_window` | how far back runs are looked for; default `P2D` |
 | `min_age` | a file unmodified this long is whole; default `PT10M`. A newer one is once two more polls find it unchanged |
-| `run_grace` | after its first file, how long a run waits for missing ones before it is served without them; default `PT30M`. Set it past the producer's upload time |
+| `run_grace` | after its first file, how long a run waits for missing ones before it is served without them; default `PT30M`. Set it past the producer's upload time. A run uploaded before the server started counts from its first file's `Last-Modified`. Give a parameter only the `leads` it is published at: every run waits this long for a file that never comes |
 | `[[grib.files.parameters]]` | what is served; nothing else is looked for |
 | `[grib.files.mesh]` | for an unstructured grid: `longitude` and `latitude`, what `{parameter}` stands for in the files of the cell centres; `lead`, their step, default 0; `step`, the spacing in degrees of the grid served |
 

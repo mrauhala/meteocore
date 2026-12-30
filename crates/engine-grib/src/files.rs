@@ -52,6 +52,9 @@ const INITIAL_PROBE_ROUNDS: usize = 3;
 /// The HEADs a poll may make past one run's files: other runs' sentinels.
 const SPARE_HEADS: usize = 64;
 
+/// A scan that looked for files this long says what for.
+const SLOW_SCAN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Code Table 4.5 surface types.
 const ISOBARIC: u8 = 100;
 const ABOVE_GROUND: u8 = 103;
@@ -262,7 +265,11 @@ impl GribEngine {
         } else {
             1
         };
-        for _ in 0..rounds {
+        let started = std::time::Instant::now();
+        for round in 0..rounds {
+            if previous.runs.is_empty() {
+                self.log_first_scan(&state.prober, round);
+            }
             let report = state.prober.poll(&store, now)?;
             for run in &report.published {
                 tracing::info!(
@@ -281,6 +288,7 @@ impl GribEngine {
                 break;
             }
         }
+        self.log_waiting(&state.prober, started.elapsed());
         let mut found = state.prober.files();
         if let Some(mesh) = &files.mesh {
             self.load_meshes(files, mesh, &store, &found, &mut state.meshes);
@@ -337,6 +345,54 @@ impl GribEngine {
         self.probe_new_parameters();
         self.prewarm_new_steps(&previous);
         Ok(())
+    }
+
+    /// Say what a scan with nothing to serve yet is about to look for: with
+    /// a file per parameter, level and step that can take minutes.
+    fn log_first_scan(&self, prober: &TemplateProber, round: usize) {
+        let id = &self.collection_id;
+        if round == 0 {
+            let files = prober.slot_len();
+            tracing::info!("Collection '{id}': looking for a run, {files} files each");
+        } else if let Some(run) = prober.waiting().first() {
+            tracing::info!(
+                "Collection '{id}': the {} run is out, looking for the {} of its files not \
+                 seen yet",
+                ds_core::instances::format_instance_id(run.time),
+                run.files - run.settled
+            );
+        }
+    }
+
+    /// Say why no run is served, where none is, after the prober's part of a
+    /// scan, which took `elapsed`; and what a new run still lacks, where
+    /// finding out took long.
+    fn log_waiting(&self, prober: &TemplateProber, elapsed: std::time::Duration) {
+        let id = &self.collection_id;
+        let seconds = elapsed.as_secs_f64();
+        let mut waiting = prober.waiting();
+        let served = prober.files().last().map(|file| file.time);
+        let serves = served.is_some();
+        if serves && elapsed < SLOW_SCAN {
+            return;
+        }
+        waiting.retain(|run| Some(run.time) > served);
+        for run in &waiting {
+            if serves {
+                tracing::info!("Collection '{id}': new run after {seconds:.0} s: {run}");
+            } else {
+                tracing::warn!("Collection '{id}': no run to serve after {seconds:.0} s: {run}");
+            }
+        }
+        if !serves && waiting.is_empty() {
+            tracing::warn!(
+                "Collection '{id}': no run to serve after {seconds:.0} s: none of the runs in \
+                 run_window has its first file{}",
+                prober
+                    .newest_sentinel()
+                    .map_or_else(String::new, |key| format!(", such as `{key}`"))
+            );
+        }
     }
 
     /// Learn the unstructured grid of each of the newest runs in `found`
