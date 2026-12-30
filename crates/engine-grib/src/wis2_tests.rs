@@ -9,6 +9,7 @@ use ds_core::config::GribConfig;
 use ds_core::discovery::LearnedRecords;
 use ds_core::edr_engine::EdrEngine;
 use ds_core::health::LiveStatus;
+use ds_core::map_engine::MapEngine;
 use ds_core::model::CoverageResponse;
 use ds_wis2::{parse_notification, Notification, Status};
 
@@ -207,6 +208,74 @@ async fn a_runs_steps_are_served_as_they_are_announced() {
         assert_eq!(learned[0].as_str(), named);
     }
     assert!(records.get("caps").is_none());
+}
+
+/// With a server that lists its directories, a file announced is served
+/// without a page being asked for, and the pages, which round its size, then
+/// find nothing changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announced_file_does_not_wait_for_a_listing() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let hour = |ago| {
+        let time = now - chrono::Duration::hours(ago);
+        let time = time.date_naive().and_hms_opt(time.hour(), 0, 0).unwrap();
+        time.and_utc()
+    };
+    let (old, new) = (hour(5), hour(4));
+    let write = |run, lead: u32| {
+        let bytes = parameter_message(0, 0, 0x30, 280.0 + lead as f32, [0; 4], 103, 2);
+        let path = dir.join(file(run, "AirTemp", lead));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let written = std::fs::File::options().write(true).open(&path).unwrap();
+        written.set_modified(hour_ago).unwrap();
+        bytes.len()
+    };
+    for lead in [0, 3, 17] {
+        write(old, lead);
+    }
+    let (url, requests) = crate::files_tests::apache(source.dir.clone());
+    let tokens = serde_json::json!([{ "file": "AirTemp", "name": "2t" }]);
+    let mut config = config(dir, &[old.hour(), new.hour()], tokens);
+    config.data_path = Some(url.as_str().into());
+    let engine = GribEngine::new("caps", &config).unwrap();
+    assert_eq!(engine.latest_reference_time(), Some(old));
+    let pages = || {
+        let made = std::mem::take(&mut *requests.lock().unwrap());
+        made.iter().filter(|made| made.ends_with('/')).count()
+    };
+    assert!(pages() > 0, "found by its pages");
+
+    let status = Status::new();
+    status.set_connected();
+    status.set_subscribed();
+    Session::default().update(files(&engine), &status.snapshot());
+    engine.scan_at(now).unwrap();
+    pages();
+
+    for (steps, lead) in [(1, 0), (2, 3), (3, 17)] {
+        let length = write(new, lead);
+        let href = format!("https://dd2.weather.gc.ca/{}", file(new, "AirTemp", lead));
+        assert!(apply(&engine, &notification(&href, Some(length)), now));
+        engine.publish_announced(files(&engine), now);
+        assert_eq!(engine.latest_reference_time(), Some(new));
+        assert_eq!(series(&engine, "2t").len(), steps);
+        assert_eq!(pages(), 0, "lead {lead}");
+        // The scan between two announcements leaves what was announced.
+        let version = engine.content_version();
+        engine.scan_at(now).unwrap();
+        assert_eq!(engine.content_version(), version, "lead {lead}");
+    }
+    let later = now + chrono::Duration::hours(1);
+    pages();
+    let version = engine.content_version();
+    engine.scan_at(later).unwrap();
+    assert!(pages() > 0, "the published run is looked at again");
+    assert_eq!(engine.content_version(), version);
+    assert!(series(&engine, "2t").iter().all(Option::is_some));
 }
 
 /// An interruption, one over by the next look included, makes a scan due;

@@ -303,3 +303,66 @@ fn a_stalled_page_outlasts_the_request_budget() {
     });
     assert_eq!(failed, 0);
 }
+
+/// Files announced (#1765) and files listed are the same files. A run told
+/// of file by file is served without a page being read; one whose
+/// announcement was lost is found on its directory's page; and the pages
+/// change nothing about the others until one is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn announced_files_agree_with_the_pages() {
+    let (meta, store) = msc();
+    let parameter = |token: &str| TemplateParameter {
+        token: token.into(),
+        leads: vec![0, 168, 171],
+    };
+    let spec = TemplateSpec {
+        parameters: [T2, PSL].map(parameter).to_vec(),
+        ..msc_spec()
+    };
+    let mut prober = TemplateProber::new(spec).unwrap();
+    let mut listings = Listings::new("gdps");
+    prober.set_listening(true);
+    let nothing = DataStore::new(Arc::new(MetaStore::default()));
+    listings.poll(&mut prober, &nothing, at(NOW)).unwrap();
+
+    let lost = msc_key(PSL, "168");
+    for lead in ["000", "168", "171"] {
+        for token in [T2, PSL] {
+            let key = msc_key(token, lead);
+            if key != lost {
+                let key = ObjectPath::from(key);
+                let size = store.head(&key).unwrap().size;
+                prober.announce(&key, Some(size), at(NOW));
+            }
+        }
+    }
+    prober.publish_announced(at(NOW));
+    assert_eq!(prober.whole_leads().len(), 4, "0 and 171 h");
+    assert!(meta.take_fetched().is_empty());
+
+    let report = listings.poll(&mut prober, &store, at(NOW)).unwrap();
+    assert_eq!((report.catalogs, report.checked), (1, 1));
+    assert_eq!(report.published.len(), 1);
+    assert!(listings.sizes_are_bounds());
+    let files = prober.files();
+    assert_eq!(files.len(), 6);
+    let sentinel = of(&files, &msc_key(T2, "000"));
+    assert_eq!(*sentinel, ObjectVersion::sized(1_335_787));
+
+    let later = at(NOW) + super::super::SETTLED_RECHECK;
+    let report = listings.poll(&mut prober, &store, later).unwrap();
+    assert!(report.catalogs > 0 && !report.changed(), "{report:?}");
+    let files = prober.files();
+    let sentinel = of(&files, &msc_key(T2, "000"));
+    assert_eq!(sentinel.size, 1_335_787);
+    assert_eq!(sentinel.last_modified, Some(at("2026-12-30T03:53:00Z")));
+
+    // Written again at the same size.
+    let page = MSC[0].1.replace("2026-12-30 03:53", "2026-12-30 07:45");
+    meta.put_body(&msc_dir("000"), page);
+    let written = Some(at("2026-12-30T07:45:37Z"));
+    meta.set(&msc_key(T2, "000"), 1_335_787, written);
+    let later = later + super::super::SETTLED_RECHECK;
+    let report = listings.poll(&mut prober, &store, later).unwrap();
+    assert!(report.changed(), "{report:?}");
+}

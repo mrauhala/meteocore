@@ -235,7 +235,8 @@ the page's time zone and whether the page is true; a server without
 listings falls back to HEADs, once found out for good. A page is read up to
 8 MiB, under the background budget. Apache rounds sizes: they are then the
 most a file can hold (`sizes_are_bounds`), and a version already known is
-kept while the page agrees with it. `DataStore::get_directories` fetches the
+kept while the page agrees with it; one known by its announced size only
+takes the page's time as well. `DataStore::get_directories` fetches the
 pages.
 
 `max_seen_slots` limits the search to the runs the caller keeps: a server

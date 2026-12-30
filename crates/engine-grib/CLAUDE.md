@@ -238,8 +238,12 @@ unlike GeoTIFF's one band per collection.
 - `Session` tells the prober when the feed is interrupted. Every change of
   `reconnects_total` counts as one, since the broker keeps only so many
   messages for a client. The next scan then probes the runs not whole.
-- An announced `length` over `MAX_MESSAGE_LEN`, or none, is left to a HEAD.
-- `rel=deletion` only has the next scan HEAD the file.
+- An announced `length` over `MAX_MESSAGE_LEN`, or none, is left to a scan.
+- `rel=deletion` only has the next scan look for the file.
+- `publish_announced` asks for no directory listing. A listing then has to
+  find an announced file unchanged: `Listings` keeps the exact size and adds
+  the page's time
+  (`an_announced_file_does_not_wait_for_a_listing`).
 - The records learned go under each level collection's id
   (`ds_core::discovery::learning_ids`), and so does health.
 - Left out: a source with index files. ECMWF announced the 85 files of an

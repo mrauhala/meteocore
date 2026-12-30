@@ -432,9 +432,12 @@ without a request for any of them.
 - The polls go on, and fill in what was not announced: a file of a step that
   a later whole step has passed, everything missing `run_grace` after the
   run's first file, and all of a run that began while the server was not
-  subscribed. A run announced from its start costs them no HEAD but that of
-  its first file until it appears. One is made whenever the subscription
-  comes up.
+  subscribed. A run announced from its start costs them no request but one
+  per poll for its first file until it appears. One is made whenever the
+  subscription comes up.
+- An announced file does not wait for a poll, nor for the server's directory
+  listing. A listing that rounds sizes agrees with the exact size announced,
+  so the file is not read again.
 - `/metrics` has the `wis2_*` families under the source's id.
 
 `collections.d/msc-gdps-wis2.toml.disabled` is the example.
