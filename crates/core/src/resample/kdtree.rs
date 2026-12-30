@@ -1,5 +1,5 @@
-//! A static 3-D k-d tree over a curvilinear grid's node unit vectors, for
-//! the node nearest a point.
+//! A static 3-D k-d tree over a grid's node unit vectors, for the node, or
+//! the few, nearest a point: curvilinear and unstructured grids.
 //!
 //! Points on the unit sphere: the straight-line (chord) distance between
 //! two of them grows monotonically with their great-circle distance, so
@@ -76,6 +76,66 @@ impl KdTree {
         let limit = best.map_or(max_d2, |(d2, _)| d2);
         if diff * diff <= limit {
             self.search(far.0, far.1, xyz, q, max_d2, best);
+        }
+    }
+}
+
+/// The nearest nodes [`KdTree::nearest_n`] has met, nearest first.
+struct Nearest<const N: usize> {
+    found: [(f64, u32); N],
+    len: usize,
+}
+
+impl KdTree {
+    /// The `N` nodes of `xyz` nearest `q` within `max_d2`, nearest first, as
+    /// squared chord distances and indices, and how many there are. Ties go
+    /// to the lower index.
+    pub(super) fn nearest_n<const N: usize>(
+        &self,
+        xyz: &[[f32; 3]],
+        q: [f64; 3],
+        max_d2: f64,
+    ) -> ([(f64, u32); N], usize) {
+        let mut nearest = Nearest {
+            found: [(max_d2, u32::MAX); N],
+            len: 0,
+        };
+        self.search_n(0, self.order.len(), xyz, q, &mut nearest);
+        (nearest.found, nearest.len)
+    }
+
+    fn search_n<const N: usize>(
+        &self,
+        lo: usize,
+        hi: usize,
+        xyz: &[[f32; 3]],
+        q: [f64; 3],
+        nearest: &mut Nearest<N>,
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let k = self.order[mid];
+        let p = vector(xyz[k as usize]);
+        let node = (dist2(p, q), k);
+        // Unfilled places hold the limit with the highest index.
+        if node < nearest.found[N - 1] {
+            let at = nearest.found.partition_point(|found| *found < node);
+            nearest.found[at..].rotate_right(1);
+            nearest.found[at] = node;
+            nearest.len = (nearest.len + 1).min(N);
+        }
+        let axis = usize::from(self.axes[mid]);
+        let diff = q[axis] - p[axis];
+        let (near, far) = if diff < 0.0 {
+            ((lo, mid), (mid + 1, hi))
+        } else {
+            ((mid + 1, hi), (lo, mid))
+        };
+        self.search_n(near.0, near.1, xyz, q, nearest);
+        if diff * diff <= nearest.found[N - 1].0 {
+            self.search_n(far.0, far.1, xyz, q, nearest);
         }
     }
 }
@@ -173,6 +233,29 @@ mod tests {
                 .unwrap();
             assert_eq!(tree.nearest(&xyz, q, 4.0), Some((brute.1, brute.0)));
             assert_eq!(tree.nearest(&xyz, q, brute.0 * 0.999), None);
+        }
+    }
+
+    /// The few nearest are those a sorted scan starts with, cut at the
+    /// radius.
+    #[test]
+    fn the_nearest_few_match_a_sorted_scan() {
+        let xyz = points(2000, 0x2545_f491_4f6c_dd1d);
+        let tree = KdTree::new(&xyz);
+        for q in points(300, 0x9e37_79b9_7f4a_7c15) {
+            if !q[0].is_finite() {
+                continue;
+            }
+            let q = vector(q);
+            let mut brute: Vec<(f64, u32)> = (0..xyz.len())
+                .filter(|&k| xyz[k][0].is_finite())
+                .map(|k| (dist2(vector(xyz[k]), q), k as u32))
+                .collect();
+            brute.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (found, n) = tree.nearest_n::<7>(&xyz, q, 4.0);
+            assert_eq!((n, &found[..]), (7, &brute[..7]));
+            let (found, n) = tree.nearest_n::<7>(&xyz, q, (brute[2].0 + brute[3].0) / 2.0);
+            assert_eq!((n, &found[..n]), (3, &brute[..3]));
         }
     }
 }

@@ -37,10 +37,13 @@
 //! curvilinear one placed by an inverse lookup ([`curvilinear`], #1174).
 
 pub mod curvilinear;
+mod kdtree;
 pub mod sampler;
+pub mod unstructured;
 
 pub use curvilinear::{CurvilinearGrid, CurvilinearNodes};
 pub use sampler::{CellWindow, OutputMap, SourceGrid};
+pub use unstructured::UnstructuredGrid;
 
 /// Initial node spacing, in output pixels. The adaptive refinement in
 /// [`ProjectionGrid::build`] only ever *increases* density from here, so this
