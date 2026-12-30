@@ -172,6 +172,7 @@ const STORE_FAMILIES: &[&str] = &[
     "cap_alert_bytes",
     "nowcast_frame_bytes",
     "period_grid_bytes",
+    "grib_unstructured_grid_bytes",
     "pvol_catalog_bytes",
     "netcdf_open_file_bytes",
     "zarr_icechunk_staged_bytes",

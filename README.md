@@ -25,7 +25,7 @@ Each engine implements one or more of the core traits.
 | `engine-bufr` | `EdrEngine` + `FeatureEngine` + `MapEngine` | WMO BUFR SYNOP/SHIP station reports from a polled directory or a WIS2 subscription, held in a time-windowed store; map layers draw stations as markers coloured by value |
 | `engine-geojson` | `FeatureEngine` | GeoJSON FeatureCollection files (WGS84 only) |
 | `engine-geotiff` | `EdrEngine` + `MapEngine` | Cloud-Optimized GeoTIFF (local dir, S3, or STAC catalog) |
-| `engine-grib` | `EdrEngine` + `MapEngine` | GRIB2 NWP data via JSON/wgrib2 index sidecars (ECMWF IFS, NOAA GFS), or files found by name, one message each (MSC GDPS) |
+| `engine-grib` | `EdrEngine` + `MapEngine` | GRIB2 NWP data via JSON/wgrib2 index sidecars (ECMWF IFS, NOAA GFS), or files found by name, one message each (MSC GDPS, DWD ICON-EU) |
 | `engine-odim` | `EdrEngine` + `MapEngine` (composites); `EdrEngine` + `MapEngine` + `VolumeEngine` + `FeatureEngine` (polar volumes) | ODIM_H5 weather radar — 2-D composites (FMI / DMI / SMHI / OPERA) and native polar volumes (`odim-volume`, one collection per radar site); pure-Rust HDF5 |
 | `engine-querydata` | `EdrEngine` + `MapEngine` | FMI QueryData (`.sqd`) binary files, memory-mapped |
 | `engine-zarr` | `EdrEngine` + `MapEngine` | Zarr V2/V3 multidimensional arrays with CF metadata (local, S3, HTTP); optional Icechunk repositories |
@@ -1616,9 +1616,10 @@ GRIB2 files from NWP models. The engine discovers data via index sidecar files, 
 
 **Requirements:**
 - **Index sidecar files** — either ECMWF JSON-lines (default, `_offset`/`_length` per message) or wgrib2 colon-separated text (set `index_format = "wgrib2"`).
-- **Regular lat/lon grid** — Template 3.0 (equidistant cylindrical) only.
+- **Regular lat/lon grid** — Template 3.0 (equidistant cylindrical).
   Row/column-major, reversed and alternating scans are normalized; staggered
-  scan flags are rejected.
+  scan flags are rejected. The unstructured grids of ICON (template 3.101)
+  are interpolated onto one, for [files found by name](crates/engine-grib/README.md#files-found-by-name).
 - **Data source:** S3/HTTP remote (default) or a local directory (`data_path`).
 
 **Data access pattern:**
@@ -3642,6 +3643,7 @@ Entries can also carry the collection's temporal extent and two ages in seconds:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
+| `grib_unstructured_grid_bytes` | gauge | collection | Tables that place the cells of a GRIB source's unstructured grids, 20 B per node served |
 | `bufr_store_bytes` | gauge | collection | Estimated heap of the BUFR report store: stations and report rows |
 | `bufr_snapshot_bytes` | gauge | collection | Estimated heap of the BUFR store's metadata snapshot |
 | `bufr_deletion_index_entries` | gauge | collection | WIS2 mode: data_ids whose rows the BUFR deletion index remembers, at most 200 000 |

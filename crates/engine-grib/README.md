@@ -370,6 +370,7 @@ how many are kept. The settings of an indexed source (`prefix_pattern`,
 | `min_age` | a file unmodified this long is whole; default `PT10M`. A newer one is once two more polls find it unchanged |
 | `run_grace` | after its first file, how long a run waits for missing ones before it is served without them; default `PT30M`. Set it past the producer's upload time |
 | `[[grib.files.parameters]]` | what is served; nothing else is looked for |
+| `[grib.files.mesh]` | for an unstructured grid: `longitude` and `latitude`, what `{parameter}` stands for in the files of the cell centres; `lead`, their step, default 0; `step`, the spacing in degrees of the grid served |
 
 A parameter has `file`, the text `{parameter}` stands for, which may span
 directories; `name`, the name served, default `file`; `levels`, one file
@@ -389,10 +390,40 @@ derived wind and humidity.
 [`msc-gdps-http`](../../collections.d/msc-gdps-http.toml.disabled) serves
 the Canadian GDPS from the MSC Datamart this way.
 
+### Unstructured grids
+
+ICON's own grid is a list of triangular cells (GRIB2 template 3.101), and a
+field names it without saying where the cells are. `[grib.files.mesh]` names
+the two files that do:
+
+```toml
+[grib.files.mesh]
+longitude = "CLON"
+latitude = "CLAT"
+step = 0.0625
+```
+
+- Each field is interpolated onto a regular grid of `step` degrees, linearly
+  between the three cell centres round each node. Maps, tiles and EDR read
+  that grid. Choose `step` near the cells' own spacing.
+- Precipitation and cloud are interpolated like everything else: a value
+  lies between its three cells' and may not equal any of them.
+- The two files are read once per grid, however many runs are on it. For
+  ICON-EU's 768 608 cells that takes 1 to 2 s and holds 21 MB
+  (`grib_unstructured_grid_bytes`): 20 B per node served, at most 16.8
+  million nodes.
+- A run waits until its grid is loaded. A field on another grid is left out
+  with a WARN.
+- Every read decodes a field whole; there is no point index.
+
+[`dwd-icon-eu-http`](../../collections.d/dwd-icon-eu-http.toml.disabled)
+serves ICON-EU from DWD's open data server this way.
+
 ## Limits
 
-- GRIB2 on regular lat/lon grids (template 3.0) only. Gaussian, rotated
-  and projected grids and staggered scan modes are rejected.
+- GRIB2 on regular lat/lon grids (template 3.0), and unstructured grids
+  (3.101) for a source with `[grib.files.mesh]`. Gaussian, rotated and
+  projected grids and staggered scan modes are rejected.
 - Packing: simple (5.0), complex (5.2, 5.3), CCSDS (5.42), run-length
   (5.200), JPEG 2000 (5.40, decoded whole for every read). PNG (5.41) and
   others are not supported.

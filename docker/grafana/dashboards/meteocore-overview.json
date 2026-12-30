@@ -19261,7 +19261,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)",
+                        "expr": "sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|grib_unstructured_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)",
                         "legendFormat": "stores",
                         "range": true,
                         "instant": false,
@@ -19283,7 +19283,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "clamp_min(sum(jemalloc_allocated_bytes{job=~\"$job\"}) - sum({job=~\"$job\", __name__=~\".+_cache_bytes\"}) - (sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)), 0)",
+                        "expr": "clamp_min(sum(jemalloc_allocated_bytes{job=~\"$job\"}) - sum({job=~\"$job\", __name__=~\".+_cache_bytes\"}) - (sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|grib_unstructured_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)), 0)",
                         "legendFormat": "heap without a gauge",
                         "range": true,
                         "instant": false,
@@ -19801,7 +19801,7 @@
                         "name": "${DS_PROMETHEUS}"
                       },
                       "spec": {
-                        "expr": "clamp_min(sum(jemalloc_allocated_bytes{job=~\"$job\"}) - sum({job=~\"$job\", __name__=~\".+_cache_bytes\"}) - (sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)), 0)",
+                        "expr": "clamp_min(sum(jemalloc_allocated_bytes{job=~\"$job\"}) - sum({job=~\"$job\", __name__=~\".+_cache_bytes\"}) - (sum({job=~\"$job\", __name__=~\"bufr_store_bytes|bufr_snapshot_bytes|bufr_deletion_index_bytes|wis2_dedup_bytes|cap_alert_bytes|nowcast_frame_bytes|period_grid_bytes|grib_unstructured_grid_bytes|pvol_catalog_bytes|netcdf_open_file_bytes|zarr_icechunk_staged_bytes|cache_ghost_ring_bytes\"}) or vector(0)), 0)",
                         "legendFormat": "heap without a gauge",
                         "range": true,
                         "instant": false,

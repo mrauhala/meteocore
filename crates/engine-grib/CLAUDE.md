@@ -165,7 +165,7 @@ unlike GeoTIFF's one band per collection.
   Read headers with 4 KiB read-ahead, skip local-use/unsupported grid bodies, and cap each
   fetched metadata section at 64 KiB. Use the GRIB indicator's length for tail
   probes without HEAD. Never unpack values or fill the grid cache for discovery.
-  Read the fixed template-3.0 grid header through the shared scan normalizer.
+  Read the fixed template-3.0 and 3.101 grid headers through the shared scan normalizer.
   Header discovery validates supported geometry and metadata, not packed values;
   a later query still validates/decodes the actual field. Unusually large or
   invalid headers remain unprobed until a successful read or full-field query.
@@ -202,6 +202,23 @@ unlike GeoTIFF's one band per collection.
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an
   indexed source.
+
+## Unstructured grids (template 3.101, `mesh.rs`)
+
+- `reader::decode` interpolates the cells onto a regular lattice
+  (`ds_core::resample::UnstructuredGrid`), so everything past a decode sees
+  an ordinary `DecodedGrid`. Never add a second sampler for the cells.
+- The grids live in `Undecodable::meshes`, which every full decode of a
+  source goes through; `decode_message` has none. They are keyed by
+  `MeshId`, UUID and point kind: never place a field by a grid that merely
+  has as many cells.
+- `scan_files` loads them on the poll runtime (`load_meshes`), before a run
+  on them is catalogued, and drops one only after the catalog without its
+  runs is published.
+- Section 3 gives no extent, so `Header::mesh` and the loaded grid do. Its
+  u and v are reported earth-relative (`reader::uv_frame`): the template
+  has no component flag, and the cells no axes.
+- The point readers answer `Unsupported`, and the query decodes in full.
 
 ## Real index files
 
@@ -1456,7 +1473,7 @@ names. Run selection then prefers runs by the canonical names. Pinned by
   through `select_run_step`: the run whose steps carry both, never the new
   run's u with the old run's v.
 - The grid is reported `GridAxes::NorthAligned` because only Template 3.0
-  decodes. A rotated or projected template must report its own axes there,
+  decodes, and 3.101 onto such a grid. A rotated or projected template must report its own axes there,
   `GridAxes::of(&crs)`, or grid-relative components would silently pass as
   earth-relative. With that, a bit-5 grid-relative pair on a Lambert or
   polar stereographic template gets its direction turned to true north by

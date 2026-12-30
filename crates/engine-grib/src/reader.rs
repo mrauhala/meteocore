@@ -15,6 +15,7 @@ use grib::{Grib2SubmessageDecoder, GridDefinitionTemplateValues, GridPointIndex}
 
 use crate::cache::{DecodedGrid, Lattice};
 use crate::catalog::{MessageEntry, MAX_MESSAGE_LEN};
+use crate::mesh::{MeshId, Meshes};
 use crate::message_cache::MessageKey;
 
 /// The most nodes a grid may have, checked from Section 3 before anything
@@ -73,6 +74,8 @@ pub(crate) fn decoder_runs(param: &str) -> usize {
 /// arbitrary one is forgotten for each new one.
 #[derive(Default)]
 pub(crate) struct Undecodable {
+    /// The unstructured grids a message may be on.
+    pub(crate) meshes: Meshes,
     failed: Mutex<HashMap<MessageKey, Failure>>,
     /// How far tests have moved this set's clock on.
     #[cfg(test)]
@@ -116,7 +119,7 @@ impl Undecodable {
         param: &str,
     ) -> Result<DecodedGrid, DataServerError> {
         self.check(key)?;
-        let decoded = decode_message(bytes, param);
+        let decoded = catching_panics(param, || decode(bytes, param, &self.meshes));
         match &decoded {
             Ok(_) => self.forget(key),
             Err(error) => self.remember(key, param, error),
@@ -288,7 +291,36 @@ pub(crate) fn fetch_message_bytes(
 /// panic (no `panic = "abort"` profile). Known panics are checked before
 /// the decode runs ([`crate::ccsds::check_sections`], [`check_data_section`]).
 pub fn decode_message(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
-    catching_panics(param, || decode(bytes, param))
+    catching_panics(param, || decode(bytes, param, &Meshes::default()))
+}
+
+/// The cell values of a message on an unstructured grid, in the grid's
+/// order, and which grid: what a file of cell centres holds.
+pub(crate) fn decode_cells(
+    bytes: &[u8],
+    param: &str,
+) -> Result<(MeshId, Vec<f32>), DataServerError> {
+    catching_panics(param, || {
+        crate::ccsds::check_sections(bytes).map_err(|reason| invalid_message(param, reason))?;
+        let grib2 = grib::from_reader(std::io::Cursor::new(bytes))
+            .map_err(|e| invalid_message(param, &e.to_string()))?;
+        let (_index, submessage) = grib2
+            .iter()
+            .next()
+            .ok_or_else(|| invalid_message(param, "no submessages"))?;
+        let grid_def = submessage.grid_def();
+        let mesh = MeshId::of(grid_def)
+            .ok_or_else(|| invalid_message(param, "not on an unstructured grid"))?;
+        let cells = grid_def.num_points() as usize;
+        if cells > ds_core::resample::unstructured::MAX_NODES {
+            return Err(invalid_message(param, "more cells than a grid may have"));
+        }
+        Ok((mesh, unpack(submessage, bytes, None, cells, param)?))
+    })
+}
+
+fn invalid_message(param: &str, reason: &str) -> DataServerError {
+    DataServerError::Engine(format!("Invalid GRIB2 message for {param}: {reason}"))
 }
 
 /// `decode`'s result, or an error naming `param` if it panicked.
@@ -304,10 +336,8 @@ fn catching_panics<T>(
     })
 }
 
-fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
-    crate::ccsds::check_sections(bytes).map_err(|reason| {
-        DataServerError::Engine(format!("Invalid GRIB2 message for {param}: {reason}"))
-    })?;
+fn decode(bytes: &[u8], param: &str, meshes: &Meshes) -> Result<DecodedGrid, DataServerError> {
+    crate::ccsds::check_sections(bytes).map_err(|reason| invalid_message(param, reason))?;
     let grib2 = grib::from_reader(std::io::Cursor::new(bytes)).map_err(|e| {
         DataServerError::Engine(format!("Failed to parse GRIB2 message for {param}: {e}"))
     })?;
@@ -325,11 +355,46 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     // Extract grid definition
     let grid_def = submessage.grid_def();
 
-    let layout = extract_grid_params(grid_def).map_err(|reason| {
+    let unsupported = |reason: &str| {
         DataServerError::Engine(format!(
             "Invalid or unsupported GRIB2 grid for {param}: {reason}"
         ))
-    })?;
+    };
+    if let Some(id) = MeshId::of(grid_def) {
+        let mesh = meshes
+            .get(id)
+            .ok_or_else(|| unsupported(&format!("no cell centres of unstructured grid {id}")))?;
+        if grid_def.num_points() as usize != mesh.cells() {
+            return Err(unsupported("another number of cells than its grid has"));
+        }
+        let metadata = crate::metadata::MessageMetadata::from_product(
+            discipline,
+            centre,
+            submessage.prod_def(),
+        )?;
+        let uv_frame = uv_frame(grid_def);
+        let cells = unpack(submessage, bytes, None, mesh.cells(), param)?;
+        let values = mesh
+            .resample(&cells)
+            .ok_or_else(|| unsupported("not a field of its grid"))?;
+        let lattice = mesh.lattice();
+        return Ok(DecodedGrid {
+            ni: lattice.nx,
+            nj: lattice.ny,
+            lon_first: lattice.west,
+            lat_first: lattice.north,
+            lon_inc: lattice.dx,
+            lat_inc: -lattice.dy,
+            values: Arc::new(values),
+            triple: metadata.triple,
+            centre,
+            first_surface_type: metadata.first_surface_type,
+            first_surface_value: metadata.first_surface_value,
+            statistic: metadata.statistic,
+            uv_frame,
+        });
+    }
+    let layout = extract_grid_params(grid_def).map_err(|reason| unsupported(&reason))?;
     let expected = layout.ni.checked_mul(layout.nj).ok_or_else(|| {
         DataServerError::Engine(format!("GRIB2 grid dimensions overflow for {param}"))
     })?;
@@ -342,6 +407,38 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     let metadata =
         crate::metadata::MessageMetadata::from_product(discipline, centre, submessage.prod_def())?;
     let uv_frame = layout.uv_frame;
+    let (ni, nj) = (layout.ni, layout.nj);
+    let (lon_first, lat_first) = (layout.lon_first, layout.lat_first);
+    let (lon_inc, lat_inc) = (layout.lon_inc, layout.lat_inc);
+    let values = unpack(submessage, bytes, Some(layout), expected, param)?;
+
+    Ok(DecodedGrid {
+        ni,
+        nj,
+        lon_first,
+        lat_first,
+        lon_inc,
+        lat_inc,
+        values: Arc::new(values),
+        triple: metadata.triple,
+        centre: metadata.centre,
+        first_surface_type: metadata.first_surface_type,
+        first_surface_value: metadata.first_surface_value,
+        statistic: metadata.statistic,
+        uv_frame,
+    })
+}
+
+/// The values of `submessage`, a message of `bytes`, on a grid of
+/// `expected` nodes: placed by `layout`, rows north to south, or in the
+/// order stored without one.
+fn unpack<R: grib::Grib2Read>(
+    submessage: grib::SubMessage<'_, R>,
+    bytes: &[u8],
+    layout: Option<GridLayout>,
+    expected: usize,
+    param: &str,
+) -> Result<Vec<f32>, DataServerError> {
     check_data_section(&submessage, bytes, expected).map_err(|reason| {
         DataServerError::Engine(format!("Invalid GRIB2 data section for {param}: {reason}"))
     })?;
@@ -365,9 +462,8 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
     // Preserve the usual row-major scan's allocation and decode fast path.
     // For other scan modes, place values using the decoder's storage-order
     // index iterator, then normalize both axes to west→east / north→south.
-    let values: Vec<f32> = if layout.canonical_scan {
-        decoded.collect()
-    } else {
+    let layout = layout.filter(|layout| !layout.canonical_scan);
+    let values: Vec<f32> = if let Some(layout) = layout {
         let mut values = vec![f32::NAN; expected];
         for (i, j) in layout.indices {
             let value = decoded.next().ok_or_else(|| {
@@ -391,6 +487,8 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
             )));
         }
         values
+    } else {
+        decoded.collect()
     };
     if values.len() != expected {
         return Err(DataServerError::Engine(format!(
@@ -398,22 +496,7 @@ fn decode(bytes: &[u8], param: &str) -> Result<DecodedGrid, DataServerError> {
             values.len()
         )));
     }
-
-    Ok(DecodedGrid {
-        ni: layout.ni,
-        nj: layout.nj,
-        lon_first: layout.lon_first,
-        lat_first: layout.lat_first,
-        lon_inc: layout.lon_inc,
-        lat_inc: layout.lat_inc,
-        values: Arc::new(values),
-        triple: metadata.triple,
-        centre: metadata.centre,
-        first_surface_type: metadata.first_surface_type,
-        first_surface_value: metadata.first_surface_value,
-        statistic: metadata.statistic,
-        uv_frame,
-    })
+    Ok(values)
 }
 
 /// What `grib`'s decoder takes on trust in Sections 5 to 7, checked before
@@ -545,7 +628,15 @@ struct GridLayout {
 /// rotated or projected template cannot inherit the earth-relative
 /// assumption; [`VectorFrame::Unknown`] for a template this engine cannot
 /// read.
+///
+/// Template 3.101 has no such flag, and an unstructured grid no axes that a
+/// component could follow: its u and v can only be the eastward and
+/// northward ones, which is what DWD documents for ICON's `U_10M` and
+/// `V_10M`.
 pub(crate) fn uv_frame(grid_def: &grib::GridDefinition) -> VectorFrame {
+    if grid_def.grid_tmpl_num() == crate::mesh::TEMPLATE {
+        return VectorFrame::Earth;
+    }
     match GridDefinitionTemplateValues::try_from(grid_def) {
         Ok(GridDefinitionTemplateValues::Template0(template)) => {
             VectorFrame::from_grib_flags(template.lat_lon.grid.resolution_and_component_flags.0)

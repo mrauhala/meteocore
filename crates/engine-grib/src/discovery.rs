@@ -361,8 +361,8 @@ impl GribEngine {
             })
             .collect();
         WindFacts {
-            // Template 3.0 only (`reader::extract_grid_params` rejects every
-            // other grid): x is east and y north, so a grid-relative flag
+            // Template 3.0, or 3.101 decoded onto such a grid (the reader
+            // rejects every other): x is east and y north, so a grid-relative flag
             // needs no rotation. A rotated or projected template must
             // report its own axes here.
             grid: GridAxes::NorthAligned,

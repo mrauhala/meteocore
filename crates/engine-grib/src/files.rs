@@ -9,6 +9,11 @@
 //! unit and statistic, its own header says: one file's header is read per
 //! parameter and level, once, before its files are catalogued.
 //!
+//! Fields on an unstructured grid need its cell centres, which
+//! `[grib.files.mesh]` names two files of ([`crate::mesh`]). They are looked
+//! for with each run's files; a run whose grid is not loaded yet is not
+//! catalogued, and a grid is loaded once however many runs are on it.
+//!
 //! The catalog is a function of the files found ([`catalog_of`] over
 //! [`FileField`]s), built anew by each scan. A run joins it whole. Renders
 //! and queries read the catalog, and do not know how a file was found.
@@ -17,15 +22,21 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use ds_core::config::{GribConfig, GribFilesConfig, GribFilesToken};
+use ds_core::config::{GribConfig, GribFilesConfig, GribFilesMesh, GribFilesToken};
 use ds_core::error::DataServerError;
+use ds_core::resample::UnstructuredGrid;
 use ds_storage::discovery::{
     ProbedFile, Schedule, Settling, TemplateParameter, TemplateProber, TemplateSpec, TimeWindow,
     DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE,
 };
 
-use crate::catalog::{Catalog, ForecastRun, MessageEntry, StepFile};
+use ds_storage::object_store::path::Path;
+use ds_storage::FetchBudget;
+
+use crate::catalog::{Catalog, ForecastRun, MessageEntry, StepFile, MAX_MESSAGE_LEN};
+use crate::mesh::MeshId;
 use crate::metadata::{self, MessageMetadata};
+use crate::reader;
 use crate::step::Step;
 use crate::wgrib2_index::StepKind;
 use crate::GribEngine;
@@ -49,7 +60,9 @@ const HYBRID: u8 = 105;
 /// The files of a `[grib.files]` source.
 pub(crate) struct FileSource {
     /// In the order of the prober's parameters.
+    /// After them come the longitude and the latitude file of `mesh`.
     tokens: Vec<GribFilesToken>,
+    mesh: Option<GribFilesMesh>,
     state: Mutex<State>,
 }
 
@@ -59,6 +72,8 @@ struct State {
     /// as a catalog's `levtype` and `level`; `Err` for a parameter that
     /// cannot be served, logged once.
     levels: BTreeMap<usize, Result<(String, Option<u32>), ()>>,
+    /// The unstructured grid of each run found, once loaded.
+    meshes: BTreeMap<DateTime<Utc>, MeshId>,
 }
 
 impl FileSource {
@@ -82,7 +97,20 @@ impl FileSource {
             ds_storage::build_store(data_path)?
         };
         let tokens = files.expanded().map_err(invalid)?;
-        let run_files: usize = tokens.iter().map(|token| token.leads.len()).sum();
+        let mut parameters: Vec<TemplateParameter> = tokens
+            .iter()
+            .map(|token| TemplateParameter {
+                token: token.token.clone(),
+                leads: token.leads.clone(),
+            })
+            .collect();
+        for token in files.mesh.iter().flat_map(|m| [&m.longitude, &m.latitude]) {
+            parameters.push(TemplateParameter {
+                token: token.clone(),
+                leads: files.mesh.iter().map(|mesh| mesh.lead).collect(),
+            });
+        }
+        let run_files: usize = parameters.iter().map(|p| p.leads.len()).sum();
         let duration = |value: Option<&str>, default| match value {
             Some(value) => ds_core::datetime::parse_iso8601_duration(value),
             None => Ok(default),
@@ -98,13 +126,7 @@ impl FileSource {
             collection_id,
         );
         let spec = TemplateSpec {
-            parameters: tokens
-                .iter()
-                .map(|token| TemplateParameter {
-                    token: token.token.clone(),
-                    leads: token.leads.clone(),
-                })
-                .collect(),
+            parameters,
             prefix_pattern: files.prefix_pattern.clone(),
             time_window: Some(TimeWindow::parse(window)?),
             max_seen_slots: config.max_runs,
@@ -117,9 +139,11 @@ impl FileSource {
         };
         let source = Self {
             tokens,
+            mesh: files.mesh.clone(),
             state: Mutex::new(State {
                 prober: TemplateProber::new(spec)?,
                 levels: BTreeMap::new(),
+                meshes: BTreeMap::new(),
             }),
         };
         Ok((store, source))
@@ -257,7 +281,15 @@ impl GribEngine {
                 break;
             }
         }
-        let found = state.prober.files();
+        let mut found = state.prober.files();
+        if let Some(mesh) = &files.mesh {
+            self.load_meshes(files, mesh, &store, &found, &mut state.meshes);
+            found.retain(|file| {
+                file.parameter
+                    .is_some_and(|index| index < files.tokens.len())
+                    && state.meshes.contains_key(&file.time)
+            });
+        }
         self.read_levels(files, &store, &found, &mut state.levels);
 
         let window = self.source.time_window.as_ref().map(|w| w.to_range(now));
@@ -273,7 +305,6 @@ impl GribEngine {
         let mut catalog = catalog_of(fields, |valid| {
             window.is_none_or(|(start, end)| (start..=end).contains(&valid))
         });
-        drop(state);
         // The prober publishes a run whole, so none is still publishing.
         if let Some(max_runs) = self.source.config.max_runs {
             catalog.evict(max_runs, false);
@@ -297,9 +328,117 @@ impl GribEngine {
         let level_types = self.source.config.level_types.as_deref();
         catalog.refresh_families(level_types.unwrap_or_default());
         self.publish_catalog(catalog);
+        if files.mesh.is_some() {
+            // Only now: the catalog replaced may have held runs on them.
+            let used = state.meshes.values().copied().collect();
+            self.source.undecodable.meshes.retain(&used);
+        }
+        drop(state);
         self.probe_new_parameters();
         self.prewarm_new_steps(&previous);
         Ok(())
+    }
+
+    /// Learn the unstructured grid of each of the newest runs in `found`
+    /// from its longitude file's header, and load a grid not held yet from
+    /// the run's two files. A run whose files cannot be read, or do not hold
+    /// one grid's centres, stays out of `known`, and is tried again.
+    fn load_meshes(
+        &self,
+        files: &FileSource,
+        mesh: &GribFilesMesh,
+        store: &ds_storage::DataStore,
+        found: &[ProbedFile],
+        known: &mut BTreeMap<DateTime<Utc>, MeshId>,
+    ) {
+        // By run: its longitude and latitude files.
+        let mut runs: BTreeMap<DateTime<Utc>, [Option<&ProbedFile>; 2]> = BTreeMap::new();
+        for file in found {
+            let run = runs.entry(file.time).or_default();
+            let index = file.parameter.unwrap_or_default();
+            if let Some(slot) = index
+                .checked_sub(files.tokens.len())
+                .and_then(|coordinate| run.get_mut(coordinate))
+            {
+                *slot = Some(file);
+            }
+        }
+        known.retain(|run, _| runs.contains_key(run));
+        let keep = self.source.config.max_runs.unwrap_or(usize::MAX);
+        for (&run, coordinates) in runs.iter().rev().take(keep) {
+            if known.contains_key(&run) {
+                continue;
+            }
+            let loaded = match coordinates {
+                [Some(longitude), Some(latitude)] => self.mesh_of(mesh, store, longitude, latitude),
+                _ => Err(DataServerError::Engine("it has no cell centres".into())),
+            };
+            match loaded {
+                Ok(id) => {
+                    known.insert(run, id);
+                }
+                Err(e) => tracing::warn!(
+                    "Collection '{}': the {} run waits for its unstructured grid: {e}",
+                    self.collection_id,
+                    ds_core::instances::format_instance_id(run)
+                ),
+            }
+        }
+    }
+
+    /// The unstructured grid `longitude` and `latitude` hold the cell
+    /// centres of, loaded if it is not yet.
+    fn mesh_of(
+        &self,
+        mesh: &GribFilesMesh,
+        store: &ds_storage::DataStore,
+        longitude: &ProbedFile,
+        latitude: &ProbedFile,
+    ) -> Result<MeshId, DataServerError> {
+        let path = |file: &ProbedFile| Path::from(file.key.as_str());
+        let entry = MessageEntry {
+            source_url: None,
+            param: mesh.longitude.clone(),
+            step_kind: StepKind::Instant,
+            levtype: "sfc".into(),
+            level: None,
+            offset: 0,
+            length: Some(longitude.version.size),
+        };
+        let meshes = &self.source.undecodable.meshes;
+        let header = metadata::read_header(store, &path(longitude), &entry)?;
+        if let Some(id) = header.mesh.filter(|&id| meshes.get(id).is_some()) {
+            return Ok(id);
+        }
+        let started = std::time::Instant::now();
+        let read = |file: &ProbedFile, name: &str| {
+            if file.version.size > MAX_MESSAGE_LEN {
+                return Err(DataServerError::Engine(format!("{name} is too large")));
+            }
+            let bytes = store.get_with_budget(&path(file), FetchBudget::Background)?;
+            reader::decode_cells(&bytes, name)
+        };
+        let (id, lon) = read(longitude, &mesh.longitude)?;
+        let (other, lat) = read(latitude, &mesh.latitude)?;
+        if id != other {
+            return Err(DataServerError::Engine(
+                "its longitudes and latitudes are of two grids".into(),
+            ));
+        }
+        let grid = UnstructuredGrid::new(&lon, &lat, mesh.step).map_err(DataServerError::Engine)?;
+        let lattice = grid.lattice();
+        tracing::info!(
+            "Collection '{}': loaded unstructured grid {id}: {} cells, served on {} x {} nodes, \
+             {:.1} MB, in {:.1} s",
+            self.collection_id,
+            grid.cells(),
+            lattice.nx,
+            lattice.ny,
+            grid.heap_bytes() as f64 / 1e6,
+            started.elapsed().as_secs_f64()
+        );
+        meshes.insert(id, grid);
+        Ok(id)
     }
 
     /// Read one header of each parameter in `found` whose level is not
@@ -328,7 +467,11 @@ impl GribEngine {
             .collect();
         for ((index, entry), result) in entries.iter().zip(metadata::read_batch(store, &reads)) {
             let url = entry.source_url.as_deref().unwrap_or_default();
-            let metadata::Header { message, length } = match result {
+            let metadata::Header {
+                message,
+                length,
+                mesh,
+            } = match result {
                 Ok(header) => header,
                 Err(e) => {
                     tracing::warn!(
@@ -342,6 +485,8 @@ impl GribEngine {
             };
             let served = if Some(length) != entry.length {
                 Err("the file holds more than one message".into())
+            } else if mesh.is_some_and(|id| self.source.undecodable.meshes.get(id).is_none()) {
+                Err("it is on an unstructured grid [grib.files.mesh] does not locate".into())
             } else {
                 level_of(&message)
             };

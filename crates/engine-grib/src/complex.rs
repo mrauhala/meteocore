@@ -670,6 +670,9 @@ impl Header {
         };
 
         let grid_def = submessage.grid_def();
+        if grid_def.grid_tmpl_num() == crate::mesh::TEMPLATE {
+            return Err(PointError::Unsupported("unstructured grid"));
+        }
         let (lattice, canonical) = crate::reader::lattice(grid_def).map_err(invalid)?;
         if !canonical {
             return Err(PointError::Unsupported("scan mode"));
