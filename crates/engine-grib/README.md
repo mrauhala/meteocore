@@ -354,10 +354,12 @@ fixtures ([`split-levels`](../../testdata/grib-local/split-levels.toml),
 - GRIB2 on regular lat/lon grids (template 3.0) only. Gaussian, rotated
   and projected grids and staggered scan modes are rejected.
 - Packing: simple (5.0), complex (5.2, 5.3), CCSDS (5.42), run-length
-  (5.200). JPEG 2000 (5.40), PNG (5.41) and others are not supported.
+  (5.200), JPEG 2000 (5.40, decoded whole for every read). PNG (5.41) and
+  others are not supported.
 - A grid of more than 64 million nodes (a global 0.1° field has 6.5
   million) is undecodable, as is a message whose Section 5 value count
-  does not fill its grid and bitmap, whose CCSDS coding is not one
+  does not fill its grid and bitmap, whose JPEG 2000
+  image is not the size of the field, whose CCSDS coding is not one
   libaec's encoder writes (block size 8, 16, 32 or 64, an RSI of 1 to 4096
   blocks), or whose run lengths do not fill the field. A message that
   fails to decode answers that error again, neither fetched nor decoded,
