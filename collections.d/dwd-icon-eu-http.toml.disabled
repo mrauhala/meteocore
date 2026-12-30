@@ -102,3 +102,5 @@ webp_quality = 80
 
 [discovery]
 wis2_topic = "weather/prediction/forecast/medium-range/deterministic/limited-area"
+# No wcmp2_record: the WIS2 Global Discovery Catalogue holds no record for
+# DWD's deterministic ICON (2026-12), only one for the ICON ensemble.
