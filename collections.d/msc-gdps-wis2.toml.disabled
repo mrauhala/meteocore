@@ -1,0 +1,99 @@
+# Canadian GEM global forecast (GDPS), as msc-gdps-http.toml.disabled, with new
+# files learned from the producer's WIS2 notifications as they are published.
+#
+# DISABLED by default: it reads from dd.weather.gc.ca and subscribes to
+# globalbroker.meteo.fr, both public servers. To run:
+#   1. rename to drop `.disabled`
+#   2. cargo run -p server -- --collections=msc-gdps-wis2
+#
+# At start the newest run is found by name, as in the other example: one HEAD
+# per file listed below, 1052. A run (00 and 12 UTC) announced from its first
+# file on then costs no HEAD for the rest of its files. The polls look for what
+# the notifications missed.
+#
+# Fields are JPEG 2000 packed, 1-3 MB each, and fetched when first drawn or
+# queried.
+id = "msc-gdps-wis2"
+title = "GDPS Global Forecast (MSC, announced over WIS2)"
+description = "Global Deterministic Prediction System of Environment and Climate Change Canada, on a regular 0.15 degree grid, read from the MSC Datamart."
+engine_type = "grib"
+apis = ["edr", "wms", "maps", "tiles"]
+keywords = ["forecast", "NWP", "GDPS", "GEM", "Canada", "global"]
+
+[license]
+title = "Environment and Climate Change Canada Data Services End-use Licence"
+url = "https://eccc-msc.github.io/open-data/en/licence/"
+
+[grib]
+data_path = "https://dd.weather.gc.ca/"
+run_hours = [0, 12]
+max_runs = 1
+poll_interval_secs = 600
+# msc-gdps-wis2-single and msc-gdps-wis2-pressure.
+level_types = ["single", "pressure"]
+message_cache_mb = 1024
+
+[grib.files]
+prefix_pattern = "%Y%m%d/WXO-DD/model_gdps/15km/{run}/{lead:3}/"
+filename_template = "%Y%m%dT{run}Z_MSC_GDPS_{parameter}_LatLon0.15_PT{lead:3}H.grib2"
+# Published hourly to 240 h; every third hour is served here.
+leads = "0/240/3"
+run_window = "P1D"
+run_grace = "PT2H"
+
+# The notifications of the files above: a forecast hour is served seconds after
+# the last of its files is announced. The topic carries every GDPS file; the
+# ones not listed below are ignored. `cache/` topics repeat each notification
+# once per Global Cache, a duplicate the server drops.
+[grib.wis2]
+topics = ["cache/a/wis2/ca-eccc-msc/data/core/weather/prediction/forecast/medium-range/deterministic/global"]
+# The links name these mirrors of `data_path`. The files are read from
+# `data_path` all the same.
+download_allowlist = ["https://dd1.weather.gc.ca/", "https://dd2.weather.gc.ca/"]
+# Runs come every 12 hours.
+stale_after = "PT18H"
+
+# `name` is the name served. ECMWF's short names are used here, which the
+# built-in styles and the derived wind, humidity and dew point know.
+[[grib.files.parameters]]
+file = "AirTemp_AGL-2m"
+name = "2t"
+
+[[grib.files.parameters]]
+file = "DewPoint_AGL-2m"
+name = "2d"
+
+[[grib.files.parameters]]
+file = "WindU_AGL-10m"
+name = "10u"
+
+[[grib.files.parameters]]
+file = "WindV_AGL-10m"
+name = "10v"
+
+[[grib.files.parameters]]
+file = "Pressure_MSL"
+name = "msl"
+
+[[grib.files.parameters]]
+file = "TotalCloudCover_Sfc"
+name = "tcc"
+
+# Accumulated since the start of the run, so there is no file at hour 0.
+[[grib.files.parameters]]
+file = "Precip-Accum_Sfc"
+name = "tp"
+leads = "3/240/3"
+
+[[grib.files.parameters]]
+file = "AirTemp_IsbL-{level:4}"
+name = "t"
+levels = [850, 700, 500]
+
+[[grib.files.parameters]]
+file = "GeopotentialHeight_IsbL-{level:4}"
+name = "gh"
+levels = [850, 700, 500]
+
+[wms]
+webp_quality = 80

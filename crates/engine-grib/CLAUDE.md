@@ -186,8 +186,8 @@ unlike GeoTIFF's one band per collection.
   producer's layout belongs in code, only in the config's templates.
 - The catalog is `catalog_of` over `FileField { run, step, message }`, a
   pure function of the files known, built anew each scan. That struct is
-  the seam: another way of learning of files (a notification naming a URL)
-  gives `FileField`s and nothing past the catalog changes.
+  the seam: another way of learning of files gives `FileField`s and nothing
+  past the catalog changes.
 - An entry is offset 0 and the file's size. `levtype` and `level` come from
   one header read per configured parameter and level (`level_of`, Code Table
   4.5), kept for the process. An unnamed surface becomes
@@ -195,13 +195,43 @@ unlike GeoTIFF's one band per collection.
 - `StepKind` is `Instant` for every file: an accumulation since the run's
   start is one parameter, as ECMWF's `tp` is. The statistic from the header
   still names it.
-- A run joins whole (`run_grace`), so `max_runs` never keeps an extra one
+- Without `[grib.wis2]` a run joins whole (`run_grace`), so `max_runs` never keeps an extra one
   for a publishing run. `max_seen_slots` stops the prober looking for runs
   that `max_runs` would drop.
 - No index snapshot is written or restored, so `catalog_state::VERSION` is
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an
   indexed source.
+
+## Files announced over WIS2 (`[grib.wis2]`, `wis2.rs`, #1765)
+
+- On top of `[grib.files]`, never alone: the prober finds the first catalog
+  and repairs gaps, and its configured names are what a notification can
+  choose from. `TemplateProber::announce` returns `Other` for any other key.
+- A link is only turned into a path below `data_path`
+  (`ds_wis2::AnnouncedUnder`), and the file is read through the source's own
+  store. Never open a store, or make a request, from a notification's URL.
+- Run, step and parameter come from the file name through the template, the
+  level from the file's header, as for a file found. The notifications
+  measured do not state them in fields: MSC sends `datetime: null` and no
+  parameter, level or step.
+- `Wis2Source::apply` does no I/O. The loop builds one catalog per `SETTLE`
+  (2 s) however many files are announced: MSC sends about a hundred messages
+  a second, some six of them for each file.
+- One loop, `Wis2Source::run`, does scans and announcements, on the poll
+  runtime. It subscribes with `Subscriber::spawn`, not `spawn_pipeline`,
+  which would download every file.
+- A run in progress is served by whole steps (`whole_leads`) and counts as
+  publishing for `Catalog::evict` until the prober publishes it.
+- `Session` tells the prober when the feed is interrupted. Every change of
+  `reconnects_total` counts as one, since the broker keeps only so many
+  messages for a client. The next scan then probes the runs not whole.
+- An announced `length` over `MAX_MESSAGE_LEN`, or none, is left to a HEAD.
+- `rel=deletion` only has the next scan HEAD the file.
+- The records learned go under each level collection's id
+  (`ds_core::discovery::learning_ids`), and so does health.
+- Left out: a source with index files. Its notifications name whole
+  multi-message files, whose index the scan reads after one LIST anyway.
 
 ## Unstructured grids (template 3.101, `mesh.rs`)
 
