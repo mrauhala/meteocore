@@ -112,6 +112,52 @@ impl DownloadPolicy {
     }
 }
 
+/// The URLs one directory is announced under, for a source that reads its
+/// files in place (#1765): a link is only ever turned into a path below that
+/// directory, and the source reads the path where it is configured to. So a
+/// notification chooses a file, never a host.
+#[derive(Debug, Clone)]
+pub struct AnnouncedUnder {
+    /// As the URL parser writes them, each ending in `/`.
+    directories: Vec<Url>,
+}
+
+impl AnnouncedUnder {
+    /// `directories` are URLs; what is not one (a local path) announces
+    /// nothing.
+    pub fn new<'a>(directories: impl IntoIterator<Item = &'a str>) -> Self {
+        let directories = directories.into_iter().filter_map(|entry| {
+            let mut url = Url::parse(entry).ok().filter(Url::has_host)?;
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            if !url.path().ends_with('/') {
+                let path = format!("{}/", url.path());
+                url.set_path(&path);
+            }
+            Some(url)
+        });
+        AnnouncedUnder {
+            directories: directories.collect(),
+        }
+    }
+
+    /// The path of `href` below the directory it is announced under, still
+    /// percent-encoded. `None` for any other link, and for one with a query
+    /// or a hidden `..`.
+    pub fn path_below(&self, href: &str) -> Option<String> {
+        let url = Url::parse(href).ok()?;
+        if url.query().is_some() || hides_dot_segment(url.path()) {
+            return None;
+        }
+        let mut below = self.directories.iter();
+        let path = below.find_map(|dir| url.as_str().strip_prefix(dir.as_str()))?;
+        let path = path.split('#').next().unwrap_or_default();
+        (!path.is_empty()).then(|| path.to_owned())
+    }
+}
+
 /// Whether a server that decodes an escaped `/` or `\\` before it resolves
 /// dot segments would find a `..` in `path`. The parser resolves `..` and
 /// `%2e%2e`, but leaves `..%2f` as part of a name.
@@ -245,6 +291,51 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link gives a path below a configured directory, or nothing.
+    #[test]
+    fn a_link_is_a_path_below_its_directory_or_nothing() {
+        let under = AnnouncedUnder::new([
+            "https://dd.weather.gc.ca",
+            "https://DD1.weather.gc.ca/",
+            "http://u:p@files.example/nwp?x=1",
+            "/data/grib",
+        ]);
+        for (href, path) in [
+            (
+                "https://dd.weather.gc.ca/20261230/a.grib2",
+                "20261230/a.grib2",
+            ),
+            ("https://dd1.weather.gc.ca/a%20b.grib2#x", "a%20b.grib2"),
+            ("https://dd1.weather.gc.ca:443/x/../a", "a"),
+            ("http://files.example/nwp/a", "a"),
+        ] {
+            assert_eq!(under.path_below(href).as_deref(), Some(path), "{href}");
+        }
+        for href in [
+            "https://dd2.weather.gc.ca/a",
+            "http://dd.weather.gc.ca/a",
+            "https://dd.weather.gc.ca.evil.example/a",
+            "https://dd.weather.gc.ca@evil.example/a",
+            "https://u@dd.weather.gc.ca/a",
+            "https://dd.weather.gc.ca:8443/a",
+            "https://dd.weather.gc.ca/",
+            "https://dd.weather.gc.ca/a?b=c",
+            "https://dd.weather.gc.ca/a/..%2f..%2fb",
+            "http://files.example/nwp/../secret",
+            "http://files.example/nwpx/a",
+            "http://169.254.169.254/latest/meta-data",
+            "file:///data/grib/a",
+            "/data/grib/a",
+            "",
+        ] {
+            assert_eq!(under.path_below(href), None, "{href}");
+        }
+        assert_eq!(
+            AnnouncedUnder::new([]).path_below("https://a.example/b"),
+            None
+        );
+    }
 
     /// A rejected link is named without its query or userinfo (#1609).
     #[test]

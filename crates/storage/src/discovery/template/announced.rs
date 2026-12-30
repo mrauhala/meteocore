@@ -94,6 +94,7 @@ impl TemplateProber {
         let slot = self.slots.entry(time).or_default();
         slot.announced = true;
         slot.sentinel_seen.get_or_insert(now);
+        slot.without.remove(&member);
         match slot.files.get(&member) {
             Some(FileState::Settled { version, .. }) if version.size == size => Announced::Known,
             _ => {
@@ -340,6 +341,7 @@ mod tests {
         headed.sort();
         assert_eq!(headed, [key("P", 3), key("T", 3), key("P", 6), key("T", 6)]);
         assert!(prober.is_published(at(RUN)), "without them");
+        assert!(prober.published_without(at(RUN), 0, 3));
 
         // One of them, announced later still, joins the published run.
         assert_eq!(prober.files().len(), 1);
@@ -350,6 +352,8 @@ mod tests {
         let report = prober.publish_announced(at("2026-12-30T06:00:00Z"));
         assert!(!report.changed(), "the caller knows from the announcement");
         assert_eq!(keys(&prober.files()), [key("T", 0), key("T", 3)]);
+        assert!(!prober.published_without(at(RUN), 0, 3), "it has come");
+        assert!(prober.published_without(at(RUN), 1, 3));
     }
 
     /// A run begun before the feed, or during an interruption of it, is

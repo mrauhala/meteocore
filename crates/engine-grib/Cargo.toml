@@ -8,6 +8,8 @@ license.workspace = true
 ds-core = { path = "../core" }
 ds-poll = { path = "../ds-poll" }
 ds-storage = { path = "../storage" }
+# Notifications of a `[grib.files]` source's files, `[grib.wis2]` (#1765).
+ds-wis2 = { path = "../ds-wis2" }
 # JPEG 2000 with hayro, in Rust without `unsafe`: it decodes a 2400 x 1201
 # field as fast as OpenJPEG, whose C code would read untrusted bytes.
 grib = { version = "0.20", default-features = false, features = ["ccsds-unpack-with-libaec", "jpeg2000-unpack-with-hayro"] }
@@ -26,7 +28,7 @@ ds-cache = { path = "../ds-cache" }
 # The bounded field-job scheduler of an EDR query, shared with engine-netcdf.
 ds-executor = { path = "../ds-executor" }
 tracing = "0.1"
-tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "time", "macros"] }
 thiserror = "2"
 
 [dev-dependencies]

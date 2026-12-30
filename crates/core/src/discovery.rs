@@ -218,21 +218,32 @@ impl std::fmt::Display for Wis2Topic {
     }
 }
 
-/// A collection's WIS2 subscriptions: `[cap.wis2]`, `[bufr.wis2]`. An
-/// engine gaining a WIS2 source adds its subscription here.
-fn subscriptions(config: &CollectionConfig) -> impl Iterator<Item = &crate::config::Wis2Config> {
-    [
-        config.cap.as_ref().and_then(|c| c.wis2.as_ref()),
-        config.bufr.as_ref().and_then(|b| b.wis2.as_ref()),
-    ]
-    .into_iter()
-    .flatten()
+/// The topic filters of each of a collection's WIS2 subscriptions:
+/// `[cap.wis2]`, `[bufr.wis2]`, `[grib.wis2]`. An engine gaining a WIS2
+/// source adds its subscription here.
+fn subscriptions(config: &CollectionConfig) -> impl Iterator<Item = &[String]> {
+    let cap = config.cap.as_ref().and_then(|c| c.wis2.as_ref());
+    let bufr = config.bufr.as_ref().and_then(|b| b.wis2.as_ref());
+    let grib = config.grib.as_ref().and_then(|g| g.wis2.as_ref());
+    let shared = [cap, bufr].into_iter().flatten().map(|w| &w.topics[..]);
+    shared.chain(grib.map(|w| &w.topics[..]))
 }
 
 /// Whether a WIS2 subscription feeds `config`: such a collection learns
 /// records from its notifications ([`LearnedRecords`]).
-pub fn is_wis2_fed(config: &CollectionConfig) -> bool {
+fn is_wis2_fed(config: &CollectionConfig) -> bool {
     subscriptions(config).next().is_some()
+}
+
+/// The ids a WIS2-fed `config` learns records under, those its collections
+/// are described by: a GRIB source with `level_types` is several. Empty for
+/// a collection without a subscription.
+pub fn learning_ids(config: &CollectionConfig) -> Vec<String> {
+    match &config.grib {
+        _ if !is_wis2_fed(config) => Vec::new(),
+        Some(grib) => grib.collection_ids(&config.id),
+        None => vec![config.id.clone()],
+    }
 }
 
 /// A collection's WIS2 topics: its configured `[discovery] wis2_topic`, or
@@ -247,7 +258,7 @@ pub fn topics(config: &CollectionConfig) -> Vec<Wis2Topic> {
         return vec![topic.clone()];
     }
     let mut topics: Vec<Wis2Topic> = Vec::new();
-    for filter in subscriptions(config).flat_map(|w| &w.topics) {
+    for filter in subscriptions(config).flatten() {
         if let Some(topic) = Wis2Topic::from_subscription(filter) {
             if !topics.contains(&topic) {
                 topics.push(topic);
@@ -821,6 +832,20 @@ topics = ["cache/a/wis2/eu-eumetnet-warnings/data/core/weather/advisories-warnin
         );
         assert_eq!(names(&configured), ["weather"]);
         assert!(names(&collection("")).is_empty());
+        let gdps = collection(
+            r#"engine_type = "grib"
+[grib]
+level_types = ["single", "pressure"]
+[grib.wis2]
+topics = ["cache/a/wis2/ca-eccc-msc/data/core/weather/prediction/forecast/medium-range/deterministic/global"]"#,
+        );
+        assert_eq!(
+            names(&gdps),
+            ["weather/prediction/forecast/medium-range/deterministic/global"]
+        );
+        assert_eq!(learning_ids(&gdps), ["c-single", "c-pressure"]);
+        assert_eq!(learning_ids(&synop), ["c"]);
+        assert!(learning_ids(&collection("")).is_empty());
         assert!(is_wis2_fed(&synop) && is_wis2_fed(&cap) && !is_wis2_fed(&collection("")));
     }
 

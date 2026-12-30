@@ -1,7 +1,9 @@
 # ds-wis2 — WMO WIS2 consumer client
 
 Shared by every engine that ingests through WIS2 notifications
-(`[collections.cap.wis2]`, `[collections.bufr.wis2]`). Config struct
+(`[collections.cap.wis2]`, `[collections.bufr.wis2]`,
+`[collections.grib.wis2]`, whose own `GribWis2Config` gives a `Wis2Config`
+and rejects unknown keys). Config struct
 `Wis2Config` + `validate_wis2` live in `ds_core::config` (framework-free
 serde data); everything with a socket lives here.
 
@@ -99,6 +101,11 @@ serde data); everything with a socket lives here.
     (`..%2f`), which some servers decode, is refused. There is deliberately
     **no built-in cache-host allowlist**: the Global Cache hostnames vary
     per cache and change without notice.
+- **Files read in place** (`AnnouncedUnder`, #1765): an engine that reads
+  the announced file where its own configuration says, as engine-grib does,
+  subscribes with `Subscriber::spawn`, which downloads nothing, and turns the
+  link into a path below its directory. The policy above guards downloads
+  from the link's host; such an engine never connects to that host.
 - **Off-filter topics** (`subscriber::Intake`): a `PUBLISH` on a topic none
   of the collection's filters matches is dropped before parsing
   (`reason="topic"`, the first one logged at WARN), since every decision is
@@ -140,6 +147,24 @@ serde data); everything with a socket lives here.
   About 690 B per data id, its keys scoped to the centre-id, about 140 MB
   at `MAX_ENTRIES`.
 
+## Model files (verified live 2026-12-30)
+
+- Of the producers seen on `…/weather/prediction/#`, ca-eccc-msc announces
+  one GRIB2 message per file with `cache: false`: every cache copy keeps the
+  producer's link and only the notification is repeated. `links[].length`
+  and a sha512 are given; `datetime` is null and nothing states the run,
+  step, parameter or level except the file name.
+- Its links alternate between `dd1.` and `dd2.weather.gc.ca`; `dd.` serves
+  the same files. Each file is announced 3 to 4 minutes after its
+  `Last-Modified`, about 15 files a second while a run is uploaded.
+
+- int-ecmwf announces its open data (IFS `oper`, about 100 MB and many
+  messages a file) with links to `data.ecmwf.int`, `cache: false`, a
+  `length`, and `datetime` the run. `pubtime` was about two hours before the
+  notification arrived: the release is held back, so never drop on its age.
+- uk-metoffice-wmc sends GRIB2 on `core/`, cut into tiles of the globe with
+  the valid time in the name, and NetCDF on `recommended/`; cn-cma NetCDF.
+
 ## Smoke test
 
 ```bash
@@ -153,4 +178,4 @@ cargo run -p ds-wis2 --example wis2_tap -- \
 Fixtures in `tests/fixtures/` are real captured messages (`{"topic",
 "message"}` wrapper): SMHI SYNOP inline (sha512 verifiable), NOAA ship
 link-only, Roshydromet `rel=update`, MeteoAlarm CAP with `rel=geometry`,
-IMD CAP inline. Re-capture with a paho-mqtt tap if the spec moves.
+IMD CAP inline, an MSC model file with `cache: false`. Re-capture with a paho-mqtt tap if the spec moves.

@@ -14,6 +14,7 @@ use engine_grib::GribEngine;
 fn local_config() -> GribConfig {
     GribConfig {
         files: None,
+        wis2: None,
         level_types: None,
         data_path: Some("../../testdata/grib-local".into()),
         endpoint: None,

@@ -1425,7 +1425,7 @@ static POSTGIS_PING_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 // WIS2 ingest (ds-wis2 pipeline) — one series set per collection with a
-// `[….wis2]` source (CAP today, BUFR observations next). Counters follow the
+// `[….wis2]` source (CAP, BUFR, GRIB). Counters follow the
 // postgis delta scheme: engines are replaced on reload, detected as a backward
 // step and rebaselined (see `delta_counts`).
 static WIS2_BROKER_CONNECTED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
@@ -4965,6 +4965,7 @@ fn load_collections_scoped(
                         }
                     },
                 };
+                engine.learn_records_into(discovery.learned().clone());
                 engines_by_id.insert(collection.id.clone(), EngineHandle::Grib(engine.clone()));
 
                 if let Some((start, end)) =
@@ -9031,11 +9032,10 @@ fn apply_load(
         .store(new_style_fp, std::sync::atomic::Ordering::Relaxed);
     // Learned records (#1356) go with their collection: removed, or no
     // longer fed by WIS2.
-    let wis2_fed: std::collections::HashSet<&str> = config
+    let wis2_fed: std::collections::HashSet<String> = config
         .collections
         .iter()
-        .filter(|c| ds_core::discovery::is_wis2_fed(c))
-        .map(|c| c.id.as_str())
+        .flat_map(ds_core::discovery::learning_ids)
         .collect();
     config
         .discovery
@@ -9829,7 +9829,8 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
     }
 
     // Generic live override for engines exposing `ds_core::health::LiveStatus`
-    // (CAP in WIS2 mode, BUFR; `None` = no live signal, keep the boot snapshot).
+    // (CAP in WIS2 mode, BUFR, GRIB with `[grib.wis2]`; `None` = no live signal,
+    // keep the boot snapshot).
     {
         let mut live: HashMap<String, ds_core::health::LiveStatus> = HashMap::new();
         for e in state
@@ -9872,10 +9873,18 @@ pub(crate) fn effective_health(state: &ServerState) -> Vec<CollectionHealth> {
                 live.insert(e.collection_id().to_string(), s);
             }
         }
+        for e in state
+            .grib_engines
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            live.extend(e.live_health());
+        }
         for h in health.iter_mut().filter(|h| {
             matches!(
                 h.engine_type.as_str(),
-                "cap" | "bufr" | "satellite" | "netcdf"
+                "cap" | "bufr" | "satellite" | "netcdf" | "grib"
             ) && h.status != CollectionStatus::Loading
         }) {
             match live.get(h.id.as_str()) {
@@ -11255,6 +11264,9 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
                     .entry(collection.to_owned())
                     .or_default(),
             );
+            if let Some(snap) = engine.wis2_status() {
+                scrape_wis2_status(&mut counter_state.wis2, collection, &snap);
+            }
             GRIB_UNSTRUCTURED_GRID_BYTES
                 .with_label_values(&[collection])
                 .set(i64::try_from(engine.mesh_bytes()).unwrap_or(i64::MAX));
@@ -18724,6 +18736,101 @@ colormap = "no_such_map"
         }
         state.bufr_engines.read().unwrap()[0].shutdown();
         old_bufr.shutdown();
+    }
+
+    /// A GRIB source with `[grib.wis2]` (#1765): a file announced is served,
+    /// `/health` tells of the broker for each level collection, and the
+    /// record the notification names is linked from each, across a reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grib_file_announced_over_wis2_is_served_by_its_level_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let data = dir.path().join("data");
+        let root = data.to_str().unwrap();
+        let write = |title: &str| {
+            let config = format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = 8000\n\
+                 [[collections]]\nid = \"gdps\"\ntitle = \"{title}\"\ndescription = \"d\"\n\
+                 engine_type = \"grib\"\napis = [\"edr\", \"wms\"]\n[collections.grib]\n\
+                 data_path = \"{root}\"\nrun_hours = [0, 6, 12, 18]\nmax_runs = 1\n\
+                 level_types = [\"single\", \"pressure\"]\n[collections.grib.files]\n\
+                 filename_template = \"%Y%m%dT{{run}}Z_{{parameter}}_PT{{lead:3}}H.grib2\"\n\
+                 leads = \"0/3/3\"\nparameters = [{{ file = \"T\", name = \"t\" }}]\n\
+                 [collections.grib.wis2]\nbroker = \"mqtt://127.0.0.1:1\"\n\
+                 topics = [\"cache/a/wis2/ca-eccc-msc/data/core/weather/prediction/#\"]\n\
+                 download_allowlist = [\"https://dd1.weather.gc.ca/\"]\n"
+            );
+            std::fs::write(&config_path, config).unwrap();
+        };
+        let now = chrono::Utc::now();
+        let hour = chrono::Timelike::hour(&now) / 6 * 6;
+        let day = now.format("%Y%m%d");
+        let name = |lead: u32| format!("{day}T{hour:02}Z_T_PT{lead:03}H.grib2");
+        let field = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/grib-jpeg2000/synthetic.grib2"
+        ))
+        .unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let recorded: serde_json::Value = serde_json::from_str(include_str!(
+            "../../ds-wis2/tests/fixtures/wnm-msc-model-file-cache.json"
+        ))
+        .unwrap();
+        let announce = |state: &super::AdminState, lead: u32| {
+            std::fs::write(data.join(name(lead)), &field).unwrap();
+            let mut message = recorded["message"].clone();
+            let href = format!("https://dd1.weather.gc.ca/{}", name(lead));
+            message["links"][0]["href"] = href.into();
+            message["links"][0]["length"] = field.len().into();
+            let topic = recorded["topic"].as_str().unwrap();
+            let message = serde_json::to_vec(&message).unwrap();
+            let n = ds_wis2::parse_notification(topic, &message).unwrap();
+            state.grib_engines.read().unwrap()[0].apply_notification(&n);
+        };
+
+        // The first file is found by the scan, the level collection built.
+        write("v1");
+        std::fs::write(data.join(name(0)), &field).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let written = std::fs::File::options()
+            .write(true)
+            .open(data.join(name(0)));
+        written.unwrap().set_modified(hour_ago).unwrap();
+        let state = crate::watcher::tests::build_state(&config_path);
+        assert!(state.learned_records.get("gdps-single").is_none());
+        announce(&state, 0);
+        announce(&state, 3);
+        super::do_reload(&state).unwrap();
+        let record = "urn:wmo:md:ca-eccc-msc:25106965-dc25-4399-8ad7-da0f47ce80e8";
+        let learned = |state: &super::AdminState| {
+            let records = state.learned_records.get("gdps-single");
+            records.map(|records| records[0].as_str().to_owned())
+        };
+        assert_eq!(learned(&state).as_deref(), Some(record));
+        let health = super::effective_health(&state);
+        let level = health.iter().find(|h| h.id == "gdps-single").unwrap();
+        assert_eq!(level.status, super::CollectionStatus::Degraded);
+        let reason = level.error.as_deref().unwrap();
+        assert_eq!(reason, "connecting to WIS2 broker");
+
+        let request = axum::http::Request::builder()
+            .uri("/collections/gdps-single/position?coords=POINT(10%2050)&parameter-name=t")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = api_edr::router(state.edr.clone());
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let coverage: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let values = coverage["ranges"]["t"]["values"].as_array().unwrap();
+        assert_eq!(values.len(), 2, "{coverage}");
+
+        write("v2");
+        super::do_reload(&state).unwrap();
+        assert_eq!(learned(&state).as_deref(), Some(record), "rebuilt");
+        for engine in state.grib_engines.read().unwrap().iter() {
+            engine.shutdown();
+        }
     }
 
     #[test]

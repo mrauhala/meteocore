@@ -40,10 +40,10 @@ pub use fetch::Fetcher;
 pub use notification::{parse_notification, Content, Geometry, Integrity, Link, Notification};
 pub use payload::{Payload, PayloadSource};
 pub use pipeline::{spawn_pipeline, Resolved};
-pub use policy::DownloadPolicy;
+pub use policy::{AnnouncedUnder, DownloadPolicy};
 pub use records::{learn_record, RecordLearner};
 pub use status::{DropReason, Status, StatusSnapshot};
-pub use subscriber::Subscriber;
+pub use subscriber::{Subscriber, SubscriberOptions};
 
 /// Errors raised by the WIS2 client. Messages may contain URLs and broker
 /// details — log them, never return them to an HTTP client.

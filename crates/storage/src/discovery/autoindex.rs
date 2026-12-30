@@ -463,11 +463,19 @@ fn version(entry: Entry, clock: Clock, known: Option<&ObjectVersion>) -> ObjectV
         let times = known.last_modified.zip(last_modified);
         (least..=most).contains(&known.size) && times.is_none_or(|(a, b)| same_time(a, b))
     };
-    known.filter(agrees).cloned().unwrap_or(ObjectVersion {
-        size: most,
-        last_modified,
-        e_tag: None,
-    })
+    match known.filter(agrees) {
+        // Known by its announced size only: the page's time tells it from a
+        // later file of about that size.
+        Some(known) => ObjectVersion {
+            last_modified: known.last_modified.or(last_modified),
+            ..known.clone()
+        },
+        None => ObjectVersion {
+            size: most,
+            last_modified,
+            e_tag: None,
+        },
+    }
 }
 
 #[cfg(test)]

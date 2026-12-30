@@ -410,6 +410,40 @@ derived wind and humidity.
 [`msc-gdps-http`](../../collections.d/msc-gdps-http.toml.disabled) serves
 the Canadian GDPS from the MSC Datamart this way.
 
+### Files announced over WIS2
+
+`[grib.wis2]` next to `[grib.files]` subscribes to the producer's WIS2
+notifications. Each names a file as it is published, with its size, so a
+forecast step is served seconds after the last of its files is announced,
+without a request for any of them.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `topics` | required | topic filters, such as `cache/a/wis2/ca-eccc-msc/data/core/weather/prediction/forecast/medium-range/deterministic/global` |
+| `download_allowlist` | none | what the notifications' links begin with, `https://…/`, where that is not `data_path`. A link beginning with neither is ignored |
+| `stale_after` | `PT24H` | time without a notification of one of the source's files before `/health` reports `degraded`. Longer than the pause between two runs' uploads |
+| `broker`, `username`, `password`, `password_env`, `client_id_prefix`, `session_expiry_secs`, `keep_alive_secs`, `dedup_window`, `degrade_after_secs` | as for `[bufr.wis2]` | the broker session |
+
+- An unknown key is a load error, as is the table without `[grib.files]`.
+- A notification only chooses among the files `[grib.files]` describes. The
+  file is read below `data_path`, never from the host the link names, so
+  `data_path` must hold the files the links name.
+- A run is served step by step, each step once every parameter that has it
+  is there. Until the run is whole, the run before it is kept on top of
+  `max_runs`. Without `[grib.wis2]` a run is served once it is whole.
+- The polls go on, and fill in what was not announced: a file of a step that
+  a later whole step has passed, everything missing `run_grace` after the
+  run's first file, and all of a run that began while the server was not
+  subscribed. A run announced from its start costs them no request but one
+  per poll for its first file until it appears. One is made whenever the
+  subscription comes up.
+- An announced file does not wait for a poll, nor for the server's directory
+  listing. A listing that rounds sizes agrees with the exact size announced,
+  so the file is not read again.
+- `/metrics` has the `wis2_*` families under the source's id.
+
+`collections.d/msc-gdps-wis2.toml.disabled` is the example.
+
 ### Unstructured grids
 
 ICON's own grid is a list of triangular cells (GRIB2 template 3.101), and a

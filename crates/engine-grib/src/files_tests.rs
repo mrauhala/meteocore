@@ -430,7 +430,7 @@ fn a_run_waits_for_its_unstructured_grid() {
 /// Serves the files under `root` as Apache does: a directory as a page with
 /// its files' sizes rounded, a range up to the end of the file. Returns its
 /// URL and the requests made.
-fn apache(root: std::path::PathBuf) -> (String, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn apache(root: std::path::PathBuf) -> (String, Arc<Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
