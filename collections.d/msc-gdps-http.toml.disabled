@@ -25,8 +25,8 @@ apis = ["edr", "wms", "maps", "tiles"]
 keywords = ["forecast", "NWP", "GDPS", "GEM", "Canada", "global"]
 
 [license]
-title = "Environment and Climate Change Canada Data Servers End-use Licence"
-url = "https://eccc-msc.github.io/open-data/licence/readme_en/"
+title = "Environment and Climate Change Canada Data Services End-use Licence"
+url = "https://eccc-msc.github.io/open-data/en/licence/"
 
 [grib]
 data_path = "https://dd.weather.gc.ca/"
