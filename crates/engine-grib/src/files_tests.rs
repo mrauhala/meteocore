@@ -1,0 +1,224 @@
+//! `[grib.files]` sources: files found by name, their level from their own
+//! header.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Timelike, Utc};
+use ds_core::config::GribConfig;
+use ds_core::edr_engine::EdrEngine;
+use ds_core::map_engine::MapEngine;
+use ds_core::model::CoverageResponse;
+
+use crate::test_support::{parameter_message, TestSource};
+use crate::GribEngine;
+
+/// A run three to four hours old, at a whole hour.
+fn run(now: DateTime<Utc>) -> DateTime<Utc> {
+    let hour = now - chrono::Duration::hours(3);
+    let hour = hour.date_naive().and_hms_opt(hour.hour(), 0, 0).unwrap();
+    hour.and_utc()
+}
+
+fn write(root: &Path, key: &str, bytes: &[u8]) {
+    let path = root.join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(hour_ago).unwrap();
+}
+
+fn config(root: &Path, run_hours: &[u32], files: serde_json::Value) -> GribConfig {
+    serde_json::from_value(serde_json::json!({
+        "data_path": root.to_str().unwrap(),
+        "run_hours": run_hours,
+        "max_runs": 1,
+        "grid_cache_mb": 16,
+        "files": files,
+    }))
+    .unwrap()
+}
+
+fn position(engine: &GribEngine, parameter: &str, z: Option<&[f64]>) -> Vec<Option<f64>> {
+    let parameters = [parameter.to_string()];
+    let result = engine
+        .query_position("POINT(0.0 1.0)", None, Some(&parameters), z, None)
+        .unwrap();
+    let CoverageResponse::Single(result) = result else {
+        panic!("one position is one coverage");
+    };
+    result.ranges[parameter].values.clone()
+}
+
+/// The MSC layout, a directory per run and step and the parameter in the
+/// filename: a run's fields are served under the configured names, on their
+/// own time axes, and levels of one name are one vertical axis.
+#[test]
+fn parameters_and_levels_are_served_from_a_file_each() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let run = run(now);
+    let key = |token: &str, lead: u32| {
+        format!(
+            "{}/{:02}/{lead:03}/{}Z_{token}_PT{lead:03}H.grib2",
+            run.format("%Y%m%d"),
+            run.hour(),
+            run.format("%Y%m%dT%H")
+        )
+    };
+    let field = |category, number, base: f32, surface, level| {
+        parameter_message(category, number, 0x30, base, [0, 1, 2, 3], surface, level)
+    };
+    for lead in [0, 1, 3] {
+        let base = 280.0 + lead as f32;
+        write(
+            dir,
+            &key("AirTemp_AGL-2m", lead),
+            &field(0, 0, base, 103, 2),
+        );
+        for level in [500, 850] {
+            let bytes = field(0, 0, base - level as f32 / 100.0, 100, level * 100);
+            write(dir, &key(&format!("AirTemp_IsbL-{level:04}"), lead), &bytes);
+        }
+    }
+    for lead in [1, 3] {
+        write(dir, &key("Precip_Sfc", lead), &field(1, 8, 5.0, 1, 0));
+    }
+    let mut config = config(
+        dir,
+        &[run.hour()],
+        serde_json::json!({
+            "prefix_pattern": "%Y%m%d/{run}/{lead:3}/",
+            "filename_template": "%Y%m%dT{run}Z_{parameter}_PT{lead:3}H.grib2",
+            "leads": "0/1/1,3",
+            "parameters": [
+                { "file": "AirTemp_AGL-2m", "name": "2t" },
+                { "file": "AirTemp_IsbL-{level:4}", "name": "t", "levels": [850, 500] },
+                { "file": "Precip_Sfc", "name": "tp", "leads": "1,3" },
+            ],
+        }),
+    );
+    let engine = GribEngine::new("files", &config).unwrap();
+    let hours = |engine: &GribEngine, parameter: &str| -> Vec<i64> {
+        let times = engine.get_parameter_available_times(parameter);
+        let times = times.or_else(|| engine.get_available_times()).unwrap();
+        times.iter().map(|&time| (time - run).num_hours()).collect()
+    };
+    assert_eq!(hours(&engine, "2t"), [0, 1, 3]);
+    assert_eq!(hours(&engine, "tp"), [1, 3]);
+    assert_eq!(engine.get_instances().len(), 1);
+    assert_eq!(engine.get_instances()[0].reference_time, run);
+    // The first packed value, at 0E 1N: 280 K and its steps, in °C.
+    let close = |values: Vec<Option<f64>>, expected: &[f64]| {
+        assert_eq!(values.len(), expected.len(), "{values:?}");
+        for (value, expected) in values.iter().zip(expected) {
+            assert!((value.unwrap() - expected).abs() < 1e-3, "{values:?}");
+        }
+    };
+    close(position(&engine, "2t", None), &[6.85, 7.85, 9.85]);
+    let info = engine.raster_info();
+    let unit = |name: &str| {
+        let found = info.parameters.iter().find(|p| p.name == name).unwrap();
+        found.unit.clone()
+    };
+    assert_eq!((unit("2t"), unit("tp")), ("°C".into(), "mm".into()));
+
+    // As families, the levels are the pressure collection's axis.
+    config.level_types = serde_json::from_value(serde_json::json!(["single", "pressure"])).unwrap();
+    let engine = GribEngine::new("files", &config).unwrap();
+    let views = engine.level_collections();
+    let pressure = views
+        .iter()
+        .find(|v| v.collection_id().ends_with("pressure"));
+    let pressure = pressure.unwrap();
+    let vertical = pressure.get_vertical_extent().unwrap();
+    assert_eq!(vertical.levels, [850.0, 500.0]);
+    close(position(pressure, "t", Some(&[500.0])), &[1.85, 2.85, 4.85]);
+}
+
+/// The DWD layout, a directory per parameter and run: a run is served once
+/// it is whole, and a file of several messages, or a second parameter of
+/// the same name and level, is left out rather than drawn as another field.
+#[test]
+fn a_run_joins_whole_and_ambiguous_files_are_left_out() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let run = run(now);
+    let next = run + chrono::Duration::hours(1);
+    let key = |token: &str, run: DateTime<Utc>, lead: u32| {
+        format!(
+            "p/{token}/r/{}/s/PT{lead:03}H00M.grib2",
+            run.format("%Y-%m-%dT%H:00")
+        )
+    };
+    let field = |base| parameter_message(0, 0, 0x30, base, [0; 4], 103, 2);
+    let two = [field(280.0), field(281.0)].concat();
+    for lead in 0..2 {
+        write(dir, &key("T_2M", run, lead), &field(280.0));
+        write(dir, &key("COPY", run, lead), &field(290.0));
+        write(dir, &key("TWO", run, lead), &two);
+    }
+    write(dir, &key("T_2M", next, 0), &field(285.0));
+    let config = config(
+        dir,
+        &[run.hour(), next.hour()],
+        serde_json::json!({
+            "prefix_pattern": "p/{parameter}/r/%Y-%m-%dT{run}:00/s/",
+            "filename_template": "PT{lead:3}H00M.grib2",
+            "leads": "0/1/1",
+            "parameters": [
+                { "file": "T_2M", "name": "2t" },
+                { "file": "COPY", "name": "2t" },
+                { "file": "TWO" },
+            ],
+        }),
+    );
+    let engine = GribEngine::new("files", &config).unwrap();
+    assert_eq!(engine.get_parameters(), ["2t"]);
+    assert_eq!(engine.latest_reference_time(), Some(run));
+    let version = engine.content_version();
+    engine.scan_at(now).unwrap();
+    assert_eq!(engine.content_version(), version);
+
+    for token in ["T_2M", "COPY", "TWO"] {
+        for lead in 0..2 {
+            write(dir, &key(token, next, lead), &field(285.0));
+        }
+    }
+    engine.scan_at(now).unwrap();
+    assert_eq!(engine.latest_reference_time(), Some(next));
+    assert_eq!(engine.get_instances().len(), 1, "max_runs = 1");
+    let values = position(&engine, "2t", None);
+    assert!((values[0].unwrap() - 11.85).abs() < 1e-3, "{values:?}");
+}
+
+/// What the table cannot mean is a config error naming it.
+#[test]
+fn a_table_that_names_no_file_is_refused() {
+    let table = |files: serde_json::Value| -> ds_core::config::GribFilesConfig {
+        serde_json::from_value(files).unwrap()
+    };
+    let refused = |parameter: serde_json::Value, reason: &str| {
+        let files = table(serde_json::json!({
+            "filename_template": "{parameter}_{lead}.grib2", "parameters": [parameter],
+        }));
+        let why = files.expanded().unwrap_err();
+        assert!(why.contains(reason), "{why}");
+    };
+    refused(serde_json::json!({ "file": "T" }), "no 'leads'");
+    refused(
+        serde_json::json!({ "file": "T", "leads": "0/5/2" }),
+        "last step",
+    );
+    refused(
+        serde_json::json!({ "file": "T{level}", "name": "t", "leads": "0" }),
+        "'levels'",
+    );
+    let levels = serde_json::json!({ "file": "T", "leads": "0", "levels": [500] });
+    refused(levels, "{level}");
+    let files = table(serde_json::json!({ "filename_template": "x", "parameters": [] }));
+    assert!(files.expanded().unwrap_err().contains("lists no"));
+}

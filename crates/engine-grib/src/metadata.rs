@@ -74,6 +74,14 @@ pub(crate) struct MessageMetadata {
     pub uv_frame: VectorFrame,
 }
 
+/// What a header probe read: the message's metadata, and its length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Header {
+    pub message: MessageMetadata,
+    /// The whole message's bytes, as its Section 0 states.
+    pub length: u64,
+}
+
 impl From<&DecodedGrid> for MessageMetadata {
     fn from(grid: &DecodedGrid) -> Self {
         Self {
@@ -182,7 +190,7 @@ fn invalid(reason: &str) -> DataServerError {
 pub(crate) fn read_batch(
     store: &DataStore,
     entries: &[(&str, &MessageEntry)],
-) -> Vec<Result<MessageMetadata, DataServerError>> {
+) -> Vec<Result<Header, DataServerError>> {
     let deadline = ds_core::deadline::current();
     run_fetches(async {
         let mut results = Vec::with_capacity(entries.len());
@@ -196,7 +204,7 @@ pub(crate) fn read_batch(
                     tokio::spawn(async move {
                         tokio::task::block_in_place(|| {
                             let _deadline = ds_core::deadline::enter(deadline);
-                            read_metadata(&store, &path, &entry)
+                            read_header(&store, &path, &entry)
                         })
                     })
                 })
@@ -217,11 +225,11 @@ pub(crate) fn read_batch(
 /// and unsupported grid bodies; stop before packing/bitmap/value decoding.
 /// A normal header fits in the first 4 KiB range. Tail records use the GRIB
 /// indicator's own length, so discovering their metadata needs no HEAD.
-pub(crate) fn read_metadata(
+pub(crate) fn read_header(
     store: &DataStore,
     path: &Path,
     entry: &MessageEntry,
-) -> Result<MessageMetadata, DataServerError> {
+) -> Result<Header, DataServerError> {
     // Bound the entire probe, including uncommon headers needing extra ranges.
     let end =
         ds_core::deadline::current().unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
@@ -287,14 +295,15 @@ pub(crate) fn read_metadata(
                 } else {
                     let product = grib::ProdDefinition::from_payload(payload)
                         .map_err(|e| invalid(&e.to_string()))?;
-                    let mut metadata = MessageMetadata::from_product(
+                    let mut message = MessageMetadata::from_product(
                         discipline,
                         centre.ok_or_else(|| invalid("missing identification"))?,
                         &product,
                     )?;
-                    metadata.geometry = geometry;
-                    metadata.uv_frame = uv_frame;
-                    return Ok(metadata);
+                    message.geometry = geometry;
+                    message.uv_frame = uv_frame;
+                    let length = length as u64;
+                    return Ok(Header { message, length });
                 }
             }
             3 => {
@@ -317,6 +326,16 @@ pub(crate) fn read_metadata(
         previous = number;
         position += section_length;
     }
+}
+
+/// [`read_header`]'s metadata alone.
+#[cfg(test)]
+pub(crate) fn read_metadata(
+    store: &DataStore,
+    path: &Path,
+    entry: &MessageEntry,
+) -> Result<MessageMetadata, DataServerError> {
+    read_header(store, path, entry).map(|header| header.message)
 }
 
 struct HeaderReader<'a> {

@@ -52,6 +52,7 @@ fn engine() -> GribEngine {
     GribEngine::new(
         "gfs-contours",
         &GribConfig {
+            files: None,
             level_types: None,
             data_path: Some(dir.to_string_lossy().into_owned().into()),
             endpoint: None,

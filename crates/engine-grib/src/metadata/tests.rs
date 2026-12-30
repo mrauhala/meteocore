@@ -240,7 +240,10 @@ async fn concurrent_probes_keep_order_isolate_failures_and_drain_at_deadline() {
         if i == 2 {
             assert!(result.is_err());
         } else {
-            assert_eq!(result.unwrap().first_surface_value, Some(i as f64 + 1.0));
+            assert_eq!(
+                result.unwrap().message.first_surface_value,
+                Some(i as f64 + 1.0)
+            );
         }
     }
     assert!((2..=PROBE_CONCURRENCY).contains(&observed.peak.load(Ordering::SeqCst)));
