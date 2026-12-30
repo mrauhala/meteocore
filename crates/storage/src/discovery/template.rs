@@ -185,7 +185,7 @@ pub struct TemplateSpec {
     pub max_slots: Option<usize>,
     /// Look for the files of only this many of the newest slots whose
     /// sentinel has been seen, for a caller that keeps no more, and of one
-    /// more while the newest of them is unpublished. `None` looks for those
+    /// more while the newest of them is unpublished; at least 1. `None` looks for those
     /// of every slot in the window.
     pub max_seen_slots: Option<usize>,
     /// HEAD requests one poll may make, at least 1.
@@ -1159,6 +1159,9 @@ fn validate(spec: &TemplateSpec) -> Result<(), DataServerError> {
     if spec.max_heads_per_poll == 0 {
         return Err(invalid("max_heads_per_poll must be at least 1".into()));
     }
+    if spec.max_seen_slots == Some(0) {
+        return Err(invalid("max_seen_slots must be at least 1".into()));
+    }
     Ok(())
 }
 
@@ -1794,6 +1797,10 @@ mod tests {
         }));
         assert!(rejected(TemplateSpec {
             prefix_pattern: "r/%Y-%m-%dT{run}:00/s/".into(),
+            ..one()
+        }));
+        assert!(rejected(TemplateSpec {
+            max_seen_slots: Some(0),
             ..one()
         }));
         assert!(rejected(TemplateSpec {
