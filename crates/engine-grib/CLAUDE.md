@@ -214,7 +214,10 @@ unlike GeoTIFF's one band per collection.
   known not to have: `leads` does not list it, or the run was published
   without the file (`TemplateProber::published_without`). A failed lookup, a
   file seen and gone, or one whose level is not read yet is never named, so
-  a map of it stays an error (#1776).
+  a map of it stays an error (#1776). Nor is a file not announced yet: a
+  step of a run in progress is served only once it has every file, and
+  `published_without` is `false` until the run is published
+  (`a_file_not_announced_yet_is_not_one_published_without`).
 - No index snapshot is written or restored, so `catalog_state::VERSION` is
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an

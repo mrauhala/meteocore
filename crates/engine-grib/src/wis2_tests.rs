@@ -278,6 +278,90 @@ async fn an_announced_file_does_not_wait_for_a_listing() {
     assert!(series(&engine, "2t").iter().all(Option::is_some));
 }
 
+/// While a run arrives, no step is taken to have been published without a
+/// file: not one still to be announced, nor one a scan looked for and did
+/// not find. Its map would be nodata (#1776), and cached. Only once the run
+/// is published without the file is it so, until the file comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_not_announced_yet_is_not_one_published_without() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let hour = now - chrono::Duration::hours(4);
+    let run = hour.date_naive().and_hms_opt(hour.hour(), 0, 0).unwrap();
+    let run = run.and_utc();
+    let tokens = serde_json::json!([
+        { "file": "T-{level}", "name": "t", "levels": [850, 700] },
+        { "file": "T-{level}", "name": "t", "levels": [500], "leads": "0" },
+    ]);
+    let mut config = config(dir, &[run.hour()], tokens);
+    config.level_types = serde_json::from_value(serde_json::json!(["pressure"])).unwrap();
+    let engine = GribEngine::new("caps", &config).unwrap();
+    let status = Status::new();
+    status.set_connected();
+    status.set_subscribed();
+    Session::default().update(files(&engine), &status.snapshot());
+    engine.scan_at(now).unwrap();
+
+    let announce = |level: u32, lead: u32, now| {
+        let token = format!("T-{level}");
+        let field = parameter_message(0, 0, 0x30, 280.0, [0; 4], 100, level * 100);
+        let path = dir.join(file(run, &token, lead));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &field).unwrap();
+        let href = format!("https://dd2.weather.gc.ca/{}", file(run, &token, lead));
+        assert!(apply(&engine, &notification(&href, Some(field.len())), now));
+        engine.publish_announced(files(&engine), now);
+    };
+    // The levels each step served is said to have been published without.
+    let without = || -> Vec<(u32, Vec<u32>)> {
+        let catalog = engine.source.catalog.load();
+        let steps = catalog.runs.get(&run).into_iter();
+        let steps = steps.flat_map(|run| &run.steps);
+        let levels = steps.map(|(step, file)| {
+            let levels = file.unpublished.iter().filter_map(|key| key.level);
+            (step.whole_hours().unwrap(), levels.collect())
+        });
+        levels.collect()
+    };
+    let map = |level: f64, lead: i64| {
+        let views = engine.level_collections();
+        let time = Some(run + chrono::Duration::hours(lead));
+        let crs = ds_core::map_engine::OutputCrs::Wgs84;
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let version = views[0].content_version_for(Some("t"), time, None, Some(level));
+        let tile = views[0].get_raster_tile(bbox, 2, 2, time, &crs, Some("t"), Some(level), None);
+        (version, tile.map(|tile| tile.values.value_at(0)))
+    };
+
+    for level in [850, 700] {
+        announce(level, 0, now);
+        assert!(without().is_empty(), "the step waits for its last file");
+    }
+    announce(500, 0, now);
+    assert_eq!(without(), [(0, vec![])]);
+    announce(850, 3, now);
+    assert_eq!(without(), [(0, vec![])], "700 hPa at 3 h is to come");
+    // The feed passes it, and a scan does not find it.
+    announce(850, 17, now);
+    announce(700, 17, now);
+    engine.scan_at(now).unwrap();
+    assert_eq!(without(), [(0, vec![]), (17, vec![500])]);
+    assert_eq!(map(500.0, 17).1.unwrap(), None, "not configured there");
+
+    // The run is published without it.
+    let later = now + chrono::Duration::minutes(31);
+    engine.scan_at(later).unwrap();
+    assert_eq!(without()[1], (3, vec![700, 500]));
+    let (missing, tile) = map(700.0, 3);
+    assert_eq!(tile.unwrap(), None);
+    announce(700, 3, later);
+    assert_eq!(without()[1], (3, vec![500]));
+    let (drawn, tile) = map(700.0, 3);
+    assert!(tile.unwrap().is_some());
+    assert_ne!(missing, drawn, "the nodata tile is not served again");
+}
+
 /// An interruption, one over by the next look included, makes a scan due;
 /// health names a lost broker after its delay and a silent feed.
 #[test]
