@@ -97,3 +97,8 @@ levels = [850, 700, 500]
 
 [wms]
 webp_quality = 80
+
+# The topic is the one subscribed to. This record takes the place of those the
+# notifications name, and is linked before the first of them comes.
+[discovery]
+wcmp2_record = "urn:wmo:md:ca-eccc-msc:c041e79a-914a-5a4e-a485-9cbc506195df"
