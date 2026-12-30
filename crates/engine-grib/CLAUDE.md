@@ -230,8 +230,10 @@ unlike GeoTIFF's one band per collection.
 - `rel=deletion` only has the next scan HEAD the file.
 - The records learned go under each level collection's id
   (`ds_core::discovery::learning_ids`), and so does health.
-- Left out: a source with index files. Its notifications name whole
-  multi-message files, whose index the scan reads after one LIST anyway.
+- Left out: a source with index files. ECMWF announced the 85 files of an
+  IFS run within 84 s, 7 to 22 s after their index files were in its bucket
+  (four files compared, 2026-12-30). A notification could only start the
+  scan early, which saves at most one `poll_interval_secs` per run.
 
 ## Unstructured grids (template 3.101, `mesh.rs`)
 

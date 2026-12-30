@@ -158,6 +158,13 @@ serde data); everything with a socket lives here.
   the same files. Each file is announced 3 to 4 minutes after its
   `Last-Modified`, about 15 files a second while a run is uploaded.
 
+- int-ecmwf announces its open data (IFS `oper`, about 100 MB and many
+  messages a file) with links to `data.ecmwf.int`, `cache: false`, a
+  `length`, and `datetime` the run. `pubtime` was about two hours before the
+  notification arrived: the release is held back, so never drop on its age.
+- uk-metoffice-wmc sends GRIB2 on `core/`, cut into tiles of the globe with
+  the valid time in the name, and NetCDF on `recommended/`; cn-cma NetCDF.
+
 ## Smoke test
 
 ```bash
