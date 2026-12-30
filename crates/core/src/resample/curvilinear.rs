@@ -40,9 +40,7 @@
 
 use std::sync::Arc;
 
-mod kdtree;
-
-use kdtree::{dist2, vector, KdTree};
+use super::kdtree::{dist2, vector, KdTree};
 
 /// The most nodes a grid may have: 16.8 million (4096²), 285 MB of
 /// vectors and tree.

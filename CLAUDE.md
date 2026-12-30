@@ -968,6 +968,11 @@ they were found. Critical Rules 5–7, 9 and 10 above are part of this set.
   for the projection at the coarse nodes and for `position`, never per
   pixel (#1174); `transform()` is then `None`, so size a field with
   `size()`.
+- **An unstructured grid (ICON's cells) becomes a regular one at decode:**
+  `ds_core::resample::UnstructuredGrid`, built once per grid from the cell
+  centres (never on a request), interpolates each decoded field onto a
+  regular lat/lon lattice, linearly in the Delaunay triangle round each
+  node. Maps and point queries then read that lattice as any regular grid.
 - **Before blaming a mechanism for a latency spike, check the magnitude adds
   up.** A 2.3 MB local read from page cache is tens of ms, not seconds.
   Multi-second stalls at low load almost always mean blocking/contention
