@@ -287,6 +287,8 @@ published. `announce(key, size, now)` settles it without a HEAD.
   whether it is gone.
 - An announced file is known by its size only. The first HEAD of it that
   finds that size fills in the rest, and is no change.
+- `announce` itself tells the caller that a file is new, or of another size.
+  No `ProbeReport` repeats it, for a file of a published slot either.
 
 # THREDDS catalog discovery
 

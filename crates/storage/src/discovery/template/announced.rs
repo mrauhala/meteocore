@@ -71,7 +71,9 @@ impl TemplateProber {
     }
 
     /// Settle the file `key`, `size` bytes long, as announced at `now`.
-    /// Call [`Self::publish_announced`] after the last of a batch. Without a
+    /// Call [`Self::publish_announced`] after the last of a batch. No
+    /// [`ProbeReport`] names the file, in a published slot either: a caller
+    /// told [`Announced::New`] reads the listing again. Without a
     /// size the file is left to the polls, which then look for its slot's.
     pub fn announce(
         &mut self,
@@ -338,6 +340,16 @@ mod tests {
         headed.sort();
         assert_eq!(headed, [key("P", 3), key("T", 3), key("P", 6), key("T", 6)]);
         assert!(prober.is_published(at(RUN)), "without them");
+
+        // One of them, announced later still, joins the published run.
+        assert_eq!(prober.files().len(), 1);
+        assert_eq!(
+            announce(&mut prober, "T", 3, "2026-12-30T06:00:00Z"),
+            Announced::New
+        );
+        let report = prober.publish_announced(at("2026-12-30T06:00:00Z"));
+        assert!(!report.changed(), "the caller knows from the announcement");
+        assert_eq!(keys(&prober.files()), [key("T", 0), key("T", 3)]);
     }
 
     /// A run begun before the feed, or during an interruption of it, is
