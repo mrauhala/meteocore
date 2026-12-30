@@ -117,9 +117,33 @@ pub struct MessageEntry {
     /// resolves the length via a HEAD request on the data file the first
     /// time someone actually fetches this message, not during scan.
     pub length: Option<u64>,
+    /// The most bytes the message can hold, where `length` is not known but
+    /// the file is one message and a directory listing gave its size
+    /// rounded (`[grib.files]`). A GET of that many bytes reads the whole
+    /// file without asking for its size first.
+    pub at_most: Option<u64>,
 }
 
 impl MessageEntry {
+    /// About how many bytes the message holds, never fewer than it does:
+    /// for ranges to read and for cache weights.
+    pub(crate) fn size_hint(&self) -> Option<u64> {
+        self.length.or(self.at_most)
+    }
+
+    /// Whether `bytes`, read for the range [`Self::size_hint`] gives, are
+    /// the whole message. Where that is only a bound, the message itself
+    /// says how long it is.
+    pub(crate) fn is_whole(&self, bytes: &[u8]) -> bool {
+        match self.length {
+            Some(length) => bytes.len() as u64 == length,
+            None => bytes
+                .get(8..16)
+                .and_then(|length| length.try_into().ok())
+                .is_some_and(|length| u64::from_be_bytes(length) == bytes.len() as u64),
+        }
+    }
+
     pub fn level_type(&self) -> Option<GribLevelType> {
         match self.levtype.as_str() {
             "hag" => Some(GribLevelType::Single),
@@ -977,6 +1001,7 @@ mod tests {
             level: None,
             offset: 0,
             length: Some(1),
+            at_most: None,
         };
         assert!(sfc.is_near_surface());
 

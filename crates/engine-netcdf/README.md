@@ -324,7 +324,7 @@ URL-only fields on a local `data_path`, are a load error.
 | `leads` | required with `{lead}` | URL only: leads to probe; the first is the sentinel |
 | `time_window` | required | URL only: how far back runs are probed, such as `-PT12H` |
 | `min_age` | `PT10M` | URL only: a file is used once two polls see it unchanged, or at once when this old |
-| `run_grace` | `PT30M` | URL only: a run missing leads is served without them after this |
+| `run_grace` | `PT30M` | URL only: a run missing leads is served without them after this, counted from its first file's upload when that was before the server started |
 | `prewarm_variables` | `[]` | URL only: variables whose newest-run fields each poll fetches ahead (bottom level) |
 | `derive_per_step` | `true` | Serve `<name>`, the per-step amount of each `<name>_acc` accumulation in kg m-2 or mm (above) |
 | `catalog_url` | none | URL only: the THREDDS `catalog.xml` of `data_path`'s directory (`…/thredds/catalog/<dir>/catalog.xml` for `…/thredds/fileServer/<dir>/` or `…/thredds/dodsC/<dir>/`). The catalogs say which files the template names exist, in place of a HEAD per file; the template fields stay required |

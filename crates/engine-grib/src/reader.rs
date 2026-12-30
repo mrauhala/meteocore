@@ -208,6 +208,8 @@ impl Undecodable {
 /// has not been resolved yet), this function issues a HEAD request on the
 /// data file, computes the length as `file_size - offset`, and then fetches
 /// the bytes. A length over [`MAX_MESSAGE_LEN`] is an error before the GET.
+/// An entry that knows the most its file can hold (`at_most`) is read by a
+/// range of that length, which the server cuts at the end of the file.
 pub fn read_message(
     store: &DataStore,
     path: &ds_storage::object_store::path::Path,
@@ -224,7 +226,7 @@ pub(crate) fn fetch_message_bytes(
     path: &ds_storage::object_store::path::Path,
     entry: &MessageEntry,
 ) -> Result<ds_storage::bytes::Bytes, DataServerError> {
-    let length = match entry.length {
+    let length = match entry.size_hint() {
         Some(l) => l,
         None => {
             let meta = store.head(path).map_err(|e| {
@@ -272,7 +274,11 @@ pub(crate) fn fetch_message_bytes(
         ))
     })?;
 
-    if bytes.len() as u64 != length {
+    let whole = match entry.at_most.filter(|_| entry.length.is_none()) {
+        Some(_) => entry.is_whole(&bytes),
+        None => bytes.len() as u64 == length,
+    };
+    if !whole {
         return Err(DataServerError::Storage(format!(
             "Short GRIB message read for {}: expected {length} bytes, got {}",
             entry.param,
@@ -1012,6 +1018,7 @@ mod tests {
             offset,
             length: Some(bytes.len() as u64),
             step_kind: crate::wgrib2_index::StepKind::Instant,
+            at_most: None,
         };
         let key = MessageKey::new("f000.grib2", &entry(0));
         let undecodable = Undecodable::default();

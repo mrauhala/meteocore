@@ -617,7 +617,7 @@ fn reads_run_on_the_poll_runtime_render_jobs_and_async_workers() {
     server.put(&key(slot(), 0), fixture(0), old());
     let engine = Arc::new(engine(
         &server,
-        r#"prewarm_variables = ["wind_speed_of_gust"]"#,
+        "prewarm_variables = [\"wind_speed_of_gust\"]\nrun_grace = \"P1D\"",
     ));
     // The run waits for lead 01 until its grace has passed: nothing yet.
     assert!(engine.times().is_empty());

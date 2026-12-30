@@ -741,6 +741,7 @@ fn the_snapshot_round_trips_every_entry() {
         level: Some(850),
         offset,
         length,
+        at_most: None,
     };
     let sfc = "r/f006.grib2";
     let pl = "r/f006-pl.grib2";
@@ -1020,6 +1021,7 @@ fn snapshot_size_of_an_ecmwf_run() {
                         level,
                         offset,
                         length: Some(length),
+                        at_most: None,
                     };
                     offset += length;
                     entry

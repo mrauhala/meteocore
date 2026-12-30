@@ -25,6 +25,7 @@ fn entry(length: Option<usize>) -> MessageEntry {
         offset: 0,
         length: length.map(|n| n as u64),
         step_kind: crate::wgrib2_index::StepKind::Instant,
+        at_most: None,
     }
 }
 

@@ -188,7 +188,16 @@ unlike GeoTIFF's one band per collection.
   pure function of the files known, built anew each scan. That struct is
   the seam: another way of learning of files gives `FileField`s and nothing
   past the catalog changes.
-- An entry is offset 0 and the file's size. `levtype` and `level` come from
+- Over HTTP the prober is polled through `ds_storage`'s `Listings` (one GET
+  per directory) unless `listings = false`; without them it HEADs each file.
+- An entry is offset 0 and the file's size. Where the listing rounds sizes
+  (`Listings::sizes_are_bounds`), `length` is `None` and `at_most` the most
+  the file can hold. Read ranges and weigh with `MessageEntry::size_hint`,
+  and check what was read with `is_whole`, which takes the length from the
+  message's Section 0; compare with `length` only where it is known.
+  `read_levels` HEADs the files it reads, so that a file of several messages
+  is still told by its exact size.
+- `levtype` and `level` come from
   one header read per configured parameter and level (`level_of`, Code Table
   4.5), kept for the process. An unnamed surface becomes
   `surface-type-<n>`, never the ground.
@@ -198,6 +207,9 @@ unlike GeoTIFF's one band per collection.
 - Without `[grib.wis2]` a run joins whole (`run_grace`), so `max_runs` never keeps an extra one
   for a publishing run. `max_seen_slots` stops the prober looking for runs
   that `max_runs` would drop.
+- A scan that leaves nothing to serve says why at WARN (`log_waiting`): the
+  files found, missing, failed and not looked for yet, and until when the run
+  waits. A file the producer never publishes holds every run for `run_grace`.
 - No index snapshot is written or restored, so `catalog_state::VERSION` is
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an

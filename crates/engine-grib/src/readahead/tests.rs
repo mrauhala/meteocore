@@ -277,6 +277,7 @@ fn filler() -> MessageEntry {
         level: Some(150),
         offset: 0,
         length: None,
+        at_most: None,
     }
 }
 

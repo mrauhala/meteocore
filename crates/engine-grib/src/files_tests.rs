@@ -2,6 +2,7 @@
 //! header.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Timelike, Utc};
@@ -169,6 +170,7 @@ fn a_run_joins_whole_and_ambiguous_files_are_left_out() {
             "prefix_pattern": "p/{parameter}/r/%Y-%m-%dT{run}:00/s/",
             "filename_template": "PT{lead:3}H00M.grib2",
             "leads": "0/1/1",
+            "run_grace": "PT2H",
             "parameters": [
                 { "file": "T_2M", "name": "2t" },
                 { "file": "COPY", "name": "2t" },
@@ -193,6 +195,49 @@ fn a_run_joins_whole_and_ambiguous_files_are_left_out() {
     assert_eq!(engine.get_instances().len(), 1, "max_runs = 1");
     let values = position(&engine, "2t", None);
     assert!((values[0].unwrap() - 11.85).abs() < 1e-3, "{values:?}");
+}
+
+/// A run some of whose configured files the producer never publishes. One
+/// uploaded longer ago than `run_grace` is served by the first scan; a newer
+/// one waits, and the log says for what.
+#[test]
+fn a_run_that_lacks_files_is_served_or_says_what_it_waits_for() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let run = run(Utc::now());
+    let field = parameter_message(0, 0, 0x30, 280.0, [0; 4], 103, 2);
+    for lead in [0, 1] {
+        // Uploaded an hour ago.
+        let key = format!("{}/T_{lead:03}.grib2", run.format("%Y%m%d%H"));
+        write(dir, &key, &field);
+    }
+    let build = |template: &str, grace: &str| {
+        let files = serde_json::json!({
+            "prefix_pattern": "%Y%m%d{run}/",
+            "filename_template": template,
+            "leads": "0/5/1",
+            "run_grace": grace,
+            "parameters": [{ "file": "T", "name": "2t" }],
+        });
+        let config = config(dir, &[run.hour()], files);
+        let build = || GribEngine::new("files", &config).unwrap();
+        let (engine, log) = crate::test_support::log::capture(tracing::Level::WARN, build);
+        let lines = log.iter().map(|line| line["message"].as_str().unwrap());
+        (engine, lines.map(str::to_owned).collect::<Vec<_>>())
+    };
+
+    let (engine, _) = build("{parameter}_{lead:3}.grib2", "PT30M");
+    assert_eq!(engine.latest_reference_time(), Some(run));
+    assert_eq!(engine.get_available_times().unwrap().len(), 2);
+
+    let (engine, log) = build("{parameter}_{lead:3}.grib2", "PT2H");
+    assert!(engine.get_available_times().unwrap_or_default().is_empty());
+    let why = "has 2 of 6 files, 4 not on the server (first T lead 2)";
+    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
+
+    let (_, log) = build("{parameter}-{lead:3}.grib2", "PT30M");
+    let why = "none of the runs in run_window has its first file";
+    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
 }
 
 /// What the table cannot mean is a config error naming it.
@@ -380,4 +425,171 @@ fn a_run_waits_for_its_unstructured_grid() {
     engine.scan_at(now).unwrap();
     engine.scan_at(now).unwrap();
     assert_eq!(engine.latest_reference_time(), Some(next));
+}
+
+/// Serves the files under `root` as Apache does: a directory as a page with
+/// its files' sizes rounded, a range up to the end of the file. Returns its
+/// URL and the requests made.
+fn apache(root: std::path::PathBuf) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let answer = move |stream: std::net::TcpStream| -> std::io::Result<()> {
+        let mut lines = BufReader::new(stream.try_clone()?).lines();
+        let request = lines.next().unwrap_or_else(|| Ok(String::new()))?;
+        let mut words = request.split(' ');
+        let method = words.next().unwrap_or_default();
+        let path = words.next().unwrap_or_default().trim_start_matches('/');
+        let mut range = None;
+        for line in lines {
+            let line = line?.to_ascii_lowercase();
+            if let Some(bytes) = line.strip_prefix("range: bytes=") {
+                let (start, end) = bytes.split_once('-').unwrap();
+                range = Some((start.parse().unwrap(), end.parse::<usize>().unwrap()));
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        log.lock().unwrap().push(format!("{method} {path}"));
+        let file = root.join(path);
+        let modified = |file: &Path| -> DateTime<Utc> {
+            std::fs::metadata(file).unwrap().modified().unwrap().into()
+        };
+        let (mut status, mut headers) = ("200 OK", String::new());
+        let mut body = Vec::new();
+        if file.is_dir() && path.ends_with('/') {
+            let mut page = format!("<html><title>Index of /{path}</title><pre>\n");
+            for entry in std::fs::read_dir(&file)? {
+                let entry = entry?;
+                let name = entry.file_name().into_string().unwrap();
+                let time = modified(&entry.path()).format("%Y-%m-%d %H:%M");
+                let size = entry.metadata()?.len() as f64 / 1024.0;
+                page += &format!("<a href=\"{name}\">{name}</a> {time} {size:.1}K\n");
+            }
+            body = page.into_bytes();
+        } else if file.is_file() {
+            body = std::fs::read(&file)?;
+            let time = modified(&file).format("%a, %d %b %Y %H:%M:%S GMT");
+            headers = format!("Last-Modified: {time}\r\n");
+            if let Some((start, end)) = range {
+                let end = end.min(body.len() - 1);
+                headers += &format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len());
+                body = body[start..=end].to_vec();
+                status = "206 Partial Content";
+            }
+        } else {
+            status = "404 Not Found";
+        }
+        let length = body.len();
+        let mut stream = stream;
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        )?;
+        if method != "HEAD" {
+            stream.write_all(&body)?;
+        }
+        Ok(())
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = answer(stream);
+        }
+    });
+    (url, requests)
+}
+
+/// From a server that lists its directories, a run costs a page per
+/// directory, not a request per file, and a field is read by one GET
+/// although the page rounds its size.
+#[test]
+fn a_run_is_found_in_directory_listings() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let run = run(Utc::now());
+    let day = run.format("%Y%m%d%H");
+    let levels = [850, 500];
+    for lead in 0..4 {
+        for level in levels {
+            let base = 280.0 + lead as f32 - level as f32 / 100.0;
+            let field = parameter_message(0, 0, 0x30, base, [0, 1, 2, 3], 100, level * 100);
+            write(dir, &format!("{day}/{lead:03}/T-{level}.grib2"), &field);
+        }
+    }
+    let (url, requests) = apache(source.dir.clone());
+    let build = |listings: bool| {
+        let mut config = config(
+            dir,
+            &[run.hour()],
+            serde_json::json!({
+                "prefix_pattern": "%Y%m%d{run}/{lead:3}/",
+                "filename_template": "{parameter}.grib2",
+                "leads": "0/3/1",
+                "run_window": "PT6H",
+                "listings": listings,
+                "parameters": [{ "file": "T-{level}", "name": "t", "levels": levels }],
+            }),
+        );
+        config.data_path = Some(url.as_str().into());
+        config.message_cache_mb = serde_json::from_value(serde_json::json!(16)).unwrap();
+        let types = serde_json::json!(["pressure"]);
+        config.level_types = serde_json::from_value(types).unwrap();
+        let engine = GribEngine::new("files", &config).unwrap();
+        let made = std::mem::take(&mut *requests.lock().unwrap());
+        let count = |what: &str| made.iter().filter(|made| made.starts_with(what)).count();
+        let pages = made.iter().filter(|made| made.ends_with('/')).count();
+        (engine, pages, count("HEAD"))
+    };
+    let (listed, pages, heads) = build(true);
+    // The first file's directory twice, one HEAD to confirm each poll's
+    // pages and one per parameter and level for its exact size.
+    assert_eq!((pages, heads), (5, 2 + 2));
+    let (probed, pages, heads) = build(false);
+    assert_eq!((pages, heads), (0, 8));
+
+    assert_eq!(listed.get_available_times(), probed.get_available_times());
+    // Each its own engine and caches, so each reads the files itself.
+    let position = |engine: &GribEngine| {
+        let views = engine.level_collections();
+        position(&views[0], "t", Some(&[500.0]))
+    };
+    assert_eq!(position(&probed).len(), 4);
+    requests.lock().unwrap().clear();
+    let values = position(&listed);
+    assert_eq!(values, position(&probed));
+    assert!(values.iter().all(Option::is_some));
+    let made = requests.lock().unwrap();
+    assert!(
+        !made.iter().any(|made| made.starts_with("HEAD")),
+        "{made:?}"
+    );
+}
+
+/// A file whose size is only known to be at most so much is whole when the
+/// message in it says so.
+#[test]
+fn a_rounded_size_is_checked_against_the_message() {
+    let bytes = parameter_message(0, 0, 0x30, 280.0, [0; 4], 103, 2);
+    let size = bytes.len() as u64;
+    let entry = |length, at_most| crate::catalog::MessageEntry {
+        param: "2t".into(),
+        step_kind: crate::wgrib2_index::StepKind::Instant,
+        levtype: "sfc".into(),
+        level: None,
+        offset: 0,
+        length,
+        at_most,
+        source_url: None,
+    };
+    let rounded = entry(None, Some(size + 40));
+    assert_eq!(rounded.size_hint(), Some(size + 40));
+    assert!(rounded.is_whole(&bytes));
+    assert!(!rounded.is_whole(&bytes[..bytes.len() - 1]));
+    assert!(!rounded.is_whole(&bytes[..10]));
+    let exact = entry(Some(size), None);
+    assert!(exact.is_whole(&bytes) && !exact.is_whole(&bytes[1..]));
 }

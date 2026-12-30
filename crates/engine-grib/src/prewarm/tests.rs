@@ -367,6 +367,7 @@ fn a_prewarm_into_a_full_cache_keeps_every_message_it_fetched() {
             level: Some(150),
             offset: i * len(),
             length: Some(len()),
+            at_most: None,
         };
         cache.read(&owner.source.store, &filler, &entry).unwrap();
     }
@@ -492,6 +493,7 @@ fn the_message_cache_fills_ahead_of_reads_without_counting_lookups() {
         level: Some(150),
         offset: 0,
         length: Some(len()),
+        at_most: None,
     };
     let key = MessageKey::new("f000.grib2", &entry);
     let fetch = || Ok(Bytes::from_static(ECMWF));

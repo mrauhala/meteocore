@@ -4254,6 +4254,11 @@ pub struct GribFilesConfig {
     /// still missing (ISO 8601 duration). Default: 30 minutes. Set it past
     /// the time the producer takes to upload a run.
     pub run_grace: Option<String>,
+    /// Read the server's directory listings, one request per directory,
+    /// where it has them (Apache and nginx auto-index pages). Default: true.
+    /// `false`, or a server without them: one HEAD per file.
+    #[serde(default = "default_true")]
+    pub listings: bool,
     /// The parameters served; nothing else on the server is looked for.
     pub parameters: Vec<GribFilesParameter>,
     /// Where the cells of an unstructured grid (GRIB2 template 3.101) are,

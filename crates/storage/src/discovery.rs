@@ -56,16 +56,18 @@ use regex::Regex;
 
 use crate::DataStore;
 
+pub mod autoindex;
 mod settle;
 mod template;
 pub mod thredds;
 
+pub use autoindex::Listings;
 pub use settle::{PendingFile, STABLE_POLLS};
 pub use template::{
     Announced, Answers, ProbeReport, ProbedFile, RestoredFile, Schedule, Settling,
-    TemplateParameter, TemplateProber, TemplateSpec, DEFAULT_MAX_HEADS_PER_POLL, DEFAULT_MIN_AGE,
-    DEFAULT_RUN_GRACE, MAX_TEMPLATE_SLOTS, PARAMETER_PLACEHOLDER, PROBE_CONCURRENCY,
-    SETTLED_RECHECK,
+    TemplateParameter, TemplateProber, TemplateSpec, WaitingSlot, DEFAULT_MAX_HEADS_PER_POLL,
+    DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE, MAX_TEMPLATE_SLOTS, PARAMETER_PLACEHOLDER,
+    PROBE_CONCURRENCY, SETTLED_RECHECK,
 };
 pub use thredds::{CatalogProber, FileService};
 

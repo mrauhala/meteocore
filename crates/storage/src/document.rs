@@ -63,6 +63,9 @@ const BACKOFF: Duration = Duration::from_millis(100);
 pub(crate) struct Document {
     pub max_bytes: u64,
     pub query: Option<String>,
+    /// The key names a directory: its URL ends in `/`, which a key cannot
+    /// say. A server redirects the URL without it.
+    pub directory: bool,
 }
 
 /// The mark on a [`GetResult::extensions`] this layer answered: the
@@ -132,6 +135,11 @@ impl<S: HttpService + Clone> Documents<S> {
                 ))
             })?
             .extend(location.parts());
+        if document.directory {
+            if let Ok(mut segments) = url.path_segments_mut() {
+                segments.pop_if_empty().push("");
+            }
+        }
         if let Some(query) = &document.query {
             let joined = match url.query() {
                 Some(base) if !base.is_empty() => [base, query.as_str()].join("&"),
@@ -393,7 +401,14 @@ mod tests {
                         modified = "Last-Modified: Thu, 22 Oct 2026 21:30:00 GMT\r\n";
                         query.as_bytes().to_vec()
                     }
-                    _ if path == "/catalog.xml" => CATALOG.to_vec(),
+                    _ if path == "/catalog.xml" || path == "/x/a%20b/" => CATALOG.to_vec(),
+                    _ if path == "/x/private/" => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\
+                              Connection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
                     _ if path == "/big.xml" => vec![b'x'; 3000],
                     _ => {
                         let _ = stream.write_all(
@@ -447,6 +462,28 @@ mod tests {
 
         let error = store.get(&paths[0]).unwrap_err().to_string();
         assert!(error.contains("Content-Length"), "{error}");
+    }
+
+    /// A directory is asked for with its closing slash; one missing and one
+    /// the server will not list are answers, not failures.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_is_asked_for_with_its_slash() {
+        use crate::DirectoryPage;
+
+        let url = chunked_server();
+        let (store, _) =
+            crate::build_http_store_limited(&[url.as_str(), "x"].join("/"), 4).unwrap();
+        let paths = ["x/a b", "x/none", "x/private"].map(Path::from);
+        let got = store
+            .get_directories(&paths, 2, 1024, FetchBudget::Request)
+            .unwrap();
+        let got: Vec<_> = got.into_iter().map(Result::unwrap).collect();
+        let expected = [
+            DirectoryPage::Page(CATALOG.into()),
+            DirectoryPage::Missing,
+            DirectoryPage::Refused,
+        ];
+        assert_eq!(got, expected);
     }
 
     /// An OPeNDAP constraint (#1264) reaches the server as the query string,

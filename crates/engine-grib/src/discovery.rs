@@ -122,7 +122,7 @@ const MESSAGE_KEEP_RULE: &str = "the default parameter's message at the default 
 pub(super) fn message_keep(catalog: &Catalog) -> Option<CacheDemand> {
     let (_, _, file) = super::select_run_step(catalog, &[], None, None).ok()?;
     let entry = file.default_message()?;
-    let bytes = crate::message_cache::message_weight(file.message_url(entry), entry.length?);
+    let bytes = crate::message_cache::message_weight(file.message_url(entry), entry.size_hint()?);
     Some(
         CacheDemand::keep(bytes, MESSAGE_KEEP_RULE)
             .when_quiet(0)
@@ -152,7 +152,7 @@ pub(super) fn message_demand(catalog: &Catalog) -> Option<CacheDemand> {
     let (mut bytes, mut messages) = (0u64, 0u64);
     for file in catalog.latest_run()?.steps.values() {
         for entry in &file.messages {
-            if let Some(length) = entry.length {
+            if let Some(length) = entry.size_hint() {
                 bytes = bytes.saturating_add(crate::message_cache::message_weight(
                     file.message_url(entry),
                     length,

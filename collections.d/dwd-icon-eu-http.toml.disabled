@@ -6,11 +6,13 @@
 #   2. cargo run -p server -- --collections=dwd-icon-eu-http
 #
 # DWD publishes one GRIB2 message per file: one file per parameter, level and
-# forecast step. The files are found by name. Each poll makes one HEAD per run
-# in `run_window` that is not out yet; when a run appears, one per file listed
-# below, 494 for this file. A run appears about 2 h 40 min after its time and
-# is uploaded over about 30 minutes, so `run_grace` is longer. At most 8
-# requests go to the host at once, 4 of them for polls.
+# forecast step. The files are found by name in the server's directory
+# listings: a poll reads one page per run in `run_window` that is not out yet,
+# and when a run appears one per parameter and level listed below, 13 for the
+# 453 files of this example.
+# A run appears about 2 h 40 min after its time and is uploaded over about 30
+# minutes, so `run_grace` is longer. At most 8 requests go to the host at
+# once, 4 of them for polls.
 #
 # The fields are lists of 768 608 cells. `[grib.files.mesh]` names the files
 # holding the cells' positions, read once, from which every field is
@@ -97,3 +99,6 @@ levels = [85000, 70000, 50000]
 
 [wms]
 webp_quality = 80
+
+[discovery]
+wis2_topic = "weather/prediction/forecast/medium-range/deterministic/limited-area"
