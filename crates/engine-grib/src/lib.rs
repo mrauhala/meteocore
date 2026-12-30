@@ -30,6 +30,7 @@ mod jpeg2000;
 mod map_fault_tests;
 #[cfg(test)]
 mod map_version_tests;
+mod mesh;
 mod message_cache;
 mod metadata;
 #[cfg(test)]
@@ -674,6 +675,12 @@ impl GribEngine {
             .as_ref()
             .map(|index| index.metrics())
             .unwrap_or_default()
+    }
+
+    /// The bytes the tables of the source's unstructured grids hold, shared
+    /// by its level collections.
+    pub fn mesh_bytes(&self) -> u64 {
+        self.source.undecodable.meshes.heap_bytes()
     }
 
     /// Position-query fields served `(partial, full)`: sampled through the
@@ -1913,10 +1920,12 @@ impl GribEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(cursor);
             match result {
-                Ok(metadata::Header { message: meta, .. }) => {
+                Ok(header) => {
+                    let meta = header.message;
+                    let meshes = &self.source.undecodable.meshes;
+                    let geometry = header.mesh.map_or(meta.geometry, |id| meshes.geometry(id));
                     changed |= self.populate_message_metadata(&entry.key(), &meta, entry.step_kind);
-                    changed |=
-                        self.populate_geometry(file.message_url(entry), entry, meta.geometry);
+                    changed |= self.populate_geometry(file.message_url(entry), entry, geometry);
                 }
                 Err(e) => tracing::debug!(
                     "Collection '{}': probe for parameter '{}' failed: {e}",

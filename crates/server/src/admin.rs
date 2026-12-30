@@ -2156,6 +2156,12 @@ static GRIB_POINT_INDEX_CACHE_METRICS: LazyLock<CollectionCacheMetricSet> = Lazy
         false,
     )
 });
+static GRIB_UNSTRUCTURED_GRID_BYTES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    collection_gauge(
+        "grib_unstructured_grid_bytes",
+        "Bytes of the tables that place a GRIB source's unstructured grids' cells",
+    )
+});
 static GRIB_POINT_FIELDS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let counter = IntCounterVec::new(
         Opts::new(
@@ -11249,6 +11255,9 @@ pub(crate) fn refresh_metrics(state: &AdminState) -> MemoryReading {
                     .entry(collection.to_owned())
                     .or_default(),
             );
+            GRIB_UNSTRUCTURED_GRID_BYTES
+                .with_label_values(&[collection])
+                .set(i64::try_from(engine.mesh_bytes()).unwrap_or(i64::MAX));
             let fields = engine.point_field_counts();
             let previous = counter_state
                 .grib_point_fields

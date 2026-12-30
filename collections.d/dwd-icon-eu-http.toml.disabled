@@ -1,0 +1,99 @@
+# DWD ICON-EU regional forecast, read from DWD's open data HTTP server on the
+# model's own triangular grid, without index files.
+#
+# DISABLED by default: it reads from opendata.dwd.de, a public server. To run:
+#   1. rename to drop `.disabled`
+#   2. cargo run -p server -- --collections=dwd-icon-eu-http
+#
+# DWD publishes one GRIB2 message per file: one file per parameter, level and
+# forecast step. The files are found by name. Each poll makes one HEAD per run
+# in `run_window` that is not out yet; when a run appears, one per file listed
+# below, 494 for this file. A run appears about 2 h 40 min after its time and
+# is uploaded over about 30 minutes, so `run_grace` is longer. At most 8
+# requests go to the host at once, 4 of them for polls.
+#
+# The fields are lists of 768 608 cells. `[grib.files.mesh]` names the files
+# holding the cells' positions, read once, from which every field is
+# interpolated onto a regular grid: 1 s and 21 MB of memory per grid.
+#
+# A field is about 1 MB, fetched when first drawn or queried. A position query
+# decodes every field it reads whole: ask for the parameters and times needed.
+# The message cache keeps what was read.
+id = "dwd-icon-eu-http"
+title = "ICON-EU Forecast (DWD)"
+description = "ICON-EU regional forecast of Deutscher Wetterdienst, read from its open data server and interpolated from the model's triangular grid to a regular 0.0625 degree grid. Source: Deutscher Wetterdienst."
+engine_type = "grib"
+apis = ["edr", "wms", "maps", "tiles"]
+keywords = ["forecast", "NWP", "ICON-EU", "DWD", "Europe"]
+
+[license]
+title = "CC-BY-4.0"
+
+[grib]
+data_path = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/"
+# The runs of 03, 09, 15 and 21 UTC exist too, but end at 51 h.
+run_hours = [0, 6, 12, 18]
+max_runs = 1
+poll_interval_secs = 600
+# dwd-icon-eu-http-single and dwd-icon-eu-http-pressure.
+level_types = ["single", "pressure"]
+message_cache_mb = 512
+
+[grib.files]
+prefix_pattern = "{parameter}/r/%Y-%m-%dT{run}:00/s/"
+filename_template = "PT{lead:3}H00M.grib2"
+# Published hourly to 78 h, then every third hour; every third is served here.
+leads = "0/120/3"
+run_window = "PT18H"
+run_grace = "PT1H"
+
+# Where the cells are, and the spacing of the regular grid in degrees. The
+# cells are about 6.5 km apart.
+[grib.files.mesh]
+longitude = "CLON"
+latitude = "CLAT"
+step = 0.0625
+
+# `name` is the name served. ECMWF's short names are used here, which the
+# built-in styles and the derived wind, humidity and dew point know.
+[[grib.files.parameters]]
+file = "T_2M"
+name = "2t"
+
+[[grib.files.parameters]]
+file = "TD_2M"
+name = "2d"
+
+[[grib.files.parameters]]
+file = "U_10M"
+name = "10u"
+
+[[grib.files.parameters]]
+file = "V_10M"
+name = "10v"
+
+[[grib.files.parameters]]
+file = "PMSL"
+name = "msl"
+
+[[grib.files.parameters]]
+file = "CLCT"
+name = "tcc"
+
+# Accumulated since the start of the run.
+[[grib.files.parameters]]
+file = "TOT_PREC"
+name = "tp"
+
+[[grib.files.parameters]]
+file = "CAPE_ML"
+name = "mlcape"
+
+# Levels are named in pascals, and served in hPa.
+[[grib.files.parameters]]
+file = "T/lvt1/100/lv1/{level}"
+name = "t"
+levels = [85000, 70000, 50000]
+
+[wms]
+webp_quality = 80

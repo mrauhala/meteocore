@@ -6,6 +6,7 @@ use ds_core::error::DataServerError;
 use ds_core::wind::VectorFrame;
 use ds_storage::{bytes::Bytes, object_store::path::Path, DataStore};
 
+use crate::mesh::{self, MeshId};
 use crate::{cache::DecodedGrid, catalog::MessageEntry, runtime::run_fetches};
 
 const PROBE_CONCURRENCY: usize = 8;
@@ -80,6 +81,9 @@ pub(crate) struct Header {
     pub message: MessageMetadata,
     /// The whole message's bytes, as its Section 0 states.
     pub length: u64,
+    /// The unstructured grid it is on (template 3.101), whose `geometry`
+    /// Section 3 does not state.
+    pub mesh: Option<MeshId>,
 }
 
 impl From<&DecodedGrid> for MessageMetadata {
@@ -265,6 +269,7 @@ pub(crate) fn read_header(
     let mut centre = None;
     let mut geometry = None;
     let mut uv_frame = VectorFrame::Unknown;
+    let mut mesh = None;
     loop {
         let header = reader.read(position, 5)?;
         let section_length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
@@ -303,19 +308,30 @@ pub(crate) fn read_header(
                     message.geometry = geometry;
                     message.uv_frame = uv_frame;
                     let length = length as u64;
-                    return Ok(Header { message, length });
+                    return Ok(Header {
+                        message,
+                        length,
+                        mesh,
+                    });
                 }
             }
             3 => {
-                // Template 3.0 has a fixed 72-byte header. Do not download an
+                // Template 3.0 has a fixed 72-byte header, 3.101 one of 35. Do not download an
                 // optional point list or an unsupported template's large body.
                 if section_length >= 14 {
                     let header = reader.read(position, 14)?;
-                    if header[12..14] == [0, 0] && section_length >= 72 {
-                        let payload = reader.read(position + 5, 67)?.to_vec().into_boxed_slice();
+                    let length = match u16::from_be_bytes([header[12], header[13]]) {
+                        0 => 72,
+                        mesh::TEMPLATE => mesh::SECTION_LENGTH,
+                        _ => usize::MAX,
+                    };
+                    if section_length >= length {
+                        let payload = reader.read(position + 5, length - 5)?;
+                        let payload = payload.to_vec().into_boxed_slice();
                         if let Ok(grid) = grib::GridDefinition::from_payload(payload) {
                             geometry = crate::reader::grid_geometry(&grid).ok();
                             uv_frame = crate::reader::uv_frame(&grid);
+                            mesh = MeshId::of(&grid);
                         }
                     }
                 }

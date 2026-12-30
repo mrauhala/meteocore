@@ -82,6 +82,8 @@ const NOT_LOCATIONS: &[&str] = &[
     "collections.grib.filename_contains",
     "collections.grib.files.filename_template",
     "collections.grib.files.leads",
+    "collections.grib.files.mesh.latitude",
+    "collections.grib.files.mesh.longitude",
     "collections.grib.files.min_age",
     "collections.grib.files.parameters.file",
     "collections.grib.files.parameters.leads",

@@ -4229,7 +4229,7 @@ fn check_secret_bearing_url(key: &str, url: &str) -> Result<(), String> {
 /// A source whose files are found by name, `[grib.files]`: one GRIB2
 /// message per file, one file per parameter (and level) and forecast step,
 /// without index files. `data_path` is its base and `run_hours` its runs.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GribFilesConfig {
     /// Directories below `data_path`, as a template: strftime codes of the
@@ -4254,6 +4254,26 @@ pub struct GribFilesConfig {
     pub run_grace: Option<String>,
     /// The parameters served; nothing else on the server is looked for.
     pub parameters: Vec<GribFilesParameter>,
+    /// Where the cells of an unstructured grid (GRIB2 template 3.101) are,
+    /// `[grib.files.mesh]`. Required for fields on one.
+    pub mesh: Option<GribFilesMesh>,
+}
+
+/// The files holding an unstructured grid's cell centres, and the regular
+/// grid its fields are served on.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GribFilesMesh {
+    /// What `{parameter}` stands for in the names of the two files, each a
+    /// field in degrees on the same grid.
+    pub longitude: String,
+    pub latitude: String,
+    /// The step of a run they are published at. Default: 0.
+    #[serde(default)]
+    pub lead: u32,
+    /// The spacing in degrees of the regular grid the cells are
+    /// interpolated onto, near the cells' own.
+    pub step: f64,
 }
 
 /// One entry of `[[grib.files.parameters]]`.
@@ -4513,6 +4533,11 @@ impl GribConfig {
             return Err(format!(
                 "does not go with [grib] '{key}', of an indexed source"
             ));
+        }
+        if let Some(mesh) = &files.mesh {
+            if !(mesh.step > 0.0 && mesh.step <= 10.0) {
+                return Err(format!("mesh.step of {} degrees", mesh.step));
+            }
         }
         for (key, value) in [
             ("run_window", &files.run_window),

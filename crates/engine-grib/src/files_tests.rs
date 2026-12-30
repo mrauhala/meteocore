@@ -10,7 +10,7 @@ use ds_core::edr_engine::EdrEngine;
 use ds_core::map_engine::MapEngine;
 use ds_core::model::CoverageResponse;
 
-use crate::test_support::{parameter_message, TestSource};
+use crate::test_support::{mesh_message, parameter_message, TestSource};
 use crate::GribEngine;
 
 /// A run three to four hours old, at a whole hour.
@@ -221,4 +221,163 @@ fn a_table_that_names_no_file_is_refused() {
     refused(levels, "{level}");
     let files = table(serde_json::json!({ "filename_template": "x", "parameters": [] }));
     assert!(files.expanded().unwrap_err().contains("lists no"));
+}
+
+/// Cell centres of a small triangular mesh over 10..13E, 50..52N, scattered
+/// off any lattice line, in no order: 0.1 degrees apart.
+fn mesh_cells() -> Vec<(f32, f32)> {
+    let mut cells: Vec<(f32, f32)> = (0..31 * 21)
+        .map(|k| {
+            let (row, column) = (k / 31, k % 31);
+            let shift = if row % 2 == 0 { 0.0 } else { 0.05 };
+            let lon = 10.0 + 0.1 * column as f32 + shift;
+            (lon, 50.0 + 0.1 * row as f32)
+        })
+        .collect();
+    // A step coprime to the length visits each cell once.
+    let n = cells.len();
+    cells = (0..n).map(|k| cells[k * 100 % n]).collect();
+    cells
+}
+
+/// Fields on an unstructured grid are served from the cell centres the
+/// producer publishes: maps and point queries read one interpolated field,
+/// the wind has its direction, and a field of another grid is not drawn.
+#[test]
+fn an_unstructured_grid_is_served_where_its_cells_are() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let run = run(now);
+    let cells = mesh_cells();
+    let of = |value: fn(f32, f32) -> f32| -> Vec<f32> {
+        cells.iter().map(|&(lon, lat)| value(lon, lat)).collect()
+    };
+    let key = |token: &str| format!("{}/{token}_000.grib2", run.format("%Y%m%d%H"));
+    let hag2 = (103, 2);
+    // Linear in both, so its interpolation is itself but for the packing.
+    let temperature = of(|lon, lat| 280.0 + 2.0 * (lon - 10.0) - 3.0 * (lat - 50.0));
+    let put = |token: &str, bytes: Vec<u8>| write(dir, &key(token), &bytes);
+    put(
+        "CLON",
+        mesh_message(7, (191, 2), (1, 0), -13, &of(|lon, _| lon)),
+    );
+    put(
+        "CLAT",
+        mesh_message(7, (191, 1), (1, 0), -13, &of(|_, lat| lat)),
+    );
+    put("T_2M", mesh_message(7, (0, 0), hag2, -10, &temperature));
+    put(
+        "U_10M",
+        mesh_message(7, (2, 2), (103, 10), -10, &of(|_, _| 3.0)),
+    );
+    put(
+        "V_10M",
+        mesh_message(7, (2, 3), (103, 10), -10, &of(|_, _| 4.0)),
+    );
+    put("OTHER", mesh_message(8, (0, 0), hag2, -10, &temperature));
+    let config = config(
+        dir,
+        &[run.hour()],
+        serde_json::json!({
+            "prefix_pattern": "%Y%m%d{run}/",
+            "filename_template": "{parameter}_{lead:3}.grib2",
+            "leads": "0",
+            "parameters": [
+                { "file": "T_2M", "name": "2t" },
+                { "file": "U_10M", "name": "10u" },
+                { "file": "V_10M", "name": "10v" },
+                { "file": "OTHER" },
+            ],
+            "mesh": { "longitude": "CLON", "latitude": "CLAT", "step": 0.05 },
+        }),
+    );
+    let engine = GribEngine::new("mesh", &config).unwrap();
+    assert_eq!(engine.get_parameters(), ["2t", "10u", "10v"]);
+    let extent = engine.get_spatial_extent().unwrap();
+    for (side, expected) in extent.iter().zip([10.0, 50.0, 13.05, 52.0]) {
+        assert!((side - expected).abs() < 1e-3, "{extent:?}");
+    }
+    // 61 or 62 columns and 41 rows of 20 bytes.
+    assert!((61 * 41 * 20..=62 * 41 * 20).contains(&engine.mesh_bytes()));
+
+    let expected = |lon: f64, lat: f64| 6.85 + 2.0 * (lon - 10.0) - 3.0 * (lat - 50.0);
+    let bbox = [10.5, 50.5, 12.5, 51.5];
+    let crs = ds_core::map_engine::OutputCrs::Wgs84;
+    let tile = engine
+        .get_raster_tile(bbox, 40, 20, None, &crs, Some("2t"), None, None)
+        .unwrap();
+    for (lon, lat, pixel) in [(10.525, 51.475, 0), (11.525, 50.975, 10 * 40 + 20)] {
+        let parameters = ["2t".to_string()];
+        let coords = format!("POINT({lon} {lat})");
+        let answer = engine.query_position(&coords, None, Some(&parameters), None, None);
+        let CoverageResponse::Single(answer) = answer.unwrap() else {
+            panic!("one position is one coverage");
+        };
+        let value = answer.ranges["2t"].values[0].unwrap();
+        assert!((value - expected(lon, lat)).abs() < 5e-3, "{value}");
+        let drawn = tile.values.value_at(pixel).unwrap();
+        assert!(
+            (drawn - value).abs() < 1e-4,
+            "drawn {drawn}, queried {value}"
+        );
+    }
+
+    use ds_core::wind::{GridAxes, VectorFrame, WindSource};
+    let facts = engine.wind_facts();
+    assert!(matches!(facts.grid, GridAxes::NorthAligned));
+    let u = facts.parameters.iter().find(|p| p.name == "10u").unwrap();
+    assert_eq!(u.frame, VectorFrame::Earth);
+}
+
+/// A run is not served before its grid's cell centres can be read, and one
+/// on a grid already loaded reads no centres again.
+#[test]
+fn a_run_waits_for_its_unstructured_grid() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let now = Utc::now();
+    let run = run(now);
+    let next = run + chrono::Duration::hours(1);
+    let cells = mesh_cells();
+    let lon: Vec<f32> = cells.iter().map(|cell| cell.0).collect();
+    let lat: Vec<f32> = cells.iter().map(|cell| cell.1).collect();
+    let key = |token: &str, run: DateTime<Utc>| format!("{}/00/{token}", run.format("%Y%m%d%H"));
+    let field = mesh_message(7, (0, 0), (103, 2), -10, &vec![280.0; cells.len()]);
+    let lons = mesh_message(7, (191, 2), (1, 0), -13, &lon);
+    write(dir, &key("T_2M", run), &field);
+    write(dir, &key("CLON", run), &lons);
+    // Latitudes of another grid.
+    let other = mesh_message(9, (191, 1), (1, 0), -13, &lat);
+    write(dir, &key("CLAT", run), &other);
+    let config = config(
+        dir,
+        &[run.hour(), next.hour()],
+        serde_json::json!({
+            "prefix_pattern": "%Y%m%d{run}/{lead}/",
+            "filename_template": "{parameter}",
+            "parameters": [{ "file": "T_2M", "name": "2t", "leads": "0" }],
+            "mesh": { "longitude": "CLON", "latitude": "CLAT", "step": 0.05 },
+        }),
+    );
+    let engine = GribEngine::new("mesh", &config).unwrap();
+    assert_eq!(engine.latest_reference_time(), None);
+    assert_eq!(engine.mesh_bytes(), 0);
+
+    write(
+        dir,
+        &key("CLAT", run),
+        &mesh_message(7, (191, 1), (1, 0), -13, &lat),
+    );
+    engine.scan_at(now).unwrap();
+    assert_eq!(engine.latest_reference_time(), Some(run));
+
+    // The next run's latitudes cannot be read, nor need they be.
+    write(dir, &key("T_2M", next), &field);
+    write(dir, &key("CLON", next), &lons);
+    write(dir, &key("CLAT", next), b"not GRIB");
+    // Its sentinel, then its files.
+    engine.scan_at(now).unwrap();
+    engine.scan_at(now).unwrap();
+    assert_eq!(engine.latest_reference_time(), Some(next));
 }

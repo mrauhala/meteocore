@@ -751,3 +751,45 @@ impl Drop for TestSource {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+
+/// [`parameter_message`]'s message on an unstructured grid (template 3.101)
+/// of the UUID `uuid` sixteen times: one value per cell, in 16 bits at a
+/// step of 2^`scale`.
+pub fn mesh_message(
+    uuid: u8,
+    (category, number): (u8, u8),
+    (surface, level): (u8, u32),
+    scale: i8,
+    values: &[f32],
+) -> Vec<u8> {
+    let base = values.iter().copied().fold(f32::INFINITY, f32::min);
+    let bytes = parameter_message(category, number, 0x30, base, [0; 4], surface, level);
+    let mut s3 = section(3, 35);
+    u32_at(&mut s3, 6, values.len() as u32);
+    s3[13] = 101;
+    s3[14] = 6;
+    s3[18] = 1; // cell centres
+    s3[19..35].fill(uuid);
+    let mut s4 = bytes[109..143].to_vec();
+    s4[4] = 4;
+    let mut s5 = bytes[143..164].to_vec();
+    u32_at(&mut s5, 5, values.len() as u32);
+    let sign = if scale < 0 { 0x8000 } else { 0 };
+    s5[15..17].copy_from_slice(&(sign | u16::from(scale.unsigned_abs())).to_be_bytes());
+    s5[19] = 16;
+    let mut s6 = section(6, 6);
+    s6[5] = 255;
+    let mut s7 = section(7, 5 + 2 * values.len());
+    for (k, value) in values.iter().enumerate() {
+        let packed = ((value - base) / f32::from(scale).exp2()).round() as u16;
+        s7[5 + 2 * k..7 + 2 * k].copy_from_slice(&packed.to_be_bytes());
+    }
+    let mut message = bytes[..37].to_vec();
+    for part in [s3, s4, s5, s6, s7] {
+        message.extend(part);
+    }
+    message.extend(b"7777");
+    let length = message.len() as u64;
+    message[8..16].copy_from_slice(&length.to_be_bytes());
+    message
+}
