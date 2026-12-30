@@ -198,6 +198,9 @@ unlike GeoTIFF's one band per collection.
 - A run joins whole (`run_grace`), so `max_runs` never keeps an extra one
   for a publishing run. `max_seen_slots` stops the prober looking for runs
   that `max_runs` would drop.
+- A scan that leaves nothing to serve says why at WARN (`log_waiting`): the
+  files found, missing, failed and not looked for yet, and until when the run
+  waits. A file the producer never publishes holds every run for `run_grace`.
 - No index snapshot is written or restored, so `catalog_state::VERSION` is
   not concerned.
 - A file replaced by one of the same size keeps its cached field, as for an

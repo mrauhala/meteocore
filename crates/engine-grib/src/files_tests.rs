@@ -169,6 +169,7 @@ fn a_run_joins_whole_and_ambiguous_files_are_left_out() {
             "prefix_pattern": "p/{parameter}/r/%Y-%m-%dT{run}:00/s/",
             "filename_template": "PT{lead:3}H00M.grib2",
             "leads": "0/1/1",
+            "run_grace": "PT2H",
             "parameters": [
                 { "file": "T_2M", "name": "2t" },
                 { "file": "COPY", "name": "2t" },
@@ -193,6 +194,49 @@ fn a_run_joins_whole_and_ambiguous_files_are_left_out() {
     assert_eq!(engine.get_instances().len(), 1, "max_runs = 1");
     let values = position(&engine, "2t", None);
     assert!((values[0].unwrap() - 11.85).abs() < 1e-3, "{values:?}");
+}
+
+/// A run some of whose configured files the producer never publishes. One
+/// uploaded longer ago than `run_grace` is served by the first scan; a newer
+/// one waits, and the log says for what.
+#[test]
+fn a_run_that_lacks_files_is_served_or_says_what_it_waits_for() {
+    let source = TestSource::new();
+    let dir = source.dir.as_path();
+    let run = run(Utc::now());
+    let field = parameter_message(0, 0, 0x30, 280.0, [0; 4], 103, 2);
+    for lead in [0, 1] {
+        // Uploaded an hour ago.
+        let key = format!("{}/T_{lead:03}.grib2", run.format("%Y%m%d%H"));
+        write(dir, &key, &field);
+    }
+    let build = |template: &str, grace: &str| {
+        let files = serde_json::json!({
+            "prefix_pattern": "%Y%m%d{run}/",
+            "filename_template": template,
+            "leads": "0/5/1",
+            "run_grace": grace,
+            "parameters": [{ "file": "T", "name": "2t" }],
+        });
+        let config = config(dir, &[run.hour()], files);
+        let build = || GribEngine::new("files", &config).unwrap();
+        let (engine, log) = crate::test_support::log::capture(tracing::Level::WARN, build);
+        let lines = log.iter().map(|line| line["message"].as_str().unwrap());
+        (engine, lines.map(str::to_owned).collect::<Vec<_>>())
+    };
+
+    let (engine, _) = build("{parameter}_{lead:3}.grib2", "PT30M");
+    assert_eq!(engine.latest_reference_time(), Some(run));
+    assert_eq!(engine.get_available_times().unwrap().len(), 2);
+
+    let (engine, log) = build("{parameter}_{lead:3}.grib2", "PT2H");
+    assert!(engine.get_available_times().unwrap_or_default().is_empty());
+    let why = "has 2 of 6 files, 4 not on the server (first T lead 2)";
+    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
+
+    let (_, log) = build("{parameter}-{lead:3}.grib2", "PT30M");
+    let why = "none of the runs in run_window has its first file";
+    assert!(log.iter().any(|line| line.contains(why)), "{log:?}");
 }
 
 /// What the table cannot mean is a config error naming it.
