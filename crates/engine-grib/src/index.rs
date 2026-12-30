@@ -170,6 +170,7 @@ pub(crate) fn read_ecmwf_json(path: &str, content: &str) -> Result<IndexResult, 
             level,
             offset: entry.offset,
             length: Some(entry.length),
+            at_most: None,
         });
     }
 

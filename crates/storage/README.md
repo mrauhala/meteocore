@@ -227,6 +227,17 @@ lead. Two published layouts, both pinned by
 | Filename | `PT{lead:3}H00M.grib2` | `%Y%m%dT{run}Z_MSC_GDPS_{parameter}_LatLon0.15_PT{lead:3}H.grib2` |
 | Token | `T_2M`, `T/lvt1/100/lv1/85000` | `AirTemp_AGL-2m`, `AirTemp_IsbL-0850` |
 
+`discovery::Listings` answers for such a prober from a web server's
+directory pages (Apache, nginx): one GET per directory instead of a HEAD per
+file. The template still names every file; a page only says which are there,
+and no link on it is followed. Each poll HEADs one listed file, which tells
+the page's time zone and whether the page is true; a server without
+listings falls back to HEADs, once found out for good. A page is read up to
+8 MiB, under the background budget. Apache rounds sizes: they are then the
+most a file can hold (`sizes_are_bounds`), and a version already known is
+kept while the page agrees with it. `DataStore::get_directories` fetches the
+pages.
+
 `max_seen_slots` limits the search to the runs the caller keeps: a server
 that keeps a day of runs is not asked for the files of each.
 

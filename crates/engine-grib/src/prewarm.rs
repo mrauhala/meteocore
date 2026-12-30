@@ -142,7 +142,7 @@ impl Drop for GetPermit<'_> {
 /// The byte range of `entry` in its file; `None` for a message of unknown
 /// length (a wgrib2 tail record) or one past the address space.
 pub(crate) fn message_range(entry: &MessageEntry) -> Option<Range<usize>> {
-    let length = entry.length?;
+    let length = entry.size_hint()?;
     let start = usize::try_from(entry.offset).ok()?;
     Some(start..start.checked_add(usize::try_from(length).ok()?)?)
 }
@@ -282,7 +282,7 @@ struct Fetch {
 
 impl Fetch {
     fn length(&self) -> u64 {
-        self.entry.length.unwrap_or_default()
+        self.entry.size_hint().unwrap_or_default()
     }
 
     fn same(&self, other: &Fetch) -> bool {
@@ -325,7 +325,7 @@ fn plan<'a>(
             let entry = file.messages.iter().find(|m| key.matches(m))?;
             Some((k, entry))
         }) {
-            if let Some(length) = entry.length {
+            if let Some(length) = entry.size_hint() {
                 windows[k].0 += 1;
                 windows[k].1 = windows[k].1.saturating_add(length);
             }
@@ -333,7 +333,7 @@ fn plan<'a>(
             let catalogued = known.is_some_and(|known| {
                 known.messages.iter().any(|m| {
                     m.offset == entry.offset
-                        && m.length == entry.length
+                        && m.size_hint() == entry.size_hint()
                         && known.message_url(m) == url
                 })
             });
@@ -353,7 +353,7 @@ fn plan<'a>(
     let mut planned = 0u64;
     let mut capped = 0;
     for (k, url, entry) in fresh {
-        let Some(length) = entry.length.filter(|_| held[k]) else {
+        let Some(length) = entry.size_hint().filter(|_| held[k]) else {
             continue;
         };
         if cache.is_resident(&MessageKey::new(Path::from(url).as_ref(), entry)) {
@@ -423,20 +423,20 @@ impl GribEngine {
     fn background_get(
         &self,
         path: &Path,
-        range: Range<usize>,
+        entry: &MessageEntry,
         wait: Duration,
         counters: (&AtomicU64, &AtomicU64),
     ) -> Result<Option<Bytes>, DataServerError> {
         let Some(_permit) = self.source.background_gets.acquire(wait) else {
             return Ok(None);
         };
-        self.background_fetch(path, range, counters, Reader::Prewarm)
+        self.background_fetch(path, entry, counters, Reader::Prewarm)
             .map(Some)
     }
 
     /// One GET of a background fill, the pre-warm's or the map
     /// read-ahead's (#1335), under a [`GetPermit`] the caller holds:
-    /// `range` of `path` under [`FetchBudget::Background`]. The caller runs
+    /// `entry` of `path` under [`FetchBudget::Background`]. The caller runs
     /// inside `block_in_place` on a runtime worker, whose handle drives the
     /// GET (root Critical Rule 7). `counters` count the GET and the bytes
     /// it read; a short read is an error. A pre-warm's is background work,
@@ -446,10 +446,13 @@ impl GribEngine {
     pub(crate) fn background_fetch(
         &self,
         path: &Path,
-        range: Range<usize>,
+        entry: &MessageEntry,
         (gets, bytes_read): (&AtomicU64, &AtomicU64),
         reader: Reader,
     ) -> Result<Bytes, DataServerError> {
+        let range = message_range(entry).ok_or_else(|| {
+            DataServerError::Storage("a message of unknown length is not read ahead".into())
+        })?;
         gets.fetch_add(1, Ordering::Relaxed);
         let handle = tokio::runtime::Handle::current();
         let background;
@@ -467,7 +470,7 @@ impl GribEngine {
             FetchBudget::Background,
         )?;
         bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        if bytes.len() != range.len() {
+        if !entry.is_whole(&bytes) {
             return Err(DataServerError::Storage(format!(
                 "short GRIB message read: {} of {} bytes",
                 bytes.len(),
@@ -692,15 +695,15 @@ impl GribEngine {
         let entry = &fetch.entry;
         let path = Path::from(fetch.url.as_str());
         let key = MessageKey::new(path.as_ref(), entry);
-        let Some(range) = message_range(entry) else {
+        if message_range(entry).is_none() {
             return Ok(Warmed::Skipped);
-        };
+        }
         let get = || {
             // A GET the read-ahead holds is waited for within the budget.
             let wait = ds_core::deadline::current()
                 .map_or(BUDGET, |end| end.saturating_duration_since(Instant::now()));
             let counters = (&prewarm.gets, &prewarm.bytes);
-            self.background_get(&path, range, wait, counters)?
+            self.background_get(&path, entry, wait, counters)?
                 .ok_or(DataServerError::DeadlineExceeded)
         };
         // Validated before admission as a position query's first read is:

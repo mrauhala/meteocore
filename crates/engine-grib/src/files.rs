@@ -3,7 +3,9 @@
 //! may not be listable. DWD's open data and the MSC Datamart publish this
 //! way.
 //!
-//! `ds_storage::discovery::TemplateProber` finds the files by name; which
+//! `ds_storage::discovery::TemplateProber` finds the files by name, from the
+//! server's directory listings where it has them (`Listings`), else with a
+//! HEAD each; which
 //! names there are is configuration. A file's name gives the run, the step
 //! and which configured parameter it is. What the message is, its level,
 //! unit and statistic, its own header says: one file's header is read per
@@ -26,8 +28,8 @@ use ds_core::config::{GribConfig, GribFilesConfig, GribFilesMesh, GribFilesToken
 use ds_core::error::DataServerError;
 use ds_core::resample::UnstructuredGrid;
 use ds_storage::discovery::{
-    ProbedFile, Schedule, Settling, TemplateParameter, TemplateProber, TemplateSpec, TimeWindow,
-    DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE,
+    Listings, ProbeReport, ProbedFile, Schedule, Settling, TemplateParameter, TemplateProber,
+    TemplateSpec, TimeWindow, DEFAULT_MIN_AGE, DEFAULT_RUN_GRACE, PROBE_CONCURRENCY,
 };
 
 use ds_storage::object_store::path::Path;
@@ -71,6 +73,8 @@ pub(crate) struct FileSource {
 
 struct State {
     prober: TemplateProber,
+    /// The directory listings of an HTTP server, unless configured away.
+    listings: Option<Listings>,
     /// The level each parameter's messages state, by position in `tokens`,
     /// as a catalog's `levtype` and `level`; `Err` for a parameter that
     /// cannot be served, logged once.
@@ -94,7 +98,8 @@ impl FileSource {
             .as_deref()
             .ok_or_else(|| invalid("needs 'data_path'".into()))?;
         let lower = data_path.to_ascii_lowercase();
-        let (store, base) = if lower.starts_with("http://") || lower.starts_with("https://") {
+        let remote = lower.starts_with("http://") || lower.starts_with("https://");
+        let (store, base) = if remote {
             ds_storage::build_http_store_limited(data_path, HOST_REQUEST_LIMIT)?
         } else {
             ds_storage::build_store(data_path)?
@@ -145,6 +150,7 @@ impl FileSource {
             mesh: files.mesh.clone(),
             state: Mutex::new(State {
                 prober: TemplateProber::new(spec)?,
+                listings: (remote && files.listings).then(|| Listings::new(collection_id)),
                 levels: BTreeMap::new(),
                 meshes: BTreeMap::new(),
             }),
@@ -153,8 +159,16 @@ impl FileSource {
     }
 
     /// The catalog entry of `file`, a file of the parameter at `index`, at
-    /// the level its messages state.
-    fn entry(&self, index: usize, file: &ProbedFile, level: (String, Option<u32>)) -> MessageEntry {
+    /// the level its messages state. `rounded`: its size is the most it can
+    /// hold ([`Listings::sizes_are_bounds`]).
+    fn entry(
+        &self,
+        index: usize,
+        file: &ProbedFile,
+        level: (String, Option<u32>),
+        rounded: bool,
+    ) -> MessageEntry {
+        let size = file.version.size;
         MessageEntry {
             source_url: Some(Arc::from(file.key.as_str())),
             param: self.tokens[index].name.clone(),
@@ -162,8 +176,30 @@ impl FileSource {
             levtype: level.0,
             level: level.1,
             offset: 0,
-            length: Some(file.version.size),
+            length: (!rounded).then_some(size),
+            at_most: rounded.then_some(size),
         }
+    }
+}
+
+impl State {
+    /// Look for files once.
+    fn poll(
+        &mut self,
+        store: &ds_storage::DataStore,
+        now: DateTime<Utc>,
+    ) -> Result<ProbeReport, DataServerError> {
+        match &mut self.listings {
+            Some(listings) => listings.poll(&mut self.prober, store, now),
+            None => self.prober.poll(store, now),
+        }
+    }
+
+    /// Whether the files' sizes are the most they can hold.
+    fn rounded(&self) -> bool {
+        self.listings
+            .as_ref()
+            .is_some_and(Listings::sizes_are_bounds)
     }
 }
 
@@ -270,7 +306,7 @@ impl GribEngine {
             if previous.runs.is_empty() {
                 self.log_first_scan(&state.prober, round);
             }
-            let report = state.prober.poll(&store, now)?;
+            let report = state.poll(&store, now)?;
             for run in &report.published {
                 tracing::info!(
                     "Collection '{}': found the {} run",
@@ -278,10 +314,10 @@ impl GribEngine {
                     ds_core::instances::format_instance_id(*run)
                 );
             }
-            if report.heads > 0 && report.failed == report.heads {
+            if report.unreachable() {
                 return Err(DataServerError::Storage(format!(
                     "none of {} files could be looked up",
-                    report.heads
+                    report.checked
                 )));
             }
             if !report.published.is_empty() {
@@ -298,7 +334,8 @@ impl GribEngine {
                     && state.meshes.contains_key(&file.time)
             });
         }
-        self.read_levels(files, &store, &found, &mut state.levels);
+        let rounded = state.rounded();
+        self.read_levels(files, &store, &found, rounded, &mut state.levels);
 
         let window = self.source.time_window.as_ref().map(|w| w.to_range(now));
         let fields = found.iter().filter_map(|file| {
@@ -307,7 +344,7 @@ impl GribEngine {
             Some(FileField {
                 run: file.time,
                 step: Step::hours(file.lead?),
-                message: files.entry(index, file, level.clone()),
+                message: files.entry(index, file, level.clone(), rounded),
             })
         });
         let mut catalog = catalog_of(fields, |valid| {
@@ -460,6 +497,7 @@ impl GribEngine {
             level: None,
             offset: 0,
             length: Some(longitude.version.size),
+            at_most: None,
         };
         let meshes = &self.source.undecodable.meshes;
         let header = metadata::read_header(store, &path(longitude), &entry)?;
@@ -505,6 +543,7 @@ impl GribEngine {
         files: &FileSource,
         store: &ds_storage::DataStore,
         found: &[ProbedFile],
+        rounded: bool,
         levels: &mut BTreeMap<usize, Result<(String, Option<u32>), ()>>,
     ) {
         let mut newest: BTreeMap<usize, &ProbedFile> = BTreeMap::new();
@@ -513,9 +552,35 @@ impl GribEngine {
                 newest.insert(index, file);
             }
         }
+        // Whether a file holds one message takes its exact size.
+        let paths = newest.values().map(|file| Path::from(file.key.as_str()));
+        let sizes = match rounded {
+            true => store.head_many(&paths.collect::<Vec<_>>(), PROBE_CONCURRENCY),
+            false => Ok(Vec::new()),
+        };
+        let sizes: Vec<Option<u64>> = sizes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|found| Some(found.ok()??.size))
+            .collect();
+        let unknown = newest.len() - sizes.iter().flatten().count();
+        if rounded && unknown > 0 {
+            tracing::warn!(
+                "Collection '{}': cannot get the size of a file of {unknown} parameters, which \
+                 wait for the next scan",
+                self.collection_id
+            );
+        }
         let entries: Vec<(usize, MessageEntry)> = newest
             .iter()
-            .map(|(&index, file)| (index, files.entry(index, file, ("sfc".into(), None))))
+            .enumerate()
+            .filter_map(|(i, (&index, file))| {
+                let mut entry = files.entry(index, file, ("sfc".into(), None), rounded);
+                if rounded {
+                    entry.length = Some((*sizes.get(i)?)?);
+                }
+                Some((index, entry))
+            })
             .collect();
         let reads: Vec<(&str, &MessageEntry)> = entries
             .iter()

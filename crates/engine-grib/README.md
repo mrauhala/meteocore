@@ -370,6 +370,7 @@ how many are kept. The settings of an indexed source (`endpoint`, `bucket`,
 | `run_window` | how far back runs are looked for; default `P2D` |
 | `min_age` | a file unmodified this long is whole; default `PT10M`. A newer one is once two more polls find it unchanged |
 | `run_grace` | after its first file, how long a run waits for missing ones before it is served without them; default `PT30M`. Set it past the producer's upload time. A run uploaded before the server started counts from its first file's `Last-Modified`. Give a parameter only the `leads` it is published at: every run waits this long for a file that never comes |
+| `listings` | default `true`: read the server's directory listings where it has them; `false`: one HEAD per file |
 | `[[grib.files.parameters]]` | what is served; nothing else is looked for |
 | `[grib.files.mesh]` | for an unstructured grid: `longitude` and `latitude`, what `{parameter}` stands for in the files of the cell centres; `lead`, their step, default 0; `step`, the spacing in degrees of the grid served |
 
@@ -383,10 +384,26 @@ derived wind and humidity.
 - The level, unit and statistic come from the header of one file per
   parameter and level, never from the name. A file of several messages, or
   two entries of one name at one level, is left out with a WARN.
-- A poll makes one HEAD per run not out yet, and one per listed file when a
-  run appears. An HTTP host gets at most 8 requests at once.
-- There is no catalog snapshot: a restart looks the kept runs up again,
-  35 s for the 1052 files of the GDPS example.
+- Give every level of one `name` the same `leads`. At a step that has only
+  some of them, a map at another level is an error, and EDR answers null.
+- Files are looked up in the server's directory listings (Apache's and
+  nginx's "Index of" pages): a poll reads one page per run not out yet, and
+  one per directory when a run appears. One HEAD per poll checks a page
+  against the file. A server without listings, or whose listing disagrees
+  with its files, gets a HEAD per file instead, as a local mirror does; the
+  log says so. An HTTP host gets at most 8 requests at once.
+- Apache rounds the sizes it lists. The engine takes such a size as the most
+  the file can hold and reads the file with one GET all the same; one file
+  per parameter and level gets a HEAD for its exact size. A file replaced
+  within a minute by one of the same rounded size is not noticed.
+- There is no catalog snapshot: a restart looks the kept runs up again.
+  Measured on 2026-12-30, from start to ready:
+
+  | Source | Files | Pages | Listings | HEADs |
+  |---|---|---|---|---|
+  | MSC GDPS, surface and three levels | 1052 | 81 | 13 s | 38 s |
+  | MSC GDPS, surface and nine levels | 4211 | 81 | 14 s | 142 s |
+  | DWD ICON-EU | 453 | 13 | 3 s | 22 s |
 
 [`msc-gdps-http`](../../collections.d/msc-gdps-http.toml.disabled) serves
 the Canadian GDPS from the MSC Datamart this way.
@@ -418,7 +435,9 @@ step = 0.0625
 - Every read decodes a field whole; there is no point index.
 
 [`dwd-icon-eu-http`](../../collections.d/dwd-icon-eu-http.toml.disabled)
-serves ICON-EU from DWD's open data server this way.
+serves ICON-EU from DWD's open data server this way, and
+[`dwd-icon-global-http`](../../collections.d/dwd-icon-global-http.toml.disabled)
+the global ICON: 2 949 120 cells on 2880 × 1441 nodes, 83 MB, loaded in 5 s.
 
 ## Limits
 

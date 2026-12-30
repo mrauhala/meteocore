@@ -64,6 +64,13 @@ pub(crate) fn range_refusal(err: &object_store::Error) -> Option<crate::RangeRef
     }
 }
 
+/// Whether the server refused to show a page for good: a redirect or a 4xx
+/// other than a throttle's.
+pub(crate) fn will_not_show(err: &object_store::Error) -> bool {
+    range_refusal(err).is_some()
+        || http_status(err).is_some_and(|status| (300..500).contains(&status) && status != 429)
+}
+
 /// The HTTP status in an object_store error's source chain, whose request
 /// error reads "Server returned non-2xx status code: 416 Range Not
 /// Satisfiable: …". That type is private, so this reads its text;

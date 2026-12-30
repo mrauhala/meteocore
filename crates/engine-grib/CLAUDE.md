@@ -188,7 +188,16 @@ unlike GeoTIFF's one band per collection.
   pure function of the files known, built anew each scan. That struct is
   the seam: another way of learning of files (a notification naming a URL)
   gives `FileField`s and nothing past the catalog changes.
-- An entry is offset 0 and the file's size. `levtype` and `level` come from
+- Over HTTP the prober is polled through `ds_storage`'s `Listings` (one GET
+  per directory) unless `listings = false`; without them it HEADs each file.
+- An entry is offset 0 and the file's size. Where the listing rounds sizes
+  (`Listings::sizes_are_bounds`), `length` is `None` and `at_most` the most
+  the file can hold. Read ranges and weigh with `MessageEntry::size_hint`,
+  and check what was read with `is_whole`, which takes the length from the
+  message's Section 0; compare with `length` only where it is known.
+  `read_levels` HEADs the files it reads, so that a file of several messages
+  is still told by its exact size.
+- `levtype` and `level` come from
   one header read per configured parameter and level (`level_of`, Code Table
   4.5), kept for the process. An unnamed surface becomes
   `surface-type-<n>`, never the ground.

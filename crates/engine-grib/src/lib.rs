@@ -1988,6 +1988,7 @@ impl GribEngine {
                         level: m.level,
                         offset: m.offset,
                         length: m.length,
+                        at_most: None,
                     })
                     .collect();
 
@@ -2426,7 +2427,7 @@ impl MapMessage<'_> {
     /// a newer run can take over a valid time.
     fn content_version(&self) -> u64 {
         let mut hasher = std::hash::DefaultHasher::new();
-        (self.url, self.entry.offset, self.entry.length).hash(&mut hasher);
+        (self.url, self.entry.offset, self.entry.size_hint()).hash(&mut hasher);
         hasher.finish().max(1)
     }
 }

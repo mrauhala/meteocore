@@ -451,7 +451,7 @@ impl GribEngine {
             .flat_map(|&file| {
                 names.iter().filter_map(move |&name| {
                     let drawn = self.map_message(catalog, run, file, name, field.z).ok()?;
-                    let length = drawn.entry.length?;
+                    let length = drawn.entry.size_hint()?;
                     let key = MessageKey::new(Path::from(drawn.url).as_ref(), drawn.entry);
                     let resident = cache.is_resident(&key)
                         || grids.is_some_and(|grids| grids.contains(drawn.url, drawn.entry.offset));
@@ -517,9 +517,9 @@ impl GribEngine {
         if cache.is_resident(&fetch.key) || self.source_backing_off() {
             return Ok(None);
         }
-        let Some(range) = message_range(&fetch.entry) else {
+        if message_range(&fetch.entry).is_none() {
             return Ok(None);
-        };
+        }
         // The GET is taken before the fill is claimed: a request never
         // waits on a fill that waits for a GET the pre-warm holds.
         let wait = FetchBudget::Background.timeout();
@@ -533,7 +533,7 @@ impl GribEngine {
         let get = move || {
             let bytes = self.background_fetch(
                 &path,
-                range,
+                &fetch.entry,
                 (&ahead.gets, &ahead.bytes),
                 crate::prewarm::Reader::ReadAhead,
             );

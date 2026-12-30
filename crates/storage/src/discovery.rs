@@ -56,10 +56,12 @@ use regex::Regex;
 
 use crate::DataStore;
 
+pub mod autoindex;
 mod settle;
 mod template;
 pub mod thredds;
 
+pub use autoindex::Listings;
 pub use settle::{PendingFile, STABLE_POLLS};
 pub use template::{
     Announced, Answers, ProbeReport, ProbedFile, RestoredFile, Schedule, Settling,

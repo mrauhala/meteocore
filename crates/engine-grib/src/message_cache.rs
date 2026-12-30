@@ -33,7 +33,7 @@ impl MessageKey {
         Self {
             path: Arc::from(path),
             offset: entry.offset,
-            length: entry.length,
+            length: entry.size_hint(),
         }
     }
 
