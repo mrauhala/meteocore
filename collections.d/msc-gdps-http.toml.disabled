@@ -9,7 +9,7 @@
 # level and forecast hour, in a directory per day, run and hour. The files are
 # found by name in the server's directory listings: a poll reads one page per
 # run in `run_window` that is not out yet, and when a run appears one per
-# forecast hour, 81 for the 3671 files of this example. That takes 15 to 20 s;
+# forecast hour, 81 for the 3911 files of this example. That takes 15 to 20 s;
 # one HEAD per file (`listings = false`) takes about two minutes. A run (00
 # and 12 UTC) appears 3 h 45 min after its time and is uploaded over about 70
 # minutes, so `run_grace` is longer. At most 8 requests go to the host at
@@ -81,30 +81,50 @@ leads = "3/240/3"
 
 # Past 168 h the levels above 500 hPa, and humidity at every level, are
 # published every sixth hour only. Files that never come would hold each run
-# back for `run_grace`, and a map at a level its step lacks is an error, so
-# every level has the same leads.
+# back for `run_grace`, so those levels have entries and `leads` of their own.
+# A map at one of them is nodata at the steps between.
 [[grib.files.parameters]]
 file = "AirTemp_IsbL-{level:4}"
 name = "t"
-levels = [1000, 925, 850, 700, 500, 400, 300, 250, 200]
+levels = [1000, 925, 850, 700, 500]
+
+[[grib.files.parameters]]
+file = "AirTemp_IsbL-{level:4}"
+name = "t"
+levels = [400, 300, 250, 200]
 leads = "0/168/3,174/240/6"
 
 [[grib.files.parameters]]
 file = "GeopotentialHeight_IsbL-{level:4}"
 name = "gh"
-levels = [1000, 925, 850, 700, 500, 400, 300, 250, 200]
+levels = [1000, 925, 850, 700, 500]
+
+[[grib.files.parameters]]
+file = "GeopotentialHeight_IsbL-{level:4}"
+name = "gh"
+levels = [400, 300, 250, 200]
 leads = "0/168/3,174/240/6"
 
 [[grib.files.parameters]]
 file = "WindU_IsbL-{level:4}"
 name = "u"
-levels = [1000, 925, 850, 700, 500, 400, 300, 250, 200]
+levels = [1000, 925, 850, 700, 500]
+
+[[grib.files.parameters]]
+file = "WindU_IsbL-{level:4}"
+name = "u"
+levels = [400, 300, 250, 200]
 leads = "0/168/3,174/240/6"
 
 [[grib.files.parameters]]
 file = "WindV_IsbL-{level:4}"
 name = "v"
-levels = [1000, 925, 850, 700, 500, 400, 300, 250, 200]
+levels = [1000, 925, 850, 700, 500]
+
+[[grib.files.parameters]]
+file = "WindV_IsbL-{level:4}"
+name = "v"
+levels = [400, 300, 250, 200]
 leads = "0/168/3,174/240/6"
 
 [[grib.files.parameters]]
