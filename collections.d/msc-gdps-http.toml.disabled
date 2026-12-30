@@ -138,3 +138,4 @@ webp_quality = 80
 
 [discovery]
 wis2_topic = "weather/prediction/forecast/medium-range/deterministic/global"
+wcmp2_record = "urn:wmo:md:ca-eccc-msc:c041e79a-914a-5a4e-a485-9cbc506195df"
